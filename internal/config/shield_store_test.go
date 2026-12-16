@@ -178,3 +178,42 @@ func TestStore_ShieldAndCachePolicy_SnapshotRestore(t *testing.T) {
 		t.Fatalf("unexpected cache policy after restore: %+v", cp)
 	}
 }
+
+func TestStore_AllowedPeers_NormalizeAndSnapshotRestore(t *testing.T) {
+	s := config.NewStore()
+
+	// Canonicalize IPv4, bracketed IPv6, IPv4-mapped IPv6, single-host CIDR, and network CIDR.
+	s.SetAllowedPeer(&pb.AllowedPeer{Ip: "203.0.113.10/32", Label: "node-v4", AddedAt: 100, AddedBy: "admin"})
+	s.SetAllowedPeer(&pb.AllowedPeer{Ip: "[2001:0db8:0000:0000::5]", Label: "node-v6", AddedAt: 101, AddedBy: "admin"})
+	s.SetAllowedPeer(&pb.AllowedPeer{Ip: "198.51.100.77/24", Label: "net-v4", AddedAt: 102, AddedBy: "admin"})
+
+	if p, ok := s.GetAllowedPeer("2001:db8::5"); !ok || p.Label != "node-v6" {
+		t.Fatalf("expected canonical IPv6 lookup to succeed, got ok=%v p=%+v", ok, p)
+	}
+	if p, ok := s.GetAllowedPeer("::ffff:203.0.113.10"); !ok || p.Ip != "203.0.113.10" {
+		t.Fatalf("expected IPv4-mapped IPv6 lookup to match 203.0.113.10, got ok=%v p=%+v", ok, p)
+	}
+	if p, ok := s.GetAllowedPeer("198.51.100.0/24"); !ok || p.Ip != "198.51.100.0/24" {
+		t.Fatalf("expected masked CIDR 198.51.100.0/24, got ok=%v p=%+v", ok, p)
+	}
+
+	snap := s.Snapshot()
+	data, err := proto.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	var restored pb.Snapshot
+	if err := proto.Unmarshal(data, &restored); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	s2 := config.NewStore()
+	s2.Restore(&restored)
+	if got := s2.ListAllowedPeers(); len(got) != 3 {
+		t.Fatalf("expected 3 restored allowed peers, got %d", len(got))
+	}
+
+	s2.DeleteAllowedPeer("2001:0db8::5")
+	if _, ok := s2.GetAllowedPeer("2001:db8::5"); ok {
+		t.Fatal("expected deleted IPv6 peer to be absent")
+	}
+}

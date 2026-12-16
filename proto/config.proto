@@ -39,6 +39,8 @@ enum EntryType {
   QUASAR_BUCKET_CREATE = 27;
   QUASAR_BUCKET_UPDATE = 28;
   QUASAR_BUCKET_DELETE = 29;
+  ALLOWED_PEER_ADD = 30;
+  ALLOWED_PEER_REMOVE = 31;
 }
 
 message RaftLogEntry {
@@ -721,6 +723,15 @@ message DomainSecretMap {
   map<string, bytes> secrets = 1;
 }
 
+// --- Cluster Peer IP Allowlist ---
+
+message AllowedPeer {
+  string ip = 1;       // Canonical IPv4, IPv6, or CIDR
+  string label = 2;    // Optional operator label (e.g. "edge-lon")
+  int64 added_at = 3;  // Unix timestamp seconds
+  string added_by = 4; // Admin user or API key that authorized this peer
+}
+
 // --- Full Snapshot ---
 
 message Snapshot {
@@ -749,4 +760,5 @@ message Snapshot {
   // until then store/fsm use protowire to append/parse these as unknown fields.
   map<string, BucketConfig> quasar_buckets = 22;
   QuasarClusterConfig quasar_cluster_config = 23;
+  map<string, AllowedPeer> allowed_peers = 24;
 }

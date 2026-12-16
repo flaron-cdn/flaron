@@ -25,16 +25,64 @@ type tlsStreamLayer struct {
 	advertise net.Addr
 }
 
-func newTLSStreamLayer(bindAddr string, tlsCfg *tls.Config) (*tlsStreamLayer, error) {
-	ln, err := tls.Listen("tcp", bindAddr, tlsCfg)
+func newTLSStreamLayer(bindAddr string, tlsCfg *tls.Config, filter *PeerFilter) (*tlsStreamLayer, error) {
+	rawLn, err := net.Listen("tcp", bindAddr)
 	if err != nil {
 		return nil, fmt.Errorf("tls listen %s: %w", bindAddr, err)
 	}
+	var ln net.Listener = rawLn
+	if filter != nil {
+		// Wrap raw TCP listener BEFORE tls.NewListener so unauthorized remote IPs
+		// are silently closed at Accept() with zero TLS handshake bytes sent.
+		ln = filter.WrapListener(rawLn, "raft")
+	}
+	tlsLn := tls.NewListener(ln, tlsCfg)
 	return &tlsStreamLayer{
-		listener:  ln,
+		listener:  tlsLn,
 		tlsConfig: tlsCfg,
-		advertise: ln.Addr(),
+		advertise: rawLn.Addr(),
 	}, nil
+}
+
+// plainStreamLayer implements raft.StreamLayer over plaintext TCP with optional PeerFilter.
+type plainStreamLayer struct {
+	listener  net.Listener
+	advertise net.Addr
+}
+
+func newPlainStreamLayer(bindAddr string, advertise net.Addr, filter *PeerFilter) (*plainStreamLayer, error) {
+	rawLn, err := net.Listen("tcp", bindAddr)
+	if err != nil {
+		return nil, fmt.Errorf("tcp listen %s: %w", bindAddr, err)
+	}
+	var ln net.Listener = rawLn
+	if filter != nil {
+		ln = filter.WrapListener(rawLn, "raft")
+	}
+	adv := advertise
+	if adv == nil {
+		adv = rawLn.Addr()
+	}
+	return &plainStreamLayer{
+		listener:  ln,
+		advertise: adv,
+	}, nil
+}
+
+func (p *plainStreamLayer) Accept() (net.Conn, error) {
+	return p.listener.Accept()
+}
+
+func (p *plainStreamLayer) Close() error {
+	return p.listener.Close()
+}
+
+func (p *plainStreamLayer) Addr() net.Addr {
+	return p.advertise
+}
+
+func (p *plainStreamLayer) Dial(address raft.ServerAddress, timeout time.Duration) (net.Conn, error) {
+	return net.DialTimeout("tcp", string(address), timeout)
 }
 
 func (t *tlsStreamLayer) Accept() (net.Conn, error) {

@@ -1,4 +1,250 @@
 {{define "content"}}
+{{if .Auth.IsAdmin}}
+<div class="card" x-data="allowedPeersManager()" x-init="load()" x-cloak style="margin-bottom: 1.5rem;">
+  <div class="card__header">
+    <div>
+      <span class="card__title">Add / Authorize New Node</span>
+      <div class="text-sm text-muted" style="margin-top: 0.25rem;">
+        Authorize an IPv4, IPv6, or CIDR across all cluster nodes so a new edge can join immediately on ports 4647–4649.
+      </div>
+    </div>
+    <span class="table__count" x-text="effectiveSummary"></span>
+  </div>
+
+  <div class="card__body">
+    <form class="inline-form__row" @submit.prevent="authorizePeer()" style="padding: 0; border: none; background: transparent;">
+      <div class="alert alert--danger" x-show="error" x-text="error"></div>
+      <div class="inline-form__fields">
+        <div class="form__field">
+          <label class="form__label" for="peer-ip">Node IPv4, IPv6, or CIDR</label>
+          <input class="form__input mono" id="peer-ip" type="text" x-model="form.ip"
+                 placeholder="203.0.113.10 or 2001:db8::10" required autocomplete="off">
+        </div>
+        <div class="form__field">
+          <label class="form__label" for="peer-label">Node Label (optional)</label>
+          <input class="form__input" id="peer-label" type="text" x-model="form.label"
+                 placeholder="edge-lon" maxlength="128" autocomplete="off">
+        </div>
+      </div>
+      <div class="inline-form__actions">
+        <button class="btn btn--primary btn--sm" type="submit" :disabled="submitting">
+          <span class="spinner" x-show="submitting"></span>
+          <span x-text="submitting ? 'Authorizing…' : 'Authorize IP'"></span>
+        </button>
+      </div>
+    </form>
+
+    <div class="alert" x-show="lastAuthorized" x-transition
+         style="margin-top: 1rem; border: 1px solid var(--border); background: var(--bg-subtle, rgba(255,255,255,0.03));">
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap;">
+        <div>
+          <strong>Authorized <span class="mono" x-text="lastAuthorized?.ip"></span></strong>
+          <span class="text-sm text-muted"> — replicated cluster-wide. Run on the new node to join:</span>
+        </div>
+        <button class="btn btn--ghost btn--sm" type="button" @click="copyJoinSnippet()">
+          <span x-text="copied ? 'Copied!' : 'Copy join command'"></span>
+        </button>
+      </div>
+      <pre class="mono text-sm" x-text="joinSnippet"
+           style="margin: 0.5rem 0 0; padding: 0.625rem 0.75rem; overflow-x: auto; border-radius: 6px; background: var(--bg-code, rgba(0,0,0,0.2));"></pre>
+    </div>
+  </div>
+
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>Authorized IP / CIDR</th>
+          <th>Label</th>
+          <th>Added By</th>
+          <th>Added At</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        <template x-if="loading">
+          <tr>
+            <td colspan="5">
+              <div class="skeleton skeleton--row"></div>
+              <div class="skeleton skeleton--row"></div>
+            </td>
+          </tr>
+        </template>
+        <template x-for="peer in peers" :key="peer.ip">
+          <tr>
+            <td><span class="mono" x-text="peer.ip"></span></td>
+            <td><span x-text="peer.label || '—'"></span></td>
+            <td><span class="text-sm" x-text="peer.added_by || '—'"></span></td>
+            <td><span class="text-sm text-muted" x-text="formatDate(peer.added_at)"></span></td>
+            <td>
+              <div class="table__actions">
+                <button class="btn btn--ghost btn--sm" type="button"
+                        @click="revokePeer(peer.ip)"
+                        :aria-label="'Revoke ' + peer.ip">
+                  Revoke
+                </button>
+              </div>
+            </td>
+          </tr>
+        </template>
+        <template x-if="!loading && peers.length === 0">
+          <tr>
+            <td colspan="5">
+              <div class="table__empty" style="padding: 1.5rem 1rem;">
+                <div class="table__empty-title">No additional authorized peer IPs</div>
+                <div class="table__empty-desc">Registered edge node IPs are automatically permitted. Add a new node's IP above before joining it.</div>
+              </div>
+            </td>
+          </tr>
+        </template>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+function allowedPeersManager() {
+  return {
+    peers: [],
+    effectiveIPs: [],
+    leaderRaftAddress: '',
+    loading: true,
+    submitting: false,
+    error: '',
+    copied: false,
+    lastAuthorized: null,
+    form: { ip: '', label: '' },
+
+    get effectiveSummary() {
+      const n = this.effectiveIPs.length;
+      return `${n} effective cluster IP${n !== 1 ? 's' : ''}`;
+    },
+
+    get joinSnippet() {
+      const leader = this.leaderRaftAddress || '<leader-ip>:4647';
+      const nodeID = (this.lastAuthorized && this.lastAuthorized.label) ? this.lastAuthorized.label : 'edge-new';
+      const rawIP = (this.lastAuthorized && this.lastAuthorized.ip && !this.lastAuthorized.ip.includes('/'))
+        ? this.lastAuthorized.ip
+        : '<node-public-ip>';
+      const advertiseHost = rawIP.includes(':') ? `[${rawIP}]` : rawIP;
+      return `FLARON_NODE_ID=${nodeID} FLARON_PEERS=${leader} FLARON_RAFT_ADVERTISE=${advertiseHost}:4647 flaron join`;
+    },
+
+    formatDate(ts) {
+      if (!ts) return '—';
+      try {
+        return new Date(ts).toLocaleString();
+      } catch (_) {
+        return ts;
+      }
+    },
+
+    async load() {
+      this.loading = true;
+      try {
+        const resp = await fetch('/api/v1/cluster/allowed-peers', {
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Failed to load authorized peer IPs');
+        const data = await resp.json();
+        this.peers = Array.isArray(data.allowed_peers) ? data.allowed_peers : [];
+        this.effectiveIPs = Array.isArray(data.effective_ips) ? data.effective_ips : [];
+        this.leaderRaftAddress = data.leader_raft_address || '';
+      } catch (e) {
+        if (window.Alpine && Alpine.store('toasts')) {
+          Alpine.store('toasts').error(e.message);
+        }
+        this.peers = [];
+        this.effectiveIPs = [];
+      } finally {
+        this.loading = false;
+      }
+    },
+
+    async authorizePeer() {
+      this.submitting = true;
+      this.error = '';
+      this.copied = false;
+      try {
+        const ip = this.form.ip.trim();
+        const label = this.form.label.trim();
+        if (!ip) {
+          this.error = 'IP address is required';
+          return;
+        }
+        const resp = await fetch('/api/v1/cluster/allowed-peers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+          body: JSON.stringify({ ip, label }),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Request failed (${resp.status})`);
+        }
+        const created = await resp.json();
+        this.lastAuthorized = created;
+        this.form = { ip: '', label: '' };
+        if (window.Alpine && Alpine.store('toasts')) {
+          Alpine.store('toasts').success(`Authorized peer ${created.ip} across cluster`);
+        }
+        await this.load();
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.submitting = false;
+      }
+    },
+
+    async copyJoinSnippet() {
+      try {
+        await navigator.clipboard.writeText(this.joinSnippet);
+        this.copied = true;
+        setTimeout(() => { this.copied = false; }, 2000);
+      } catch (_) {
+        if (window.Alpine && Alpine.store('toasts')) {
+          Alpine.store('toasts').error('Copy failed — select the command manually');
+        }
+      }
+    },
+
+    async revokePeer(ip) {
+      let ok = true;
+      if (window.Alpine && Alpine.store('confirm')) {
+        ok = await Alpine.store('confirm').show({
+          title: 'Revoke Authorized Peer IP',
+          message: `Remove ${ip} from the cluster peer allowlist? Registered edge nodes remain allowed while in the cluster.`,
+          confirmLabel: 'Revoke',
+          danger: true,
+        });
+      }
+      if (!ok) return;
+      try {
+        const resp = await fetch(`/api/v1/cluster/allowed-peers?ip=${encodeURIComponent(ip)}`, {
+          method: 'DELETE',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Revoke failed (${resp.status})`);
+        }
+        if (this.lastAuthorized && this.lastAuthorized.ip === ip) {
+          this.lastAuthorized = null;
+        }
+        if (window.Alpine && Alpine.store('toasts')) {
+          Alpine.store('toasts').success(`Revoked peer ${ip}`);
+        }
+        await this.load();
+      } catch (e) {
+        if (window.Alpine && Alpine.store('toasts')) {
+          Alpine.store('toasts').error(e.message || `Failed to revoke ${ip}`);
+        }
+      }
+    }
+  };
+}
+</script>
+{{end}}
+
 <div class="card">
   <div class="card__header">
     <span class="card__title">Edge Network</span>

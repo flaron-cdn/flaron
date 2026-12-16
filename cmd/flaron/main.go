@@ -115,6 +115,7 @@ Environment variables:
   FLARON_NODE_ID         Node identifier (required)
   FLARON_NODE_SECRET     Symmetric key for cert encryption (required)
   FLARON_SHIELD_SECRET   Optional cluster-wide key for Shield auth/PoW cookies (defaults to FLARON_NODE_SECRET)
+  FLARON_PEER_ALLOWLIST_ENABLED  Enforce Raft-replicated peer IP allowlist on cluster ports 4647/4648/4649 (default: true)
   FLARON_RAFT_BIND       Raft transport bind address (default: 0.0.0.0:4647)
   FLARON_RAFT_ADVERTISE  Raft advertised address (for NAT/cloud where bind != public)
   FLARON_PEERS           Comma-separated peer addresses for join
@@ -176,6 +177,8 @@ func runInit(logger *slog.Logger) error {
 
 	logger.Info("bootstrapping new cluster", "node_id", nodeID, "data_dir", dataDir)
 
+	peerFilter := newPeerFilterFromEnv(logger)
+
 	node, err := cluster.NewNode(cluster.NodeConfig{
 		NodeID:        nodeID,
 		BindAddr:      bindAddr,
@@ -184,6 +187,7 @@ func runInit(logger *slog.Logger) error {
 		Bootstrap:     true,
 		Logger:        logger,
 		TLS:           clusterTLS,
+		PeerFilter:    peerFilter,
 	})
 	if err != nil {
 		return fmt.Errorf("create node: %w", err)
@@ -397,6 +401,8 @@ func runJoin(logger *slog.Logger) error {
 
 	logger.Info("joining cluster", "node_id", nodeID, "peers", peers)
 
+	peerFilter := newPeerFilterFromEnv(logger)
+
 	node, err := cluster.NewNode(cluster.NodeConfig{
 		NodeID:        nodeID,
 		BindAddr:      bindAddr,
@@ -404,6 +410,7 @@ func runJoin(logger *slog.Logger) error {
 		DataDir:       dataDir,
 		Logger:        logger,
 		TLS:           clusterTLS,
+		PeerFilter:    peerFilter,
 	})
 	if err != nil {
 		return fmt.Errorf("create node: %w", err)
@@ -587,6 +594,8 @@ func runServe(logger *slog.Logger) error {
 
 	logger.Info("starting from existing state", "node_id", nodeID, "data_dir", dataDir)
 
+	peerFilter := newPeerFilterFromEnv(logger)
+
 	node, err := cluster.NewNode(cluster.NodeConfig{
 		NodeID:        nodeID,
 		BindAddr:      bindAddr,
@@ -594,12 +603,14 @@ func runServe(logger *slog.Logger) error {
 		DataDir:       dataDir,
 		Logger:        logger,
 		TLS:           clusterTLS,
+		PeerFilter:    peerFilter,
 	})
 	if err != nil {
 		return fmt.Errorf("create node: %w", err)
 	}
 
 	waitForRaftReplay(node, 15*time.Second, logger)
+	node.SyncPeerFilter()
 
 	return serve(node, logger, clusterTLS)
 }
@@ -734,6 +745,8 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		logger.Info("domain deleted, cleaned up spark+plasma", "domain", domain)
 	})
 
+	node.SyncPeerFilter()
+
 	syncAuroraStore(node, p.auroraStore, logger)
 	syncHaloStore(node, p.haloStore, logger)
 	syncShieldStore(node, p.shieldStore, p.cachePolicyStore, logger)
@@ -758,7 +771,11 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 
 	migrateHandler := spark.NewMigrateHandler(p.sparkStore, nodeID, &sparkNodeValidator{node: node}).
 		WithLogger(logger.With("component", "spark-migrate"))
-	adminSrv.mux.Handle("POST /internal/spark/migrate", migrateHandler)
+	if pf := node.PeerFilter(); pf != nil {
+		adminSrv.mux.Handle("POST /internal/spark/migrate", pf.SilentDropHTTPMiddleware(migrateHandler))
+	} else {
+		adminSrv.mux.Handle("POST /internal/spark/migrate", migrateHandler)
+	}
 
 	if _, err := setupNebulaDist(g, ctx, adminSrv.mux, node, logger, dataDir, clusterTLS); err != nil {
 		return err
@@ -1348,6 +1365,7 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		Delegate:      plasmaDelegate,
 		SharedSecret:  gossipSecret,
 		Logger:        logger.With("component", "plasma-gossip"),
+		PeerFilter:    node.PeerFilter(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("start plasma gossip: %w", err)
@@ -1740,6 +1758,7 @@ type adminSetup struct {
 	uiRoutes      http.Handler
 	tlsConfig     *tls.Config
 	publicHandler http.Handler
+	peerFilter    *cluster.PeerFilter
 }
 
 // clusterJoinAuditor adapts the in-memory admin.AuditLog to the cluster
@@ -1798,6 +1817,10 @@ func (a *adminSetup) start(g *errgroup.Group, ctx context.Context, logger *slog.
 		ln, err := net.Listen("tcp", a.addr)
 		if err != nil {
 			return fmt.Errorf("listen internal: %w", err)
+		}
+
+		if a.peerFilter != nil {
+			ln = a.peerFilter.WrapListener(ln, "internal")
 		}
 
 		if a.tlsConfig != nil {
@@ -1929,21 +1952,27 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 
 	joinRateLimiter := cluster.NewIPRateLimiter(10, time.Minute)
 	joinAuditor := &clusterJoinAuditor{log: auditLog}
-	joinChain := cluster.JoinAuditMiddleware(
+	var joinChain http.Handler = cluster.JoinAuditMiddleware(
 		joinRateLimiter.Middleware(cluster.NewJoinHandler(node)),
 		joinAuditor,
 	)
-	mux.Handle("/internal/join", joinChain)
-	mux.Handle("/internal/cluster/register",
-		joinRateLimiter.Middleware(
-			cluster.NewRegisterHandler(node).WithLogger(logger.With("component", "register-handler")),
-		),
+	var registerChain http.Handler = joinRateLimiter.Middleware(
+		cluster.NewRegisterHandler(node).WithLogger(logger.With("component", "register-handler")),
 	)
 
 	knownNodes := cluster.NodeIDListerFunc(func(id string) bool {
 		return node.KnownNodeIDSet().ContainsNodeID(id)
 	})
-	certHandler := cluster.RequireClusterPeerCN(acme.NewCertHandler(cs), knownNodes)
+	var certHandler http.Handler = cluster.RequireClusterPeerCN(acme.NewCertHandler(cs), knownNodes)
+
+	if pf := node.PeerFilter(); pf != nil {
+		joinChain = pf.SilentDropHTTPMiddleware(joinChain)
+		registerChain = pf.SilentDropHTTPMiddleware(registerChain)
+		certHandler = pf.SilentDropHTTPMiddleware(certHandler)
+	}
+
+	mux.Handle("/internal/join", joinChain)
+	mux.Handle("/internal/cluster/register", registerChain)
 	mux.Handle("PUT /certs/{domain}", certHandler)
 	mux.Handle("GET /certs/{domain}", certHandler)
 	mux.Handle("GET /certs/{domain}/fingerprint", certHandler)
@@ -1959,6 +1988,7 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		apiMux:     adminAPIHandler.Routes(),
 		middleware: adminMiddleware,
 		uiRoutes:   adminUI.Routes(),
+		peerFilter: node.PeerFilter(),
 	}
 
 	if clusterTLS != nil {
@@ -2142,6 +2172,35 @@ func resolveShieldSecret(nodeSecret string) []byte {
 		return deriveKey(s, "shield")
 	}
 	return deriveKey(nodeSecret, "shield")
+}
+
+// newPeerFilterFromEnv constructs the cluster PeerFilter configured via
+// FLARON_PEER_ALLOWLIST_ENABLED (default true) and seeded with static self IPs
+// and bootstrap FLARON_PEERS addresses.
+func newPeerFilterFromEnv(logger *slog.Logger) *cluster.PeerFilter {
+	enabled := envOr("FLARON_PEER_ALLOWLIST_ENABLED", "true") != "false"
+	pf := cluster.NewPeerFilter(cluster.PeerFilterConfig{
+		Enabled: enabled,
+		Logger:  logger.With("component", "peer-filter"),
+	})
+	for _, envKey := range []string{
+		"FLARON_PUBLIC_IP",
+		"FLARON_PUBLIC_IPV6",
+		"FLARON_RAFT_ADVERTISE",
+		"FLARON_GOSSIP_ADVERTISE",
+	} {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+			pf.AddStaticAddr(v)
+		}
+	}
+	if peers := os.Getenv("FLARON_PEERS"); peers != "" {
+		for _, peer := range strings.Split(peers, ",") {
+			if p := strings.TrimSpace(peer); p != "" {
+				pf.AddStaticAddr(p)
+			}
+		}
+	}
+	return pf
 }
 
 func nodeIDHash(id string) uint64 {

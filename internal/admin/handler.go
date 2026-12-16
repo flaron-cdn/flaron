@@ -204,6 +204,10 @@ func (h *Handler) Routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/cluster/status", h.requireAuth(h.handleClusterStatus))
 	mux.HandleFunc("POST /api/v1/cluster/transfer-leadership", h.requireAuth(h.requireAdmin(h.handleTransferLeadership)))
 	mux.HandleFunc("POST /api/v1/cluster/remove-voter", h.requireAuth(h.requireAdmin(h.handleRemoveVoter)))
+	mux.HandleFunc("GET /api/v1/cluster/allowed-peers", h.requireAuth(h.requireAdmin(h.handleListAllowedPeers)))
+	mux.HandleFunc("POST /api/v1/cluster/allowed-peers", h.requireAuth(h.requireAdmin(h.handleAddAllowedPeer)))
+	mux.HandleFunc("DELETE /api/v1/cluster/allowed-peers", h.requireAuth(h.requireAdmin(h.handleDeleteAllowedPeer)))
+	mux.HandleFunc("DELETE /api/v1/cluster/allowed-peers/{ip...}", h.requireAuth(h.requireAdmin(h.handleDeleteAllowedPeer)))
 
 	mux.HandleFunc("GET /api/v1/edges", h.requireAuth(h.handleListEdges))
 
