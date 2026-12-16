@@ -1,0 +1,835 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/flaron-cdn/flaron/internal/acme"
+	"github.com/flaron-cdn/flaron/internal/admin"
+	"github.com/flaron-cdn/flaron/internal/analytics"
+	"github.com/flaron-cdn/flaron/internal/audit"
+	"github.com/flaron-cdn/flaron/internal/cache"
+	"github.com/flaron-cdn/flaron/internal/certstore"
+	"github.com/flaron-cdn/flaron/internal/cluster"
+	"github.com/flaron-cdn/flaron/internal/config"
+	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"github.com/flaron-cdn/flaron/internal/dns"
+	"github.com/flaron-cdn/flaron/internal/fetchproxy"
+	nebulastore "github.com/flaron-cdn/flaron/internal/nebula/store"
+	"github.com/flaron-cdn/flaron/internal/plasma"
+	speed "github.com/flaron-cdn/flaron/internal/probes/speed"
+	"github.com/flaron-cdn/flaron/internal/proxy"
+	quasarbackend "github.com/flaron-cdn/flaron/internal/quasar/backend"
+	quasarcontrol "github.com/flaron-cdn/flaron/internal/quasar/control"
+	quasarstore "github.com/flaron-cdn/flaron/internal/quasar/store"
+	"github.com/flaron-cdn/flaron/internal/secrets"
+	"github.com/flaron-cdn/flaron/internal/shield"
+	"github.com/flaron-cdn/flaron/internal/spark"
+	"github.com/flaron-cdn/flaron/internal/waf"
+	webrtcpkg "github.com/flaron-cdn/flaron/internal/webrtc"
+)
+
+// Compile-time interface checks for the new admin & cluster adapters.
+var (
+	_ admin.CachePurgeFanout    = (*clusterAdminFanout)(nil)
+	_ admin.NodeDrainController = (*clusterAdminFanout)(nil)
+	_ admin.CertStoreManager    = (*certStoreManagerAdapter)(nil)
+)
+
+// wafGlobalFromProto converts the Raft-replicated pb.WAFConfig to waf.GlobalConfig.
+func wafGlobalFromProto(cfg *pb.WAFConfig) waf.GlobalConfig {
+	if cfg == nil {
+		return waf.GlobalConfig{}
+	}
+	out := waf.GlobalConfig{
+		Configured:           true,
+		GlobalEnabled:        cfg.GlobalEnabled,
+		DefaultParanoiaLevel: int(cfg.DefaultParanoiaLevel),
+		CustomRules:          append([]string(nil), cfg.CustomRules...),
+	}
+	if len(cfg.Exclusions) > 0 {
+		out.Exclusions = make([]waf.Exclusion, 0, len(cfg.Exclusions))
+		for _, ex := range cfg.Exclusions {
+			ids := make([]int, 0, len(ex.RuleIds))
+			for _, id := range ex.RuleIds {
+				ids = append(ids, int(id))
+			}
+			out.Exclusions = append(out.Exclusions, waf.Exclusion{
+				Domain:  ex.Domain,
+				RuleIDs: ids,
+				Reason:  ex.Reason,
+			})
+		}
+	}
+	return out
+}
+
+// syncWAFConfig applies the initial global WAFConfig (if set) and hooks FSM
+// updates so changes to global_enabled, default_paranoia_level, exclusions,
+// and custom_rules reload the Coraza engine live.
+func syncWAFConfig(node *cluster.Node, wafMW *waf.Middleware, logger *slog.Logger) {
+	if wafMW == nil {
+		return
+	}
+	if cfg := node.Store().GetWAFConfig(); cfg != nil {
+		if err := wafMW.ApplyGlobalConfig(wafGlobalFromProto(cfg)); err != nil {
+			logger.Error("failed to apply initial global WAF config", "error", err)
+		}
+	}
+	node.FSM().SetWAFConfigChangeFunc(func(cfg *pb.WAFConfig) {
+		if err := wafMW.ApplyGlobalConfig(wafGlobalFromProto(cfg)); err != nil {
+			logger.Error("failed to hot-reload global WAF config", "error", err)
+			return
+		}
+		logger.Info("hot-reloaded global WAF config",
+			"global_enabled", cfg.GetGlobalEnabled(),
+			"paranoia", cfg.GetDefaultParanoiaLevel(),
+			"exclusions", len(cfg.GetExclusions()),
+			"custom_rules", len(cfg.GetCustomRules()),
+		)
+	})
+}
+
+// syncHealthChecker populates the origin health checker from all domains and
+// keeps per-domain HealthCheckConfig (path, interval, timeout, failure_threshold)
+// synchronized live as domains are created, updated, or deleted.
+func syncHealthChecker(node *cluster.Node, hc *proxy.HealthChecker, logger *slog.Logger) {
+	if hc == nil {
+		return
+	}
+	rebuild := func() {
+		store := node.Store()
+		activeOrigins := make(map[string]struct{})
+		for _, dc := range store.ListDomains() {
+			if dc.HealthCheck == nil || dc.HealthCheck.Path == "" {
+				continue
+			}
+			origin, ok := store.GetOrigin(dc.Origin)
+			if !ok {
+				continue
+			}
+			scheme := "http"
+			if origin.Tls {
+				scheme = "https"
+			}
+			addr := strings.Trim(selectOriginAddr(origin, dc.Ipv6Preferred), "[]")
+			if addr == "" {
+				continue
+			}
+			hostPort := net.JoinHostPort(addr, strconv.Itoa(int(origin.Port)))
+			healthURL := fmt.Sprintf("%s://%s%s", scheme, hostPort, dc.HealthCheck.Path)
+			hcCfg := proxy.HealthCheckConfig{
+				Interval:         time.Duration(dc.HealthCheck.IntervalSeconds) * time.Second,
+				Timeout:          time.Duration(dc.HealthCheck.TimeoutSeconds) * time.Second,
+				FailureThreshold: int(dc.HealthCheck.FailureThreshold),
+			}
+			hc.AddOriginWithConfig(dc.Origin, healthURL, hcCfg)
+			activeOrigins[dc.Origin] = struct{}{}
+		}
+		for name := range hc.Statuses() {
+			if _, keep := activeOrigins[name]; !keep {
+				hc.RemoveOrigin(name)
+			}
+		}
+	}
+
+	rebuild()
+	node.FSM().SetDomainConfigChangeFunc(func(domain string, _ *pb.DomainConfig) {
+		rebuild()
+		logger.Debug("synced origin health checks after domain change", "domain", domain)
+	})
+}
+
+// setupQuasar initializes the per-node bbolt Quasar metadata store, backend
+// dispatcher, and Raft-backed control service for bucket & object administration.
+func setupQuasar(node *cluster.Node, dataDir string, secretStore *secrets.Store, logger *slog.Logger) (*quasarcontrol.Service, *bolt.DB, error) {
+	quasarDir := filepath.Join(dataDir, "quasar")
+	if err := os.MkdirAll(quasarDir, 0o700); err != nil {
+		return nil, nil, fmt.Errorf("create quasar dir: %w", err)
+	}
+	dbPath := filepath.Join(quasarDir, "quasar.db")
+	db, err := bolt.Open(dbPath, 0o600, &bolt.Options{Timeout: 5 * time.Second})
+	if err != nil {
+		return nil, nil, fmt.Errorf("open quasar db: %w", err)
+	}
+	localStore, err := quasarstore.New(db, quasarDir, logger.With("component", "quasar-store"))
+	if err != nil {
+		_ = db.Close()
+		return nil, nil, fmt.Errorf("create quasar local store: %w", err)
+	}
+	dispatcher := quasarbackend.NewDispatcher(node.Store(), localStore, secretStore, logger.With("component", "quasar-backend"))
+	ctrl := quasarcontrol.New(node.Store(), node, dispatcher, secretStore, logger.With("component", "quasar-control")).
+		WithLocalStore(localStore)
+	logger.Info("quasar control service enabled", "dir", quasarDir)
+	return ctrl, db, nil
+}
+
+// clusterAdminFanout adapts cache.ClusterFanout to both admin.CachePurgeFanout
+// and admin.NodeDrainController.
+type clusterAdminFanout struct {
+	fanout     *cache.ClusterFanout
+	localPurge func(string)
+	localGet   func() bool
+	localSet   func(bool)
+}
+
+func (c *clusterAdminFanout) PurgeDomainCluster(ctx context.Context, domain string) (map[string]string, error) {
+	if c == nil || c.fanout == nil {
+		if c != nil && c.localPurge != nil {
+			c.localPurge(domain)
+		}
+		return map[string]string{"local": "ok"}, nil
+	}
+	res := c.fanout.PurgeDomain(ctx, domain, c.localPurge)
+	edges := make(map[string]string, len(res.Results))
+	for _, r := range res.Results {
+		if r.OK {
+			edges[r.NodeID] = "ok"
+		} else {
+			edges[r.NodeID] = "error: " + r.Error
+		}
+	}
+	return edges, nil
+}
+
+func (c *clusterAdminFanout) GetNodeDrain(ctx context.Context, nodeID string) (bool, error) {
+	if c == nil || c.fanout == nil {
+		if c != nil && c.localGet != nil {
+			return c.localGet(), nil
+		}
+		return false, nil
+	}
+	st, err := c.fanout.GetNodeDrain(ctx, nodeID, c.localGet)
+	if err != nil {
+		return false, err
+	}
+	return st.Draining, nil
+}
+
+func (c *clusterAdminFanout) SetNodeDrain(ctx context.Context, nodeID string, draining bool) error {
+	if c == nil || c.fanout == nil {
+		if c != nil && c.localSet != nil {
+			c.localSet(draining)
+		}
+		return nil
+	}
+	_, err := c.fanout.SetNodeDrain(ctx, nodeID, draining, c.localSet)
+	return err
+}
+
+func buildClusterFanout(node *cluster.Node, nodeID string, httpClient *http.Client, clusterTLS *cluster.TLSConfig, logger *slog.Logger) *cache.ClusterFanout {
+	scheme := "http"
+	if clusterTLS != nil {
+		scheme = "https"
+	}
+	peersFn := func() []cache.ClusterPeer {
+		nodes := node.Store().ListEdgeNodes()
+		out := make([]cache.ClusterPeer, 0, len(nodes))
+		for _, n := range nodes {
+			if n.Id == "" || n.RaftAddress == "" {
+				continue
+			}
+			out = append(out, cache.ClusterPeer{
+				NodeID:       n.Id,
+				InternalAddr: cluster.InternalAddrFromRaft(n.RaftAddress),
+			})
+		}
+		return out
+	}
+	return cache.NewClusterFanout(cache.FanoutConfig{
+		LocalNodeID: nodeID,
+		Peers:       peersFn,
+		HTTPClient:  httpClient,
+		Scheme:      scheme,
+		Logger:      logger.With("component", "cluster-fanout"),
+	})
+}
+
+// certStoreManagerAdapter implements admin.CertStoreManager for manual PEM
+// certificate upload/import (with peer distribution) and certificate deletion.
+type certStoreManagerAdapter struct {
+	store   *certstore.Store
+	node    *cluster.Node
+	dist    acme.PeerTransport
+	logger  *slog.Logger
+	timeout time.Duration
+}
+
+func (c *certStoreManagerAdapter) ImportPEM(ctx context.Context, domain string, certPEM, keyPEM []byte) (*pb.CertMetadata, error) {
+	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+		return nil, fmt.Errorf("invalid certificate/key pair: %w", err)
+	}
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return nil, fmt.Errorf("failed to decode certificate PEM")
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse x509 certificate: %w", err)
+	}
+
+	bundle := &certstore.CertBundle{
+		CertPEM: certPEM,
+		KeyPEM:  keyPEM,
+	}
+	fp, err := c.store.Put(domain, bundle)
+	if err != nil {
+		return nil, fmt.Errorf("store certificate: %w", err)
+	}
+	if len(fp) == 0 {
+		sum := sha256.Sum256(leaf.Raw)
+		fp = sum[:]
+	}
+
+	sans := append([]string(nil), leaf.DNSNames...)
+	if len(sans) == 0 && leaf.Subject.CommonName != "" {
+		sans = []string{leaf.Subject.CommonName}
+	}
+	issuer := leaf.Issuer.CommonName
+	if issuer == "" {
+		issuer = leaf.Issuer.String()
+	}
+
+	meta := &pb.CertMetadata{
+		Domain:            domain,
+		Sans:              sans,
+		NotBefore:         timestamppb.New(leaf.NotBefore),
+		NotAfter:          timestamppb.New(leaf.NotAfter),
+		Sha256Fingerprint: fp,
+		Issuer:            issuer,
+	}
+
+	payload, err := proto.Marshal(meta)
+	if err != nil {
+		return nil, fmt.Errorf("marshal cert metadata: %w", err)
+	}
+	if err := c.node.Apply(&pb.RaftLogEntry{
+		Type:    pb.EntryType_CERT_METADATA,
+		Payload: payload,
+	}, c.timeout); err != nil {
+		return nil, fmt.Errorf("propose cert metadata: %w", err)
+	}
+
+	// Best-effort push to all peer edges over :4648.
+	if c.dist != nil {
+		for _, peerAddr := range c.node.PeerAddresses() {
+			if pushErr := c.dist.PushCert(ctx, peerAddr, domain, bundle); pushErr != nil {
+				c.logger.Warn("failed to push uploaded cert to peer", "domain", domain, "peer", peerAddr, "error", pushErr)
+			}
+		}
+	}
+
+	return meta, nil
+}
+
+func (c *certStoreManagerAdapter) DeleteCert(_ context.Context, domain string) error {
+	_ = c.store.Delete(domain)
+	// Empty fingerprint + empty issuer signals CertMetadata deletion in FSM.
+	payload, err := proto.Marshal(&pb.CertMetadata{Domain: domain})
+	if err != nil {
+		return fmt.Errorf("marshal cert metadata delete: %w", err)
+	}
+	if err := c.node.Apply(&pb.RaftLogEntry{
+		Type:    pb.EntryType_CERT_METADATA,
+		Payload: payload,
+	}, c.timeout); err != nil {
+		return fmt.Errorf("propose cert delete: %w", err)
+	}
+	return nil
+}
+
+// wireActivityHooks connects User.last_login and APIKey.last_used timestamps
+// to asynchronous Raft proposals on the leader (so reads/logins never block).
+func wireActivityHooks(node *cluster.Node, authSvc *admin.Service, logger *slog.Logger) {
+	if node == nil || authSvc == nil {
+		return
+	}
+	authSvc.SetLastLoginHook(func(username string, at time.Time) {
+		go func() {
+			if !node.IsLeader() {
+				return
+			}
+			u, ok := node.Store().GetUser(username)
+			if !ok {
+				return
+			}
+			updated := proto.Clone(u).(*pb.User)
+			updated.LastLogin = timestamppb.New(at.UTC())
+			payload, err := proto.Marshal(updated)
+			if err != nil {
+				return
+			}
+			if err := node.Apply(&pb.RaftLogEntry{
+				Type:    pb.EntryType_USER_UPDATE,
+				Payload: payload,
+			}, 3*time.Second); err != nil {
+				logger.Debug("last_login update skipped", "user", username, "error", err)
+			}
+		}()
+	})
+
+	authSvc.SetLastUsedHook(func(keyID string, at time.Time) {
+		go func() {
+			if !node.IsLeader() {
+				return
+			}
+			k, ok := node.Store().GetAPIKey(keyID)
+			if !ok {
+				return
+			}
+			updated := proto.Clone(k).(*pb.APIKey)
+			updated.LastUsed = timestamppb.New(at.UTC())
+			payload, err := proto.Marshal(updated)
+			if err != nil {
+				return
+			}
+			if err := node.Apply(&pb.RaftLogEntry{
+				Type:    pb.EntryType_API_KEY_CHANGE,
+				Payload: payload,
+			}, 3*time.Second); err != nil {
+				logger.Debug("last_used update skipped", "key_id", keyID, "error", err)
+			}
+		}()
+	})
+}
+
+// optionalServices holds references to optional runtime services that support
+// live GlobalSettings hot-reload.
+type optionalServices struct {
+	speedRunner  *speed.Runner
+	webrtcSub    *webrtcpkg.Subsystem
+	fetchHandler *fetchproxy.Handler
+}
+
+// adminExtraDeps bundles all platform subsystem handles wired into setupAdmin.
+type adminExtraDeps struct {
+	nodeID          string
+	sparkStore      *spark.Store
+	plasmaStore     *plasma.Store
+	nebulaStore     *nebulastore.Store
+	nebulaHinter    admin.NebulaHintQueuer
+	quasarCtrl      *quasarcontrol.Service
+	auditStore      *audit.Store
+	certManager     admin.CertStoreManager
+	fanoutAdapter   *clusterAdminFanout
+	analyticsFanout *analytics.ClusterAnalyticsFanout
+	clusterRL       *shield.ClusterRateCoordinator
+	isDraining      func() bool
+	localPurge      func(string)
+	localPurgeAll   func()
+}
+
+// runtimeReloader fans out GlobalSettings updates across every live runtime
+// component without requiring a process restart.
+type runtimeReloader struct {
+	mu                 sync.Mutex
+	node               *cluster.Node
+	dataDir            string
+	defaultSigningKey  []byte
+	proxySrv           *proxy.Server
+	wafMW              *waf.Middleware
+	healthChecker      *proxy.HealthChecker
+	analyticsEngine    *analytics.Engine
+	acmeMgr            *acme.Manager
+	adminAuth          *admin.Service
+	adminSession       *admin.SessionManager
+	adminMiddleware    *admin.Middleware
+	optional           *optionalServices
+	logger             *slog.Logger
+	lastAcmeStagingSet bool
+	lastAcmeStaging    bool
+	lastAcmeEmail      string
+}
+
+func (r *runtimeReloader) Apply(g *pb.GlobalSettings) {
+	if g == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.proxySrv != nil {
+		if g.DefaultMaxBodyBytes > 0 {
+			r.proxySrv.SetDefaultMaxBodyBytes(g.DefaultMaxBodyBytes)
+		}
+		if g.ProxyTimeoutSeconds > 0 {
+			r.proxySrv.SetProxyTimeout(time.Duration(g.ProxyTimeoutSeconds) * time.Second)
+		}
+	}
+
+	if r.wafMW != nil && g.DefaultMaxBodyBytes > 0 {
+		if err := r.wafMW.SetBodyLimits(g.DefaultMaxBodyBytes, waf.DefaultRequestBodyNoFilesLimit); err != nil {
+			r.logger.Warn("failed to update WAF body limits from global settings", "error", err)
+		}
+	}
+
+	if r.adminSession != nil {
+		key := g.SessionSigningKey
+		if len(key) == 0 {
+			key = r.defaultSigningKey
+		}
+		ttl := time.Duration(g.SessionTtlHours) * time.Hour
+		r.adminSession.UpdateKeyAndTTL(key, ttl)
+	}
+
+	if r.adminMiddleware != nil {
+		limit := int(g.AdminRateLimit)
+		if limit <= 0 {
+			limit = defaultAdminRateLimit
+		}
+		r.adminMiddleware.UpdateConfig(admin.MiddlewareConfig{
+			RateLimit:       limit,
+			RateLimitWindow: time.Minute,
+		})
+	}
+
+	if r.adminAuth != nil && (g.AuthLockoutThreshold > 0 || g.AuthLockoutMinutes > 0) {
+		threshold := int(g.AuthLockoutThreshold)
+		if threshold <= 0 {
+			threshold = 10
+		}
+		dur := time.Duration(g.AuthLockoutMinutes) * time.Minute
+		if dur <= 0 {
+			dur = 15 * time.Minute
+		}
+		r.adminAuth.UpdateConfig(admin.ServiceConfig{
+			LockoutThreshold: threshold,
+			LockoutDuration:  dur,
+		})
+	}
+
+	if r.healthChecker != nil && g.HealthCheckIntervalSeconds > 0 {
+		r.healthChecker.SetDefaultInterval(time.Duration(g.HealthCheckIntervalSeconds) * time.Second)
+	}
+
+	if r.analyticsEngine != nil && g.MetricsRollupIntervalSeconds > 0 {
+		r.analyticsEngine.SetRollupInterval(time.Duration(g.MetricsRollupIntervalSeconds) * time.Second)
+	}
+
+	if r.optional != nil {
+		if r.optional.speedRunner != nil && g.SpeedProbeIntervalSeconds > 0 {
+			r.optional.speedRunner.SetInterval(time.Duration(g.SpeedProbeIntervalSeconds) * time.Second)
+		}
+		if r.optional.webrtcSub != nil && g.WebrtcSessionTimeoutSeconds > 0 {
+			r.optional.webrtcSub.SetConnectionTimeout(time.Duration(g.WebrtcSessionTimeoutSeconds) * time.Second)
+		}
+		if r.optional.fetchHandler != nil && g.FetchProxyMaxResponseBytes > 0 {
+			r.optional.fetchHandler.SetMaxResponseBytes(g.FetchProxyMaxResponseBytes)
+		}
+	}
+
+	// Hot-reload ACME Lego issuer when acme_staging or email changes.
+	if r.acmeMgr != nil {
+		email := os.Getenv("FLARON_ACME_EMAIL")
+		if email == "" {
+			email = g.AdminEmail
+		}
+		stagingChanged := !r.lastAcmeStagingSet || r.lastAcmeStaging != g.AcmeStaging
+		emailChanged := email != "" && email != r.lastAcmeEmail
+		if email != "" && (stagingChanged || emailChanged) {
+			cp := acme.NewRaftChallengeProvider(
+				r.node,
+				acme.WithZoneResolver(&storeZoneResolver{store: r.node.Store()}),
+			)
+			provider := acme.NewLegoDNSProvider(cp)
+			accountKeyPath := envOr("FLARON_ACME_ACCOUNT_KEY_PATH", filepath.Join(r.dataDir, "acme-account.key"))
+			issuer, err := acme.NewLegoIssuer(acme.LegoIssuerConfig{
+				Email:          email,
+				Staging:        g.AcmeStaging,
+				AccountKeyPath: accountKeyPath,
+			}, provider)
+			if err != nil {
+				r.logger.Warn("failed to hot-reload ACME issuer from global settings", "staging", g.AcmeStaging, "error", err)
+			} else {
+				r.acmeMgr.SetIssuer(issuer)
+				r.lastAcmeStagingSet = true
+				r.lastAcmeStaging = g.AcmeStaging
+				r.lastAcmeEmail = email
+				r.logger.Info("hot-reloaded ACME issuer", "email", email, "staging", g.AcmeStaging)
+			}
+		}
+	}
+}
+
+// helper ensuring config package import is used if needed
+var _ *config.Store
+
+const (
+	defaultAdminRateLimit    = 120
+	internalRLDeltasPath     = "/internal/shield/rl-deltas"
+	clusterRLSyncInterval    = 1500 * time.Millisecond
+	maxInternalRLDeltaBytes  = 2 << 20 // 2 MiB
+	clusterRLPushHTTPTimeout = 2 * time.Second
+)
+
+// openASNReader loads the optional GeoLite2-ASN.mmdb database from
+// FLARON_GEOIP_ASN_DB or as a sibling of FLARON_GEOIP_PATH. Missing files
+// degrade gracefully (nil reader -> "AS0" fallback).
+func openASNReader(logger *slog.Logger) *analytics.ASNReader {
+	asnPath := strings.TrimSpace(os.Getenv("FLARON_GEOIP_ASN_DB"))
+	if asnPath == "" {
+		if geoPath := strings.TrimSpace(os.Getenv("FLARON_GEOIP_PATH")); geoPath != "" {
+			candidate := filepath.Join(filepath.Dir(geoPath), "GeoLite2-ASN.mmdb")
+			if _, err := os.Stat(candidate); err == nil {
+				asnPath = candidate
+			}
+		}
+	}
+	if asnPath == "" {
+		return nil
+	}
+	reader, err := analytics.NewASNReader(asnPath)
+	if err != nil {
+		logger.Warn("failed to load GeoIP ASN database, continuing with AS0 fallback", "path", asnPath, "error", err)
+		return nil
+	}
+	logger.Info("loaded GeoIP ASN database", "path", asnPath)
+	return reader
+}
+
+// buildShieldRequestMetaProvider resolves country, ASN, ASN org, and JA4
+// fingerprint per request for Shield mitigations, cookie binding, and analytics.
+func buildShieldRequestMetaProvider(geoReader *dns.GeoReader, asnReader *analytics.ASNReader) shield.RequestMetaProvider {
+	return func(r *http.Request) shield.RequestMeta {
+		meta := shield.RequestMeta{
+			JA4: analytics.JA4FromRequest(r),
+		}
+		if country, asn, org := analytics.ClientGeoFromRequest(r); country != "" || asn != "" || org != "" {
+			meta.Country = country
+			meta.ASN = asn
+			meta.ASNOrg = org
+			return meta
+		}
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		ip := net.ParseIP(strings.TrimSpace(host))
+		if ip != nil {
+			if geoReader != nil {
+				if res := geoReader.Lookup(ip); res != nil {
+					meta.Country = res.CountryCode
+				}
+			}
+			if asnReader != nil {
+				asnInfo := asnReader.Lookup(ip)
+				meta.ASN = asnInfo.Code
+				meta.ASNOrg = asnInfo.Org
+			}
+		}
+		return meta
+	}
+}
+
+// injectClientGeoMiddleware populates analytics.SetClientGeo early in the
+// pipeline so both analytics and Shield share a single GeoIP + ASN lookup.
+func injectClientGeoMiddleware(geoReader *dns.GeoReader, asnReader *analytics.ASNReader, next http.Handler) http.Handler {
+	if geoReader == nil && asnReader == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		if ip := net.ParseIP(strings.TrimSpace(host)); ip != nil {
+			var country, asn, org string
+			if geoReader != nil {
+				if res := geoReader.Lookup(ip); res != nil {
+					country = res.CountryCode
+				}
+			}
+			if asnReader != nil {
+				info := asnReader.Lookup(ip)
+				asn = info.Code
+				org = info.Org
+			}
+			if country != "" || asn != "" || org != "" {
+				analytics.SetClientGeo(r, country, asn, org)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// mitigationRuleFromProto converts a Raft pb.MitigationRule to runtime shield.MitigationRule.
+func mitigationRuleFromProto(m *pb.MitigationRule) shield.MitigationRule {
+	var exp, created time.Time
+	if m.ExpiresAt > 0 {
+		exp = time.Unix(m.ExpiresAt, 0).UTC()
+	}
+	if m.CreatedAt > 0 {
+		created = time.Unix(m.CreatedAt, 0).UTC()
+	}
+	bonus := uint8(0)
+	if m.PowBonus > 0 {
+		bonus = uint8(m.PowBonus)
+	}
+	return shield.MitigationRule{
+		ID:         m.Id,
+		Domain:     m.Domain,
+		MatchType:  m.MatchType,
+		MatchValue: m.MatchValue,
+		Action:     m.Action,
+		PoWBonus:   bonus,
+		ExpiresAt:  exp,
+		Reason:     m.Reason,
+		CreatedBy:  m.CreatedBy,
+		CreatedAt:  created,
+	}
+}
+
+// syncMitigations populates shield.MitigationStore from Raft state and hooks
+// FSM updates so dynamic mitigations take effect immediately across all edges.
+func syncMitigations(node *cluster.Node, ms *shield.MitigationStore, logger *slog.Logger) {
+	if ms == nil {
+		return
+	}
+	reload := func() {
+		raw := node.Store().ListMitigations()
+		rules := make([]shield.MitigationRule, 0, len(raw))
+		for _, r := range raw {
+			if r != nil {
+				rules = append(rules, mitigationRuleFromProto(r))
+			}
+		}
+		ms.SetRules(rules)
+	}
+	reload()
+	node.FSM().SetMitigationsChangeFunc(func() {
+		reload()
+		logger.Debug("mitigations store synced", "count", len(ms.List("")))
+	})
+	logger.Info("mitigations store synced", "count", len(ms.List("")))
+}
+
+// buildAnalyticsFanout constructs a ClusterAnalyticsFanout wired to live Raft EdgeNodes.
+func buildAnalyticsFanout(node *cluster.Node, nodeID string, engine *analytics.Engine, httpClient *http.Client, clusterTLS *cluster.TLSConfig) *analytics.ClusterAnalyticsFanout {
+	scheme := "http"
+	if clusterTLS != nil {
+		scheme = "https"
+	}
+	peersFn := func() []analytics.AnalyticsPeer {
+		nodes := node.Store().ListEdgeNodes()
+		out := make([]analytics.AnalyticsPeer, 0, len(nodes))
+		for _, n := range nodes {
+			if n.Id == "" || n.RaftAddress == "" {
+				continue
+			}
+			out = append(out, analytics.AnalyticsPeer{
+				NodeID:       n.Id,
+				InternalAddr: cluster.InternalAddrFromRaft(n.RaftAddress),
+			})
+		}
+		return out
+	}
+	return analytics.NewClusterAnalyticsFanout(analytics.FanoutConfig{
+		LocalNodeID: nodeID,
+		Engine:      engine,
+		Peers:       peersFn,
+		HTTPClient:  httpClient,
+		Scheme:      scheme,
+	})
+}
+
+// newInternalRLDeltasHandler receives peer Shield rate-limit delta batches over mTLS :4648.
+func newInternalRLDeltasHandler(coord *shield.ClusterRateCoordinator) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if coord == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxInternalRLDeltaBytes)
+		var batch shield.RateDeltaBatch
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if batch.NodeID == "" {
+			http.Error(w, "node_id required", http.StatusBadRequest)
+			return
+		}
+		coord.MergePeerDeltas(batch.NodeID, batch)
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+// startClusterRLSync periodically pushes local Shield rate-limit deltas to all
+// peer edges over mTLS :4648 and prunes stale peer windows.
+func startClusterRLSync(ctx context.Context, node *cluster.Node, localNodeID string, coord *shield.ClusterRateCoordinator, client *http.Client, clusterTLS *cluster.TLSConfig, logger *slog.Logger) {
+	if coord == nil || client == nil {
+		return
+	}
+	scheme := "http"
+	if clusterTLS != nil {
+		scheme = "https"
+	}
+	ticker := time.NewTicker(clusterRLSyncInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			coord.Prune(time.Now())
+			batch := coord.ExportDeltas()
+			if len(batch.Counters) == 0 {
+				continue
+			}
+			payload, err := json.Marshal(batch)
+			if err != nil {
+				continue
+			}
+			peers := node.Store().ListEdgeNodes()
+			var wg sync.WaitGroup
+			for _, peer := range peers {
+				if peer.Id == "" || peer.Id == localNodeID || peer.RaftAddress == "" {
+					continue
+				}
+				targetURL := fmt.Sprintf("%s://%s%s", scheme, cluster.InternalAddrFromRaft(peer.RaftAddress), internalRLDeltasPath)
+				wg.Add(1)
+				go func(url, peerID string) {
+					defer wg.Done()
+					reqCtx, cancel := context.WithTimeout(ctx, clusterRLPushHTTPTimeout)
+					defer cancel()
+					req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, bytes.NewReader(payload))
+					if err != nil {
+						return
+					}
+					req.Header.Set("Content-Type", "application/json")
+					resp, err := client.Do(req)
+					if err != nil {
+						logger.Debug("cluster RL delta push failed", "peer", peerID, "error", err)
+						return
+					}
+					_ = resp.Body.Close()
+				}(targetURL, peer.Id)
+			}
+			wg.Wait()
+		}
+	}
+}

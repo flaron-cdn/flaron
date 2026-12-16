@@ -110,47 +110,125 @@ func (g *GC) loop(ctx context.Context) {
 	}
 }
 
-func (g *GC) tick(ctx context.Context) {
+// GCResult summarizes the hashes proposed for NEBULA_RETENTION_GC on a site.
+type GCResult struct {
+	SiteID         string   `json:"site_id"`
+	ExpiredHashes  []string `json:"expired_hashes"`
+	ReclaimedBytes int64    `json:"reclaimed_bytes"`
+}
+
+// RunOnce runs a single leader-only retention GC sweep across all sites.
+func (g *GC) RunOnce(ctx context.Context) ([]GCResult, error) {
 	if !g.proposer.IsLeader() {
-		return
+		return nil, nil
 	}
 
 	activeHashes := g.cfgStore.HashesInUse()
 	manifestHashes := g.manifestHashes()
 	now := time.Now()
 
+	var results []GCResult
+	var firstErr error
 	retentions := g.cfgStore.ListNebulaSiteRetentions()
 	for _, sr := range retentions {
-		expired := g.findExpired(sr, activeHashes, manifestHashes, now)
+		expired := g.findExpired(sr, activeHashes, manifestHashes, now, false)
 		if len(expired) == 0 {
 			continue
 		}
 		if err := g.propose(ctx, sr.SiteId, expired); err != nil {
 			g.cfg.Logger.Warn("nebula gc: failed to propose retention gc",
 				"site", sr.SiteId, "count", len(expired), "err", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
+		res := buildGCResult(sr.SiteId, expired)
+		results = append(results, res)
+	}
+	return results, firstErr
+}
+
+// RunSiteGC executes a manual retention GC sweep for a single site. When
+// forceIgnoreTTL is true, all DEPRECATED entries for siteID are immediately
+// eligible regardless of RetentionTTL — while STILL strictly protecting any
+// hash that is ACTIVE on another site or referenced by any live manifest.
+func (g *GC) RunSiteGC(ctx context.Context, siteID string, forceIgnoreTTL bool) (*GCResult, error) {
+	if !g.proposer.IsLeader() {
+		return nil, fmt.Errorf("nebula gc: not cluster leader")
+	}
+	sr, ok := g.cfgStore.GetNebulaSiteRetention(siteID)
+	if !ok || sr == nil {
+		return &GCResult{SiteID: siteID, ExpiredHashes: []string{}}, nil
+	}
+
+	activeHashes := g.cfgStore.HashesInUse()
+	manifestHashes := g.manifestHashes()
+	expired := g.findExpired(sr, activeHashes, manifestHashes, time.Now(), forceIgnoreTTL)
+	if len(expired) == 0 {
+		return &GCResult{SiteID: siteID, ExpiredHashes: []string{}}, nil
+	}
+	if err := g.propose(ctx, siteID, expired); err != nil {
+		return nil, err
+	}
+	res := buildGCResult(siteID, expired)
+	return &res, nil
+}
+
+// ProposeSiteGC is a convenience helper for admin/CLI callers to run manual
+// NEBULA_RETENTION_GC on a single site without holding a background *GC instance.
+func ProposeSiteGC(
+	ctx context.Context,
+	cfgStore *config.Store,
+	proposer RaftProposer,
+	siteID string,
+	retentionTTL time.Duration,
+	forceIgnoreTTL bool,
+) (*GCResult, error) {
+	g := NewGC(cfgStore, proposer, GCConfig{RetentionTTL: retentionTTL})
+	return g.RunSiteGC(ctx, siteID, forceIgnoreTTL)
+}
+
+func buildGCResult(siteID string, expired []*pb.NebulaRetentionEntry) GCResult {
+	hashes := make([]string, 0, len(expired))
+	var reclaimed int64
+	for _, e := range expired {
+		hashes = append(hashes, e.ContentHash)
+		reclaimed += e.Size
+	}
+	return GCResult{
+		SiteID:         siteID,
+		ExpiredHashes:  hashes,
+		ReclaimedBytes: reclaimed,
 	}
 }
 
+func (g *GC) tick(ctx context.Context) {
+	_, _ = g.RunOnce(ctx)
+}
+
 // findExpired returns the subset of a site's retention entries that are
-// DEPRECATED, past TTL, and safe to delete (not ACTIVE elsewhere, not in
-// any current manifest).
+// DEPRECATED, past TTL (unless forceIgnoreTTL is true), and safe to delete
+// (not ACTIVE elsewhere, not in any current manifest).
 func (g *GC) findExpired(
 	sr *pb.NebulaSiteRetention,
 	activeHashes map[string]struct{},
 	manifestHashes map[string]struct{},
 	now time.Time,
+	forceIgnoreTTL bool,
 ) []*pb.NebulaRetentionEntry {
 	var out []*pb.NebulaRetentionEntry
 	for _, entry := range sr.Entries {
 		if entry.State != pb.RetentionState_DEPRECATED {
 			continue
 		}
-		if entry.DeprecatedAt == nil {
-			continue
-		}
-		if now.Before(entry.DeprecatedAt.AsTime().Add(g.cfg.RetentionTTL)) {
-			continue
+		if !forceIgnoreTTL {
+			if entry.DeprecatedAt == nil {
+				continue
+			}
+			if now.Before(entry.DeprecatedAt.AsTime().Add(g.cfg.RetentionTTL)) {
+				continue
+			}
 		}
 		if _, active := activeHashes[entry.ContentHash]; active {
 			continue

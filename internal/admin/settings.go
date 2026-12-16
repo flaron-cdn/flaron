@@ -1,10 +1,12 @@
 package admin
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"google.golang.org/protobuf/proto"
 )
 
 // SettingsRequest is the JSON input for updating global settings.
@@ -82,8 +84,8 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Preserve the session signing key from existing settings — it must not
-	// be overwritten through the API.
+	// Preserve the session signing key from existing settings — it must only
+	// be rotated via POST /api/v1/settings/rotate-session-key.
 	var signingKey []byte
 	if existing := h.store.GetGlobalSettings(); existing != nil {
 		signingKey = existing.SessionSigningKey
@@ -113,4 +115,37 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, settingsToResponse(settings))
+}
+
+// handleRotateSessionKey generates a fresh 32-byte HMAC session signing key
+// and replicates it across the cluster via Raft. Existing sessions are invalidated.
+func (h *Handler) handleRotateSessionKey(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+
+	newKey := make([]byte, 32)
+	if _, err := rand.Read(newKey); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to generate session signing key")
+		return
+	}
+
+	var settings *pb.GlobalSettings
+	if existing := h.store.GetGlobalSettings(); existing != nil {
+		settings = proto.Clone(existing).(*pb.GlobalSettings)
+	} else {
+		settings = &pb.GlobalSettings{}
+	}
+	settings.SessionSigningKey = newKey
+
+	if err := h.propose(pb.EntryType_GLOBAL_SETTINGS_UPDATE, settings); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if h.sessionManager != nil {
+		h.sessionManager.UpdateKeyAndTTL(newKey, 0)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "rotated"})
 }

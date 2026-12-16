@@ -25,6 +25,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/acme"
 	"github.com/flaron-cdn/flaron/internal/admin"
 	"github.com/flaron-cdn/flaron/internal/analytics"
+	"github.com/flaron-cdn/flaron/internal/audit"
 	"github.com/flaron-cdn/flaron/internal/aurora"
 	"github.com/flaron-cdn/flaron/internal/beam"
 	"github.com/flaron-cdn/flaron/internal/cache"
@@ -738,6 +739,9 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		return err
 	}
 	defer p.analyticsDB.Close()
+	if p.asnReader != nil {
+		defer p.asnReader.Close()
+	}
 
 	node.FSM().SetDomainDeleteFunc(func(domain string) {
 		p.sparkStore.Clear(domain)
@@ -748,8 +752,11 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	node.SyncPeerFilter()
 
 	syncAuroraStore(node, p.auroraStore, logger)
+	syncWAFConfig(node, p.wafMiddleware, logger)
+	syncHealthChecker(node, p.healthChecker, logger)
 	syncHaloStore(node, p.haloStore, logger)
 	syncShieldStore(node, p.shieldStore, p.cachePolicyStore, logger)
+	syncMitigations(node, p.mitigationStore, logger)
 	syncCachePolicyStore(node, p.cachePolicyStore, logger)
 	syncFlareStore(node, p.coronaRuntime, p.flareStore, logger)
 
@@ -760,11 +767,61 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		return err
 	}
 
-	var cachePurgeFn func(string)
-	if p.responseCache != nil {
-		cachePurgeFn = p.responseCache.Purge
+	auditStore, err := audit.Open(filepath.Join(dataDir, "audit.db"), audit.DefaultMaxEntries)
+	if err != nil {
+		return fmt.Errorf("open audit store: %w", err)
 	}
-	adminSrv, err := setupAdmin(node, logger, secret, cs, p.analyticsEngine, p.healthChecker, acmeMgr, p.wafMiddleware, p.auroraStore, secretStore, clusterTLS, metricsReg, p.proxySrv.SetDraining, cachePurgeFn)
+	defer auditStore.Close()
+
+	quasarCtrl, quasarDB, err := setupQuasar(node, dataDir, secretStore, logger)
+	if err != nil {
+		return err
+	}
+	defer quasarDB.Close()
+
+	nebulaStore, err := nebulastore.New(filepath.Join(dataDir, "nebula"))
+	if err != nil {
+		return fmt.Errorf("create nebula store: %w", err)
+	}
+
+	var localPurgeFn func(string)
+	var localPurgeAllFn func()
+	if p.responseCache != nil {
+		localPurgeFn = p.responseCache.Purge
+		localPurgeAllFn = p.responseCache.PurgeAll
+	}
+	clusterFanout := buildClusterFanout(node, nodeID, serveHTTPClient, clusterTLS, logger)
+	analyticsFanout := buildAnalyticsFanout(node, nodeID, p.analyticsEngine, serveHTTPClient, clusterTLS)
+	fanoutAdapter := &clusterAdminFanout{
+		fanout:     clusterFanout,
+		localPurge: localPurgeFn,
+		localGet:   p.proxySrv.IsDraining,
+		localSet:   p.proxySrv.SetDraining,
+	}
+	certMgrAdapter := &certStoreManagerAdapter{
+		store:   cs,
+		node:    node,
+		dist:    serveCertDist,
+		logger:  logger.With("component", "cert-manager"),
+		timeout: 10 * time.Second,
+	}
+
+	adminSrv, err := setupAdmin(node, logger, secret, cs, p.analyticsEngine, p.healthChecker, acmeMgr, p.wafMiddleware, p.auroraStore, secretStore, clusterTLS, metricsReg, p.proxySrv.SetDraining, localPurgeFn, adminExtraDeps{
+		nodeID:          nodeID,
+		sparkStore:      p.sparkStore,
+		plasmaStore:     p.plasmaStore,
+		nebulaStore:     nebulaStore,
+		nebulaHinter:    p.demuxDelegate,
+		quasarCtrl:      quasarCtrl,
+		auditStore:      auditStore,
+		certManager:     certMgrAdapter,
+		fanoutAdapter:   fanoutAdapter,
+		analyticsFanout: analyticsFanout,
+		clusterRL:       p.clusterRL,
+		isDraining:      p.proxySrv.IsDraining,
+		localPurge:      localPurgeFn,
+		localPurgeAll:   localPurgeAllFn,
+	})
 	if err != nil {
 		return err
 	}
@@ -777,13 +834,37 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		adminSrv.mux.Handle("POST /internal/spark/migrate", migrateHandler)
 	}
 
-	if _, err := setupNebulaDist(g, ctx, adminSrv.mux, node, logger, dataDir, clusterTLS); err != nil {
+	if _, err := setupNebulaDist(g, ctx, adminSrv.mux, node, nebulaStore, logger, clusterTLS); err != nil {
 		return err
 	}
 
-	if err := setupOptionalServices(g, ctx, adminSrv.mux, adminSrv.auth, node, logger, geoReader, adminSrv.metricsReg, nodeID); err != nil {
+	optSvcs, err := setupOptionalServices(g, ctx, adminSrv.mux, adminSrv.auth, node, logger, geoReader, adminSrv.metricsReg, nodeID)
+	if err != nil {
 		return err
 	}
+
+	// Wire live GlobalSettings hot-reload across all 14 fields + signing key rotation.
+	signingSecret := os.Getenv("FLARON_ADMIN_SECRET")
+	if signingSecret == "" {
+		signingSecret = secret
+	}
+	reloader := &runtimeReloader{
+		node:              node,
+		dataDir:           dataDir,
+		defaultSigningKey: deriveKey(signingSecret, "session"),
+		proxySrv:          p.proxySrv,
+		wafMW:             p.wafMiddleware,
+		healthChecker:     p.healthChecker,
+		analyticsEngine:   p.analyticsEngine,
+		acmeMgr:           acmeMgr,
+		adminAuth:         adminSrv.auth,
+		adminSession:      adminSrv.session,
+		adminMiddleware:   adminSrv.middleware,
+		optional:          optSvcs,
+		logger:            logger.With("component", "settings-reloader"),
+	}
+	reloader.Apply(node.Store().GetGlobalSettings())
+	node.FSM().SetGlobalSettingsChangeFunc(reloader.Apply)
 
 	adminSrv.finalize()
 
@@ -821,6 +902,10 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		return nil
 	})
 	g.Go(func() error { p.healthChecker.Start(ctx); return nil })
+	g.Go(func() error {
+		startClusterRLSync(ctx, node, nodeID, p.clusterRL, serveHTTPClient, clusterTLS, logger.With("component", "shield-rl-sync"))
+		return nil
+	})
 	p.startAnalytics(g, ctx, logger)
 	adminSrv.start(g, ctx, logger)
 
@@ -1080,12 +1165,16 @@ type proxySetup struct {
 	haloStore        *halo.Store
 	shieldStore      *shield.Store
 	shieldMW         *shield.Shield
+	mitigationStore  *shield.MitigationStore
+	clusterRL        *shield.ClusterRateCoordinator
+	asnReader        *analytics.ASNReader
 	responseCache    *cache.Cache
 	cachePolicyStore *cache.PolicyStore
 	coronaRuntime    *corona.Runtime
 	flareStore       *corona.FlareStore
 	sparkStore       *spark.Store
 	plasmaStore      *plasma.Store
+	demuxDelegate    *cluster.DemuxDelegate
 	plasmaGossip     *cluster.Gossip
 	extraPorts       []int32
 	httpsHandler     http.Handler
@@ -1094,8 +1183,12 @@ type proxySetup struct {
 func newEdgeTLSConfig(certProvider proxy.CertProvider) *tls.Config {
 	return &tls.Config{
 		GetCertificate: certProvider.GetCertificate,
-		MinVersion:     tls.VersionTLS12,
-		NextProtos:     []string{"h2", "http/1.1"},
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			analytics.RecordClientHelloJA4(hello.Context(), hello)
+			return nil, nil
+		},
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"h2", "http/1.1"},
 	}
 }
 
@@ -1109,6 +1202,7 @@ func newEdgeHTTPServer(handler http.Handler, tlsCfg *tls.Config) (*http.Server, 
 		WriteTimeout: 0,
 		IdleTimeout:  120 * time.Second,
 		TLSConfig:    tlsCfg,
+		ConnContext:  analytics.WithJA4ConnContext,
 	}
 	if err := http2.ConfigureServer(srv, &http2.Server{}); err != nil {
 		return nil, fmt.Errorf("configure http2: %w", err)
@@ -1258,7 +1352,12 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		)
 	}
 
+	asnReader := openASNReader(logger)
 	shieldStore := shield.NewStore()
+	mitigationStore := shield.NewMitigationStore()
+	clusterRL := shield.NewClusterRateCoordinator(shield.ClusterRLConfig{
+		NodeID: nodeID,
+	})
 	shieldThemes := shield.MustNewThemeManager()
 	shieldVerifier := shield.NewOriginVerifier(shield.OriginVerifierConfig{
 		Resolver: &shieldOriginResolver{
@@ -1268,12 +1367,15 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 	})
 	shieldSecret := resolveShieldSecret(secret)
 	shieldMW := shield.New(shield.Config{
-		Store:         shieldStore,
-		Verifier:      shieldVerifier,
-		Themes:        shieldThemes,
-		ClusterSecret: shieldSecret,
-		Logger:        logger.With("component", "shield"),
-		OnDecision:    shieldMetricsObserver(metricsCollector),
+		Store:               shieldStore,
+		Verifier:            shieldVerifier,
+		Themes:              shieldThemes,
+		ClusterSecret:       shieldSecret,
+		ClusterLimiter:      clusterRL,
+		Mitigations:         mitigationStore,
+		RequestMetaProvider: buildShieldRequestMetaProvider(geoReader, asnReader),
+		Logger:              logger.With("component", "shield"),
+		OnDecision:          shieldMetricsObserver(metricsCollector),
 	})
 	if os.Getenv("FLARON_SHIELD_SECRET") != "" {
 		logger.Info("shield initialized with dedicated FLARON_SHIELD_SECRET")
@@ -1286,20 +1388,6 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 	}
 
 	healthChecker := proxy.NewHealthChecker(proxy.HealthCheckConfig{})
-	for _, dc := range node.Store().ListDomains() {
-		origin, originOk := node.Store().GetOrigin(dc.Origin)
-		if !originOk || dc.HealthCheck == nil || dc.HealthCheck.Path == "" {
-			continue
-		}
-		scheme := "http"
-		if origin.Tls {
-			scheme = "https"
-		}
-		addr := strings.Trim(selectOriginAddr(origin, dc.Ipv6Preferred), "[]")
-		hostPort := net.JoinHostPort(addr, strconv.Itoa(int(origin.Port)))
-		healthURL := fmt.Sprintf("%s://%s%s", scheme, hostPort, dc.HealthCheck.Path)
-		healthChecker.AddOrigin(dc.Origin, healthURL)
-	}
 
 	analyticsEngine := analytics.New(analytics.Config{
 		Logger: logger.With("component", "analytics"),
@@ -1339,6 +1427,7 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 	// memberlist callback target for incoming deltas.
 	plasmaDelegate := plasma.NewDelegate(plasmaStore, nodeID, logger.With("component", "plasma"))
 	plasmaStore.SetBroadcaster(plasmaDelegate)
+	demuxDelegate := cluster.NewDemuxDelegate(plasmaDelegate, nil, logger.With("component", "gossip-demux"))
 
 	// Start the memberlist-backed gossip transport so deltas actually reach
 	// other edges. The bind address defaults to 0.0.0.0:4649 but can be
@@ -1362,7 +1451,7 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		NodeID:        nodeID,
 		BindAddr:      gossipBind,
 		AdvertiseAddr: gossipAdvertise,
-		Delegate:      plasmaDelegate,
+		Delegate:      demuxDelegate,
 		SharedSecret:  gossipSecret,
 		Logger:        logger.With("component", "plasma-gossip"),
 		PeerFilter:    node.PeerFilter(),
@@ -1435,8 +1524,10 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 	// WebSocket bypass is wrapped OUTSIDE the pipeline so WS hijacks
 	// don't traverse the response router (which doesn't implement
 	// http.Hijacker for the body capture path).
-	httpsHandler := buildEdgePipeline(
+	httpsHandler := buildEdgePipelineWithOptions(
 		analyticsEngine,
+		geoReader,
+		asnReader,
 		wafMW,
 		haloMW,
 		auroraMW,
@@ -1478,12 +1569,16 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		haloStore:        haloStore,
 		shieldStore:      shieldStore,
 		shieldMW:         shieldMW,
+		mitigationStore:  mitigationStore,
+		clusterRL:        clusterRL,
+		asnReader:        asnReader,
 		responseCache:    responseCache,
 		cachePolicyStore: cachePolicyStore,
 		coronaRuntime:    coronaRT,
 		flareStore:       flareStore,
 		sparkStore:       sparkStore,
 		plasmaStore:      plasmaStore,
+		demuxDelegate:    demuxDelegate,
 		plasmaGossip:     plasmaGossip,
 		extraPorts:       collectExtraPorts(node),
 		httpsHandler:     httpsHandler,
@@ -1505,6 +1600,38 @@ func buildEdgePipeline(
 	terminal http.Handler,
 	logger *slog.Logger,
 ) http.Handler {
+	return buildEdgePipelineWithOptions(
+		analyticsEngine,
+		nil,
+		nil,
+		wafMW,
+		haloMW,
+		auroraMW,
+		coronaMW,
+		shieldMW,
+		responseCache,
+		cacheChecker,
+		probeInjector,
+		terminal,
+		logger,
+	)
+}
+
+func buildEdgePipelineWithOptions(
+	analyticsEngine *analytics.Engine,
+	geoReader *dns.GeoReader,
+	asnReader *analytics.ASNReader,
+	wafMW *waf.Middleware,
+	haloMW *halo.Middleware,
+	auroraMW *aurora.Middleware,
+	coronaMW *corona.Middleware,
+	shieldMW *shield.Shield,
+	responseCache *cache.Cache,
+	cacheChecker cache.DomainCacheChecker,
+	probeInjector *probe.Injector,
+	terminal http.Handler,
+	logger *slog.Logger,
+) http.Handler {
 	pipelineStages := []pipeline.Stage{
 		{Name: "trace_id", Wrap: proxy.TraceID},
 	}
@@ -1512,7 +1639,11 @@ func buildEdgePipeline(
 		pipelineStages = append(pipelineStages, pipeline.Stage{
 			Name: "analytics",
 			Wrap: func(next http.Handler) http.Handler {
-				return analytics.Middleware(analyticsEngine, next)
+				return analytics.MiddlewareWithOptions(
+					analyticsEngine,
+					analytics.MiddlewareOptions{ASNReader: asnReader},
+					injectClientGeoMiddleware(geoReader, asnReader, next),
+				)
 			},
 		})
 	}
@@ -1576,6 +1707,9 @@ func syncAuroraStore(node *cluster.Node, aStore *aurora.Store, logger *slog.Logg
 			logger.Warn("failed to load aurora rule set", "domain", rs.Domain, "error", err)
 		}
 	}
+	for _, am := range node.Store().ListAuroraMaps() {
+		aStore.SetMap(aurora.MapFromProto(am))
+	}
 
 	node.FSM().SetAuroraChangeFunc(func(entryType pb.EntryType, rs *pb.AuroraRuleSet) {
 		switch entryType {
@@ -1589,7 +1723,19 @@ func syncAuroraStore(node *cluster.Node, aStore *aurora.Store, logger *slog.Logg
 		}
 	})
 
-	logger.Info("aurora store synced", "rule_sets", len(node.Store().ListAuroraRuleSets()))
+	node.FSM().SetAuroraMapChangeFunc(func(entryType pb.EntryType, m *pb.AuroraMapEntry) {
+		switch entryType {
+		case pb.EntryType_AURORA_MAP_SET:
+			aStore.SetMap(aurora.MapFromProto(m))
+		case pb.EntryType_AURORA_MAP_DELETE:
+			aStore.DeleteMap(m.Domain, m.Name)
+		}
+	})
+
+	logger.Info("aurora store synced",
+		"rule_sets", len(node.Store().ListAuroraRuleSets()),
+		"maps", len(node.Store().ListAuroraMaps()),
+	)
 }
 
 func syncHaloStore(node *cluster.Node, hStore *halo.Store, logger *slog.Logger) {
@@ -1752,6 +1898,7 @@ type adminSetup struct {
 	mux           *http.ServeMux
 	addr          string
 	auth          *admin.Service
+	session       *admin.SessionManager
 	metricsReg    *prometheus.Registry
 	apiMux        http.Handler
 	middleware    *admin.Middleware
@@ -1761,26 +1908,33 @@ type adminSetup struct {
 	peerFilter    *cluster.PeerFilter
 }
 
-// clusterJoinAuditor adapts the in-memory admin.AuditLog to the cluster
-// package's JoinAuditor interface. Every join attempt (admit or reject) is
-// recorded via the same ring buffer that already powers the admin UI audit
-// view, so operators see cluster membership events alongside login events.
+// clusterJoinAuditor adapts the audit store to the cluster package's JoinAuditor
+// interface. Every join attempt (admit or reject) is recorded so operators see
+// cluster membership events alongside logins and admin CRUD mutations.
 type clusterJoinAuditor struct {
-	log *admin.AuditLog
+	log   *admin.AuditLog
+	store admin.AuditStore
 }
 
 func (c *clusterJoinAuditor) RecordJoin(e cluster.JoinAuditEntry) {
-	if c == nil || c.log == nil {
+	if c == nil {
 		return
 	}
-	c.log.Record(admin.AuditEntry{
+	entry := admin.AuditEntry{
 		Timestamp: e.Timestamp,
 		User:      e.NodeID,
 		KeyID:     e.PeerCN,
 		Action:    "cluster_join",
+		Resource:  e.NodeID,
 		SourceIP:  e.SourceIP,
 		Result:    e.Outcome,
-	})
+	}
+	if c.store != nil {
+		c.store.Record(entry)
+	}
+	if c.log != nil {
+		c.log.Record(entry)
+	}
 }
 
 func (a *adminSetup) finalize() {
@@ -1874,7 +2028,7 @@ func requireLoopbackBind(addr string) error {
 	return nil
 }
 
-func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *certstore.Store, analyticsEngine *analytics.Engine, healthChecker *proxy.HealthChecker, acmeMgr *acme.Manager, wafMW *waf.Middleware, auroraStore *aurora.Store, secretStore *secrets.Store, clusterTLS *cluster.TLSConfig, metricsReg *prometheus.Registry, drainFn func(bool), cachePurgeFn func(string)) (*adminSetup, error) {
+func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *certstore.Store, analyticsEngine *analytics.Engine, healthChecker *proxy.HealthChecker, acmeMgr *acme.Manager, wafMW *waf.Middleware, auroraStore *aurora.Store, secretStore *secrets.Store, clusterTLS *cluster.TLSConfig, metricsReg *prometheus.Registry, drainFn func(bool), cachePurgeFn func(string), extra adminExtraDeps) (*adminSetup, error) {
 	if metricsReg == nil {
 		metricsReg = prometheus.NewRegistry()
 		_ = metrics.NewCollector(metricsReg)
@@ -1898,6 +2052,12 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	})
 	auditLog := admin.NewAuditLog(1000)
 	adminAuthSvc.SetAuditLog(auditLog)
+	var persistentAudit admin.AuditStore
+	if extra.auditStore != nil {
+		persistentAudit = admin.NewPersistentAuditStore(extra.auditStore)
+		adminAuthSvc.SetAuditStore(persistentAudit)
+	}
+	wireActivityHooks(node, adminAuthSvc, logger.With("component", "admin-activity"))
 	adminSession := admin.NewSessionManager(signingKey, 4*time.Hour)
 
 	var adminOpts []admin.Option
@@ -1908,6 +2068,39 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	adminOpts = append(adminOpts, admin.WithClusterManager(&nodeClusterManager{node: node}))
 	adminOpts = append(adminOpts, admin.WithClusterInfo(node))
 	adminOpts = append(adminOpts, admin.WithCertRenewer(acmeMgr))
+	adminOpts = append(adminOpts, admin.WithAuthService(adminAuthSvc))
+	adminOpts = append(adminOpts, admin.WithSessionManager(adminSession))
+	if persistentAudit != nil {
+		adminOpts = append(adminOpts, admin.WithAuditStore(persistentAudit))
+	}
+	if extra.certManager != nil {
+		adminOpts = append(adminOpts, admin.WithCertManager(extra.certManager))
+	}
+	if extra.fanoutAdapter != nil {
+		adminOpts = append(adminOpts, admin.WithNodeDrainController(extra.fanoutAdapter))
+		adminOpts = append(adminOpts, admin.WithCachePurgeFanout(extra.fanoutAdapter))
+	}
+	if extra.analyticsFanout != nil {
+		adminOpts = append(adminOpts, admin.WithAnalyticsFanout(extra.analyticsFanout))
+	}
+	if extra.nodeID != "" {
+		adminOpts = append(adminOpts, admin.WithNodeID(extra.nodeID))
+	}
+	if extra.sparkStore != nil {
+		adminOpts = append(adminOpts, admin.WithSparkStore(extra.sparkStore))
+	}
+	if extra.plasmaStore != nil {
+		adminOpts = append(adminOpts, admin.WithPlasmaStore(extra.plasmaStore))
+	}
+	if extra.nebulaStore != nil {
+		adminOpts = append(adminOpts, admin.WithNebulaStore(extra.nebulaStore))
+	}
+	if extra.nebulaHinter != nil {
+		adminOpts = append(adminOpts, admin.WithNebulaHinter(extra.nebulaHinter))
+	}
+	if extra.quasarCtrl != nil {
+		adminOpts = append(adminOpts, admin.WithQuasarControl(extra.quasarCtrl))
+	}
 	if wafMW != nil {
 		adminOpts = append(adminOpts, admin.WithWAFReloader(wafMW))
 	}
@@ -1930,18 +2123,20 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	adminAPIHandler := admin.NewHandler(node.Store(), node, adminOpts...)
 
 	adminMiddleware := admin.NewMiddleware(adminAuthSvc, adminSession, admin.MiddlewareConfig{
-		RateLimit:       20,
+		RateLimit:       defaultAdminRateLimit,
 		RateLimitWindow: time.Minute,
 	})
 
 	adminUI, err := admin.NewUIServer(admin.UIServerConfig{
-		Store:     node.Store(),
-		Auth:      adminAuthSvc,
-		Session:   adminSession,
-		Raft:      &uiRaftReader{node: node},
-		Analytics: analyticsEngine,
-		AuditLog:  auditLog,
-		StartTime: time.Now(),
+		Store:           node.Store(),
+		Auth:            adminAuthSvc,
+		Session:         adminSession,
+		Raft:            &uiRaftReader{node: node},
+		Analytics:       analyticsEngine,
+		AuditLog:        auditLog,
+		AuditStore:      persistentAudit,
+		DrainController: extra.fanoutAdapter,
+		StartTime:       time.Now(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create admin ui: %w", err)
@@ -1951,7 +2146,7 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	mux := http.NewServeMux()
 
 	joinRateLimiter := cluster.NewIPRateLimiter(10, time.Minute)
-	joinAuditor := &clusterJoinAuditor{log: auditLog}
+	joinAuditor := &clusterJoinAuditor{log: auditLog, store: persistentAudit}
 	var joinChain http.Handler = cluster.JoinAuditMiddleware(
 		joinRateLimiter.Middleware(cluster.NewJoinHandler(node)),
 		joinAuditor,
@@ -1964,15 +2159,51 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		return node.KnownNodeIDSet().ContainsNodeID(id)
 	})
 	var certHandler http.Handler = cluster.RequireClusterPeerCN(acme.NewCertHandler(cs), knownNodes)
+	var internalPurgeHandler http.Handler = cluster.RequireClusterPeerCN(
+		cache.NewInternalPurgeHandler(extra.localPurge, extra.localPurgeAll),
+		knownNodes,
+	)
+	var internalDrainHandler http.Handler = cluster.RequireClusterPeerCN(
+		cache.NewInternalDrainHandler(extra.nodeID, extra.isDraining, drainFn),
+		knownNodes,
+	)
+	var internalAnalyticsHandler http.Handler = cluster.RequireClusterPeerCN(
+		analytics.NewInternalAnalyticsHandler(analyticsEngine),
+		knownNodes,
+	)
+	var internalSecurityEventsHandler http.Handler = cluster.RequireClusterPeerCN(
+		analytics.NewInternalSecurityEventsHandler(analyticsEngine),
+		knownNodes,
+	)
+	var internalSecuritySummaryHandler http.Handler = cluster.RequireClusterPeerCN(
+		analytics.NewInternalSecuritySummaryHandler(analyticsEngine),
+		knownNodes,
+	)
+	var internalRLDeltasHandler http.Handler = cluster.RequireClusterPeerCN(
+		newInternalRLDeltasHandler(extra.clusterRL),
+		knownNodes,
+	)
 
 	if pf := node.PeerFilter(); pf != nil {
 		joinChain = pf.SilentDropHTTPMiddleware(joinChain)
 		registerChain = pf.SilentDropHTTPMiddleware(registerChain)
 		certHandler = pf.SilentDropHTTPMiddleware(certHandler)
+		internalPurgeHandler = pf.SilentDropHTTPMiddleware(internalPurgeHandler)
+		internalDrainHandler = pf.SilentDropHTTPMiddleware(internalDrainHandler)
+		internalAnalyticsHandler = pf.SilentDropHTTPMiddleware(internalAnalyticsHandler)
+		internalSecurityEventsHandler = pf.SilentDropHTTPMiddleware(internalSecurityEventsHandler)
+		internalSecuritySummaryHandler = pf.SilentDropHTTPMiddleware(internalSecuritySummaryHandler)
+		internalRLDeltasHandler = pf.SilentDropHTTPMiddleware(internalRLDeltasHandler)
 	}
 
 	mux.Handle("/internal/join", joinChain)
 	mux.Handle("/internal/cluster/register", registerChain)
+	mux.Handle(cache.InternalCachePurgePath, internalPurgeHandler)
+	mux.Handle(cache.InternalNodeDrainPath, internalDrainHandler)
+	mux.Handle(analytics.InternalAnalyticsPath, internalAnalyticsHandler)
+	mux.Handle(analytics.InternalSecurityEventsPath, internalSecurityEventsHandler)
+	mux.Handle(analytics.InternalSecuritySummaryPath, internalSecuritySummaryHandler)
+	mux.Handle(internalRLDeltasPath, internalRLDeltasHandler)
 	mux.Handle("PUT /certs/{domain}", certHandler)
 	mux.Handle("GET /certs/{domain}", certHandler)
 	mux.Handle("GET /certs/{domain}/fingerprint", certHandler)
@@ -1984,6 +2215,7 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		mux:        mux,
 		addr:       internalAddr,
 		auth:       adminAuthSvc,
+		session:    adminSession,
 		metricsReg: metricsReg,
 		apiMux:     adminAPIHandler.Routes(),
 		middleware: adminMiddleware,
@@ -2002,11 +2234,14 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	return as, nil
 }
 
-func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.ServeMux, adminAuth *admin.Service, node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader, metricsReg *prometheus.Registry, nodeID string) error {
+func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.ServeMux, adminAuth *admin.Service, node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader, metricsReg *prometheus.Registry, nodeID string) (*optionalServices, error) {
+	svcs := &optionalServices{}
+
 	if envOr("ENABLE_SPEED_PROBES", "true") == "true" {
 		speedRunner := speed.NewRunner(speed.Config{
 			EdgeLocation: nodeID,
 		})
+		svcs.speedRunner = speedRunner
 		g.Go(func() error {
 			speedRunner.Start(ctx)
 			return nil
@@ -2030,7 +2265,7 @@ func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.Ser
 			Logger:          logger.With("component", "rum"),
 		})
 		if rumErr != nil {
-			return fmt.Errorf("create rum handler: %w", rumErr)
+			return nil, fmt.Errorf("create rum handler: %w", rumErr)
 		}
 		mux.Handle("POST /probe/report", rumHandler)
 		mux.Handle("OPTIONS /probe/report", rumHandler)
@@ -2051,8 +2286,9 @@ func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.Ser
 			Logger:   logger.With("component", "webrtc"),
 		})
 		if webrtcErr != nil {
-			return fmt.Errorf("create webrtc subsystem: %w", webrtcErr)
+			return nil, fmt.Errorf("create webrtc subsystem: %w", webrtcErr)
 		}
+		svcs.webrtcSub = webrtcSub
 		g.Go(func() error {
 			return webrtcSub.Start(ctx)
 		})
@@ -2074,26 +2310,20 @@ func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.Ser
 			AllowedHosts: allowedHosts,
 			Logger:       logger.With("component", "fetchproxy"),
 		})
+		svcs.fetchHandler = fetchHandler
 		mux.Handle("POST /fetch", fetchHandler)
 		logger.Info("fetch proxy enabled")
 	}
 
-	return nil
+	return svcs, nil
 }
 
 // setupNebulaDist wires the Nebula asset distribution plane onto an
-// already-constructed internal mux. It opens the on-disk content-addressed
-// store at <dataDir>/nebula, registers the blob serving handler behind the
+// already-constructed internal mux. It registers the blob serving handler behind the
 // cluster peer CN check, constructs a Puller with an mTLS-configured HTTP
 // client, wires the FSM nebula deployment callback to drive background
 // pulls, and schedules worker pool start/shutdown on the errgroup.
-func setupNebulaDist(g *errgroup.Group, ctx context.Context, mux *http.ServeMux, node *cluster.Node, logger *slog.Logger, dataDir string, clusterTLS *cluster.TLSConfig) (*nebuladist.Puller, error) {
-	storeDir := filepath.Join(dataDir, "nebula")
-	store, err := nebulastore.New(storeDir)
-	if err != nil {
-		return nil, fmt.Errorf("create nebula store: %w", err)
-	}
-
+func setupNebulaDist(g *errgroup.Group, ctx context.Context, mux *http.ServeMux, node *cluster.Node, store *nebulastore.Store, logger *slog.Logger, clusterTLS *cluster.TLSConfig) (*nebuladist.Puller, error) {
 	httpClient, err := clusterHTTPClient(clusterTLS)
 	if err != nil {
 		return nil, fmt.Errorf("nebula dist http client: %w", err)
@@ -2137,7 +2367,7 @@ func setupNebulaDist(g *errgroup.Group, ctx context.Context, mux *http.ServeMux,
 		return nil
 	})
 
-	logger.Info("nebula dist enabled", "store_dir", storeDir)
+	logger.Info("nebula dist enabled")
 	return puller, nil
 }
 

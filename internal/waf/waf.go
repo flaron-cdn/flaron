@@ -16,6 +16,7 @@ import (
 
 	"github.com/corazawaf/coraza/v3"
 	"github.com/corazawaf/coraza/v3/types"
+	"github.com/flaron-cdn/flaron/internal/analytics"
 	myhttp "github.com/flaron-cdn/flaron/internal/httputil"
 )
 
@@ -58,9 +59,27 @@ type AuditLogger interface {
 	Log(entry AuditEntry)
 }
 
+// GlobalConfig holds cluster-wide WAF settings (mapped from pb.WAFConfig).
+type GlobalConfig struct {
+	Configured           bool
+	GlobalEnabled        bool
+	DefaultParanoiaLevel int
+	Exclusions           []Exclusion
+	CustomRules          []string
+}
+
+// Exclusion suppresses specific Coraza rule IDs either globally (Domain == "" or "*")
+// or for a specific domain (exact match or wildcard "*.example.com").
+type Exclusion struct {
+	Domain  string
+	RuleIDs []int
+	Reason  string
+}
+
 // Config configures the WAF middleware.
 type Config struct {
 	DomainConfig            DomainConfigProvider
+	GlobalConfig            *GlobalConfig
 	AuditLogger             AuditLogger
 	Logger                  *slog.Logger
 	CRSPath                 string
@@ -74,6 +93,7 @@ type Middleware struct {
 	crsPath      string
 	bodyLimit    int64
 	noFilesLimit int64
+	globalCfg    GlobalConfig
 	engine       coraza.WAF
 	domainConfig DomainConfigProvider
 	auditLogger  AuditLogger
@@ -101,7 +121,12 @@ func NewMiddleware(cfg Config) (*Middleware, error) {
 		noFilesLimit = bodyLimit
 	}
 
-	engine, err := buildEngine(cfg.CRSPath, bodyLimit, noFilesLimit)
+	var globalCfg GlobalConfig
+	if cfg.GlobalConfig != nil {
+		globalCfg = *cfg.GlobalConfig
+	}
+
+	engine, err := buildEngine(cfg.CRSPath, bodyLimit, noFilesLimit, globalCfg)
 	if err != nil {
 		return nil, fmt.Errorf("waf: build engine: %w", err)
 	}
@@ -110,6 +135,7 @@ func NewMiddleware(cfg Config) (*Middleware, error) {
 		crsPath:      cfg.CRSPath,
 		bodyLimit:    bodyLimit,
 		noFilesLimit: noFilesLimit,
+		globalCfg:    globalCfg,
 		engine:       engine,
 		domainConfig: cfg.DomainConfig,
 		auditLogger:  cfg.AuditLogger,
@@ -117,9 +143,71 @@ func NewMiddleware(cfg Config) (*Middleware, error) {
 	}, nil
 }
 
-// Reload rebuilds the WAF engine atomically.
+// ApplyGlobalConfig compiles and atomically activates cluster-wide WAF settings
+// (master enable switch, default paranoia level, exclusions, and custom rules).
+// If compilation fails (e.g., invalid custom SecLang rule), the previous engine
+// remains active and the error is returned.
+func (m *Middleware) ApplyGlobalConfig(cfg GlobalConfig) error {
+	m.mu.RLock()
+	crsPath := m.crsPath
+	bodyLimit := m.bodyLimit
+	noFilesLimit := m.noFilesLimit
+	m.mu.RUnlock()
+
+	engine, err := buildEngine(crsPath, bodyLimit, noFilesLimit, cfg)
+	if err != nil {
+		return fmt.Errorf("waf: apply global config: %w", err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.globalCfg = cfg
+	m.engine = engine
+	return nil
+}
+
+// SetBodyLimits updates request body inspection limits and rebuilds the engine atomically.
+func (m *Middleware) SetBodyLimits(bodyLimit, noFilesLimit int64) error {
+	if bodyLimit <= 0 {
+		bodyLimit = DefaultRequestBodyLimit
+	}
+	if noFilesLimit <= 0 {
+		noFilesLimit = DefaultRequestBodyNoFilesLimit
+	}
+	if noFilesLimit > bodyLimit {
+		noFilesLimit = bodyLimit
+	}
+
+	m.mu.RLock()
+	crsPath := m.crsPath
+	globalCfg := m.globalCfg
+	same := m.bodyLimit == bodyLimit && m.noFilesLimit == noFilesLimit
+	m.mu.RUnlock()
+	if same {
+		return nil
+	}
+
+	engine, err := buildEngine(crsPath, bodyLimit, noFilesLimit, globalCfg)
+	if err != nil {
+		return fmt.Errorf("waf: update body limits: %w", err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.bodyLimit = bodyLimit
+	m.noFilesLimit = noFilesLimit
+	m.engine = engine
+	return nil
+}
+
+// Reload rebuilds the WAF engine atomically using the current global config and limits.
 func (m *Middleware) Reload() error {
-	engine, err := buildEngine(m.crsPath, m.bodyLimit, m.noFilesLimit)
+	m.mu.RLock()
+	crsPath := m.crsPath
+	bodyLimit := m.bodyLimit
+	noFilesLimit := m.noFilesLimit
+	globalCfg := m.globalCfg
+	m.mu.RUnlock()
+
+	engine, err := buildEngine(crsPath, bodyLimit, noFilesLimit, globalCfg)
 	if err != nil {
 		return fmt.Errorf("waf: rebuild engine: %w", err)
 	}
@@ -135,12 +223,24 @@ func (m *Middleware) Reload() error {
 // hook drain and surface in pipeline metrics.
 func (m *Middleware) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		m.mu.RLock()
+		globalCfg := m.globalCfg
+		m.mu.RUnlock()
+
+		if globalCfg.Configured && !globalCfg.GlobalEnabled {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		host := myhttp.StripPort(r.Host)
 
 		domainCfg, ok := m.lookupDomainConfig(host)
 		if !ok || !domainCfg.Enabled {
 			next.ServeHTTP(w, r)
 			return
+		}
+		if domainCfg.ParanoiaLevel <= 0 && globalCfg.DefaultParanoiaLevel > 0 {
+			domainCfg.ParanoiaLevel = globalCfg.DefaultParanoiaLevel
 		}
 
 		if myhttp.IsWebSocketUpgrade(r) {
@@ -208,6 +308,7 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 	if it := tx.ProcessRequestHeaders(); it != nil {
 		m.logMatchedRules(tx, host, clientIP, r.URL.RequestURI(), cfg.DetectionOnly)
 		if !cfg.DetectionOnly {
+			analytics.MarkWAFBlockedWithRule(r, firstMatchedRuleID(tx, it.RuleID))
 			w.WriteHeader(it.Status)
 			return tx, true
 		}
@@ -223,6 +324,7 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 		if it != nil {
 			m.logMatchedRules(tx, host, clientIP, r.URL.RequestURI(), cfg.DetectionOnly)
 			if !cfg.DetectionOnly {
+				analytics.MarkWAFBlockedWithRule(r, firstMatchedRuleID(tx, it.RuleID))
 				w.WriteHeader(it.Status)
 				return tx, true
 			}
@@ -232,6 +334,7 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 	if it, err := tx.ProcessRequestBody(); err == nil && it != nil {
 		m.logMatchedRules(tx, host, clientIP, r.URL.RequestURI(), cfg.DetectionOnly)
 		if !cfg.DetectionOnly {
+			analytics.MarkWAFBlockedWithRule(r, firstMatchedRuleID(tx, it.RuleID))
 			w.WriteHeader(it.Status)
 			return tx, true
 		}
@@ -245,6 +348,18 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 	}
 
 	return tx, false
+}
+
+func firstMatchedRuleID(tx types.Transaction, fallback int) string {
+	for _, mr := range tx.MatchedRules() {
+		if mr.Disruptive() && mr.Rule() != nil && mr.Rule().ID() > 0 {
+			return strconv.Itoa(mr.Rule().ID())
+		}
+	}
+	if fallback > 0 {
+		return strconv.Itoa(fallback)
+	}
+	return ""
 }
 
 func (m *Middleware) logMatchedRules(tx types.Transaction, domain, clientIP, uri string, detectionOnly bool) {
@@ -280,11 +395,19 @@ func (m *Middleware) logMatchedRules(tx types.Transaction, domain, clientIP, uri
 	}
 }
 
-func buildEngine(crsPath string, bodyLimit, noFilesLimit int64) (coraza.WAF, error) {
+func buildEngine(crsPath string, bodyLimit, noFilesLimit int64, globalCfg GlobalConfig) (coraza.WAF, error) {
+	preGlobal, postGlobal := buildGlobalDirectives(globalCfg)
+
 	if crsPath == "" {
-		return coraza.NewWAF(
-			coraza.NewWAFConfig().WithDirectives(coreDirectives(bodyLimit, noFilesLimit)),
-		)
+		cfg := coraza.NewWAFConfig().
+			WithDirectives(coreDirectives(bodyLimit, noFilesLimit))
+		if preGlobal != "" {
+			cfg = cfg.WithDirectives(preGlobal)
+		}
+		if postGlobal != "" {
+			cfg = cfg.WithDirectives(postGlobal)
+		}
+		return coraza.NewWAF(cfg)
 	}
 
 	info, err := os.Stat(crsPath)
@@ -293,12 +416,17 @@ func buildEngine(crsPath string, bodyLimit, noFilesLimit int64) (coraza.WAF, err
 	}
 
 	if !info.IsDir() {
-		return coraza.NewWAF(
-			coraza.NewWAFConfig().
-				WithDirectives(crsPreDirectives()).
-				WithDirectivesFromFile(crsPath).
-				WithDirectives(crsPostDirectives(bodyLimit, noFilesLimit)),
-		)
+		cfg := coraza.NewWAFConfig().
+			WithDirectives(crsPreDirectives())
+		if preGlobal != "" {
+			cfg = cfg.WithDirectives(preGlobal)
+		}
+		cfg = cfg.WithDirectivesFromFile(crsPath).
+			WithDirectives(crsPostDirectives(bodyLimit, noFilesLimit))
+		if postGlobal != "" {
+			cfg = cfg.WithDirectives(postGlobal)
+		}
+		return coraza.NewWAF(cfg)
 	}
 
 	files, err := filepath.Glob(filepath.Join(crsPath, "*.conf"))
@@ -308,18 +436,98 @@ func buildEngine(crsPath string, bodyLimit, noFilesLimit int64) (coraza.WAF, err
 
 	if len(files) == 0 {
 		slog.Warn("no .conf files in CRS directory, using inline rules", "path", crsPath)
-		return coraza.NewWAF(
-			coraza.NewWAFConfig().WithDirectives(coreDirectives(bodyLimit, noFilesLimit)),
-		)
+		cfg := coraza.NewWAFConfig().
+			WithDirectives(coreDirectives(bodyLimit, noFilesLimit))
+		if preGlobal != "" {
+			cfg = cfg.WithDirectives(preGlobal)
+		}
+		if postGlobal != "" {
+			cfg = cfg.WithDirectives(postGlobal)
+		}
+		return coraza.NewWAF(cfg)
 	}
 
 	sort.Strings(files)
 	cfg := coraza.NewWAFConfig().WithDirectives(crsPreDirectives())
+	if preGlobal != "" {
+		cfg = cfg.WithDirectives(preGlobal)
+	}
 	for _, f := range files {
 		cfg = cfg.WithDirectivesFromFile(f)
 	}
 	cfg = cfg.WithDirectives(crsPostDirectives(bodyLimit, noFilesLimit))
+	if postGlobal != "" {
+		cfg = cfg.WithDirectives(postGlobal)
+	}
 	return coraza.NewWAF(cfg)
+}
+
+// buildGlobalDirectives translates GlobalConfig (default paranoia level,
+// per-domain and global exclusions, and custom SecLang rules) into Coraza
+// pre- and post-CRS directives.
+func buildGlobalDirectives(globalCfg GlobalConfig) (pre, post string) {
+	var preLines []string
+	var postLines []string
+
+	if globalCfg.DefaultParanoiaLevel >= 1 && globalCfg.DefaultParanoiaLevel <= 4 {
+		pl := globalCfg.DefaultParanoiaLevel
+		preLines = append(preLines, fmt.Sprintf(
+			`SecAction "id:200011,phase:1,nolog,pass,setvar:tx.blocking_paranoia_level=%d,setvar:tx.detection_paranoia_level=%d"`,
+			pl, pl,
+		))
+	}
+
+	nextExclID := 200100
+	for _, ex := range globalCfg.Exclusions {
+		dom := strings.TrimSpace(ex.Domain)
+		for _, rid := range ex.RuleIDs {
+			if rid <= 0 {
+				continue
+			}
+			if dom == "" || dom == "*" {
+				postLines = append(postLines, fmt.Sprintf("SecRuleRemoveById %d", rid))
+				continue
+			}
+			pattern := domainHostRegex(dom)
+			preLines = append(preLines, fmt.Sprintf(
+				`SecRule REQUEST_HEADERS:Host "@rx %s" "id:%d,phase:1,pass,nolog,ctl:ruleRemoveById=%d"`,
+				pattern, nextExclID, rid,
+			))
+			nextExclID++
+		}
+	}
+
+	for _, rule := range globalCfg.CustomRules {
+		trimmed := strings.TrimSpace(rule)
+		if trimmed != "" {
+			postLines = append(postLines, trimmed)
+		}
+	}
+
+	return strings.Join(preLines, "\n"), strings.Join(postLines, "\n")
+}
+
+func domainHostRegex(domain string) string {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	wildcard := strings.HasPrefix(d, "*.")
+	if wildcard {
+		d = d[2:]
+	}
+	var b strings.Builder
+	b.WriteString("^(?i)")
+	if wildcard {
+		b.WriteString(`[^.]+\.`)
+	}
+	for i := 0; i < len(d); i++ {
+		c := d[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+			b.WriteByte(c)
+		} else if c == '.' {
+			b.WriteString(`\.`)
+		}
+	}
+	b.WriteString(`(?::\d+)?$`)
+	return b.String()
 }
 
 // crsPreDirectives run before CRS phase-1 rules so ctl:ruleRemoveById takes

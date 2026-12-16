@@ -1,10 +1,60 @@
 package admin
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"io/fs"
 	"net/http"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
+
+var (
+	inlineScriptTagRe = regexp.MustCompile(`(?is)<script(\s+[^>]*)?>([\s\S]*?)</script>`)
+	scriptSrcAttrRe   = regexp.MustCompile(`(?i)\bsrc\s*=`)
+	adminCSP          = buildAdminCSPFromEmbedded()
+)
+
+func buildAdminCSPFromEmbedded() string {
+	indexHTML, err := fs.ReadFile(distFS, "dist/index.html")
+	if err != nil {
+		return buildAdminCSP(nil)
+	}
+	return buildAdminCSP(indexHTML)
+}
+
+// buildAdminCSP builds the strict Content-Security-Policy header for the Admin
+// SPA, hashing any inline <script> blocks in index.html (such as SvelteKit's
+// bootstrap loader) with SHA-256 instead of allowing 'unsafe-inline' or 'unsafe-eval'.
+func buildAdminCSP(indexHTML []byte) string {
+	scriptSrc := []string{"'self'"}
+	if len(indexHTML) > 0 {
+		matches := inlineScriptTagRe.FindAllSubmatch(indexHTML, -1)
+		seen := make(map[string]struct{}, len(matches))
+		for _, m := range matches {
+			attrs := m[1]
+			body := m[2]
+			if len(attrs) > 0 && scriptSrcAttrRe.Match(attrs) {
+				continue
+			}
+			if len(body) == 0 {
+				continue
+			}
+			// HTML5 parser normalizes CRLF / CR line endings before CSP hash evaluation.
+			normalized := strings.ReplaceAll(string(body), "\r\n", "\n")
+			normalized = strings.ReplaceAll(normalized, "\r", "\n")
+			sum := sha256.Sum256([]byte(normalized))
+			token := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+			if _, dup := seen[token]; !dup {
+				seen[token] = struct{}{}
+				scriptSrc = append(scriptSrc, token)
+			}
+		}
+	}
+	return "default-src 'self'; script-src " + strings.Join(scriptSrc, " ") + "; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' blob: data:; child-src 'self' blob: data:; frame-ancestors 'none'"
+}
 
 // MiddlewareConfig holds middleware configuration.
 type MiddlewareConfig struct {
@@ -16,9 +66,9 @@ type MiddlewareConfig struct {
 type Middleware struct {
 	auth    *Service
 	session *SessionManager
-	config  MiddlewareConfig
 
 	rateMu     sync.Mutex
+	config     MiddlewareConfig
 	rateCounts map[string]*rateBucket
 }
 
@@ -34,6 +84,23 @@ func NewMiddleware(auth *Service, session *SessionManager, cfg MiddlewareConfig)
 		config:     cfg,
 		rateCounts: make(map[string]*rateBucket),
 	}
+}
+
+// UpdateConfig hot-reloads middleware rate-limit configuration.
+func (m *Middleware) UpdateConfig(cfg MiddlewareConfig) {
+	m.rateMu.Lock()
+	defer m.rateMu.Unlock()
+	if cfg.RateLimit > 0 {
+		m.config.RateLimit = cfg.RateLimit
+	}
+	if cfg.RateLimitWindow > 0 {
+		m.config.RateLimitWindow = cfg.RateLimitWindow
+	}
+}
+
+// SetRateLimit hot-reloads the per-window admin API rate limit.
+func (m *Middleware) SetRateLimit(limit int) {
+	m.UpdateConfig(MiddlewareConfig{RateLimit: limit})
 }
 
 // RequireAuth checks session cookie or X-API-Key header and populates the request context.
@@ -94,11 +161,13 @@ func (m *Middleware) SecurityHeaders(next http.Handler) http.Handler {
 
 func addSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
+		if w.Header().Get("Cache-Control") == "" {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", adminCSP)
 
 		next.ServeHTTP(w, r)
 	})
@@ -148,10 +217,18 @@ func (m *Middleware) allowRequest(username string) bool {
 	defer m.rateMu.Unlock()
 
 	now := time.Now()
+	window := m.config.RateLimitWindow
+	if window <= 0 {
+		window = time.Minute
+	}
+	limit := m.config.RateLimit
+	if limit <= 0 {
+		return true
+	}
 
 	// Sweep stale buckets to prevent unbounded map growth.
 	for user, b := range m.rateCounts {
-		if now.Sub(b.windowAt) >= m.config.RateLimitWindow {
+		if now.Sub(b.windowAt) >= window {
 			delete(m.rateCounts, user)
 		}
 	}
@@ -163,5 +240,5 @@ func (m *Middleware) allowRequest(username string) bool {
 	}
 
 	bucket.count++
-	return bucket.count <= m.config.RateLimit
+	return bucket.count <= limit
 }

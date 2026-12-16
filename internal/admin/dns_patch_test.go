@@ -201,8 +201,8 @@ func TestUpdateRecord_Success(t *testing.T) {
 	if len(entries) != 1 {
 		t.Fatalf("expected 1 raft entry, got %d", len(entries))
 	}
-	if entries[0].Type != pb.EntryType_DNS_RECORD_CHANGE {
-		t.Fatalf("expected DNS_RECORD_CHANGE, got %v", entries[0].Type)
+	if entries[0].Type != pb.EntryType_DNS_RECORD_UPDATE_EXACT {
+		t.Fatalf("expected DNS_RECORD_UPDATE_EXACT, got %v", entries[0].Type)
 	}
 }
 

@@ -287,6 +287,81 @@ func (n *Node) RemoveAllowedPeer(ip string) error {
 	}, 10*time.Second)
 }
 
+// SetAuroraMap proposes an AURORA_MAP_SET Raft entry for a domain lookup map.
+func (n *Node) SetAuroraMap(m *pb.AuroraMapEntry) error {
+	if m == nil || m.Domain == "" || m.Name == "" {
+		return fmt.Errorf("aurora map requires domain and name")
+	}
+	payload, err := proto.Marshal(m)
+	if err != nil {
+		return fmt.Errorf("marshal aurora map: %w", err)
+	}
+	return n.Apply(&pb.RaftLogEntry{
+		Type:    pb.EntryType_AURORA_MAP_SET,
+		Payload: payload,
+	}, 10*time.Second)
+}
+
+// DeleteAuroraMap proposes an AURORA_MAP_DELETE Raft entry for a domain lookup map.
+func (n *Node) DeleteAuroraMap(domain, name string) error {
+	if domain == "" || name == "" {
+		return fmt.Errorf("aurora map delete requires domain and name")
+	}
+	payload, err := proto.Marshal(&pb.AuroraMapEntry{Domain: domain, Name: name})
+	if err != nil {
+		return fmt.Errorf("marshal aurora map delete: %w", err)
+	}
+	return n.Apply(&pb.RaftLogEntry{
+		Type:    pb.EntryType_AURORA_MAP_DELETE,
+		Payload: payload,
+	}, 10*time.Second)
+}
+
+// SetQuasarClusterConfig proposes a QUASAR_CLUSTER_CONFIG_SET Raft entry.
+func (n *Node) SetQuasarClusterConfig(cfg *pb.QuasarClusterConfig) error {
+	if cfg == nil {
+		return fmt.Errorf("quasar cluster config is required")
+	}
+	payload, err := proto.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("marshal quasar cluster config: %w", err)
+	}
+	return n.Apply(&pb.RaftLogEntry{
+		Type:    pb.EntryType_QUASAR_CLUSTER_CONFIG_SET,
+		Payload: payload,
+	}, 10*time.Second)
+}
+
+// SetMitigation proposes a MITIGATION_SET Raft entry for a dynamic security mitigation rule.
+func (n *Node) SetMitigation(rule *pb.MitigationRule) error {
+	if rule == nil || rule.Id == "" {
+		return fmt.Errorf("mitigation rule requires id")
+	}
+	payload, err := proto.Marshal(rule)
+	if err != nil {
+		return fmt.Errorf("marshal mitigation rule: %w", err)
+	}
+	return n.Apply(&pb.RaftLogEntry{
+		Type:    pb.EntryType_MITIGATION_SET,
+		Payload: payload,
+	}, 10*time.Second)
+}
+
+// DeleteMitigation proposes a MITIGATION_DELETE Raft entry removing a dynamic mitigation rule.
+func (n *Node) DeleteMitigation(id string) error {
+	if id == "" {
+		return fmt.Errorf("mitigation id is required")
+	}
+	payload, err := proto.Marshal(&pb.MitigationRule{Id: id})
+	if err != nil {
+		return fmt.Errorf("marshal mitigation delete: %w", err)
+	}
+	return n.Apply(&pb.RaftLogEntry{
+		Type:    pb.EntryType_MITIGATION_DELETE,
+		Payload: payload,
+	}, 10*time.Second)
+}
+
 // LeaderID returns the ServerID of the current Raft leader.
 func (n *Node) LeaderID() string {
 	_, id := n.raft.LeaderWithID()

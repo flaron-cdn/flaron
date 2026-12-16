@@ -156,12 +156,18 @@ func TestDeleteSparkKey_Leader(t *testing.T) {
 	}
 }
 
-func TestDeleteSparkKey_Follower_Redirects(t *testing.T) {
-	h, _ := newSparkTestHandler(t, false)
+func TestDeleteSparkKey_Follower_DeletesLocally(t *testing.T) {
+	h, ss := newSparkTestHandler(t, false)
+	if err := ss.Set("example.com", "k", []byte("local-val"), 3600); err != nil {
+		t.Fatalf("set: %v", err)
+	}
 
 	w := doRequest(t, h.Routes(), "DELETE", "/api/v1/domains/example.com/spark/keys/k", "", adminAuth())
-	if w.Code != http.StatusTemporaryRedirect {
-		t.Fatalf("expected 307, got %d", w.Code)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for local spark delete on follower, got %d: %s", w.Code, w.Body.String())
+	}
+	if _, ok := ss.Get("example.com", "k"); ok {
+		t.Error("expected local spark key to be deleted on follower")
 	}
 }
 

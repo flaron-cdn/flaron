@@ -8,10 +8,13 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strings"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"github.com/flaron-cdn/flaron/internal/shield"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -134,6 +137,8 @@ type RateLimitTierDTO struct {
 	GlobalBurst int32   `json:"global_burst,omitempty"`
 	PerIPRPS    float64 `json:"per_ip_rps,omitempty"`
 	PerIPBurst  int32   `json:"per_ip_burst,omitempty"`
+	Scope       string  `json:"scope,omitempty"`
+	KeyBy       string  `json:"key_by,omitempty"`
 }
 
 type ShieldRateLimitDTO struct {
@@ -144,16 +149,23 @@ type ShieldRateLimitDTO struct {
 	PerIPBurst        int32              `json:"per_ip_burst,omitempty"`
 	Tiers             []RateLimitTierDTO `json:"tiers,omitempty"`
 	RetryAfterSeconds int32              `json:"retry_after_seconds,omitempty"`
+	Scope             string             `json:"scope,omitempty"`
+	KeyBy             string             `json:"key_by,omitempty"`
+	StrictFactor      float64            `json:"strict_factor,omitempty"`
 }
 
 type ShieldPoWDTO struct {
-	Enabled              bool  `json:"enabled"`
-	Difficulty           int32 `json:"difficulty,omitempty"`
-	MaxDifficulty        int32 `json:"max_difficulty,omitempty"`
-	ClearanceTTLHours    int32 `json:"clearance_ttl_hours,omitempty"`
-	ChallengeHTTPCode    int32 `json:"challenge_http_code,omitempty"`
-	ChallengeBeforeCache bool  `json:"challenge_before_cache,omitempty"`
-	BindIPPrefix         bool  `json:"bind_ip_prefix,omitempty"`
+	Enabled              bool   `json:"enabled"`
+	Difficulty           int32  `json:"difficulty,omitempty"`
+	MaxDifficulty        int32  `json:"max_difficulty,omitempty"`
+	ClearanceTTLHours    int32  `json:"clearance_ttl_hours,omitempty"`
+	ChallengeHTTPCode    int32  `json:"challenge_http_code,omitempty"`
+	ChallengeBeforeCache bool   `json:"challenge_before_cache,omitempty"`
+	BindIPPrefix         bool   `json:"bind_ip_prefix,omitempty"`
+	CookieBinding        string `json:"cookie_binding,omitempty"`
+	HeadlessThreshold    int32  `json:"headless_threshold,omitempty"`
+	HeadlessAction       string `json:"headless_action,omitempty"`
+	HeadlessPoWBonus     int32  `json:"headless_pow_bonus,omitempty"`
 }
 
 type ShieldConfigResponse struct {
@@ -170,6 +182,9 @@ type ShieldConfigResponse struct {
 	ExemptMachineMetadata bool                `json:"exempt_machine_metadata"`
 	ExemptNonGETFromPoW   bool                `json:"exempt_non_get_from_pow"`
 	ExemptAcceptHeaders   []string            `json:"exempt_accept_headers"`
+	UnderAttack           bool                `json:"under_attack"`
+	UnderAttackPoWBonus   int32               `json:"under_attack_pow_bonus,omitempty"`
+	UnderAttackRPSFactor  float64             `json:"under_attack_rps_factor,omitempty"`
 	Auth                  *ShieldAuthDTO      `json:"auth,omitempty"`
 	RateLimit             *ShieldRateLimitDTO `json:"rate_limit,omitempty"`
 	PoW                   *ShieldPoWDTO       `json:"pow,omitempty"`
@@ -189,9 +204,18 @@ type ShieldConfigUpdateRequest struct {
 	ExemptMachineMetadata bool                  `json:"exempt_machine_metadata"`
 	ExemptNonGETFromPoW   bool                  `json:"exempt_non_get_from_pow"`
 	ExemptAcceptHeaders   []string              `json:"exempt_accept_headers"`
+	UnderAttack           bool                  `json:"under_attack"`
+	UnderAttackPoWBonus   int32                 `json:"under_attack_pow_bonus,omitempty"`
+	UnderAttackRPSFactor  float64               `json:"under_attack_rps_factor,omitempty"`
 	Auth                  *ShieldAuthDTO        `json:"auth,omitempty"`
 	RateLimit             *ShieldRateLimitDTO   `json:"rate_limit,omitempty"`
 	PoW                   *ShieldPoWDTO         `json:"pow,omitempty"`
+}
+
+type ShieldUnderAttackRequest struct {
+	UnderAttack          bool     `json:"under_attack"`
+	UnderAttackPoWBonus  *int32   `json:"under_attack_pow_bonus,omitempty"`
+	UnderAttackRPSFactor *float64 `json:"under_attack_rps_factor,omitempty"`
 }
 
 func shieldConfigToResponse(sc *pb.ShieldConfig) ShieldConfigResponse {
@@ -215,6 +239,9 @@ func shieldConfigToResponse(sc *pb.ShieldConfig) ShieldConfigResponse {
 		ExemptMachineMetadata: sc.GetExemptMachineMetadata(),
 		ExemptNonGETFromPoW:   sc.GetExemptNonGetFromPow(),
 		ExemptAcceptHeaders:   nonNilStrings(sc.GetExemptAcceptHeaders()),
+		UnderAttack:           sc.GetUnderAttack(),
+		UnderAttackPoWBonus:   sc.GetUnderAttackPowBonus(),
+		UnderAttackRPSFactor:  sc.GetUnderAttackRpsFactor(),
 	}
 
 	if t := sc.GetTheme(); t != nil {
@@ -286,6 +313,9 @@ func shieldConfigToResponse(sc *pb.ShieldConfig) ShieldConfigResponse {
 			PerIPRPS:          rl.GetPerIpRps(),
 			PerIPBurst:        rl.GetPerIpBurst(),
 			RetryAfterSeconds: rl.GetRetryAfterSeconds(),
+			Scope:             rl.GetScope(),
+			KeyBy:             rl.GetKeyBy(),
+			StrictFactor:      rl.GetStrictFactor(),
 			Tiers:             make([]RateLimitTierDTO, 0, len(rl.GetTiers())),
 		}
 		for _, t := range rl.GetTiers() {
@@ -297,6 +327,8 @@ func shieldConfigToResponse(sc *pb.ShieldConfig) ShieldConfigResponse {
 				GlobalBurst: t.GetGlobalBurst(),
 				PerIPRPS:    t.GetPerIpRps(),
 				PerIPBurst:  t.GetPerIpBurst(),
+				Scope:       t.GetScope(),
+				KeyBy:       t.GetKeyBy(),
 			})
 		}
 		resp.RateLimit = rld
@@ -311,6 +343,10 @@ func shieldConfigToResponse(sc *pb.ShieldConfig) ShieldConfigResponse {
 			ChallengeHTTPCode:    p.GetChallengeHttpCode(),
 			ChallengeBeforeCache: p.GetChallengeBeforeCache(),
 			BindIPPrefix:         p.GetBindIpPrefix(),
+			CookieBinding:        p.GetCookieBinding(),
+			HeadlessThreshold:    p.GetHeadlessThreshold(),
+			HeadlessAction:       p.GetHeadlessAction(),
+			HeadlessPoWBonus:     p.GetHeadlessPowBonus(),
 		}
 	}
 
@@ -330,6 +366,13 @@ func shieldConfigFromRequest(req *ShieldConfigUpdateRequest, existing *pb.Shield
 		return nil, err
 	}
 
+	if req.UnderAttackPoWBonus < 0 || req.UnderAttackPoWBonus > 16 {
+		return nil, errors.New("under_attack_pow_bonus must be between 0 and 16")
+	}
+	if req.UnderAttackRPSFactor < 0 || req.UnderAttackRPSFactor > 1 {
+		return nil, errors.New("under_attack_rps_factor must be between 0 and 1")
+	}
+
 	pbCfg := &pb.ShieldConfig{
 		Enabled:               req.Enabled,
 		Mode:                  mode,
@@ -343,6 +386,9 @@ func shieldConfigFromRequest(req *ShieldConfigUpdateRequest, existing *pb.Shield
 		ExemptMachineMetadata: req.ExemptMachineMetadata,
 		ExemptNonGetFromPow:   req.ExemptNonGETFromPoW,
 		ExemptAcceptHeaders:   trimStrings(req.ExemptAcceptHeaders),
+		UnderAttack:           req.UnderAttack,
+		UnderAttackPowBonus:   req.UnderAttackPoWBonus,
+		UnderAttackRpsFactor:  req.UnderAttackRPSFactor,
 	}
 
 	if req.Theme != nil {
@@ -544,9 +590,40 @@ func buildShieldAuthProto(in *ShieldAuthDTO) (*pb.ShieldAuthConfig, error) {
 	}, nil
 }
 
+func validateRateLimitScope(scope string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(scope))
+	switch s {
+	case "", "node", "cluster":
+		return s, nil
+	default:
+		return "", fmt.Errorf("invalid rate_limit scope %q: must be \"node\" or \"cluster\"", scope)
+	}
+}
+
+func validateRateLimitKeyBy(keyBy string) (string, error) {
+	k := strings.ToLower(strings.TrimSpace(keyBy))
+	switch k {
+	case "", "ip", "subnet", "asn", "ja4", "global":
+		return k, nil
+	default:
+		return "", fmt.Errorf("invalid rate_limit key_by %q: must be ip, subnet, asn, ja4, or global", keyBy)
+	}
+}
+
 func buildShieldRateLimitProto(in *ShieldRateLimitDTO) (*pb.ShieldRateLimitConfig, error) {
 	if in.GlobalRPS < 0 || in.PerIPRPS < 0 || in.GlobalBurst < 0 || in.PerIPBurst < 0 || in.RetryAfterSeconds < 0 {
 		return nil, errors.New("rate_limit values must be non-negative")
+	}
+	if in.StrictFactor < 0 || in.StrictFactor > 1 {
+		return nil, errors.New("rate_limit strict_factor must be between 0 and 1")
+	}
+	scope, err := validateRateLimitScope(in.Scope)
+	if err != nil {
+		return nil, err
+	}
+	keyBy, err := validateRateLimitKeyBy(in.KeyBy)
+	if err != nil {
+		return nil, err
 	}
 
 	tiers := make([]*pb.RateLimitTier, 0, len(in.Tiers))
@@ -564,6 +641,14 @@ func buildShieldRateLimitProto(in *ShieldRateLimitDTO) (*pb.ShieldRateLimitConfi
 		if t.GlobalRPS < 0 || t.PerIPRPS < 0 || t.GlobalBurst < 0 || t.PerIPBurst < 0 {
 			return nil, fmt.Errorf("rate_limit tier %d: rates and bursts must be non-negative", i)
 		}
+		tScope, err := validateRateLimitScope(t.Scope)
+		if err != nil {
+			return nil, fmt.Errorf("rate_limit tier %d: %w", i, err)
+		}
+		tKeyBy, err := validateRateLimitKeyBy(t.KeyBy)
+		if err != nil {
+			return nil, fmt.Errorf("rate_limit tier %d: %w", i, err)
+		}
 		tiers = append(tiers, &pb.RateLimitTier{
 			Name:        strings.TrimSpace(t.Name),
 			PathRegex:   t.PathRegex,
@@ -572,6 +657,8 @@ func buildShieldRateLimitProto(in *ShieldRateLimitDTO) (*pb.ShieldRateLimitConfi
 			GlobalBurst: t.GlobalBurst,
 			PerIpRps:    t.PerIPRPS,
 			PerIpBurst:  t.PerIPBurst,
+			Scope:       tScope,
+			KeyBy:       tKeyBy,
 		})
 	}
 
@@ -583,6 +670,9 @@ func buildShieldRateLimitProto(in *ShieldRateLimitDTO) (*pb.ShieldRateLimitConfi
 		PerIpBurst:        in.PerIPBurst,
 		Tiers:             tiers,
 		RetryAfterSeconds: in.RetryAfterSeconds,
+		Scope:             scope,
+		KeyBy:             keyBy,
+		StrictFactor:      in.StrictFactor,
 	}, nil
 }
 
@@ -602,6 +692,24 @@ func buildShieldPoWProto(in *ShieldPoWDTO) (*pb.ShieldPoWConfig, error) {
 	if in.ChallengeHTTPCode != 0 && (in.ChallengeHTTPCode < 200 || in.ChallengeHTTPCode > 599) {
 		return nil, errors.New("pow challenge_http_code must be a valid HTTP status code (200-599)")
 	}
+	cookieBinding := strings.ToLower(strings.TrimSpace(in.CookieBinding))
+	switch cookieBinding {
+	case "", "none", "ip", "subnet", "asn":
+	default:
+		return nil, fmt.Errorf("invalid pow cookie_binding %q: must be none, ip, subnet, or asn", in.CookieBinding)
+	}
+	if in.HeadlessThreshold < 0 || in.HeadlessThreshold > 100 {
+		return nil, errors.New("pow headless_threshold must be between 0 and 100")
+	}
+	headlessAction := strings.ToLower(strings.TrimSpace(in.HeadlessAction))
+	switch headlessAction {
+	case "", "log", "bump_pow", "strict_ratelimit", "drop":
+	default:
+		return nil, fmt.Errorf("invalid pow headless_action %q: must be log, bump_pow, strict_ratelimit, or drop", in.HeadlessAction)
+	}
+	if in.HeadlessPoWBonus < 0 || in.HeadlessPoWBonus > 16 {
+		return nil, errors.New("pow headless_pow_bonus must be between 0 and 16")
+	}
 
 	return &pb.ShieldPoWConfig{
 		Enabled:              in.Enabled,
@@ -611,7 +719,69 @@ func buildShieldPoWProto(in *ShieldPoWDTO) (*pb.ShieldPoWConfig, error) {
 		ChallengeHttpCode:    in.ChallengeHTTPCode,
 		ChallengeBeforeCache: in.ChallengeBeforeCache,
 		BindIpPrefix:         in.BindIPPrefix,
+		CookieBinding:        cookieBinding,
+		HeadlessThreshold:    in.HeadlessThreshold,
+		HeadlessAction:       headlessAction,
+		HeadlessPowBonus:     in.HeadlessPoWBonus,
 	}, nil
+}
+
+func (h *Handler) handleToggleShieldUnderAttack(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+
+	domain := r.PathValue("domain")
+	if domain == "" {
+		writeError(w, http.StatusBadRequest, "domain required")
+		return
+	}
+
+	d, ok := h.store.GetDomain(domain)
+	if !ok {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+
+	var req ShieldUnderAttackRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.UnderAttackPoWBonus != nil && (*req.UnderAttackPoWBonus < 0 || *req.UnderAttackPoWBonus > 16) {
+		writeError(w, http.StatusBadRequest, "under_attack_pow_bonus must be between 0 and 16")
+		return
+	}
+	if req.UnderAttackRPSFactor != nil && (*req.UnderAttackRPSFactor < 0 || *req.UnderAttackRPSFactor > 1) {
+		writeError(w, http.StatusBadRequest, "under_attack_rps_factor must be between 0 and 1")
+		return
+	}
+
+	updated := proto.Clone(d).(*pb.DomainConfig)
+	if updated.Shield == nil {
+		updated.Shield = &pb.ShieldConfig{
+			Enabled: req.UnderAttack,
+			Mode:    "enforce",
+		}
+	}
+	updated.Shield.UnderAttack = req.UnderAttack
+	if req.UnderAttack && !updated.Shield.Enabled {
+		updated.Shield.Enabled = true
+	}
+	if req.UnderAttackPoWBonus != nil {
+		updated.Shield.UnderAttackPowBonus = *req.UnderAttackPoWBonus
+	}
+	if req.UnderAttackRPSFactor != nil {
+		updated.Shield.UnderAttackRpsFactor = *req.UnderAttackRPSFactor
+	}
+
+	if err := h.propose(pb.EntryType_CONFIG_UPDATE, updated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, shieldConfigToResponse(updated.Shield))
 }
 
 func (h *Handler) handleGetShieldConfig(w http.ResponseWriter, r *http.Request) {
@@ -853,6 +1023,144 @@ func (h *Handler) handleDeleteShieldAsset(w http.ResponseWriter, r *http.Request
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "name": name})
+}
+
+func (h *Handler) handleGetShieldAsset(w http.ResponseWriter, r *http.Request) {
+	domain := r.PathValue("domain")
+	name := r.PathValue("name")
+	if domain == "" || name == "" {
+		writeError(w, http.StatusBadRequest, "domain and asset name required")
+		return
+	}
+	if err := validateShieldAssetName(name); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	d, ok := h.store.GetDomain(domain)
+	if !ok {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+	asset, exists := d.GetShield().GetTheme().GetAssets()[name]
+	if !exists || asset == nil {
+		writeError(w, http.StatusNotFound, "asset not found")
+		return
+	}
+
+	ct := asset.GetContentType()
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(asset.GetData())
+}
+
+type ShieldPreviewRequest struct {
+	Kind  string                `json:"kind"` // "challenge" | "429"
+	Theme *ShieldThemeUpdateDTO `json:"theme,omitempty"`
+}
+
+func (h *Handler) handlePreviewShield(w http.ResponseWriter, r *http.Request) {
+	domain := r.PathValue("domain")
+	if domain == "" {
+		writeError(w, http.StatusBadRequest, "domain required")
+		return
+	}
+	d, ok := h.store.GetDomain(domain)
+	if !ok {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+
+	var req ShieldPreviewRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	if kind == "" {
+		kind = "challenge"
+	}
+	if kind != "challenge" && kind != "429" {
+		writeError(w, http.StatusBadRequest, "kind must be 'challenge' or '429'")
+		return
+	}
+
+	var pbTheme *pb.ShieldThemeConfig
+	if req.Theme != nil {
+		var err error
+		pbTheme, err = buildShieldThemeProto(req.Theme, d.GetShield().GetTheme().GetAssets())
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else {
+		pbTheme = d.GetShield().GetTheme()
+	}
+
+	themeCfg := shieldThemeToRuntime(pbTheme)
+	tm := shield.MustNewThemeManager()
+	rec := httptest.NewRecorder()
+	previewClientCfg := shield.ClientShieldConfig{
+		VerifyEndpoint:          "/_edge/verify-session",
+		MakeChallengeEndpoint:   "/_edge/shield/make-challenge",
+		VerifyChallengeEndpoint: "/_edge/shield/verify-challenge",
+		LoginURL:                pbTheme.GetLoginUrl(),
+	}
+	var renderErr error
+	if kind == "429" {
+		renderErr = tm.RenderRateLimit(rec, themeCfg, "preview-trace-0001", "/", 15, previewClientCfg)
+	} else {
+		renderErr = tm.RenderChallenge(rec, http.StatusTeapot, themeCfg, "preview-trace-0001", "/", previewClientCfg)
+	}
+	if renderErr != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("render preview: %v", renderErr))
+		return
+	}
+
+	// Rewrite domain-scoped asset paths so uploaded assets load inside the Admin UI preview iframe.
+	assetPrefix := "/api/v1/domains/" + url.PathEscape(domain) + "/shield/assets/"
+	html := strings.ReplaceAll(rec.Body.String(), "/_edge/shield/assets/", assetPrefix)
+	writeJSON(w, http.StatusOK, map[string]string{"html": html})
+}
+
+func shieldThemeToRuntime(t *pb.ShieldThemeConfig) *shield.ThemeConfig {
+	if t == nil {
+		return nil
+	}
+	out := &shield.ThemeConfig{
+		Title:               t.GetTitle(),
+		Subtitle:            t.GetSubtitle(),
+		ChallengeMessage:    t.GetChallengeMessage(),
+		RateLimitTitle:      t.GetRateLimitTitle(),
+		RateLimitMessage:    t.GetRateLimitMessage(),
+		ContactURL:          t.GetContactUrl(),
+		LoginURL:            t.GetLoginUrl(),
+		LoginLabel:          t.GetLoginLabel(),
+		LogoURL:             t.GetLogoUrl(),
+		DoneLogoURL:         t.GetDoneLogoUrl(),
+		CustomCSS:           t.GetCustomCss(),
+		CustomChallengeHTML: t.GetCustomChallengeHtml(),
+		Custom429HTML:       t.GetCustom_429Html(),
+		Assets:              make(map[string]shield.AssetData, len(t.GetAssets())),
+	}
+	for name, a := range t.GetAssets() {
+		if a == nil {
+			continue
+		}
+		out.Assets[name] = shield.AssetData{
+			ContentType: a.GetContentType(),
+			Data:        a.GetData(),
+		}
+	}
+	return out
 }
 
 type NodeDrainRequest struct {

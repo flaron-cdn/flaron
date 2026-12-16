@@ -35,12 +35,85 @@ type AuthInfo struct {
 	Username       string
 	Role           pb.UserRole
 	AllowedDomains []string
-	KeyID          string // non-empty when authenticated via API key
+	KeyID          string           // non-empty when authenticated via API key
+	Scopes         []pb.APIKeyScope // populated when authenticated via API key
+	AllowedSites   []string         // optional site restriction for deploy_sites API keys
 }
 
 // IsAdmin returns true if the user has the admin role.
+// When authenticated via API key, also requires SCOPE_ADMIN.
 func (a AuthInfo) IsAdmin() bool {
-	return a.Role == pb.UserRole_ADMIN
+	if a.Role != pb.UserRole_ADMIN {
+		return false
+	}
+	if a.KeyID != "" {
+		return a.HasScope(pb.APIKeyScope_SCOPE_ADMIN)
+	}
+	return true
+}
+
+// HasScope reports whether the identity carries the specified API key scope.
+// Session-authenticated requests (KeyID == "") inherit their user role directly.
+func (a AuthInfo) HasScope(target pb.APIKeyScope) bool {
+	if a.KeyID == "" {
+		if target == pb.APIKeyScope_SCOPE_ADMIN {
+			return a.Role == pb.UserRole_ADMIN
+		}
+		return true
+	}
+	for _, s := range a.Scopes {
+		if s == target || s == pb.APIKeyScope_SCOPE_ADMIN {
+			return true
+		}
+	}
+	return false
+}
+
+// CanRead reports whether the identity is permitted to perform read operations.
+func (a AuthInfo) CanRead() bool {
+	if a.KeyID == "" {
+		return true
+	}
+	for _, s := range a.Scopes {
+		switch s {
+		case pb.APIKeyScope_SCOPE_READ, pb.APIKeyScope_SCOPE_WRITE, pb.APIKeyScope_SCOPE_ADMIN:
+			return true
+		}
+	}
+	return false
+}
+
+// CanWrite reports whether the identity is permitted to perform general write mutations.
+func (a AuthInfo) CanWrite() bool {
+	if a.KeyID == "" {
+		return true
+	}
+	for _, s := range a.Scopes {
+		switch s {
+		case pb.APIKeyScope_SCOPE_WRITE, pb.APIKeyScope_SCOPE_ADMIN:
+			return true
+		}
+	}
+	return false
+}
+
+// CanDeploySite reports whether the identity can deploy to siteID via Nebula.
+func (a AuthInfo) CanDeploySite(siteID string) bool {
+	if a.KeyID == "" {
+		return a.Role == pb.UserRole_ADMIN || a.CanAccessDomain(siteID)
+	}
+	if !a.HasScope(pb.APIKeyScope_SCOPE_DEPLOY_SITES) {
+		return false
+	}
+	if len(a.AllowedSites) > 0 {
+		for _, s := range a.AllowedSites {
+			if s == "*" || s == siteID {
+				return true
+			}
+		}
+		return false
+	}
+	return a.Role == pb.UserRole_ADMIN || a.CanAccessDomain(siteID)
 }
 
 // CanAccessDomain returns true if the user is allowed to access the given domain.
@@ -88,12 +161,43 @@ func GetAuthInfoFromRequest(r *http.Request) (AuthInfo, bool) {
 	return GetAuthInfo(r.Context())
 }
 
-// AuditEntry records a security-relevant event.
+// AuditEntry records a security-relevant or state-mutating event.
 type AuditEntry struct {
-	Timestamp time.Time
-	User      string
-	KeyID     string
-	Action    string
-	SourceIP  string
-	Result    string
+	ID        string    `json:"id,omitempty"`
+	Timestamp time.Time `json:"timestamp"`
+	User      string    `json:"user"`
+	KeyID     string    `json:"key_id,omitempty"`
+	Action    string    `json:"action"`
+	Resource  string    `json:"resource,omitempty"`
+	SourceIP  string    `json:"source_ip,omitempty"`
+	Result    string    `json:"result"`
+	Detail    string    `json:"detail,omitempty"`
+}
+
+// AuditFilter defines query parameters for paginated audit log searches.
+type AuditFilter struct {
+	Actor    string
+	Action   string
+	Resource string
+	Result   string
+	From     time.Time
+	To       time.Time
+	Limit    int
+	Offset   int
+}
+
+// AuditQueryResult is the paginated response returned by AuditStore.Query.
+type AuditQueryResult struct {
+	Entries []AuditEntry `json:"entries"`
+	Total   int          `json:"total"`
+	Limit   int          `json:"limit"`
+	Offset  int          `json:"offset"`
+}
+
+// AuditStore is the persistence abstraction for audit logging (implemented by
+// both the in-memory AuditLog and persistent bbolt audit stores).
+type AuditStore interface {
+	Record(entry AuditEntry)
+	Query(filter AuditFilter) AuditQueryResult
+	Entries() []AuditEntry
 }

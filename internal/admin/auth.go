@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	minPasswordLength = 12
-	errInvalidCreds   = "invalid credentials"
+	minPasswordLength   = 12
+	errInvalidCreds     = "invalid credentials"
+	lastUsedThrottleTTL = 10 * time.Minute
 )
 
 // ServiceConfig holds auth service configuration.
@@ -20,15 +21,26 @@ type ServiceConfig struct {
 	LockoutDuration  time.Duration
 }
 
+// LockoutInfo summarizes a user's current login lockout state.
+type LockoutInfo struct {
+	Username       string `json:"username"`
+	Locked         bool   `json:"locked"`
+	FailedAttempts int    `json:"failed_attempts"`
+	LockedUntil    string `json:"locked_until,omitempty"`
+}
+
 // Service handles authentication: login, API key verification, and lockout.
 type Service struct {
-	users    UserReader
-	apiKeys  APIKeyReader
-	config   ServiceConfig
-	auditLog *AuditLog
+	users   UserReader
+	apiKeys APIKeyReader
 
-	mu       sync.Mutex
-	lockouts map[string]*lockoutState
+	mu            sync.Mutex
+	config        ServiceConfig
+	auditStore    AuditStore
+	lockouts      map[string]*lockoutState
+	lastLoginHook func(username string, at time.Time)
+	lastUsedHook  func(keyID string, at time.Time)
+	lastUsedSent  map[string]time.Time
 }
 
 type lockoutState struct {
@@ -38,16 +50,91 @@ type lockoutState struct {
 
 func NewService(users UserReader, apiKeys APIKeyReader, cfg ServiceConfig) *Service {
 	return &Service{
-		users:    users,
-		apiKeys:  apiKeys,
-		config:   cfg,
-		lockouts: make(map[string]*lockoutState),
+		users:        users,
+		apiKeys:      apiKeys,
+		config:       cfg,
+		lockouts:     make(map[string]*lockoutState),
+		lastUsedSent: make(map[string]time.Time),
 	}
 }
 
-// SetAuditLog attaches an audit log to the service.
+// UpdateConfig hot-reloads auth lockout settings without restarting.
+func (s *Service) UpdateConfig(cfg ServiceConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cfg.LockoutThreshold > 0 {
+		s.config.LockoutThreshold = cfg.LockoutThreshold
+	}
+	if cfg.LockoutDuration > 0 {
+		s.config.LockoutDuration = cfg.LockoutDuration
+	}
+}
+
+// SetLockoutConfig hot-reloads auth lockout threshold and duration.
+func (s *Service) SetLockoutConfig(threshold int, duration time.Duration) {
+	s.UpdateConfig(ServiceConfig{
+		LockoutThreshold: threshold,
+		LockoutDuration:  duration,
+	})
+}
+
+// SetAuditLog attaches an in-memory *AuditLog to the service (backwards compatible).
 func (s *Service) SetAuditLog(log *AuditLog) {
-	s.auditLog = log
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if log == nil {
+		s.auditStore = nil
+		return
+	}
+	s.auditStore = log
+}
+
+// SetAuditStore attaches any AuditStore (e.g., persistent bbolt) to the service.
+func (s *Service) SetAuditStore(store AuditStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.auditStore = store
+}
+
+// SetLastLoginHook registers a callback invoked asynchronously on successful login.
+func (s *Service) SetLastLoginHook(fn func(username string, at time.Time)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastLoginHook = fn
+}
+
+// SetLastUsedHook registers a throttled callback (max once per 10m per key)
+// invoked on successful API key verification.
+func (s *Service) SetLastUsedHook(fn func(keyID string, at time.Time)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastUsedHook = fn
+}
+
+// LockoutStatus returns the current lockout state for a username.
+func (s *Service) LockoutStatus(username string) LockoutInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.sweepExpiredLocked()
+	info := LockoutInfo{Username: username}
+	state, ok := s.lockouts[username]
+	if !ok {
+		return info
+	}
+	info.FailedAttempts = state.failures
+	if !state.lockedUntil.IsZero() && time.Now().Before(state.lockedUntil) {
+		info.Locked = true
+		info.LockedUntil = state.lockedUntil.UTC().Format(time.RFC3339)
+	}
+	return info
+}
+
+// UnlockUser clears any active lockout and failure counter for a username.
+func (s *Service) UnlockUser(username string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.lockouts, username)
 }
 
 // Login verifies username and password, returning auth info on success.
@@ -88,9 +175,13 @@ func (s *Service) Login(username, password string) (AuthInfo, error) {
 
 	s.mu.Lock()
 	delete(s.lockouts, username)
+	hook := s.lastLoginHook
 	s.mu.Unlock()
 
 	s.recordLoginAudit(username, "success")
+	if hook != nil {
+		hook(user.Username, time.Now().UTC())
+	}
 
 	return AuthInfo{
 		Username:       user.Username,
@@ -100,7 +191,7 @@ func (s *Service) Login(username, password string) (AuthInfo, error) {
 }
 
 // VerifyAPIKey validates an API key in the format "key_id.secret".
-// Returns auth info with the owning user's domain permissions.
+// Returns auth info with the owning user's domain permissions and explicit key scopes.
 func (s *Service) VerifyAPIKey(key string) (AuthInfo, error) {
 	parts := strings.SplitN(key, ".", 2)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
@@ -129,11 +220,28 @@ func (s *Service) VerifyAPIKey(key string) (AuthInfo, error) {
 		return AuthInfo{}, fmt.Errorf("api key owner not found")
 	}
 
+	// Throttled last_used update (at most once per 10m per key).
+	now := time.Now().UTC()
+	var hook func(string, time.Time)
+	s.mu.Lock()
+	if s.lastUsedHook != nil {
+		if prev, seen := s.lastUsedSent[keyID]; !seen || now.Sub(prev) >= lastUsedThrottleTTL {
+			s.lastUsedSent[keyID] = now
+			hook = s.lastUsedHook
+		}
+	}
+	s.mu.Unlock()
+	if hook != nil {
+		hook(keyID, now)
+	}
+
 	return AuthInfo{
 		Username:       owner.Username,
 		Role:           owner.Role,
 		AllowedDomains: owner.AllowedDomains,
 		KeyID:          keyID,
+		Scopes:         apiKey.Scopes,
+		AllowedSites:   apiKey.AllowedSites,
 	}, nil
 }
 
@@ -150,7 +258,7 @@ func (s *Service) recordFailure(username string) {
 	}
 
 	state.failures++
-	if state.failures >= s.config.LockoutThreshold {
+	if s.config.LockoutThreshold > 0 && state.failures >= s.config.LockoutThreshold {
 		state.lockedUntil = time.Now().Add(s.config.LockoutDuration)
 	}
 }
@@ -167,12 +275,16 @@ func (s *Service) sweepExpiredLocked() {
 }
 
 func (s *Service) recordLoginAudit(username, result string) {
-	if s.auditLog == nil {
+	s.mu.Lock()
+	store := s.auditStore
+	s.mu.Unlock()
+	if store == nil {
 		return
 	}
-	s.auditLog.Record(AuditEntry{
-		User:   username,
-		Action: "login",
-		Result: result,
+	store.Record(AuditEntry{
+		User:     username,
+		Action:   "login",
+		Resource: "user:" + username,
+		Result:   result,
 	})
 }

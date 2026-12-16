@@ -42,10 +42,10 @@ type Config struct {
 }
 
 type Subsystem struct {
-	api               *webrtc.API
-	edgeID            string
-	logger            *slog.Logger
-	connectionTimeout time.Duration
+	api                    *webrtc.API
+	edgeID                 string
+	logger                 *slog.Logger
+	connectionTimeoutNanos atomic.Int64
 
 	activeConnections atomic.Int64
 	totalProbes       atomic.Uint64
@@ -80,14 +80,23 @@ func New(cfg Config) (*Subsystem, error) {
 
 	api := webrtc.NewAPI(webrtc.WithSettingEngine(se))
 
-	return &Subsystem{
-		api:               api,
-		edgeID:            cfg.EdgeID,
-		logger:            cfg.Logger,
-		connectionTimeout: cfg.ConnectionTimeout,
-		udpListener:       udpListener,
-		peerConnections:   make(map[*webrtc.PeerConnection]struct{}),
-	}, nil
+	s := &Subsystem{
+		api:             api,
+		edgeID:          cfg.EdgeID,
+		logger:          cfg.Logger,
+		udpListener:     udpListener,
+		peerConnections: make(map[*webrtc.PeerConnection]struct{}),
+	}
+	s.connectionTimeoutNanos.Store(int64(cfg.ConnectionTimeout))
+	return s, nil
+}
+
+// SetConnectionTimeout updates the WebRTC probe connection timeout live.
+func (s *Subsystem) SetConnectionTimeout(d time.Duration) {
+	if d <= 0 {
+		d = defaultConnectionTimeout
+	}
+	s.connectionTimeoutNanos.Store(int64(d))
 }
 
 // Start blocks until ctx is cancelled, then closes all connections and the UDP listener.
@@ -218,7 +227,10 @@ func (s *Subsystem) SignalingHandler() http.Handler {
 		})
 
 		// Auto-close after timeout
-		timeout := s.connectionTimeout
+		timeout := time.Duration(s.connectionTimeoutNanos.Load())
+		if timeout <= 0 {
+			timeout = defaultConnectionTimeout
+		}
 		go func() {
 			timer := time.NewTimer(timeout)
 			defer timer.Stop()

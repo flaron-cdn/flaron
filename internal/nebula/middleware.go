@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -110,8 +111,15 @@ func (m *Middleware) Wrap(next http.Handler) http.Handler {
 			m.registerErrorPageHook(state, domain, nebCfg)
 		}
 
+		cleanedPath := path.Clean(r.URL.Path)
+		if !strings.HasPrefix(cleanedPath, "/") {
+			cleanedPath = "/" + cleanedPath
+		}
 		for _, prefix := range nebCfg.BypassPathPrefixes {
-			if strings.HasPrefix(r.URL.Path, prefix) {
+			if prefix == "" {
+				continue
+			}
+			if strings.HasPrefix(r.URL.Path, prefix) || strings.HasPrefix(cleanedPath, prefix) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -140,7 +148,7 @@ func (m *Middleware) serveBlob(
 	nebCfg *pb.NebulaConfig,
 ) {
 	dep, ok := m.config.GetNebulaDeployment(domain)
-	if !ok {
+	if !ok || len(dep.Files) == 0 {
 		http.Error(w, "Not Found", http.StatusNotFound)
 		return
 	}

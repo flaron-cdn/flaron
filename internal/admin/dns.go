@@ -2,10 +2,13 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
+	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"google.golang.org/protobuf/proto"
 )
@@ -24,44 +27,64 @@ type ZoneResponse struct {
 	NameserverGroup string   `json:"nameserver_group,omitempty"`
 }
 
-// ZoneRequest is the JSON input for creating/updating a DNS zone.
+// ZoneRequest is the JSON input for creating a DNS zone.
 type ZoneRequest struct {
-	Zone        string   `json:"zone"`
-	PrimaryNs   string   `json:"primary_ns"`
-	AdminEmail  string   `json:"admin_email"`
-	Serial      uint32   `json:"serial"`
-	Refresh     uint32   `json:"refresh"`
-	Retry       uint32   `json:"retry"`
-	Expire      uint32   `json:"expire"`
-	MinTTL      uint32   `json:"min_ttl"`
-	Nameservers []string `json:"nameservers"`
+	Zone            string   `json:"zone"`
+	PrimaryNs       string   `json:"primary_ns"`
+	AdminEmail      string   `json:"admin_email"`
+	Serial          uint32   `json:"serial"`
+	Refresh         uint32   `json:"refresh"`
+	Retry           uint32   `json:"retry"`
+	Expire          uint32   `json:"expire"`
+	MinTTL          uint32   `json:"min_ttl"`
+	Nameservers     []string `json:"nameservers"`
+	NameserverGroup string   `json:"nameserver_group"`
+}
+
+// GeoTargetDTO represents a single datacenter target inside a DYNA record.
+type GeoTargetDTO struct {
+	Datacenter string   `json:"datacenter"`
+	IPs        []string `json:"ips"`
+	Continents []string `json:"continents,omitempty"`
+	Countries  []string `json:"countries,omitempty"`
+}
+
+// DYNARecordDTO represents the rdata of a GeoDNS DYNA record.
+type DYNARecordDTO struct {
+	Targets     []GeoTargetDTO `json:"targets"`
+	FallbackIPs []string       `json:"fallback_ips,omitempty"`
 }
 
 // RecordResponse is the JSON representation of a DNS record.
 type RecordResponse struct {
-	Zone     string `json:"zone"`
-	Name     string `json:"name"`
-	Type     string `json:"type"`
-	TTL      uint32 `json:"ttl"`
-	Value    string `json:"value,omitempty"`
-	Priority uint32 `json:"priority,omitempty"`
-	Exchange string `json:"exchange,omitempty"`
-	Weight   uint32 `json:"weight,omitempty"`
-	Port     uint32 `json:"port,omitempty"`
-	Target   string `json:"target,omitempty"`
+	ID       string         `json:"id"`
+	Zone     string         `json:"zone"`
+	Name     string         `json:"name"`
+	Type     string         `json:"type"`
+	TTL      uint32         `json:"ttl"`
+	Value    string         `json:"value,omitempty"`
+	Priority uint32         `json:"priority,omitempty"`
+	Exchange string         `json:"exchange,omitempty"`
+	Weight   uint32         `json:"weight,omitempty"`
+	Port     uint32         `json:"port,omitempty"`
+	Target   string         `json:"target,omitempty"`
+	DYNA     *DYNARecordDTO `json:"dyna,omitempty"`
 }
 
 // RecordRequest is the JSON input for creating/updating a DNS record.
 type RecordRequest struct {
-	Name     string `json:"name"`
-	Type     string `json:"type"`
-	TTL      uint32 `json:"ttl"`
-	Value    string `json:"value,omitempty"`
-	Priority uint32 `json:"priority,omitempty"`
-	Exchange string `json:"exchange,omitempty"`
-	Weight   uint32 `json:"weight,omitempty"`
-	Port     uint32 `json:"port,omitempty"`
-	Target   string `json:"target,omitempty"`
+	Name      string         `json:"name"`
+	Type      string         `json:"type"`
+	TTL       uint32         `json:"ttl"`
+	Value     string         `json:"value,omitempty"`
+	Priority  uint32         `json:"priority,omitempty"`
+	Exchange  string         `json:"exchange,omitempty"`
+	Weight    uint32         `json:"weight,omitempty"`
+	Port      uint32         `json:"port,omitempty"`
+	Target    string         `json:"target,omitempty"`
+	DYNA      *DYNARecordDTO `json:"dyna,omitempty"`
+	MatchID   string         `json:"match_id,omitempty"`
+	OldRecord *RecordRequest `json:"old_record,omitempty"`
 }
 
 func zoneToResponse(z *pb.ZoneConfig) ZoneResponse {
@@ -81,6 +104,7 @@ func zoneToResponse(z *pb.ZoneConfig) ZoneResponse {
 
 func recordToResponse(r *pb.DNSRecord) RecordResponse {
 	resp := RecordResponse{
+		ID:   config.DNSRecordRdataKey(r),
 		Zone: r.Zone,
 		Name: r.Name,
 		Type: r.Type.String(),
@@ -97,6 +121,22 @@ func recordToResponse(r *pb.DNSRecord) RecordResponse {
 		resp.Weight = v.Srv.Weight
 		resp.Port = v.Srv.Port
 		resp.Target = v.Srv.Target
+	case *pb.DNSRecord_Dyna:
+		if v.Dyna != nil {
+			targets := make([]GeoTargetDTO, 0, len(v.Dyna.Targets))
+			for _, t := range v.Dyna.Targets {
+				targets = append(targets, GeoTargetDTO{
+					Datacenter: t.Datacenter,
+					IPs:        nonNilStrings(t.Ips),
+					Continents: nonNilStrings(t.Continents),
+					Countries:  nonNilStrings(t.Countries),
+				})
+			}
+			resp.DYNA = &DYNARecordDTO{
+				Targets:     targets,
+				FallbackIPs: nonNilStrings(v.Dyna.FallbackIps),
+			}
+		}
 	}
 	return resp
 }
@@ -112,6 +152,21 @@ func (h *Handler) handleListZones(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) handleGetZone(w http.ResponseWriter, r *http.Request) {
+	zoneName := r.PathValue("zone")
+	info, _ := GetAuthInfoFromRequest(r)
+	if !info.CanAccessDomain(zoneName) {
+		writeError(w, http.StatusForbidden, "access denied for zone")
+		return
+	}
+	z, ok := h.store.GetDNSZone(zoneName)
+	if !ok {
+		writeError(w, http.StatusNotFound, "zone not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, zoneToResponse(z))
 }
 
 func (h *Handler) handleCreateZone(w http.ResponseWriter, r *http.Request) {
@@ -137,15 +192,28 @@ func (h *Handler) handleCreateZone(w http.ResponseWriter, r *http.Request) {
 	}
 
 	zone := &pb.ZoneConfig{
-		Zone:        req.Zone,
-		PrimaryNs:   req.PrimaryNs,
-		AdminEmail:  req.AdminEmail,
-		Serial:      req.Serial,
-		Refresh:     req.Refresh,
-		Retry:       req.Retry,
-		Expire:      req.Expire,
-		MinTtl:      req.MinTTL,
-		Nameservers: req.Nameservers,
+		Zone:            req.Zone,
+		PrimaryNs:       req.PrimaryNs,
+		AdminEmail:      req.AdminEmail,
+		Serial:          req.Serial,
+		Refresh:         req.Refresh,
+		Retry:           req.Retry,
+		Expire:          req.Expire,
+		MinTtl:          req.MinTTL,
+		Nameservers:     req.Nameservers,
+		NameserverGroup: req.NameserverGroup,
+	}
+
+	if zone.NameserverGroup != "" {
+		group, ok := h.store.GetNameserverGroup(zone.NameserverGroup)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "nameserver group not found")
+			return
+		}
+		zone.Nameservers = group.Nameservers
+		if zone.PrimaryNs == "" && len(group.Nameservers) > 0 {
+			zone.PrimaryNs = group.Nameservers[0]
+		}
 	}
 
 	h.populateZoneDefaults(zone)
@@ -167,10 +235,11 @@ func (h *Handler) handleListRecords(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	excludeDYNA := r.URL.Query().Get("exclude_dyna") == "true"
 	records := h.store.GetAllDNSRecordsForZone(zone)
 	result := make([]RecordResponse, 0, len(records))
 	for _, rec := range records {
-		if rec.Type == pb.DNSRecordType_DYNA {
+		if excludeDYNA && rec.Type == pb.DNSRecordType_DYNA {
 			continue
 		}
 		result = append(result, recordToResponse(rec))
@@ -205,10 +274,6 @@ func (h *Handler) handleCreateRecord(w http.ResponseWriter, r *http.Request) {
 	rtype, ok := parseDNSRecordType(req.Type)
 	if !ok {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("unknown record type: %s", req.Type))
-		return
-	}
-	if rtype == pb.DNSRecordType_DYNA {
-		writeError(w, http.StatusBadRequest, "DYNA records are managed automatically for proxy domains")
 		return
 	}
 
@@ -253,7 +318,56 @@ func (h *Handler) handleDeleteRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Empty rdata signals deletion in the FSM.
+	matchID := strings.TrimSpace(r.URL.Query().Get("id"))
+	var bodyRec *pb.DNSRecord
+	if matchID == "" && r.Body != nil {
+		var req RecordRequest
+		r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+		err := json.NewDecoder(r.Body).Decode(&req)
+		if err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		if err == nil && (req.Value != "" || req.Exchange != "" || req.Target != "" || req.DYNA != nil || req.MatchID != "") {
+			if req.MatchID != "" {
+				matchID = req.MatchID
+			} else {
+				cand := &pb.DNSRecord{Zone: zone, Name: name, Type: rtype}
+				if rErr := setRecordRdata(cand, rtype, req); rErr != nil {
+					writeError(w, http.StatusBadRequest, rErr.Error())
+					return
+				}
+				bodyRec = cand
+			}
+		}
+	}
+
+	if matchID != "" || bodyRec != nil {
+		existing := h.store.GetDNSRecords(zone, name, rtype)
+		var target *pb.DNSRecord
+		for _, cur := range existing {
+			if matchID != "" && config.DNSRecordRdataKey(cur) == matchID {
+				target = cur
+				break
+			}
+			if bodyRec != nil && config.DNSRecordRdataKey(cur) == config.DNSRecordRdataKey(bodyRec) {
+				target = cur
+				break
+			}
+		}
+		if target == nil {
+			writeError(w, http.StatusNotFound, "record not found")
+			return
+		}
+		if err := h.propose(pb.EntryType_DNS_RECORD_DELETE_EXACT, target); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+		return
+	}
+
+	// Empty rdata signals whole-RRset deletion in the FSM.
 	record := &pb.DNSRecord{Zone: zone, Name: name, Type: rtype}
 	if err := h.propose(pb.EntryType_DNS_RECORD_CHANGE, record); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -323,10 +437,14 @@ func (h *Handler) populateZoneDefaults(zone *pb.ZoneConfig) {
 }
 
 // ZonePatchRequest supports partial updates to zone configuration.
-// Only non-zero/non-empty fields are applied.
 type ZonePatchRequest struct {
 	PrimaryNs       *string  `json:"primary_ns,omitempty"`
 	AdminEmail      *string  `json:"admin_email,omitempty"`
+	Serial          *uint32  `json:"serial,omitempty"`
+	Refresh         *uint32  `json:"refresh,omitempty"`
+	Retry           *uint32  `json:"retry,omitempty"`
+	Expire          *uint32  `json:"expire,omitempty"`
+	MinTTL          *uint32  `json:"min_ttl,omitempty"`
 	NameserverGroup *string  `json:"nameserver_group,omitempty"`
 	Nameservers     []string `json:"nameservers,omitempty"`
 }
@@ -357,13 +475,29 @@ func (h *Handler) handlePatchZone(w http.ResponseWriter, r *http.Request) {
 	}
 
 	updated := proto.Clone(existing).(*pb.ZoneConfig)
-	updated.Serial = existing.Serial + 1
+	if req.Serial != nil {
+		updated.Serial = *req.Serial
+	} else {
+		updated.Serial = existing.Serial + 1
+	}
 
 	if req.PrimaryNs != nil {
 		updated.PrimaryNs = *req.PrimaryNs
 	}
 	if req.AdminEmail != nil {
 		updated.AdminEmail = *req.AdminEmail
+	}
+	if req.Refresh != nil {
+		updated.Refresh = *req.Refresh
+	}
+	if req.Retry != nil {
+		updated.Retry = *req.Retry
+	}
+	if req.Expire != nil {
+		updated.Expire = *req.Expire
+	}
+	if req.MinTTL != nil {
+		updated.MinTtl = *req.MinTTL
 	}
 	if err := h.applyNameserverPatch(updated, req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -418,10 +552,6 @@ func (h *Handler) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("unknown record type: %s", rtypeStr))
 		return
 	}
-	if rtype == pb.DNSRecordType_DYNA {
-		writeError(w, http.StatusBadRequest, "DYNA records are managed automatically for proxy domains")
-		return
-	}
 
 	existing := h.store.GetDNSRecords(zone, name, rtype)
 	if len(existing) == 0 {
@@ -448,7 +578,52 @@ func (h *Handler) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.propose(pb.EntryType_DNS_RECORD_CHANGE, record); err != nil {
+	// Find exact existing record to replace cleanly without clobbering siblings.
+	var oldRec *pb.DNSRecord
+	matchID := strings.TrimSpace(req.MatchID)
+	if matchID == "" {
+		matchID = strings.TrimSpace(r.URL.Query().Get("id"))
+	}
+	if matchID != "" {
+		for _, cur := range existing {
+			if config.DNSRecordRdataKey(cur) == matchID {
+				oldRec = cur
+				break
+			}
+		}
+		if oldRec == nil {
+			writeError(w, http.StatusNotFound, "matching record not found")
+			return
+		}
+	} else if req.OldRecord != nil {
+		cand := &pb.DNSRecord{Zone: zone, Name: name, Type: rtype}
+		if err := setRecordRdata(cand, rtype, *req.OldRecord); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid old_record: "+err.Error())
+			return
+		}
+		oldKey := config.DNSRecordRdataKey(cand)
+		for _, cur := range existing {
+			if config.DNSRecordRdataKey(cur) == oldKey {
+				oldRec = cur
+				break
+			}
+		}
+		if oldRec == nil {
+			writeError(w, http.StatusNotFound, "matching old_record not found")
+			return
+		}
+	} else if len(existing) == 1 || rtype == pb.DNSRecordType_CNAME || rtype == pb.DNSRecordType_DYNA {
+		oldRec = existing[0]
+	} else {
+		writeError(w, http.StatusBadRequest, "multiple records exist for this name and type; provide match_id or old_record")
+		return
+	}
+
+	update := &pb.DNSRecordUpdate{
+		OldRecord: oldRec,
+		NewRecord: record,
+	}
+	if err := h.propose(pb.EntryType_DNS_RECORD_UPDATE_EXACT, update); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -470,18 +645,32 @@ func setRecordRdata(record *pb.DNSRecord, rtype pb.DNSRecordType, req RecordRequ
 		if req.Target == "" {
 			return fmt.Errorf("target is required for SRV records")
 		}
-		if req.Port == 0 {
-			return fmt.Errorf("port is required for SRV records")
-		}
 		record.Rdata = &pb.DNSRecord_Srv{Srv: &pb.SRVRecord{
 			Priority: req.Priority,
 			Weight:   req.Weight,
 			Port:     req.Port,
 			Target:   req.Target,
 		}}
+	case pb.DNSRecordType_DYNA:
+		if req.DYNA == nil {
+			return fmt.Errorf("dyna payload is required for DYNA records")
+		}
+		targets := make([]*pb.GeoTarget, 0, len(req.DYNA.Targets))
+		for _, t := range req.DYNA.Targets {
+			targets = append(targets, &pb.GeoTarget{
+				Datacenter: strings.TrimSpace(t.Datacenter),
+				Ips:        trimStrings(t.IPs),
+				Continents: trimStrings(t.Continents),
+				Countries:  trimStrings(t.Countries),
+			})
+		}
+		record.Rdata = &pb.DNSRecord_Dyna{Dyna: &pb.DYNARecord{
+			Targets:     targets,
+			FallbackIps: trimStrings(req.DYNA.FallbackIPs),
+		}}
 	default:
 		if req.Value == "" {
-			return fmt.Errorf("value is required")
+			return fmt.Errorf("value is required for %s records", rtype.String())
 		}
 		record.Rdata = &pb.DNSRecord_Value{Value: req.Value}
 	}

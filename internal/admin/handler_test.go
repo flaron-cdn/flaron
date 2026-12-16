@@ -368,13 +368,26 @@ func TestListRecords_DYNARecords_Excluded(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &records); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	for _, r := range records {
+	if len(records) != 2 {
+		t.Fatalf("expected 2 records (A + DYNA) by default, got %d", len(records))
+	}
+
+	// ?exclude_dyna=true filters out DYNA records
+	wFiltered := doRequest(t, h.Routes(), "GET", "/api/v1/dns/zones/example.com/records?exclude_dyna=true", "", adminAuth())
+	if wFiltered.Code != http.StatusOK {
+		t.Fatalf("expected 200 for exclude_dyna, got %d: %s", wFiltered.Code, wFiltered.Body.String())
+	}
+	var filtered []admin.RecordResponse
+	if err := json.Unmarshal(wFiltered.Body.Bytes(), &filtered); err != nil {
+		t.Fatalf("unmarshal filtered: %v", err)
+	}
+	for _, r := range filtered {
 		if r.Type == "DYNA" {
-			t.Error("DYNA records should be excluded from list response")
+			t.Error("DYNA records should be excluded when exclude_dyna=true")
 		}
 	}
-	if len(records) != 1 {
-		t.Fatalf("expected 1 record (A only), got %d", len(records))
+	if len(filtered) != 1 {
+		t.Fatalf("expected 1 record (A only) when exclude_dyna=true, got %d", len(filtered))
 	}
 }
 

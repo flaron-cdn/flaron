@@ -3,9 +3,13 @@ package admin_test
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -56,14 +60,14 @@ func newTestStore() *config.Store {
 	store.SetEdgeNode(&pb.EdgeNode{
 		Id:        "syd",
 		Location:  "Sydney",
-		PublicIp:  "1.2.3.4",
+		PublicIp:  "198.51.100.1",
 		Continent: "OC",
 		Country:   "AU",
 	})
 	store.SetEdgeNode(&pb.EdgeNode{
 		Id:        "yyz",
 		Location:  "Toronto",
-		PublicIp:  "5.6.7.8",
+		PublicIp:  "198.51.100.2",
 		Continent: "NA",
 		Country:   "CA",
 	})
@@ -103,6 +107,7 @@ func newTestUIServer(t *testing.T) *admin.UIServer {
 	session := admin.NewSessionManager(testSigningKey(), 4*time.Hour)
 
 	raft := &mockRaftReader{
+		localID:    "syd",
 		state:      "Leader",
 		isLeader:   true,
 		leaderID:   "syd",
@@ -125,488 +130,260 @@ func newTestUIServer(t *testing.T) *admin.UIServer {
 
 func loginCookie(t *testing.T, srv *admin.UIServer, username, password string) *http.Cookie {
 	t.Helper()
-
-	form := url.Values{}
-	form.Set("username", username)
-	form.Set("password", password)
-
+	form := url.Values{
+		"username": {username},
+		"password": {password},
+	}
 	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec := httptest.NewRecorder()
 	srv.Routes().ServeHTTP(rec, req)
 
 	for _, c := range rec.Result().Cookies() {
-		if c.Name == admin.SessionCookieName && c.Value != "" && c.MaxAge != -1 {
+		if c.Name == admin.SessionCookieName {
 			return c
 		}
 	}
-	t.Fatalf("no session cookie after login as %s (status %d)", username, rec.Code)
+	t.Fatalf("login failed for %s: status %d, body: %s", username, rec.Code, rec.Body.String())
 	return nil
 }
 
-func authedRequest(t *testing.T, srv *admin.UIServer, method, path string) *httptest.ResponseRecorder {
-	t.Helper()
-	cookie := loginCookie(t, srv, "admin", "admin-password-12")
-	req := httptest.NewRequest(method, path, nil)
-	req.AddCookie(cookie)
-	rec := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(rec, req)
-	return rec
-}
-
-// --- Template Parsing ---
-
-func TestUIServer_New(t *testing.T) {
+func TestUI_SPAServesIndexHTMLAndStrictCSP(t *testing.T) {
 	srv := newTestUIServer(t)
-	if srv == nil {
-		t.Fatal("NewUIServer returned nil")
-	}
-}
+	routes := srv.Routes()
 
-// --- Login Page ---
+	for _, route := range []string{"/", "/login", "/domains", "/nodes", "/dns/example.com"} {
+		req := httptest.NewRequest(http.MethodGet, route, nil)
+		rec := httptest.NewRecorder()
+		routes.ServeHTTP(rec, req)
 
-func TestUIServer_LoginPage_RendersForm(t *testing.T) {
-	srv := newTestUIServer(t)
-	req := httptest.NewRequest(http.MethodGet, "/login", nil)
-	rec := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /login: status %d, want 200", rec.Code)
-	}
-
-	body := rec.Body.String()
-	for _, want := range []string{
-		`name="username"`,
-		`name="password"`,
-		`type="submit"`,
-		"Flaron",
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("GET /login: body missing %q", want)
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET %s: status = %d, want 200", route, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+			t.Errorf("GET %s: Content-Type = %q, want text/html", route, ct)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("GET %s: Cache-Control = %q, want no-store", route, cc)
+		}
+		csp := rec.Header().Get("Content-Security-Policy")
+		if !strings.Contains(csp, "script-src 'self'") || strings.Contains(csp, "'unsafe-eval'") {
+			t.Errorf("GET %s: unexpected CSP = %q", route, csp)
+		}
+		if !strings.Contains(strings.ToLower(rec.Body.String()), "<!doctype html>") {
+			t.Errorf("GET %s: body does not look like HTML", route)
 		}
 	}
 }
 
-func TestUIServer_LoginPOST_Success_RedirectsToDashboard(t *testing.T) {
+func TestUI_CSPMatchesEmbeddedBootstrapScriptSHA256(t *testing.T) {
 	srv := newTestUIServer(t)
-
-	form := url.Values{}
-	form.Set("username", "admin")
-	form.Set("password", "admin-password-12")
-
-	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()
 	srv.Routes().ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("POST /login success: status %d, want 303", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /: status = %d, want 200", rec.Code)
 	}
-
-	loc := rec.Header().Get("Location")
-	if loc != "/dashboard" {
-		t.Errorf("POST /login success: Location = %q, want /dashboard", loc)
+	csp := rec.Header().Get("Content-Security-Policy")
+	scriptRe := regexp.MustCompile(`(?is)<script(?:\s+[^>]*)?>([\s\S]*?)</script>`)
+	matches := scriptRe.FindAllStringSubmatch(rec.Body.String(), -1)
+	if len(matches) == 0 {
+		t.Fatal("expected at least one inline bootstrap <script> in embedded dist/index.html")
 	}
-
-	var hasCookie bool
-	for _, c := range rec.Result().Cookies() {
-		if c.Name == admin.SessionCookieName && c.Value != "" {
-			hasCookie = true
-			break
+	for _, m := range matches {
+		body := strings.ReplaceAll(m[1], "\r\n", "\n")
+		sum := sha256.Sum256([]byte(body))
+		wantToken := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+		if !strings.Contains(csp, wantToken) {
+			t.Errorf("CSP missing SHA-256 hash %s for embedded inline script; got CSP: %s", wantToken, csp)
 		}
 	}
-	if !hasCookie {
-		t.Error("POST /login success: no session cookie set")
+	if !strings.Contains(csp, "frame-src 'self'") {
+		t.Errorf("CSP missing frame-src 'self' for sandboxed preview iframe; got: %s", csp)
+	}
+	if strings.Contains(csp, "'unsafe-eval'") {
+		t.Errorf("CSP must not allow 'unsafe-eval'; got: %s", csp)
 	}
 }
 
-func TestUIServer_LoginPOST_Failure_ReRendersWithError(t *testing.T) {
+func TestUI_ImmutableAssetsAndMissingAsset404(t *testing.T) {
 	srv := newTestUIServer(t)
+	routes := srv.Routes()
 
-	form := url.Values{}
-	form.Set("username", "admin")
-	form.Set("password", "wrong-password-1234")
+	// Discover an immutable asset directly from the embedded index.html so the
+	// test stays consistent even if dist/ is rebuilt concurrently on disk.
+	reqIdx := httptest.NewRequest(http.MethodGet, "/", nil)
+	recIdx := httptest.NewRecorder()
+	routes.ServeHTTP(recIdx, reqIdx)
+	immutableRe := regexp.MustCompile(`/_app/immutable/[^"'<>\s]+`)
+	if immutablePath := immutableRe.FindString(recIdx.Body.String()); immutablePath != "" {
+		req := httptest.NewRequest(http.MethodGet, immutablePath, nil)
+		rec := httptest.NewRecorder()
+		routes.ServeHTTP(rec, req)
 
-	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	rec := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("POST /login fail: status %d, want 401", rec.Code)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d, want 200", immutablePath, rec.Code)
+		}
+		if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+			t.Errorf("GET %s: Cache-Control = %q, want immutable", immutablePath, cc)
+		}
 	}
 
-	body := rec.Body.String()
-	if !strings.Contains(body, "login__error") {
-		t.Error("POST /login fail: body should contain error element")
+	// Embedded root static file (logo.svg)
+	reqLogo := httptest.NewRequest(http.MethodGet, "/logo.svg", nil)
+	recLogo := httptest.NewRecorder()
+	routes.ServeHTTP(recLogo, reqLogo)
+	if recLogo.Code != http.StatusOK {
+		t.Errorf("GET /logo.svg: status = %d, want 200", recLogo.Code)
+	}
+
+	// Missing asset under /_app/ or /static/ must return 404 (not index.html)
+	for _, missing := range []string{"/_app/immutable/nonexistent.js", "/static/nonexistent.css"} {
+		req := httptest.NewRequest(http.MethodGet, missing, nil)
+		rec := httptest.NewRecorder()
+		routes.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s: status = %d, want 404", missing, rec.Code)
+		}
 	}
 }
 
-func TestUIServer_LoginPOST_HTMX_Failure_Returns200WithError(t *testing.T) {
+func TestUI_LoginAndLogout_JSONAndForm(t *testing.T) {
 	srv := newTestUIServer(t)
+	routes := srv.Routes()
 
-	form := url.Values{}
-	form.Set("username", "admin")
-	form.Set("password", "wrong-password-1234")
-
-	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("HX-Request", "true")
+	// JSON login success
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(`{"username":"admin","password":"admin-password-12"}`))
+	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(rec, req)
+	routes.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /login htmx fail: status %d, want 200 (so htmx swaps the error)", rec.Code)
+		t.Fatalf("JSON login: status = %d, body = %s", rec.Code, rec.Body.String())
 	}
-
-	body := rec.Body.String()
-	if !strings.Contains(body, "login__error") {
-		t.Error("POST /login htmx fail: body should contain error element")
+	var me admin.MeResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+		t.Fatalf("unmarshal login response: %v", err)
 	}
-}
-
-func TestUIServer_LoginPOST_HTMX_ReturnsFullPage(t *testing.T) {
-	srv := newTestUIServer(t)
-
-	form := url.Values{}
-	form.Set("username", "admin")
-	form.Set("password", "admin-password-12")
-
-	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("HX-Request", "true")
-	rec := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /login htmx: status %d, want 200", rec.Code)
+	if me.Username != "admin" || !me.IsAdmin {
+		t.Errorf("unexpected login payload: %+v", me)
 	}
-
-	body := rec.Body.String()
-	if !strings.Contains(body, "sidebar") {
-		t.Error("POST /login htmx: should return full dashboard page for outerHTML swap")
-	}
-}
-
-// --- Logout ---
-
-func TestUIServer_Logout_ClearsCookieAndRedirects(t *testing.T) {
-	srv := newTestUIServer(t)
-	cookie := loginCookie(t, srv, "admin", "admin-password-12")
-
-	req := httptest.NewRequest(http.MethodPost, "/logout", nil)
-	req.AddCookie(cookie)
-	rec := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("POST /logout: status %d, want 303", rec.Code)
-	}
-
-	loc := rec.Header().Get("Location")
-	if loc != "/login" {
-		t.Errorf("POST /logout: Location = %q, want /login", loc)
-	}
-
-	var cleared bool
+	var hasSession bool
 	for _, c := range rec.Result().Cookies() {
-		if c.Name == admin.SessionCookieName && c.MaxAge == -1 {
+		if c.Name == admin.SessionCookieName && c.Value != "" && c.HttpOnly {
+			hasSession = true
+		}
+	}
+	if !hasSession {
+		t.Error("expected HttpOnly session cookie on JSON login")
+	}
+
+	// JSON login wrong password
+	reqBad := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(`{"username":"admin","password":"wrong"}`))
+	reqBad.Header.Set("Content-Type", "application/json")
+	recBad := httptest.NewRecorder()
+	routes.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Errorf("bad JSON login: status = %d, want 401", recBad.Code)
+	}
+
+	// Form login redirects to /
+	form := url.Values{"username": {"admin"}, "password": {"admin-password-12"}}
+	reqForm := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
+	reqForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recForm := httptest.NewRecorder()
+	routes.ServeHTTP(recForm, reqForm)
+	if recForm.Code != http.StatusSeeOther || recForm.Header().Get("Location") != "/" {
+		t.Errorf("form login: status=%d location=%q, want 303 /", recForm.Code, recForm.Header().Get("Location"))
+	}
+
+	// JSON logout clears cookie and returns 200
+	reqOut := httptest.NewRequest(http.MethodPost, "/logout", nil)
+	reqOut.Header.Set("Accept", "application/json")
+	recOut := httptest.NewRecorder()
+	routes.ServeHTTP(recOut, reqOut)
+	if recOut.Code != http.StatusOK {
+		t.Errorf("JSON logout: status = %d, want 200", recOut.Code)
+	}
+	cleared := false
+	for _, c := range recOut.Result().Cookies() {
+		if c.Name == admin.SessionCookieName && c.MaxAge < 0 {
 			cleared = true
-			break
 		}
 	}
 	if !cleared {
-		t.Error("POST /logout: session cookie not cleared")
+		t.Error("expected session cookie to be cleared on logout")
 	}
 }
 
-// --- Auth Required ---
-
-func TestUIServer_Dashboard_RequiresAuth(t *testing.T) {
+func TestUI_SSECluster_RequiresAuthAndStreamsJSON(t *testing.T) {
 	srv := newTestUIServer(t)
+	routes := srv.Routes()
 
-	req := httptest.NewRequest(http.MethodGet, "/dashboard", nil)
-	rec := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("GET /dashboard (no auth): status %d, want 303", rec.Code)
-	}
-	if loc := rec.Header().Get("Location"); loc != "/login" {
-		t.Errorf("GET /dashboard (no auth): Location = %q, want /login", loc)
-	}
-}
-
-func TestUIServer_Domains_RequiresAuth(t *testing.T) {
-	srv := newTestUIServer(t)
-
-	req := httptest.NewRequest(http.MethodGet, "/domains", nil)
-	rec := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("GET /domains (no auth): status %d, want 303", rec.Code)
-	}
-}
-
-// --- Root Redirect ---
-
-func TestUIServer_Root_RedirectsToDashboard(t *testing.T) {
-	srv := newTestUIServer(t)
-
-	rec := authedRequest(t, srv, http.MethodGet, "/")
-
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("GET / (authed): status %d, want 303", rec.Code)
-	}
-	if loc := rec.Header().Get("Location"); loc != "/dashboard" {
-		t.Errorf("GET / (authed): Location = %q, want /dashboard", loc)
-	}
-}
-
-// --- Dashboard Page ---
-
-func TestUIServer_Dashboard_RendersClusterData(t *testing.T) {
-	srv := newTestUIServer(t)
-	rec := authedRequest(t, srv, http.MethodGet, "/dashboard")
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /dashboard: status %d, want 200", rec.Code)
+	// Unauthenticated -> 401
+	reqUnauth := httptest.NewRequest(http.MethodGet, "/sse/cluster", nil)
+	recUnauth := httptest.NewRecorder()
+	routes.ServeHTTP(recUnauth, reqUnauth)
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthed /sse/cluster: status = %d, want 401", recUnauth.Code)
 	}
 
-	body := rec.Body.String()
-	for _, want := range []string{
-		"sidebar",
-		"Dashboard",
-		"cluster-status",
-		"cluster-metrics",
-		"cluster-nodes",
-		"raft-detail",
-		"Sydney",
-		"Toronto",
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("GET /dashboard: body missing %q", want)
-		}
-	}
-}
-
-// --- Dashboard Fragment ---
-
-func TestUIServer_DashboardFragment_NoLayout(t *testing.T) {
-	srv := newTestUIServer(t)
-	rec := authedRequest(t, srv, http.MethodGet, "/fragment/dashboard")
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /fragment/dashboard: status %d, want 200", rec.Code)
-	}
-
-	body := rec.Body.String()
-	if strings.Contains(body, "sidebar") {
-		t.Error("GET /fragment/dashboard: should NOT include layout/sidebar")
-	}
-	if !strings.Contains(body, "cluster-status") {
-		t.Error("GET /fragment/dashboard: should contain cluster-status")
-	}
-}
-
-// --- Domains Page ---
-
-func TestUIServer_DomainsPage_RendersDomainList(t *testing.T) {
-	srv := newTestUIServer(t)
-	rec := authedRequest(t, srv, http.MethodGet, "/domains")
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /domains: status %d, want 200", rec.Code)
-	}
-
-	body := rec.Body.String()
-	for _, want := range []string{
-		"sidebar",
-		"Proxy Domains",
-		"domain-rows",
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("GET /domains: body missing %q", want)
-		}
-	}
-}
-
-// --- Domain Rows Fragment ---
-
-func TestUIServer_DomainRowsFragment_ListsDomains(t *testing.T) {
-	srv := newTestUIServer(t)
-	rec := authedRequest(t, srv, http.MethodGet, "/fragment/domains/rows")
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /fragment/domains/rows: status %d, want 200", rec.Code)
-	}
-
-	body := rec.Body.String()
-	if !strings.Contains(body, "example.com") {
-		t.Error("GET /fragment/domains/rows: missing example.com")
-	}
-	if !strings.Contains(body, "test.org") {
-		t.Error("GET /fragment/domains/rows: missing test.org")
-	}
-}
-
-func TestUIServer_DomainRowsFragment_OperatorSeesOnlyAllowed(t *testing.T) {
-	srv := newTestUIServer(t)
-	cookie := loginCookie(t, srv, "operator", "operator-pass-12")
-
-	req := httptest.NewRequest(http.MethodGet, "/fragment/domains/rows", nil)
-	req.AddCookie(cookie)
-	rec := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status %d, want 200", rec.Code)
-	}
-
-	body := rec.Body.String()
-	if !strings.Contains(body, "example.com") {
-		t.Error("operator should see example.com")
-	}
-	if strings.Contains(body, "test.org") {
-		t.Error("operator should NOT see test.org")
-	}
-}
-
-// --- SSE Cluster Endpoint ---
-
-func TestUIServer_SSECluster_StreamsEvents(t *testing.T) {
-	srv := newTestUIServer(t)
-	ts := httptest.NewServer(srv.Routes())
-	defer ts.Close()
-
+	// Authenticated -> streams event: cluster with valid JSON
 	cookie := loginCookie(t, srv, "admin", "admin-password-12")
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/sse/cluster", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	req := httptest.NewRequest(http.MethodGet, "/sse/cluster", nil).WithContext(ctx)
 	req.AddCookie(cookie)
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-
-	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
-		t.Fatalf("SSE Content-Type = %q, want text/event-stream", ct)
-	}
-
-	wantEvents := map[string]bool{
-		"cluster-status":  false,
-		"cluster-metrics": false,
-		"cluster-nodes":   false,
-		"raft-detail":     false,
-	}
-
-	scanner := bufio.NewScanner(resp.Body)
-	seen := 0
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "event: ") {
-			name := strings.TrimPrefix(line, "event: ")
-			if _, ok := wantEvents[name]; ok {
-				wantEvents[name] = true
-				seen++
-			}
-		}
-		if seen >= 4 {
-			break
-		}
-	}
-
-	for name, found := range wantEvents {
-		if !found {
-			t.Errorf("SSE: never received event %q", name)
-		}
-	}
-}
-
-func TestUIServer_SSECluster_RequiresAuth(t *testing.T) {
-	srv := newTestUIServer(t)
-
-	req := httptest.NewRequest(http.MethodGet, "/sse/cluster", nil)
 	rec := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("GET /sse/cluster (no auth): status %d, want 303", rec.Code)
-	}
-}
-
-// --- Static Assets ---
-
-func TestUIServer_StaticCSS_Served(t *testing.T) {
-	srv := newTestUIServer(t)
-
-	req := httptest.NewRequest(http.MethodGet, "/static/style.css", nil)
-	rec := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(rec, req)
+	routes.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /static/style.css: status %d, want 200", rec.Code)
+		t.Fatalf("authed /sse/cluster: status = %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Errorf("Content-Type = %q, want text/event-stream", ct)
 	}
 
-	ct := rec.Header().Get("Content-Type")
-	if !strings.Contains(ct, "css") {
-		t.Errorf("GET /static/style.css: Content-Type = %q, want text/css", ct)
+	var eventName, dataLine string
+	scanner := bufio.NewScanner(strings.NewReader(rec.Body.String()))
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "event: ") && eventName == "" {
+			eventName = strings.TrimPrefix(line, "event: ")
+		}
+		if strings.HasPrefix(line, "data: ") && dataLine == "" {
+			dataLine = strings.TrimPrefix(line, "data: ")
+		}
+	}
+	if eventName != "cluster" {
+		t.Errorf("SSE event = %q, want cluster", eventName)
+	}
+	if dataLine == "" {
+		t.Fatalf("SSE data line missing; body:\n%s", rec.Body.String())
 	}
 
-	body := rec.Body.String()
-	if !strings.Contains(body, "--color-") {
-		t.Error("GET /static/style.css: body does not look like the design token CSS")
+	var payload struct {
+		HealthStatus string `json:"health_status"`
+		RaftState    string `json:"raft_state"`
+		LeaderID     string `json:"leader_id"`
+		RaftIndex    uint64 `json:"raft_index"`
+		VoterCount   int    `json:"voter_count"`
+		DomainCount  int    `json:"domain_count"`
+		ZoneCount    int    `json:"zone_count"`
+		Nodes        []struct {
+			ID      string `json:"id"`
+			Healthy bool   `json:"healthy"`
+		} `json:"nodes"`
 	}
-}
-
-func TestUIServer_Static404_ForMissing(t *testing.T) {
-	srv := newTestUIServer(t)
-
-	req := httptest.NewRequest(http.MethodGet, "/static/nonexistent.js", nil)
-	rec := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("GET /static/nonexistent.js: status %d, want 404", rec.Code)
+	if err := json.Unmarshal([]byte(dataLine), &payload); err != nil {
+		t.Fatalf("unmarshal SSE payload: %v (raw=%s)", err, dataLine)
 	}
-}
-
-// --- Security Headers ---
-
-func TestUIServer_Pages_HaveSecurityHeaders(t *testing.T) {
-	srv := newTestUIServer(t)
-	rec := authedRequest(t, srv, http.MethodGet, "/dashboard")
-
-	tests := []struct {
-		header string
-		want   string
-	}{
-		{"Cache-Control", "no-store"},
-		{"X-Frame-Options", "DENY"},
-		{"X-Content-Type-Options", "nosniff"},
-		{"Referrer-Policy", "strict-origin-when-cross-origin"},
+	if payload.HealthStatus != "healthy" || payload.RaftState != "Leader" || payload.LeaderID != "syd" || payload.RaftIndex != 42 {
+		t.Errorf("unexpected cluster telemetry: %+v", payload)
 	}
-
-	for _, tc := range tests {
-		t.Run(tc.header, func(t *testing.T) {
-			got := rec.Header().Get(tc.header)
-			if got != tc.want {
-				t.Errorf("%s = %q, want %q", tc.header, got, tc.want)
-			}
-		})
-	}
-
-	csp := rec.Header().Get("Content-Security-Policy")
-	if csp == "" {
-		t.Error("Content-Security-Policy header missing")
+	if payload.DomainCount != 2 || payload.ZoneCount != 2 || len(payload.Nodes) != 2 || !payload.Nodes[0].Healthy {
+		t.Errorf("unexpected counts: %+v", payload)
 	}
 }

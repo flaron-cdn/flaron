@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -58,14 +59,33 @@ func StatusGroupFromCode(code int) StatusGroup {
 }
 
 type RequestEvent struct {
-	Timestamp   time.Time
-	Domain      string
-	StatusCode  int
-	BytesIn     int64
-	BytesOut    int64
-	CacheStatus CacheStatus
-	Country     string
-	WAFBlocked  bool
+	Timestamp       time.Time
+	Domain          string
+	StatusCode      int
+	BytesIn         int64
+	BytesOut        int64
+	CacheStatus     CacheStatus
+	Country         string
+	WAFBlocked      bool
+	WAFRuleID       string
+	ClientIP        string
+	Subnet          string
+	ASN             string
+	ASNOrg          string
+	Method          string
+	Path            string
+	Protocol        string
+	JA4             string
+	UserAgent       string
+	UAClass         string
+	SpoofMismatch   bool
+	MismatchFlags   []string
+	ShieldAction    string
+	ShieldReason    string
+	ShieldRuleID    string
+	HeadlessScore   int
+	HeadlessSignals []string
+	PoWSolveMs      int64
 }
 
 type CacheStatus int
@@ -77,16 +97,31 @@ const (
 )
 
 type Bucket struct {
-	Timestamp     time.Time        `json:"timestamp"`
-	Requests      [4]int64         `json:"requests"`
-	BytesIn       int64            `json:"bytes_in"`
-	BytesOut      int64            `json:"bytes_out"`
-	CacheHits     int64            `json:"cache_hits"`
-	CacheMisses   int64            `json:"cache_misses"`
-	CacheBypasses int64            `json:"cache_bypasses"`
-	WAFBlocks     int64            `json:"waf_blocks"`
-	Domains       map[string]int64 `json:"domains,omitempty"`
-	Countries     map[string]int64 `json:"countries,omitempty"`
+	Timestamp          time.Time        `json:"timestamp"`
+	Requests           [4]int64         `json:"requests"`
+	BytesIn            int64            `json:"bytes_in"`
+	BytesOut           int64            `json:"bytes_out"`
+	CacheHits          int64            `json:"cache_hits"`
+	CacheMisses        int64            `json:"cache_misses"`
+	CacheBypasses      int64            `json:"cache_bypasses"`
+	WAFBlocks          int64            `json:"waf_blocks"`
+	ShieldDrops        int64            `json:"shield_drops,omitempty"`
+	ShieldRateLimits   int64            `json:"shield_ratelimits,omitempty"`
+	ShieldChallenges   int64            `json:"shield_challenges,omitempty"`
+	ShieldPoWPassed    int64            `json:"shield_pow_passed,omitempty"`
+	ShieldPoWFailed    int64            `json:"shield_pow_failed,omitempty"`
+	ShieldAuthBypasses int64            `json:"shield_auth_bypasses,omitempty"`
+	Domains            map[string]int64 `json:"domains,omitempty"`
+	Countries          map[string]int64 `json:"countries,omitempty"`
+	Protocols          map[string]int64 `json:"protocols,omitempty"`
+	UAClasses          map[string]int64 `json:"ua_classes,omitempty"`
+	HeadlessSignals    map[string]int64 `json:"headless_signals,omitempty"`
+	PoWSolveMsP50      int64            `json:"pow_solve_ms_p50,omitempty"`
+	PoWSolveMsP95      int64            `json:"pow_solve_ms_p95,omitempty"`
+	ASNs               []ASNStat        `json:"asns,omitempty"`
+	JA4s               []JA4Stat        `json:"ja4s,omitempty"`
+	Subnets            []SubnetStat     `json:"subnets,omitempty"`
+	Paths              []PathStat       `json:"paths,omitempty"`
 }
 
 func newBucket(ts time.Time) Bucket {
@@ -95,6 +130,28 @@ func newBucket(ts time.Time) Bucket {
 		Domains:   make(map[string]int64),
 		Countries: make(map[string]int64),
 	}
+}
+
+func cloneBucket(src Bucket) Bucket {
+	cp := src
+	cp.Domains = copyMap(src.Domains)
+	cp.Countries = copyMap(src.Countries)
+	cp.Protocols = copyMap(src.Protocols)
+	cp.UAClasses = copyMap(src.UAClasses)
+	cp.HeadlessSignals = copyMap(src.HeadlessSignals)
+	if len(src.ASNs) > 0 {
+		cp.ASNs = append([]ASNStat(nil), src.ASNs...)
+	}
+	if len(src.JA4s) > 0 {
+		cp.JA4s = append([]JA4Stat(nil), src.JA4s...)
+	}
+	if len(src.Subnets) > 0 {
+		cp.Subnets = append([]SubnetStat(nil), src.Subnets...)
+	}
+	if len(src.Paths) > 0 {
+		cp.Paths = append([]PathStat(nil), src.Paths...)
+	}
+	return cp
 }
 
 type ringBuffer struct {
@@ -144,7 +201,7 @@ func (rb *ringBuffer) All() []Bucket {
 	}
 	for i := 0; i < rb.count; i++ {
 		idx := (start + i) % rb.maxSize
-		result = append(result, rb.buckets[idx])
+		result = append(result, cloneBucket(rb.buckets[idx]))
 	}
 	return result
 }
@@ -161,15 +218,21 @@ func (rb *ringBuffer) Query(from, to time.Time) []Bucket {
 }
 
 type Engine struct {
-	mu     sync.Mutex
-	tiers  [4]*ringBuffer
-	accum  Bucket
-	nowFn  func() time.Time
-	logger interface{ Info(string, ...any) }
+	mu         sync.Mutex
+	tiers      [4]*ringBuffer
+	accum      Bucket
+	accumExt   *accumState
+	secEvents  *securityEventRing
+	nodeID     string
+	nowFn      func() time.Time
+	logger     interface{ Info(string, ...any) }
+	intervalCh chan time.Duration
 }
 
 type Config struct {
-	Logger interface{ Info(string, ...any) }
+	Logger            interface{ Info(string, ...any) }
+	NodeID            string
+	MaxSecurityEvents int
 }
 
 type noopLogger struct{}
@@ -177,6 +240,10 @@ type noopLogger struct{}
 func (noopLogger) Info(string, ...any) {}
 
 func New(cfg Config) *Engine {
+	maxSec := cfg.MaxSecurityEvents
+	if maxSec <= 0 {
+		maxSec = DefaultMaxSecurityEvents
+	}
 	e := &Engine{
 		tiers: [4]*ringBuffer{
 			newRingBuffer(tier1Buckets),
@@ -184,9 +251,13 @@ func New(cfg Config) *Engine {
 			newRingBuffer(tier3Buckets),
 			newRingBuffer(tier4Buckets),
 		},
-		accum:  newBucket(time.Time{}),
-		nowFn:  time.Now,
-		logger: cfg.Logger,
+		accum:      newBucket(time.Time{}),
+		accumExt:   newAccumState(),
+		secEvents:  newSecurityEventRing(maxSec),
+		nodeID:     cfg.NodeID,
+		nowFn:      time.Now,
+		logger:     cfg.Logger,
+		intervalCh: make(chan time.Duration, 1),
 	}
 	if e.logger == nil {
 		e.logger = noopLogger{}
@@ -206,8 +277,12 @@ func (e *Engine) Record(ev RequestEvent) {
 
 	sg := StatusGroupFromCode(ev.StatusCode)
 	e.accum.Requests[sg]++
-	e.accum.BytesIn += ev.BytesIn
-	e.accum.BytesOut += ev.BytesOut
+	if ev.BytesIn > 0 {
+		e.accum.BytesIn += ev.BytesIn
+	}
+	if ev.BytesOut > 0 {
+		e.accum.BytesOut += ev.BytesOut
+	}
 
 	switch ev.CacheStatus {
 	case CacheHit:
@@ -222,19 +297,164 @@ func (e *Engine) Record(ev RequestEvent) {
 		e.accum.WAFBlocks++
 	}
 
+	switch ev.ShieldAction {
+	case "drop":
+		e.accum.ShieldDrops++
+	case "ratelimit", "rate_limit":
+		e.accum.ShieldRateLimits++
+	case "challenge", "pow_challenge":
+		e.accum.ShieldChallenges++
+	case "pow_passed", "pow_pass":
+		e.accum.ShieldPoWPassed++
+	case "pow_failed", "pow_reject":
+		e.accum.ShieldPoWFailed++
+	case "auth_bypass":
+		e.accum.ShieldAuthBypasses++
+	}
+
 	if ev.Domain != "" {
 		if e.accum.Domains == nil {
 			e.accum.Domains = make(map[string]int64)
 		}
-		e.accum.Domains[ev.Domain]++
+		if _, ok := e.accum.Domains[ev.Domain]; ok || len(e.accum.Domains) < maxAccumEntities {
+			e.accum.Domains[ev.Domain]++
+		}
 	}
 
 	if ev.Country != "" {
 		if e.accum.Countries == nil {
 			e.accum.Countries = make(map[string]int64)
 		}
-		e.accum.Countries[ev.Country]++
+		if _, ok := e.accum.Countries[ev.Country]; ok || len(e.accum.Countries) < maxAccumEntities {
+			e.accum.Countries[ev.Country]++
+		}
 	}
+
+	if ev.Protocol != "" {
+		if e.accum.Protocols == nil {
+			e.accum.Protocols = make(map[string]int64)
+		}
+		e.accum.Protocols[ev.Protocol]++
+	}
+
+	if ev.UAClass != "" {
+		if e.accum.UAClasses == nil {
+			e.accum.UAClasses = make(map[string]int64)
+		}
+		e.accum.UAClasses[ev.UAClass]++
+	}
+
+	if len(ev.HeadlessSignals) > 0 {
+		if e.accum.HeadlessSignals == nil {
+			e.accum.HeadlessSignals = make(map[string]int64)
+		}
+		for _, sig := range ev.HeadlessSignals {
+			if sig == "" {
+				continue
+			}
+			if _, ok := e.accum.HeadlessSignals[sig]; ok || len(e.accum.HeadlessSignals) < maxAccumEntities {
+				e.accum.HeadlessSignals[sig]++
+			}
+		}
+	}
+
+	e.accumExt.record(ev)
+
+	if shouldRecordSecurityEvent(ev) {
+		ts := ev.Timestamp
+		if ts.IsZero() {
+			ts = e.nowFn()
+		}
+		action := canonicalSecurityAction(ev)
+		ruleID := ev.ShieldRuleID
+		if ruleID == "" {
+			ruleID = ev.WAFRuleID
+		}
+		e.secEvents.Add(SecurityEvent{
+			Timestamp:       ts.UTC(),
+			NodeID:          e.nodeID,
+			Domain:          ev.Domain,
+			ClientIP:        ev.ClientIP,
+			Subnet:          ev.Subnet,
+			ASN:             ev.ASN,
+			ASNOrg:          ev.ASNOrg,
+			Country:         ev.Country,
+			Method:          ev.Method,
+			Path:            truncateString(ev.Path, 200),
+			Protocol:        ev.Protocol,
+			StatusCode:      ev.StatusCode,
+			Action:          action,
+			Reason:          ev.ShieldReason,
+			RuleID:          ruleID,
+			JA4:             ev.JA4,
+			UserAgent:       truncateString(ev.UserAgent, 240),
+			UAClass:         ev.UAClass,
+			SpoofMismatch:   ev.SpoofMismatch,
+			MismatchFlags:   append([]string(nil), ev.MismatchFlags...),
+			HeadlessScore:   ev.HeadlessScore,
+			HeadlessSignals: append([]string(nil), ev.HeadlessSignals...),
+			PoWSolveMs:      ev.PoWSolveMs,
+		})
+	}
+}
+
+func shouldRecordSecurityEvent(ev RequestEvent) bool {
+	if ev.WAFBlocked {
+		return true
+	}
+	if ev.ShieldAction != "" && ev.ShieldAction != "pass" {
+		return true
+	}
+	if ev.HeadlessScore > 0 || len(ev.HeadlessSignals) > 0 || ev.SpoofMismatch {
+		return true
+	}
+	return false
+}
+
+func canonicalSecurityAction(ev RequestEvent) string {
+	if ev.WAFBlocked {
+		return "waf_block"
+	}
+	switch ev.ShieldAction {
+	case "rate_limit":
+		return "ratelimit"
+	case "pow_challenge":
+		return "challenge"
+	case "pow_pass":
+		return "pow_passed"
+	case "pow_reject":
+		return "pow_failed"
+	case "", "pass":
+		if ev.HeadlessScore > 0 {
+			return "headless"
+		}
+		if ev.SpoofMismatch {
+			return "spoof_detected"
+		}
+		return "pass"
+	default:
+		return ev.ShieldAction
+	}
+}
+
+// RecordSecurityEvent directly appends a SecurityEvent to the bounded ring buffer.
+func (e *Engine) RecordSecurityEvent(ev SecurityEvent) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if ev.Timestamp.IsZero() {
+		ev.Timestamp = e.nowFn().UTC()
+	}
+	if ev.NodeID == "" {
+		ev.NodeID = e.nodeID
+	}
+	e.secEvents.Add(ev)
+}
+
+// QuerySecurityEvents returns matching recent SecurityEvents sorted newest-first.
+func (e *Engine) QuerySecurityEvents(filter SecurityEventFilter) []SecurityEvent {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.secEvents.Query(filter)
 }
 
 func truncateToTier(t time.Time, tier Tier) time.Time {
@@ -262,6 +482,7 @@ func (e *Engine) Flush() {
 
 	b := e.accum
 	b.Timestamp = ts
+	e.accumExt.finalizeInto(&b)
 
 	e.tiers[Tier1Min].Put(b)
 
@@ -271,15 +492,14 @@ func (e *Engine) Flush() {
 		if existing != nil {
 			mergeBucketInto(existing, &b)
 		} else {
-			cp := b
+			cp := cloneBucket(b)
 			cp.Timestamp = coarseTS
-			cp.Domains = copyMap(cp.Domains)
-			cp.Countries = copyMap(cp.Countries)
 			e.tiers[tier].Put(cp)
 		}
 	}
 
 	e.accum = newBucket(time.Time{})
+	e.accumExt = newAccumState()
 }
 
 func (e *Engine) Query(from, to time.Time, tier Tier) []Bucket {
@@ -292,21 +512,41 @@ func (e *Engine) Query(from, to time.Time, tier Tier) []Bucket {
 	return e.tiers[tier].Query(from, to)
 }
 
+// QueryFiltered queries buckets in [from, to) for tier, optionally restricting
+// results to buckets containing traffic for domain.
+func (e *Engine) QueryFiltered(from, to time.Time, tier Tier, domain string) []Bucket {
+	buckets := e.Query(from, to, tier)
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	if domain == "" || len(buckets) == 0 {
+		return buckets
+	}
+	out := make([]Bucket, 0, len(buckets))
+	for _, b := range buckets {
+		if cnt, ok := b.Domains[domain]; ok && cnt > 0 {
+			b.Domains = map[string]int64{domain: cnt}
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// SecuritySummary returns an aggregated SecuritySummary over [from, to).
+func (e *Engine) SecuritySummary(from, to time.Time, tier Tier, domain string) SecuritySummary {
+	buckets := e.QueryFiltered(from, to, tier, domain)
+	return SummarizeBuckets(buckets, from, to, e.nodeID, domain)
+}
+
 func MergeBuckets(a, b []Bucket) []Bucket {
 	index := make(map[time.Time]*Bucket, len(a))
 	for i := range a {
-		cp := a[i]
-		cp.Domains = copyMap(cp.Domains)
-		cp.Countries = copyMap(cp.Countries)
+		cp := cloneBucket(a[i])
 		index[cp.Timestamp] = &cp
 	}
 	for i := range b {
 		if existing, ok := index[b[i].Timestamp]; ok {
 			mergeBucketInto(existing, &b[i])
 		} else {
-			cp := b[i]
-			cp.Domains = copyMap(cp.Domains)
-			cp.Countries = copyMap(cp.Countries)
+			cp := cloneBucket(b[i])
 			index[cp.Timestamp] = &cp
 		}
 	}
@@ -327,18 +567,50 @@ func mergeBucketInto(dst, src *Bucket) {
 	dst.CacheMisses += src.CacheMisses
 	dst.CacheBypasses += src.CacheBypasses
 	dst.WAFBlocks += src.WAFBlocks
-	for k, v := range src.Domains {
-		if dst.Domains == nil {
-			dst.Domains = make(map[string]int64)
+	dst.ShieldDrops += src.ShieldDrops
+	dst.ShieldRateLimits += src.ShieldRateLimits
+	dst.ShieldChallenges += src.ShieldChallenges
+	dst.ShieldPoWPassed += src.ShieldPoWPassed
+	dst.ShieldPoWFailed += src.ShieldPoWFailed
+	dst.ShieldAuthBypasses += src.ShieldAuthBypasses
+
+	dst.Domains = mergeCountMaps(dst.Domains, src.Domains, MaxTopK)
+	dst.Countries = mergeCountMaps(dst.Countries, src.Countries, MaxTopK)
+	dst.Protocols = mergeCountMaps(dst.Protocols, src.Protocols, MaxTopK)
+	dst.UAClasses = mergeCountMaps(dst.UAClasses, src.UAClasses, MaxTopK)
+	dst.HeadlessSignals = mergeCountMaps(dst.HeadlessSignals, src.HeadlessSignals, MaxTopK)
+
+	dst.ASNs = mergeASNs(dst.ASNs, src.ASNs, MaxTopK)
+	dst.JA4s = mergeJA4s(dst.JA4s, src.JA4s, MaxTopK)
+	dst.Subnets = mergeSubnets(dst.Subnets, src.Subnets, MaxTopK)
+	dst.Paths = mergePaths(dst.Paths, src.Paths, MaxTopPaths)
+
+	if src.PoWSolveMsP50 > 0 {
+		if dst.PoWSolveMsP50 == 0 {
+			dst.PoWSolveMsP50 = src.PoWSolveMsP50
+		} else {
+			dst.PoWSolveMsP50 = (dst.PoWSolveMsP50 + src.PoWSolveMsP50) / 2
 		}
-		dst.Domains[k] += v
 	}
-	for k, v := range src.Countries {
-		if dst.Countries == nil {
-			dst.Countries = make(map[string]int64)
-		}
-		dst.Countries[k] += v
+	if src.PoWSolveMsP95 > dst.PoWSolveMsP95 {
+		dst.PoWSolveMsP95 = src.PoWSolveMsP95
 	}
+}
+
+func mergeCountMaps(dst, src map[string]int64, limit int) map[string]int64 {
+	if len(src) == 0 {
+		return dst
+	}
+	if dst == nil {
+		dst = make(map[string]int64, len(src))
+	}
+	for k, v := range src {
+		dst[k] += v
+	}
+	if len(dst) > limit {
+		return pruneTopMap(dst, limit)
+	}
+	return dst
 }
 
 func copyMap(m map[string]int64) map[string]int64 {
@@ -404,7 +676,29 @@ func (e *Engine) LoadFromDB(db *bolt.DB) error {
 	})
 }
 
+// SetRollupInterval updates the analytics flush/rollup interval live.
+func (e *Engine) SetRollupInterval(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	select {
+	case e.intervalCh <- d:
+	default:
+		select {
+		case <-e.intervalCh:
+		default:
+		}
+		select {
+		case e.intervalCh <- d:
+		default:
+		}
+	}
+}
+
 func (e *Engine) Start(ctx context.Context, flushInterval time.Duration) error {
+	if flushInterval <= 0 {
+		flushInterval = time.Minute
+	}
 	ticker := time.NewTicker(flushInterval)
 	defer ticker.Stop()
 
@@ -413,6 +707,10 @@ func (e *Engine) Start(ctx context.Context, flushInterval time.Duration) error {
 		case <-ctx.Done():
 			e.Flush()
 			return nil
+		case newIv := <-e.intervalCh:
+			if newIv > 0 {
+				ticker.Reset(newIv)
+			}
 		case <-ticker.C:
 			e.Flush()
 		}
