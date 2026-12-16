@@ -590,3 +590,172 @@ func TestWaitForRaftReplayRestoresExtraPortsAndShield(t *testing.T) {
 		t.Fatalf("expected replayed domain with Shield enabled, got ok=%v dc=%+v", ok, dc)
 	}
 }
+
+func TestShieldSecretCrossNodeCookiePortability(t *testing.T) {
+	const (
+		testDomain = "portal.example.com"
+		validToken = "valid_cross_node_token_0123456789"
+	)
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/session" {
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["token"] == validToken {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"user":{"id":"u-1"}}`))
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("origin-ok"))
+	}))
+	defer origin.Close()
+
+	u, _ := url.Parse(origin.URL)
+	originHost, originPortStr, _ := net.SplitHostPort(u.Host)
+	originPort, _ := strconv.Atoi(originPortStr)
+
+	makeNodeHandler := func(nodeSecret string) http.Handler {
+		cfgStore := config.NewStore()
+		cfgStore.SetOrigin(&pb.OriginServer{
+			Name:          "origin-1",
+			Address:       originHost,
+			Ipv4Addresses: []string{originHost},
+			Port:          int32(originPort),
+		})
+		shieldCfg := &pb.ShieldConfig{
+			Enabled: true,
+			Mode:    "enforce",
+			Auth: &pb.ShieldAuthConfig{
+				Enabled:           true,
+				CookieName:        shield.DefaultAuthCookieName,
+				SessionTtlSeconds: 3600,
+				Rules: []*pb.AuthVerifierRule{
+					{
+						Name:                "spa",
+						LocalStorageKey:     "session",
+						VerifyMethod:        "POST",
+						VerifyPath:          "/api/session",
+						CredentialPlacement: shield.PlacementJSONBody,
+						JsonBodyField:       "token",
+						ValidStatusCodes:    []int32{200},
+						ValidJsonField:      "user.id",
+						MinTokenLength:      16,
+					},
+				},
+			},
+			Pow: &pb.ShieldPoWConfig{
+				Enabled:           true,
+				Difficulty:        8,
+				ClearanceTtlHours: 24,
+				ChallengeHttpCode: 418,
+				BindIpPrefix:      false,
+			},
+		}
+		cfgStore.SetDomain(&pb.DomainConfig{
+			Domain: testDomain,
+			Origin: "origin-1",
+			Shield: shieldCfg,
+		})
+		sStore := shield.NewStore()
+		sStore.Sync(testDomain, shieldCfg)
+		sh := shield.New(shield.Config{
+			Store: sStore,
+			Verifier: shield.NewOriginVerifier(shield.OriginVerifierConfig{
+				Resolver: &shieldOriginResolver{store: cfgStore},
+			}),
+			Themes:        shield.MustNewThemeManager(),
+			ClusterSecret: resolveShieldSecret(nodeSecret),
+			Logger:        slog.Default(),
+		})
+		return sh.IngressMiddleware(sh.ChallengeMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("origin-ok"))
+		})))
+	}
+
+	// 1. With shared FLARON_SHIELD_SECRET and DIFFERENT FLARON_NODE_SECRET values:
+	t.Setenv("FLARON_SHIELD_SECRET", "shared-fleet-shield-secret-for-tests")
+	nodeA := makeNodeHandler("node-a-unique-secret")
+	nodeB := makeNodeHandler("node-b-unique-secret")
+
+	// Mint auth cookie on Node A -> verify accepted on Node B.
+	reqAuth := httptest.NewRequest("POST", "https://"+testDomain+shield.EndpointVerifySession, strings.NewReader(`{"token":"`+validToken+`"}`))
+	reqAuth.Header.Set("Origin", "https://"+testDomain)
+	recA := httptest.NewRecorder()
+	nodeA.ServeHTTP(recA, reqAuth)
+	if recA.Code != http.StatusOK {
+		t.Fatalf("nodeA verify-session failed: %d", recA.Code)
+	}
+	var authCookie *http.Cookie
+	for _, c := range recA.Result().Cookies() {
+		if c.Name == shield.DefaultAuthCookieName {
+			authCookie = c
+		}
+	}
+	if authCookie == nil {
+		t.Fatal("expected auth cookie from nodeA")
+	}
+
+	reqBAuth := httptest.NewRequest("GET", "https://"+testDomain+"/dashboard", nil)
+	reqBAuth.Header.Set("Accept", "text/html")
+	reqBAuth.AddCookie(authCookie)
+	recB := httptest.NewRecorder()
+	nodeB.ServeHTTP(recB, reqBAuth)
+	if recB.Code != http.StatusOK {
+		t.Fatalf("expected nodeA auth cookie to validate on nodeB via shared FLARON_SHIELD_SECRET, got %d", recB.Code)
+	}
+
+	// Mint PoW challenge on Node A -> verify solution on Node B -> clearance works on Node A!
+	reqMake := httptest.NewRequest("POST", "https://"+testDomain+shield.EndpointMakeChallenge, nil)
+	reqMake.Header.Set("User-Agent", "Mozilla/5.0 Chrome/125.0")
+	recMake := httptest.NewRecorder()
+	nodeA.ServeHTTP(recMake, reqMake)
+	if recMake.Code != http.StatusOK {
+		t.Fatalf("nodeA make-challenge failed: %d", recMake.Code)
+	}
+	var ch shield.ChallengePayload
+	if err := json.Unmarshal(recMake.Body.Bytes(), &ch); err != nil {
+		t.Fatalf("unmarshal challenge: %v", err)
+	}
+	sol := solveIntegrationPoW(t, ch.Challenge, ch.Difficulty)
+	verBody, _ := json.Marshal(map[string]string{"token": sol, "challenge_token": ch.ChallengeToken})
+	reqVerB := httptest.NewRequest("POST", "https://"+testDomain+shield.EndpointVerifyChallenge, bytes.NewReader(verBody))
+	reqVerB.Header.Set("User-Agent", "Mozilla/5.0 Chrome/125.0")
+	recVerB := httptest.NewRecorder()
+	nodeB.ServeHTTP(recVerB, reqVerB)
+	if recVerB.Code != http.StatusOK {
+		t.Fatalf("expected nodeA PoW challenge to verify on nodeB, got %d %s", recVerB.Code, recVerB.Body.String())
+	}
+	var clrCookie *http.Cookie
+	for _, c := range recVerB.Result().Cookies() {
+		if c.Name == shield.DefaultClearanceCookieName {
+			clrCookie = c
+		}
+	}
+	if clrCookie == nil {
+		t.Fatal("expected clearance cookie from nodeB")
+	}
+
+	reqAClr := httptest.NewRequest("GET", "https://"+testDomain+"/page", nil)
+	reqAClr.Header.Set("Accept", "text/html")
+	reqAClr.Header.Set("User-Agent", "Mozilla/5.0 Chrome/125.0")
+	reqAClr.AddCookie(clrCookie)
+	recAClr := httptest.NewRecorder()
+	nodeA.ServeHTTP(recAClr, reqAClr)
+	if recAClr.Code != http.StatusOK {
+		t.Fatalf("expected nodeB clearance cookie to validate on nodeA, got %d", recAClr.Code)
+	}
+
+	// 2. Fallback: when FLARON_SHIELD_SECRET is unset, keys derive from FLARON_NODE_SECRET.
+	t.Setenv("FLARON_SHIELD_SECRET", "")
+	if bytes.Equal(resolveShieldSecret("node-a-unique-secret"), resolveShieldSecret("node-b-unique-secret")) {
+		t.Fatal("expected distinct derived shield keys when FLARON_SHIELD_SECRET is unset")
+	}
+	if !bytes.Equal(resolveShieldSecret("node-a-unique-secret"), deriveKey("node-a-unique-secret", "shield")) {
+		t.Fatal("expected fallback to deriveKey(nodeSecret, \"shield\")")
+	}
+}

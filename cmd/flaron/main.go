@@ -114,6 +114,7 @@ Commands:
 Environment variables:
   FLARON_NODE_ID         Node identifier (required)
   FLARON_NODE_SECRET     Symmetric key for cert encryption (required)
+  FLARON_SHIELD_SECRET   Optional cluster-wide key for Shield auth/PoW cookies (defaults to FLARON_NODE_SECRET)
   FLARON_RAFT_BIND       Raft transport bind address (default: 0.0.0.0:4647)
   FLARON_RAFT_ADVERTISE  Raft advertised address (for NAT/cloud where bind != public)
   FLARON_PEERS           Comma-separated peer addresses for join
@@ -1248,14 +1249,18 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 			originTLSInsecureVerify: originTLSInsecure,
 		},
 	})
+	shieldSecret := resolveShieldSecret(secret)
 	shieldMW := shield.New(shield.Config{
 		Store:         shieldStore,
 		Verifier:      shieldVerifier,
 		Themes:        shieldThemes,
-		ClusterSecret: deriveKey(secret, "shield"),
+		ClusterSecret: shieldSecret,
 		Logger:        logger.With("component", "shield"),
 		OnDecision:    shieldMetricsObserver(metricsCollector),
 	})
+	if os.Getenv("FLARON_SHIELD_SECRET") != "" {
+		logger.Info("shield initialized with dedicated FLARON_SHIELD_SECRET")
+	}
 
 	var probeInjector *probe.Injector
 	if envOr("ENABLE_PROBE_INJECT", "true") == "true" {
@@ -2127,6 +2132,16 @@ func deriveKey(secret, purpose string) []byte {
 	h.Write([]byte(secret))
 	sum := h.Sum(nil)
 	return sum
+}
+
+// resolveShieldSecret derives the HMAC signing key for Shield auth and PoW
+// cookies from FLARON_SHIELD_SECRET when set, falling back to FLARON_NODE_SECRET.
+// This lets clusters with per-node cert encryption keys share Shield cookies across edges.
+func resolveShieldSecret(nodeSecret string) []byte {
+	if s := os.Getenv("FLARON_SHIELD_SECRET"); s != "" {
+		return deriveKey(s, "shield")
+	}
+	return deriveKey(nodeSecret, "shield")
 }
 
 func nodeIDHash(id string) uint64 {
