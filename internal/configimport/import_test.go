@@ -1451,3 +1451,56 @@ dns_zones:
 		t.Errorf("MX records on @ = %d, want 3 (no overwrite in configimport)", mxCount)
 	}
 }
+
+func TestToProto_ResolvesDomainOriginIPToNamedOrigin(t *testing.T) {
+	yamlData := `
+admin_email: admin@example.com
+prefer_ipv6_origins: true
+origin_servers:
+  media:
+    v4: 198.51.100.10
+    v6: "2001:db8::10"
+  web:
+    v4: 198.51.100.20
+    v6: "2001:db8::20"
+proxy_domains:
+  web:
+    - domain: v4match.example.com
+      origin: 198.51.100.20
+    - domain: v6match.example.com
+      origin: "2001:db8::10"
+    - domain: named.example.com
+      origin: media
+    - domain: standalone.example.com
+      origin: 203.0.113.99
+`
+	cfg, err := configimport.Parse([]byte(yamlData))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if errs := configimport.Validate(cfg); len(errs) != 0 {
+		t.Fatalf("unexpected validation errors: %v", errs)
+	}
+	res, err := configimport.ToProto(cfg)
+	if err != nil {
+		t.Fatalf("ToProto: %v", err)
+	}
+
+	got := map[string]string{}
+	for _, d := range res.Domains {
+		got[d.Domain] = d.Origin
+	}
+
+	if got["v4match.example.com"] != "web" {
+		t.Errorf("v4match origin = %q, want %q", got["v4match.example.com"], "web")
+	}
+	if got["v6match.example.com"] != "media" {
+		t.Errorf("v6match origin = %q, want %q", got["v6match.example.com"], "media")
+	}
+	if got["named.example.com"] != "media" {
+		t.Errorf("named origin = %q, want %q", got["named.example.com"], "media")
+	}
+	if got["standalone.example.com"] != "203.0.113.99" {
+		t.Errorf("standalone origin = %q, want raw IP %q", got["standalone.example.com"], "203.0.113.99")
+	}
+}
