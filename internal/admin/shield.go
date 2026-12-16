@@ -1,0 +1,963 @@
+package admin
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"regexp"
+	"strings"
+
+	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	// MaxShieldAssetBytes caps individual uploaded theme assets (512 KiB).
+	MaxShieldAssetBytes = 512 << 10
+	// maxShieldCustomCSSBytes caps inline custom CSS (64 KiB).
+	maxShieldCustomCSSBytes = 64 << 10
+	// maxShieldCustomHTMLBytes caps custom challenge/429 templates (256 KiB).
+	maxShieldCustomHTMLBytes = 256 << 10
+	// maxShieldAssetsPerDomain caps the number of theme assets per domain.
+	maxShieldAssetsPerDomain = 32
+)
+
+var allowedShieldAssetContentTypes = map[string]bool{
+	"image/svg+xml":            true,
+	"image/webp":               true,
+	"image/png":                true,
+	"image/jpeg":               true,
+	"image/gif":                true,
+	"image/avif":               true,
+	"image/x-icon":             true,
+	"image/vnd.microsoft.icon": true,
+	"text/css":                 true,
+	"font/woff2":               true,
+	"font/woff":                true,
+	"font/ttf":                 true,
+	"font/otf":                 true,
+	"application/font-woff":    true,
+	"application/font-woff2":   true,
+	"application/octet-stream": false,
+	"text/html":                false,
+	"application/javascript":   false,
+	"text/javascript":          false,
+	"application/xhtml+xml":    false,
+}
+
+var shieldAssetNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+type ShieldAssetMeta struct {
+	ContentType string `json:"content_type"`
+	Size        int    `json:"size"`
+}
+
+type ShieldAssetPayload struct {
+	ContentType string `json:"content_type"`
+	Data        string `json:"data"` // base64
+}
+
+type ShieldThemeDTO struct {
+	Title               string                     `json:"title,omitempty"`
+	Subtitle            string                     `json:"subtitle,omitempty"`
+	ChallengeMessage    string                     `json:"challenge_message,omitempty"`
+	RateLimitTitle      string                     `json:"rate_limit_title,omitempty"`
+	RateLimitMessage    string                     `json:"rate_limit_message,omitempty"`
+	ContactURL          string                     `json:"contact_url,omitempty"`
+	LoginURL            string                     `json:"login_url,omitempty"`
+	LoginLabel          string                     `json:"login_label,omitempty"`
+	LogoURL             string                     `json:"logo_url,omitempty"`
+	DoneLogoURL         string                     `json:"done_logo_url,omitempty"`
+	CustomCSS           string                     `json:"custom_css,omitempty"`
+	CustomChallengeHTML string                     `json:"custom_challenge_html,omitempty"`
+	Custom429HTML       string                     `json:"custom_429_html,omitempty"`
+	Assets              map[string]ShieldAssetMeta `json:"assets,omitempty"`
+}
+
+type ShieldThemeUpdateDTO struct {
+	Title               string                        `json:"title,omitempty"`
+	Subtitle            string                        `json:"subtitle,omitempty"`
+	ChallengeMessage    string                        `json:"challenge_message,omitempty"`
+	RateLimitTitle      string                        `json:"rate_limit_title,omitempty"`
+	RateLimitMessage    string                        `json:"rate_limit_message,omitempty"`
+	ContactURL          string                        `json:"contact_url,omitempty"`
+	LoginURL            string                        `json:"login_url,omitempty"`
+	LoginLabel          string                        `json:"login_label,omitempty"`
+	LogoURL             string                        `json:"logo_url,omitempty"`
+	DoneLogoURL         string                        `json:"done_logo_url,omitempty"`
+	CustomCSS           string                        `json:"custom_css,omitempty"`
+	CustomChallengeHTML string                        `json:"custom_challenge_html,omitempty"`
+	Custom429HTML       string                        `json:"custom_429_html,omitempty"`
+	Assets              map[string]ShieldAssetPayload `json:"assets,omitempty"`
+}
+
+type AuthVerifierRuleDTO struct {
+	Name                 string   `json:"name,omitempty"`
+	LocalStorageKey      string   `json:"local_storage_key,omitempty"`
+	LocalStorageJSONPath string   `json:"local_storage_json_path,omitempty"`
+	CookieNames          []string `json:"cookie_names,omitempty"`
+	HeaderBearer         bool     `json:"header_bearer,omitempty"`
+	HeaderName           string   `json:"header_name,omitempty"`
+	QueryParam           string   `json:"query_param,omitempty"`
+	VerifyMethod         string   `json:"verify_method,omitempty"`
+	VerifyPath           string   `json:"verify_path,omitempty"`
+	VerifyHost           string   `json:"verify_host,omitempty"`
+	CredentialPlacement  string   `json:"credential_placement,omitempty"`
+	JSONBodyField        string   `json:"json_body_field,omitempty"`
+	VerifyHeaderName     string   `json:"verify_header_name,omitempty"`
+	VerifyCookieName     string   `json:"verify_cookie_name,omitempty"`
+	ValidStatusCodes     []int32  `json:"valid_status_codes,omitempty"`
+	ValidJSONField       string   `json:"valid_json_field,omitempty"`
+	RequireJWTFormat     bool     `json:"require_jwt_format,omitempty"`
+	MinTokenLength       int32    `json:"min_token_length,omitempty"`
+}
+
+type ShieldAuthDTO struct {
+	Enabled                 bool                  `json:"enabled"`
+	CookieName              string                `json:"cookie_name,omitempty"`
+	SessionTTLSeconds       int32                 `json:"session_ttl_seconds,omitempty"`
+	CacheTTLSeconds         int32                 `json:"cache_ttl_seconds,omitempty"`
+	NegativeCacheTTLSeconds int32                 `json:"negative_cache_ttl_seconds,omitempty"`
+	InjectSPABridge         bool                  `json:"inject_spa_bridge,omitempty"`
+	Rules                   []AuthVerifierRuleDTO `json:"rules,omitempty"`
+}
+
+type RateLimitTierDTO struct {
+	Name        string  `json:"name,omitempty"`
+	PathRegex   string  `json:"path_regex,omitempty"`
+	QueryRegex  string  `json:"query_regex,omitempty"`
+	GlobalRPS   float64 `json:"global_rps,omitempty"`
+	GlobalBurst int32   `json:"global_burst,omitempty"`
+	PerIPRPS    float64 `json:"per_ip_rps,omitempty"`
+	PerIPBurst  int32   `json:"per_ip_burst,omitempty"`
+}
+
+type ShieldRateLimitDTO struct {
+	Enabled           bool               `json:"enabled"`
+	GlobalRPS         float64            `json:"global_rps,omitempty"`
+	GlobalBurst       int32              `json:"global_burst,omitempty"`
+	PerIPRPS          float64            `json:"per_ip_rps,omitempty"`
+	PerIPBurst        int32              `json:"per_ip_burst,omitempty"`
+	Tiers             []RateLimitTierDTO `json:"tiers,omitempty"`
+	RetryAfterSeconds int32              `json:"retry_after_seconds,omitempty"`
+}
+
+type ShieldPoWDTO struct {
+	Enabled              bool  `json:"enabled"`
+	Difficulty           int32 `json:"difficulty,omitempty"`
+	MaxDifficulty        int32 `json:"max_difficulty,omitempty"`
+	ClearanceTTLHours    int32 `json:"clearance_ttl_hours,omitempty"`
+	ChallengeHTTPCode    int32 `json:"challenge_http_code,omitempty"`
+	ChallengeBeforeCache bool  `json:"challenge_before_cache,omitempty"`
+	BindIPPrefix         bool  `json:"bind_ip_prefix,omitempty"`
+}
+
+type ShieldConfigResponse struct {
+	Enabled               bool                `json:"enabled"`
+	Mode                  string              `json:"mode"`
+	Theme                 *ShieldThemeDTO     `json:"theme,omitempty"`
+	DropAIScrapers        bool                `json:"drop_ai_scrapers"`
+	ExtraDropUserAgents   []string            `json:"extra_drop_user_agents"`
+	AllowPathPrefixes     []string            `json:"allow_path_prefixes"`
+	AllowUserAgents       []string            `json:"allow_user_agents"`
+	ExemptAPIFromPoW      bool                `json:"exempt_api_from_pow"`
+	ExemptStaticAssets    bool                `json:"exempt_static_assets"`
+	ExemptWellKnown       bool                `json:"exempt_well_known"`
+	ExemptMachineMetadata bool                `json:"exempt_machine_metadata"`
+	ExemptNonGETFromPoW   bool                `json:"exempt_non_get_from_pow"`
+	ExemptAcceptHeaders   []string            `json:"exempt_accept_headers"`
+	Auth                  *ShieldAuthDTO      `json:"auth,omitempty"`
+	RateLimit             *ShieldRateLimitDTO `json:"rate_limit,omitempty"`
+	PoW                   *ShieldPoWDTO       `json:"pow,omitempty"`
+}
+
+type ShieldConfigUpdateRequest struct {
+	Enabled               bool                  `json:"enabled"`
+	Mode                  string                `json:"mode"`
+	Theme                 *ShieldThemeUpdateDTO `json:"theme,omitempty"`
+	DropAIScrapers        bool                  `json:"drop_ai_scrapers"`
+	ExtraDropUserAgents   []string              `json:"extra_drop_user_agents"`
+	AllowPathPrefixes     []string              `json:"allow_path_prefixes"`
+	AllowUserAgents       []string              `json:"allow_user_agents"`
+	ExemptAPIFromPoW      bool                  `json:"exempt_api_from_pow"`
+	ExemptStaticAssets    bool                  `json:"exempt_static_assets"`
+	ExemptWellKnown       bool                  `json:"exempt_well_known"`
+	ExemptMachineMetadata bool                  `json:"exempt_machine_metadata"`
+	ExemptNonGETFromPoW   bool                  `json:"exempt_non_get_from_pow"`
+	ExemptAcceptHeaders   []string              `json:"exempt_accept_headers"`
+	Auth                  *ShieldAuthDTO        `json:"auth,omitempty"`
+	RateLimit             *ShieldRateLimitDTO   `json:"rate_limit,omitempty"`
+	PoW                   *ShieldPoWDTO         `json:"pow,omitempty"`
+}
+
+func shieldConfigToResponse(sc *pb.ShieldConfig) ShieldConfigResponse {
+	if sc == nil {
+		sc = &pb.ShieldConfig{}
+	}
+	mode := sc.GetMode()
+	if mode == "" {
+		mode = "enforce"
+	}
+	resp := ShieldConfigResponse{
+		Enabled:               sc.GetEnabled(),
+		Mode:                  mode,
+		DropAIScrapers:        sc.GetDropAiScrapers(),
+		ExtraDropUserAgents:   nonNilStrings(sc.GetExtraDropUserAgents()),
+		AllowPathPrefixes:     nonNilStrings(sc.GetAllowPathPrefixes()),
+		AllowUserAgents:       nonNilStrings(sc.GetAllowUserAgents()),
+		ExemptAPIFromPoW:      sc.GetExemptApiFromPow(),
+		ExemptStaticAssets:    sc.GetExemptStaticAssets(),
+		ExemptWellKnown:       sc.GetExemptWellKnown(),
+		ExemptMachineMetadata: sc.GetExemptMachineMetadata(),
+		ExemptNonGETFromPoW:   sc.GetExemptNonGetFromPow(),
+		ExemptAcceptHeaders:   nonNilStrings(sc.GetExemptAcceptHeaders()),
+	}
+
+	if t := sc.GetTheme(); t != nil {
+		td := &ShieldThemeDTO{
+			Title:               t.GetTitle(),
+			Subtitle:            t.GetSubtitle(),
+			ChallengeMessage:    t.GetChallengeMessage(),
+			RateLimitTitle:      t.GetRateLimitTitle(),
+			RateLimitMessage:    t.GetRateLimitMessage(),
+			ContactURL:          t.GetContactUrl(),
+			LoginURL:            t.GetLoginUrl(),
+			LoginLabel:          t.GetLoginLabel(),
+			LogoURL:             t.GetLogoUrl(),
+			DoneLogoURL:         t.GetDoneLogoUrl(),
+			CustomCSS:           t.GetCustomCss(),
+			CustomChallengeHTML: t.GetCustomChallengeHtml(),
+			Custom429HTML:       t.GetCustom_429Html(),
+			Assets:              make(map[string]ShieldAssetMeta, len(t.GetAssets())),
+		}
+		for name, a := range t.GetAssets() {
+			td.Assets[name] = ShieldAssetMeta{
+				ContentType: a.GetContentType(),
+				Size:        len(a.GetData()),
+			}
+		}
+		resp.Theme = td
+	}
+
+	if a := sc.GetAuth(); a != nil {
+		ad := &ShieldAuthDTO{
+			Enabled:                 a.GetEnabled(),
+			CookieName:              a.GetCookieName(),
+			SessionTTLSeconds:       a.GetSessionTtlSeconds(),
+			CacheTTLSeconds:         a.GetCacheTtlSeconds(),
+			NegativeCacheTTLSeconds: a.GetNegativeCacheTtlSeconds(),
+			InjectSPABridge:         a.GetInjectSpaBridge(),
+			Rules:                   make([]AuthVerifierRuleDTO, 0, len(a.GetRules())),
+		}
+		for _, r := range a.GetRules() {
+			ad.Rules = append(ad.Rules, AuthVerifierRuleDTO{
+				Name:                 r.GetName(),
+				LocalStorageKey:      r.GetLocalStorageKey(),
+				LocalStorageJSONPath: r.GetLocalStorageJsonPath(),
+				CookieNames:          nonNilStrings(r.GetCookieNames()),
+				HeaderBearer:         r.GetHeaderBearer(),
+				HeaderName:           r.GetHeaderName(),
+				QueryParam:           r.GetQueryParam(),
+				VerifyMethod:         r.GetVerifyMethod(),
+				VerifyPath:           r.GetVerifyPath(),
+				VerifyHost:           r.GetVerifyHost(),
+				CredentialPlacement:  r.GetCredentialPlacement(),
+				JSONBodyField:        r.GetJsonBodyField(),
+				VerifyHeaderName:     r.GetVerifyHeaderName(),
+				VerifyCookieName:     r.GetVerifyCookieName(),
+				ValidStatusCodes:     r.GetValidStatusCodes(),
+				ValidJSONField:       r.GetValidJsonField(),
+				RequireJWTFormat:     r.GetRequireJwtFormat(),
+				MinTokenLength:       r.GetMinTokenLength(),
+			})
+		}
+		resp.Auth = ad
+	}
+
+	if rl := sc.GetRateLimit(); rl != nil {
+		rld := &ShieldRateLimitDTO{
+			Enabled:           rl.GetEnabled(),
+			GlobalRPS:         rl.GetGlobalRps(),
+			GlobalBurst:       rl.GetGlobalBurst(),
+			PerIPRPS:          rl.GetPerIpRps(),
+			PerIPBurst:        rl.GetPerIpBurst(),
+			RetryAfterSeconds: rl.GetRetryAfterSeconds(),
+			Tiers:             make([]RateLimitTierDTO, 0, len(rl.GetTiers())),
+		}
+		for _, t := range rl.GetTiers() {
+			rld.Tiers = append(rld.Tiers, RateLimitTierDTO{
+				Name:        t.GetName(),
+				PathRegex:   t.GetPathRegex(),
+				QueryRegex:  t.GetQueryRegex(),
+				GlobalRPS:   t.GetGlobalRps(),
+				GlobalBurst: t.GetGlobalBurst(),
+				PerIPRPS:    t.GetPerIpRps(),
+				PerIPBurst:  t.GetPerIpBurst(),
+			})
+		}
+		resp.RateLimit = rld
+	}
+
+	if p := sc.GetPow(); p != nil {
+		resp.PoW = &ShieldPoWDTO{
+			Enabled:              p.GetEnabled(),
+			Difficulty:           p.GetDifficulty(),
+			MaxDifficulty:        p.GetMaxDifficulty(),
+			ClearanceTTLHours:    p.GetClearanceTtlHours(),
+			ChallengeHTTPCode:    p.GetChallengeHttpCode(),
+			ChallengeBeforeCache: p.GetChallengeBeforeCache(),
+			BindIPPrefix:         p.GetBindIpPrefix(),
+		}
+	}
+
+	return resp
+}
+
+func shieldConfigFromRequest(req *ShieldConfigUpdateRequest, existing *pb.ShieldConfig) (*pb.ShieldConfig, error) {
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = "enforce"
+	}
+	if mode != "enforce" && mode != "monitor" {
+		return nil, fmt.Errorf("invalid shield mode %q: must be \"enforce\" or \"monitor\"", req.Mode)
+	}
+
+	if err := validatePathPrefixList("allow_path_prefixes", req.AllowPathPrefixes); err != nil {
+		return nil, err
+	}
+
+	pbCfg := &pb.ShieldConfig{
+		Enabled:               req.Enabled,
+		Mode:                  mode,
+		DropAiScrapers:        req.DropAIScrapers,
+		ExtraDropUserAgents:   trimStrings(req.ExtraDropUserAgents),
+		AllowPathPrefixes:     trimStrings(req.AllowPathPrefixes),
+		AllowUserAgents:       trimStrings(req.AllowUserAgents),
+		ExemptApiFromPow:      req.ExemptAPIFromPoW,
+		ExemptStaticAssets:    req.ExemptStaticAssets,
+		ExemptWellKnown:       req.ExemptWellKnown,
+		ExemptMachineMetadata: req.ExemptMachineMetadata,
+		ExemptNonGetFromPow:   req.ExemptNonGETFromPoW,
+		ExemptAcceptHeaders:   trimStrings(req.ExemptAcceptHeaders),
+	}
+
+	if req.Theme != nil {
+		themePB, err := buildShieldThemeProto(req.Theme, existing.GetTheme().GetAssets())
+		if err != nil {
+			return nil, err
+		}
+		pbCfg.Theme = themePB
+	} else if existing != nil && existing.Theme != nil && len(existing.Theme.Assets) > 0 {
+		// Preserve uploaded assets if the caller omitted theme on update.
+		pbCfg.Theme = &pb.ShieldThemeConfig{
+			Assets: cloneAssetsMap(existing.Theme.Assets),
+		}
+	}
+
+	if req.Auth != nil {
+		authPB, err := buildShieldAuthProto(req.Auth)
+		if err != nil {
+			return nil, err
+		}
+		pbCfg.Auth = authPB
+	}
+
+	if req.RateLimit != nil {
+		rlPB, err := buildShieldRateLimitProto(req.RateLimit)
+		if err != nil {
+			return nil, err
+		}
+		pbCfg.RateLimit = rlPB
+	}
+
+	if req.PoW != nil {
+		powPB, err := buildShieldPoWProto(req.PoW)
+		if err != nil {
+			return nil, err
+		}
+		pbCfg.Pow = powPB
+	}
+
+	return pbCfg, nil
+}
+
+func buildShieldThemeProto(in *ShieldThemeUpdateDTO, existingAssets map[string]*pb.ShieldAsset) (*pb.ShieldThemeConfig, error) {
+	for field, raw := range map[string]string{
+		"contact_url":   in.ContactURL,
+		"login_url":     in.LoginURL,
+		"logo_url":      in.LogoURL,
+		"done_logo_url": in.DoneLogoURL,
+	} {
+		if err := validateSafeThemeURL(field, raw); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(in.CustomCSS) > maxShieldCustomCSSBytes {
+		return nil, fmt.Errorf("custom_css exceeds %d bytes", maxShieldCustomCSSBytes)
+	}
+	if strings.Contains(strings.ToLower(in.CustomCSS), "</style") {
+		return nil, errors.New("custom_css must not contain </style")
+	}
+	if len(in.CustomChallengeHTML) > maxShieldCustomHTMLBytes {
+		return nil, fmt.Errorf("custom_challenge_html exceeds %d bytes", maxShieldCustomHTMLBytes)
+	}
+	if len(in.Custom429HTML) > maxShieldCustomHTMLBytes {
+		return nil, fmt.Errorf("custom_429_html exceeds %d bytes", maxShieldCustomHTMLBytes)
+	}
+
+	var assets map[string]*pb.ShieldAsset
+	if in.Assets != nil {
+		if len(in.Assets) > maxShieldAssetsPerDomain {
+			return nil, fmt.Errorf("too many theme assets (max %d)", maxShieldAssetsPerDomain)
+		}
+		assets = make(map[string]*pb.ShieldAsset, len(in.Assets))
+		for name, a := range in.Assets {
+			if err := validateShieldAssetName(name); err != nil {
+				return nil, err
+			}
+			ct, err := validateShieldAssetContentType(a.ContentType)
+			if err != nil {
+				return nil, fmt.Errorf("asset %q: %w", name, err)
+			}
+			raw, err := base64.StdEncoding.DecodeString(a.Data)
+			if err != nil {
+				return nil, fmt.Errorf("asset %q: invalid base64 data", name)
+			}
+			if len(raw) == 0 || len(raw) > MaxShieldAssetBytes {
+				return nil, fmt.Errorf("asset %q: size must be between 1 and %d bytes", name, MaxShieldAssetBytes)
+			}
+			assets[name] = &pb.ShieldAsset{ContentType: ct, Data: raw}
+		}
+	} else if len(existingAssets) > 0 {
+		assets = cloneAssetsMap(existingAssets)
+	}
+
+	return &pb.ShieldThemeConfig{
+		Title:               in.Title,
+		Subtitle:            in.Subtitle,
+		ChallengeMessage:    in.ChallengeMessage,
+		RateLimitTitle:      in.RateLimitTitle,
+		RateLimitMessage:    in.RateLimitMessage,
+		ContactUrl:          strings.TrimSpace(in.ContactURL),
+		LoginUrl:            strings.TrimSpace(in.LoginURL),
+		LoginLabel:          in.LoginLabel,
+		LogoUrl:             strings.TrimSpace(in.LogoURL),
+		DoneLogoUrl:         strings.TrimSpace(in.DoneLogoURL),
+		CustomCss:           in.CustomCSS,
+		CustomChallengeHtml: in.CustomChallengeHTML,
+		Custom_429Html:      in.Custom429HTML,
+		Assets:              assets,
+	}, nil
+}
+
+func buildShieldAuthProto(in *ShieldAuthDTO) (*pb.ShieldAuthConfig, error) {
+	if in.SessionTTLSeconds < 0 || in.CacheTTLSeconds < 0 || in.NegativeCacheTTLSeconds < 0 {
+		return nil, errors.New("auth TTL values must be non-negative")
+	}
+	if in.CookieName != "" && strings.ContainsAny(in.CookieName, " \t\r\n;=") {
+		return nil, errors.New("invalid auth cookie_name")
+	}
+
+	rules := make([]*pb.AuthVerifierRule, 0, len(in.Rules))
+	for i, r := range in.Rules {
+		method := strings.ToUpper(strings.TrimSpace(r.VerifyMethod))
+		if method == "" {
+			method = http.MethodGet
+		}
+		if method != http.MethodGet && method != http.MethodPost && method != http.MethodHead {
+			return nil, fmt.Errorf("auth rule %d: invalid verify_method %q (must be GET, POST, or HEAD)", i, r.VerifyMethod)
+		}
+
+		vpath := strings.TrimSpace(r.VerifyPath)
+		if vpath == "" || !strings.HasPrefix(vpath, "/") || strings.Contains(vpath, "..") || strings.ContainsAny(vpath, "\r\n\x00") {
+			return nil, fmt.Errorf("auth rule %d: verify_path must be a clean path starting with /", i)
+		}
+
+		vhost := strings.TrimSpace(r.VerifyHost)
+		if vhost != "" && (strings.Contains(vhost, "://") || strings.ContainsAny(vhost, "/ \t\r\n")) {
+			return nil, fmt.Errorf("auth rule %d: invalid verify_host %q", i, vhost)
+		}
+
+		placement := strings.ToLower(strings.TrimSpace(r.CredentialPlacement))
+		switch placement {
+		case "", "bearer_header", "forward_cookies":
+		case "json_body":
+			if strings.TrimSpace(r.JSONBodyField) == "" {
+				return nil, fmt.Errorf("auth rule %d: json_body_field is required when credential_placement is json_body", i)
+			}
+		case "header":
+			if strings.TrimSpace(r.VerifyHeaderName) == "" {
+				return nil, fmt.Errorf("auth rule %d: verify_header_name is required when credential_placement is header", i)
+			}
+		case "cookie":
+			if strings.TrimSpace(r.VerifyCookieName) == "" {
+				return nil, fmt.Errorf("auth rule %d: verify_cookie_name is required when credential_placement is cookie", i)
+			}
+		default:
+			return nil, fmt.Errorf("auth rule %d: invalid credential_placement %q", i, r.CredentialPlacement)
+		}
+
+		for _, code := range r.ValidStatusCodes {
+			if code < 100 || code > 599 {
+				return nil, fmt.Errorf("auth rule %d: invalid valid_status_code %d", i, code)
+			}
+		}
+		if r.MinTokenLength < 0 {
+			return nil, fmt.Errorf("auth rule %d: min_token_length must be non-negative", i)
+		}
+
+		rules = append(rules, &pb.AuthVerifierRule{
+			Name:                 strings.TrimSpace(r.Name),
+			LocalStorageKey:      strings.TrimSpace(r.LocalStorageKey),
+			LocalStorageJsonPath: strings.TrimSpace(r.LocalStorageJSONPath),
+			CookieNames:          trimStrings(r.CookieNames),
+			HeaderBearer:         r.HeaderBearer,
+			HeaderName:           strings.TrimSpace(r.HeaderName),
+			QueryParam:           strings.TrimSpace(r.QueryParam),
+			VerifyMethod:         method,
+			VerifyPath:           vpath,
+			VerifyHost:           vhost,
+			CredentialPlacement:  placement,
+			JsonBodyField:        strings.TrimSpace(r.JSONBodyField),
+			VerifyHeaderName:     strings.TrimSpace(r.VerifyHeaderName),
+			VerifyCookieName:     strings.TrimSpace(r.VerifyCookieName),
+			ValidStatusCodes:     r.ValidStatusCodes,
+			ValidJsonField:       strings.TrimSpace(r.ValidJSONField),
+			RequireJwtFormat:     r.RequireJWTFormat,
+			MinTokenLength:       r.MinTokenLength,
+		})
+	}
+
+	return &pb.ShieldAuthConfig{
+		Enabled:                 in.Enabled,
+		CookieName:              strings.TrimSpace(in.CookieName),
+		SessionTtlSeconds:       in.SessionTTLSeconds,
+		CacheTtlSeconds:         in.CacheTTLSeconds,
+		NegativeCacheTtlSeconds: in.NegativeCacheTTLSeconds,
+		InjectSpaBridge:         in.InjectSPABridge,
+		Rules:                   rules,
+	}, nil
+}
+
+func buildShieldRateLimitProto(in *ShieldRateLimitDTO) (*pb.ShieldRateLimitConfig, error) {
+	if in.GlobalRPS < 0 || in.PerIPRPS < 0 || in.GlobalBurst < 0 || in.PerIPBurst < 0 || in.RetryAfterSeconds < 0 {
+		return nil, errors.New("rate_limit values must be non-negative")
+	}
+
+	tiers := make([]*pb.RateLimitTier, 0, len(in.Tiers))
+	for i, t := range in.Tiers {
+		if t.PathRegex != "" {
+			if _, err := regexp.Compile(t.PathRegex); err != nil {
+				return nil, fmt.Errorf("rate_limit tier %d: invalid path_regex: %w", i, err)
+			}
+		}
+		if t.QueryRegex != "" {
+			if _, err := regexp.Compile(t.QueryRegex); err != nil {
+				return nil, fmt.Errorf("rate_limit tier %d: invalid query_regex: %w", i, err)
+			}
+		}
+		if t.GlobalRPS < 0 || t.PerIPRPS < 0 || t.GlobalBurst < 0 || t.PerIPBurst < 0 {
+			return nil, fmt.Errorf("rate_limit tier %d: rates and bursts must be non-negative", i)
+		}
+		tiers = append(tiers, &pb.RateLimitTier{
+			Name:        strings.TrimSpace(t.Name),
+			PathRegex:   t.PathRegex,
+			QueryRegex:  t.QueryRegex,
+			GlobalRps:   t.GlobalRPS,
+			GlobalBurst: t.GlobalBurst,
+			PerIpRps:    t.PerIPRPS,
+			PerIpBurst:  t.PerIPBurst,
+		})
+	}
+
+	return &pb.ShieldRateLimitConfig{
+		Enabled:           in.Enabled,
+		GlobalRps:         in.GlobalRPS,
+		GlobalBurst:       in.GlobalBurst,
+		PerIpRps:          in.PerIPRPS,
+		PerIpBurst:        in.PerIPBurst,
+		Tiers:             tiers,
+		RetryAfterSeconds: in.RetryAfterSeconds,
+	}, nil
+}
+
+func buildShieldPoWProto(in *ShieldPoWDTO) (*pb.ShieldPoWConfig, error) {
+	if in.Difficulty != 0 && (in.Difficulty < 8 || in.Difficulty > 32) {
+		return nil, errors.New("pow difficulty must be 0 (default) or between 8 and 32")
+	}
+	if in.MaxDifficulty != 0 && (in.MaxDifficulty < 8 || in.MaxDifficulty > 32) {
+		return nil, errors.New("pow max_difficulty must be 0 (default) or between 8 and 32")
+	}
+	if in.Difficulty > 0 && in.MaxDifficulty > 0 && in.MaxDifficulty < in.Difficulty {
+		return nil, errors.New("pow max_difficulty must be >= difficulty")
+	}
+	if in.ClearanceTTLHours < 0 {
+		return nil, errors.New("pow clearance_ttl_hours must be non-negative")
+	}
+	if in.ChallengeHTTPCode != 0 && (in.ChallengeHTTPCode < 200 || in.ChallengeHTTPCode > 599) {
+		return nil, errors.New("pow challenge_http_code must be a valid HTTP status code (200-599)")
+	}
+
+	return &pb.ShieldPoWConfig{
+		Enabled:              in.Enabled,
+		Difficulty:           in.Difficulty,
+		MaxDifficulty:        in.MaxDifficulty,
+		ClearanceTtlHours:    in.ClearanceTTLHours,
+		ChallengeHttpCode:    in.ChallengeHTTPCode,
+		ChallengeBeforeCache: in.ChallengeBeforeCache,
+		BindIpPrefix:         in.BindIPPrefix,
+	}, nil
+}
+
+func (h *Handler) handleGetShieldConfig(w http.ResponseWriter, r *http.Request) {
+	domain := r.PathValue("domain")
+	if domain == "" {
+		writeError(w, http.StatusBadRequest, "domain required")
+		return
+	}
+
+	d, ok := h.store.GetDomain(domain)
+	if !ok {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, shieldConfigToResponse(d.Shield))
+}
+
+func (h *Handler) handleUpdateShieldConfig(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+
+	domain := r.PathValue("domain")
+	if domain == "" {
+		writeError(w, http.StatusBadRequest, "domain required")
+		return
+	}
+
+	d, ok := h.store.GetDomain(domain)
+	if !ok {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+
+	var req ShieldConfigUpdateRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	shieldPB, err := shieldConfigFromRequest(&req, d.Shield)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	updated := proto.Clone(d).(*pb.DomainConfig)
+	updated.Shield = shieldPB
+
+	if err := h.propose(pb.EntryType_CONFIG_UPDATE, updated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, shieldConfigToResponse(updated.Shield))
+}
+
+func (h *Handler) handleDeleteShieldConfig(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+
+	domain := r.PathValue("domain")
+	if domain == "" {
+		writeError(w, http.StatusBadRequest, "domain required")
+		return
+	}
+
+	d, ok := h.store.GetDomain(domain)
+	if !ok {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+
+	updated := proto.Clone(d).(*pb.DomainConfig)
+	updated.Shield = nil
+
+	if err := h.propose(pb.EntryType_CONFIG_UPDATE, updated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (h *Handler) handleUploadShieldAsset(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+
+	domain := r.PathValue("domain")
+	name := r.PathValue("name")
+	if domain == "" || name == "" {
+		writeError(w, http.StatusBadRequest, "domain and asset name required")
+		return
+	}
+	if err := validateShieldAssetName(name); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	d, ok := h.store.GetDomain(domain)
+	if !ok {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+
+	reqMediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	var (
+		ct   string
+		data []byte
+	)
+
+	if reqMediaType == "application/json" {
+		// Allow base64 overhead (~4/3 * 512 KiB) + small JSON envelope.
+		r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+		var payload ShieldAssetPayload
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		validCT, err := validateShieldAssetContentType(payload.ContentType)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		decoded, err := base64.StdEncoding.DecodeString(payload.Data)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid base64 data")
+			return
+		}
+		if len(decoded) == 0 {
+			writeError(w, http.StatusBadRequest, "asset data must not be empty")
+			return
+		}
+		if len(decoded) > MaxShieldAssetBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("asset exceeds max size of %d bytes", MaxShieldAssetBytes))
+			return
+		}
+		ct = validCT
+		data = decoded
+	} else {
+		validCT, err := validateShieldAssetContentType(r.Header.Get("Content-Type"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, MaxShieldAssetBytes)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("asset exceeds max size of %d bytes", MaxShieldAssetBytes))
+				return
+			}
+			writeError(w, http.StatusBadRequest, "failed to read asset body")
+			return
+		}
+		if len(raw) == 0 {
+			writeError(w, http.StatusBadRequest, "asset data must not be empty")
+			return
+		}
+		ct = validCT
+		data = raw
+	}
+
+	updated := proto.Clone(d).(*pb.DomainConfig)
+	if updated.Shield == nil {
+		updated.Shield = &pb.ShieldConfig{Mode: "enforce"}
+	}
+	if updated.Shield.Theme == nil {
+		updated.Shield.Theme = &pb.ShieldThemeConfig{}
+	}
+	if updated.Shield.Theme.Assets == nil {
+		updated.Shield.Theme.Assets = make(map[string]*pb.ShieldAsset)
+	}
+	if _, exists := updated.Shield.Theme.Assets[name]; !exists && len(updated.Shield.Theme.Assets) >= maxShieldAssetsPerDomain {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("maximum of %d theme assets per domain reached", maxShieldAssetsPerDomain))
+		return
+	}
+
+	updated.Shield.Theme.Assets[name] = &pb.ShieldAsset{
+		ContentType: ct,
+		Data:        data,
+	}
+
+	if err := h.propose(pb.EntryType_CONFIG_UPDATE, updated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":         name,
+		"content_type": ct,
+		"size":         len(data),
+		"url":          "/_edge/shield/assets/" + name,
+	})
+}
+
+func (h *Handler) handleDeleteShieldAsset(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+
+	domain := r.PathValue("domain")
+	name := r.PathValue("name")
+	if domain == "" || name == "" {
+		writeError(w, http.StatusBadRequest, "domain and asset name required")
+		return
+	}
+	if err := validateShieldAssetName(name); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	d, ok := h.store.GetDomain(domain)
+	if !ok {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+
+	if d.GetShield().GetTheme().GetAssets() == nil {
+		writeError(w, http.StatusNotFound, "asset not found")
+		return
+	}
+	if _, exists := d.Shield.Theme.Assets[name]; !exists {
+		writeError(w, http.StatusNotFound, "asset not found")
+		return
+	}
+
+	updated := proto.Clone(d).(*pb.DomainConfig)
+	delete(updated.Shield.Theme.Assets, name)
+
+	if err := h.propose(pb.EntryType_CONFIG_UPDATE, updated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "name": name})
+}
+
+type NodeDrainRequest struct {
+	Draining bool `json:"draining"`
+}
+
+func (h *Handler) handleNodeDrain(w http.ResponseWriter, r *http.Request) {
+	if h.drainFunc == nil {
+		writeError(w, http.StatusNotImplemented, "node drain is not configured")
+		return
+	}
+
+	var req NodeDrainRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	h.drainFunc(req.Draining)
+	writeJSON(w, http.StatusOK, map[string]any{"draining": req.Draining})
+}
+
+func validateShieldAssetName(name string) error {
+	if !shieldAssetNameRe.MatchString(name) || strings.Contains(name, "..") {
+		return errors.New("invalid asset name: must be 1-128 chars of [A-Za-z0-9._-] without leading dot or '..'")
+	}
+	return nil
+}
+
+func validateShieldAssetContentType(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", errors.New("content_type is required")
+	}
+	mediaType, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid content_type %q", raw)
+	}
+	mediaType = strings.ToLower(mediaType)
+	if !allowedShieldAssetContentTypes[mediaType] {
+		return "", fmt.Errorf("disallowed asset content_type %q (allowed: image/*, text/css, font/*)", mediaType)
+	}
+	return mediaType, nil
+}
+
+func validateSafeThemeURL(field, raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if strings.ContainsAny(s, "\r\n\x00") {
+		return fmt.Errorf("%s contains invalid control characters", field)
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "javascript:") || strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "vbscript:") {
+		return fmt.Errorf("%s uses disallowed URI scheme", field)
+	}
+	return nil
+}
+
+func validatePathPrefixList(field string, paths []string) error {
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if !strings.HasPrefix(p, "/") {
+			return fmt.Errorf("%s entries must start with /", field)
+		}
+		if strings.Contains(p, "..") || strings.ContainsRune(p, 0) {
+			return fmt.Errorf("%s entries must not contain .. or null bytes", field)
+		}
+	}
+	return nil
+}
+
+func trimStrings(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
+
+func cloneAssetsMap(src map[string]*pb.ShieldAsset) map[string]*pb.ShieldAsset {
+	dst := make(map[string]*pb.ShieldAsset, len(src))
+	for k, v := range src {
+		if v == nil {
+			continue
+		}
+		cp := make([]byte, len(v.Data))
+		copy(cp, v.Data)
+		dst[k] = &pb.ShieldAsset{
+			ContentType: v.ContentType,
+			Data:        cp,
+		}
+	}
+	return dst
+}

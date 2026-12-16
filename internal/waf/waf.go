@@ -1,0 +1,365 @@
+package waf
+
+import (
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/corazawaf/coraza/v3"
+	"github.com/corazawaf/coraza/v3/types"
+	myhttp "github.com/flaron-cdn/flaron/internal/httputil"
+)
+
+const (
+	// DefaultRequestBodyLimit matches the 50 MiB limit used in the Ansible
+	// Caddyfile (SecRequestBodyLimit 52428800).
+	DefaultRequestBodyLimit = 50 << 20 // 50 MiB
+
+	// DefaultRequestBodyNoFilesLimit caps non-multipart request bodies
+	// inspected by Coraza (1 MiB by default).
+	DefaultRequestBodyNoFilesLimit = 1 << 20 // 1 MiB
+)
+
+// DomainWAFConfig holds per-domain WAF settings stored in the Raft cluster.
+type DomainWAFConfig struct {
+	Enabled       bool
+	ParanoiaLevel int
+	DetectionOnly bool
+}
+
+// DomainConfigProvider retrieves WAF configuration for a given domain.
+type DomainConfigProvider interface {
+	WAFConfigForDomain(domain string) (DomainWAFConfig, bool)
+}
+
+// AuditEntry is a single WAF event record.
+type AuditEntry struct {
+	Timestamp   string `json:"timestamp"`
+	Domain      string `json:"domain"`
+	ClientIP    string `json:"client_ip"`
+	RuleID      int    `json:"rule_id"`
+	Severity    string `json:"severity"`
+	Action      string `json:"action"`
+	URI         string `json:"uri"`
+	MatchedData string `json:"matched_data"`
+}
+
+// AuditLogger receives WAF audit events.
+type AuditLogger interface {
+	Log(entry AuditEntry)
+}
+
+// Config configures the WAF middleware.
+type Config struct {
+	DomainConfig            DomainConfigProvider
+	AuditLogger             AuditLogger
+	Logger                  *slog.Logger
+	CRSPath                 string
+	RequestBodyLimit        int64
+	RequestBodyNoFilesLimit int64
+}
+
+// Middleware is an HTTP middleware that applies WAF rules per domain.
+type Middleware struct {
+	mu           sync.RWMutex
+	crsPath      string
+	bodyLimit    int64
+	noFilesLimit int64
+	engine       coraza.WAF
+	domainConfig DomainConfigProvider
+	auditLogger  AuditLogger
+	logger       *slog.Logger
+}
+
+// NewMiddleware creates a WAF middleware with an initial Coraza engine.
+func NewMiddleware(cfg Config) (*Middleware, error) {
+	if cfg.DomainConfig == nil {
+		return nil, fmt.Errorf("waf: DomainConfig is required")
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+
+	bodyLimit := cfg.RequestBodyLimit
+	if bodyLimit <= 0 {
+		bodyLimit = DefaultRequestBodyLimit
+	}
+	noFilesLimit := cfg.RequestBodyNoFilesLimit
+	if noFilesLimit <= 0 {
+		noFilesLimit = DefaultRequestBodyNoFilesLimit
+	}
+	if noFilesLimit > bodyLimit {
+		noFilesLimit = bodyLimit
+	}
+
+	engine, err := buildEngine(cfg.CRSPath, bodyLimit, noFilesLimit)
+	if err != nil {
+		return nil, fmt.Errorf("waf: build engine: %w", err)
+	}
+
+	return &Middleware{
+		crsPath:      cfg.CRSPath,
+		bodyLimit:    bodyLimit,
+		noFilesLimit: noFilesLimit,
+		engine:       engine,
+		domainConfig: cfg.DomainConfig,
+		auditLogger:  cfg.AuditLogger,
+		logger:       cfg.Logger,
+	}, nil
+}
+
+// Reload rebuilds the WAF engine atomically.
+func (m *Middleware) Reload() error {
+	engine, err := buildEngine(m.crsPath, m.bodyLimit, m.noFilesLimit)
+	if err != nil {
+		return fmt.Errorf("waf: rebuild engine: %w", err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.engine = engine
+	return nil
+}
+
+// Wrap returns an http.Handler that applies WAF inspection before next.
+// Panic containment is provided by the surrounding pipeline; this middleware
+// must not install its own recover() so panics propagate to the central
+// hook drain and surface in pipeline metrics.
+func (m *Middleware) Wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := myhttp.StripPort(r.Host)
+
+		domainCfg, ok := m.lookupDomainConfig(host)
+		if !ok || !domainCfg.Enabled {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		if myhttp.IsWebSocketUpgrade(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		tx, blocked := m.inspectRequest(w, r, host, domainCfg)
+		defer func() {
+			tx.ProcessLogging()
+			_ = tx.Close()
+		}()
+		if blocked {
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (m *Middleware) lookupDomainConfig(host string) (DomainWAFConfig, bool) {
+	if cfg, ok := m.domainConfig.WAFConfigForDomain(host); ok {
+		return cfg, true
+	}
+	if idx := strings.IndexByte(host, '.'); idx > 0 {
+		parent := host[idx+1:]
+		if strings.Contains(parent, ".") {
+			if cfg, ok := m.domainConfig.WAFConfigForDomain("*." + parent); ok {
+				return cfg, true
+			}
+		}
+	}
+	return DomainWAFConfig{}, false
+}
+
+// inspectRequest runs the Coraza engine against the request. Returns the open
+// transaction (caller must defer ProcessLogging + Close AFTER next.ServeHTTP
+// so temp-file-backed bodies > SecRequestBodyInMemoryLimit remain readable)
+// and whether the request was blocked.
+func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host string, cfg DomainWAFConfig) (types.Transaction, bool) {
+	m.mu.RLock()
+	engine := m.engine
+	m.mu.RUnlock()
+
+	tx := engine.NewTransaction()
+
+	clientIP, clientPort := parseRemoteAddr(r.RemoteAddr)
+	tx.ProcessConnection(clientIP, clientPort, host, 443)
+	tx.ProcessURI(r.URL.RequestURI(), r.Method, r.Proto)
+
+	// ProcessURI does not populate ARGS — add query params explicitly
+	for k, vs := range r.URL.Query() {
+		for _, v := range vs {
+			tx.AddGetRequestArgument(k, v)
+		}
+	}
+
+	for k, vs := range r.Header {
+		for _, v := range vs {
+			tx.AddRequestHeader(k, v)
+		}
+	}
+	tx.AddRequestHeader("Host", r.Host)
+
+	if it := tx.ProcessRequestHeaders(); it != nil {
+		m.logMatchedRules(tx, host, clientIP, r.URL.RequestURI(), cfg.DetectionOnly)
+		if !cfg.DetectionOnly {
+			w.WriteHeader(it.Status)
+			return tx, true
+		}
+	}
+
+	hasBody := r.Body != nil && r.Body != http.NoBody
+	if hasBody {
+		it, _, err := tx.ReadRequestBodyFrom(r.Body)
+		if err != nil {
+			m.logger.Warn("failed to write request body to WAF",
+				"host", host, "error", err)
+		}
+		if it != nil {
+			m.logMatchedRules(tx, host, clientIP, r.URL.RequestURI(), cfg.DetectionOnly)
+			if !cfg.DetectionOnly {
+				w.WriteHeader(it.Status)
+				return tx, true
+			}
+		}
+	}
+
+	if it, err := tx.ProcessRequestBody(); err == nil && it != nil {
+		m.logMatchedRules(tx, host, clientIP, r.URL.RequestURI(), cfg.DetectionOnly)
+		if !cfg.DetectionOnly {
+			w.WriteHeader(it.Status)
+			return tx, true
+		}
+	}
+
+	if hasBody {
+		// Replace body after ProcessRequestBody so downstream handlers read from offset 0.
+		if reader, err := tx.RequestBodyReader(); err == nil {
+			r.Body = io.NopCloser(reader)
+		}
+	}
+
+	return tx, false
+}
+
+func (m *Middleware) logMatchedRules(tx types.Transaction, domain, clientIP, uri string, detectionOnly bool) {
+	if m.auditLogger == nil {
+		return
+	}
+
+	for _, mr := range tx.MatchedRules() {
+		if !mr.Disruptive() {
+			continue
+		}
+		rule := mr.Rule()
+		action := "deny"
+		if detectionOnly {
+			action = "log"
+		}
+
+		var matchedData string
+		if datas := mr.MatchedDatas(); len(datas) > 0 {
+			matchedData = datas[0].Value()
+		}
+
+		m.auditLogger.Log(AuditEntry{
+			Timestamp:   time.Now().UTC().Format(time.RFC3339),
+			Domain:      domain,
+			ClientIP:    clientIP,
+			RuleID:      rule.ID(),
+			Severity:    rule.Severity().String(),
+			Action:      action,
+			URI:         uri,
+			MatchedData: matchedData,
+		})
+	}
+}
+
+func buildEngine(crsPath string, bodyLimit, noFilesLimit int64) (coraza.WAF, error) {
+	if crsPath == "" {
+		return coraza.NewWAF(
+			coraza.NewWAFConfig().WithDirectives(coreDirectives(bodyLimit, noFilesLimit)),
+		)
+	}
+
+	info, err := os.Stat(crsPath)
+	if err != nil {
+		return nil, fmt.Errorf("stat CRS path %s: %w", crsPath, err)
+	}
+
+	if !info.IsDir() {
+		return coraza.NewWAF(
+			coraza.NewWAFConfig().
+				WithDirectives(crsPreDirectives()).
+				WithDirectivesFromFile(crsPath).
+				WithDirectives(crsPostDirectives(bodyLimit, noFilesLimit)),
+		)
+	}
+
+	files, err := filepath.Glob(filepath.Join(crsPath, "*.conf"))
+	if err != nil {
+		return nil, fmt.Errorf("glob CRS dir %s: %w", crsPath, err)
+	}
+
+	if len(files) == 0 {
+		slog.Warn("no .conf files in CRS directory, using inline rules", "path", crsPath)
+		return coraza.NewWAF(
+			coraza.NewWAFConfig().WithDirectives(coreDirectives(bodyLimit, noFilesLimit)),
+		)
+	}
+
+	sort.Strings(files)
+	cfg := coraza.NewWAFConfig().WithDirectives(crsPreDirectives())
+	for _, f := range files {
+		cfg = cfg.WithDirectivesFromFile(f)
+	}
+	cfg = cfg.WithDirectives(crsPostDirectives(bodyLimit, noFilesLimit))
+	return coraza.NewWAF(cfg)
+}
+
+// crsPreDirectives run before CRS phase-1 rules so ctl:ruleRemoveById takes
+// effect before rule 920350 evaluates /.well-known/ requests.
+func crsPreDirectives() string {
+	return `SecRule REQUEST_URI "@beginsWith /.well-known/" "id:200010,phase:1,pass,nolog,ctl:ruleRemoveById=920350"`
+}
+
+// crsPostDirectives override CRS request body limits after CRS files load.
+func crsPostDirectives(bodyLimit, noFilesLimit int64) string {
+	return strings.Join([]string{
+		fmt.Sprintf("SecRequestBodyLimit %d", bodyLimit),
+		fmt.Sprintf("SecRequestBodyNoFilesLimit %d", noFilesLimit),
+	}, "\n")
+}
+
+func coreDirectives(bodyLimit, noFilesLimit int64) string {
+	return strings.Join([]string{
+		"SecRuleEngine On",
+		"SecRequestBodyAccess On",
+		fmt.Sprintf("SecRequestBodyLimit %d", bodyLimit),
+		fmt.Sprintf("SecRequestBodyNoFilesLimit %d", noFilesLimit),
+		"SecRequestBodyLimitAction Reject",
+		"SecResponseBodyAccess Off",
+		"",
+		`SecRule REQUEST_HEADERS:Content-Type "application/json" "id:200001,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"`,
+		`SecRule REQUEST_HEADERS:Content-Type "^multipart/form-data" "id:200002,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=MULTIPART"`,
+		`SecRule REQUEST_URI "@beginsWith /.well-known/" "id:200010,phase:1,pass,nolog,ctl:ruleRemoveById=920350"`,
+		"",
+		`SecRule ARGS|REQUEST_URI|REQUEST_BODY "@rx (?i)(?:union\s+(?:all\s+)?select|;\s*(?:drop|alter|delete|insert|update)\s+|'\s*or\s+[\d']+\s*=\s*[\d']+)" "id:942100,phase:2,deny,status:403,log,severity:CRITICAL,msg:'SQL Injection Attack Detected'"`,
+		"",
+		`SecRule ARGS|REQUEST_URI|REQUEST_BODY "@rx (?i)(?:<script[\s/>]|onerror\s*=)" "id:941100,phase:2,deny,status:403,log,severity:CRITICAL,msg:'XSS Attack Detected'"`,
+	}, "\n")
+}
+
+func parseRemoteAddr(addr string) (string, int) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr, 0
+	}
+	port, _ := strconv.Atoi(portStr)
+	return host, port
+}

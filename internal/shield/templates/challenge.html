@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+    <meta name="referrer" content="origin"/>
+    <meta name="robots" content="noindex, nofollow"/>
+    <title>{{ .Title }}</title>
+    <style>
+        :root {
+            --bg: #12151c;
+            --bg-accent: #1a2130;
+            --card: #1b202b;
+            --card-border: #2c3547;
+            --text: #eef2f7;
+            --text-muted: #9aa7bd;
+            --accent: #60a5fa;
+            --accent-2: #a78bfa;
+            --track: #262e3f;
+            --ok: #34d399;
+            --err: #f87171;
+            --warn-bg: rgba(251, 191, 36, 0.10);
+            --warn-border: rgba(251, 191, 36, 0.35);
+            --warn-text: #fde68a;
+            --code-bg: #131822;
+            --shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+        }
+
+        @media (prefers-color-scheme: light) {
+            :root {
+                --bg: #f3f6fb;
+                --bg-accent: #e6eefb;
+                --card: #ffffff;
+                --card-border: #dbe3ef;
+                --text: #111827;
+                --text-muted: #4b5563;
+                --accent: #2563eb;
+                --accent-2: #7c3aed;
+                --track: #e5e7eb;
+                --ok: #059669;
+                --err: #dc2626;
+                --warn-bg: #fffbeb;
+                --warn-border: #fcd34d;
+                --warn-text: #92400e;
+                --code-bg: #f1f5f9;
+                --shadow: 0 18px 40px rgba(15, 23, 42, 0.08);
+            }
+        }
+
+        *, *::before, *::after {
+            box-sizing: border-box;
+        }
+
+        html, body {
+            margin: 0;
+            padding: 0;
+            min-height: 100%;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+            background: radial-gradient(circle at top, var(--bg-accent), var(--bg) 65%);
+            color: var(--text);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 1.25rem;
+            line-height: 1.5;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        main {
+            width: 100%;
+            max-width: 30rem;
+        }
+
+        .card {
+            background: var(--card);
+            border: 1px solid var(--card-border);
+            border-radius: 16px;
+            padding: 2rem 1.65rem 1.5rem;
+            box-shadow: var(--shadow);
+            text-align: center;
+        }
+
+        #status-icon {
+            width: 68px;
+            height: 68px;
+            margin: 0 auto 1.15rem;
+            position: relative;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .spinner-ring {
+            position: absolute;
+            inset: 0;
+            border-radius: 50%;
+            border: 3px solid var(--track);
+            border-top-color: var(--accent);
+            border-right-color: var(--accent-2);
+            animation: spin 0.95s linear infinite;
+        }
+
+        .icon {
+            width: 30px;
+            height: 30px;
+        }
+
+        .icon-shield {
+            color: var(--accent);
+        }
+
+        .icon-done {
+            display: none;
+            width: 44px;
+            height: 44px;
+            color: var(--ok);
+        }
+
+        .icon-error {
+            display: none;
+            width: 44px;
+            height: 44px;
+            color: var(--err);
+        }
+
+        .brand-logo {
+            max-width: 48px;
+            max-height: 48px;
+            object-fit: contain;
+            position: relative;
+            z-index: 1;
+        }
+
+        .brand-logo-done {
+            display: none;
+        }
+
+        main.is-done .spinner-ring,
+        main.is-done .icon-shield,
+        main.is-error .spinner-ring,
+        main.is-error .icon-shield {
+            display: none;
+        }
+
+        main.is-done .icon-done {
+            display: block;
+        }
+
+        main.is-error .icon-error {
+            display: block;
+        }
+
+        main.has-done-logo.is-done .brand-logo-active,
+        main.has-done-logo.is-done .icon-done {
+            display: none;
+        }
+
+        main.has-done-logo.is-done .brand-logo-done {
+            display: block;
+        }
+
+        h1#title {
+            margin: 0 0 0.45rem;
+            font-size: 1.4rem;
+            font-weight: 700;
+            letter-spacing: -0.015em;
+        }
+
+        p.subtitle {
+            margin: 0 0 0.35rem;
+            color: var(--accent);
+            font-size: 0.9rem;
+            font-weight: 500;
+        }
+
+        p#status {
+            margin: 0;
+            color: var(--text-muted);
+            font-size: 0.97rem;
+            min-height: 1.5em;
+        }
+
+        #pow-progress {
+            margin-top: 1.25rem;
+            text-align: left;
+        }
+
+        #pow-progress[hidden],
+        #pow-hint[hidden],
+        #retry-btn[hidden] {
+            display: none;
+        }
+
+        .progress-track {
+            width: 100%;
+            height: 10px;
+            background: var(--track);
+            border-radius: 999px;
+            overflow: hidden;
+            position: relative;
+        }
+
+        #pow-bar {
+            height: 100%;
+            width: 2%;
+            border-radius: 999px;
+            background: linear-gradient(90deg, var(--accent), var(--accent-2));
+            transition: width 180ms ease-out;
+            position: relative;
+            overflow: hidden;
+        }
+
+        #pow-bar::after {
+            content: "";
+            position: absolute;
+            inset: 0;
+            background: linear-gradient(
+                90deg,
+                transparent 0%,
+                rgba(255, 255, 255, 0.32) 50%,
+                transparent 100%
+            );
+            animation: shimmer 1.25s ease-in-out infinite;
+        }
+
+        main.is-done #pow-bar {
+            background: var(--ok);
+        }
+
+        main.is-done #pow-bar::after {
+            display: none;
+        }
+
+        #pow-stats {
+            margin-top: 0.55rem;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.78rem;
+            color: var(--text-muted);
+            text-align: center;
+        }
+
+        #pow-hint {
+            margin-top: 0.9rem;
+            padding: 0.65rem 0.8rem;
+            border-radius: 10px;
+            background: var(--warn-bg);
+            border: 1px solid var(--warn-border);
+            color: var(--warn-text);
+            font-size: 0.85rem;
+            line-height: 1.4;
+            text-align: center;
+        }
+
+        .btn {
+            display: inline-block;
+            margin-top: 1.25rem;
+            padding: 0.6rem 1.15rem;
+            border-radius: 10px;
+            background: var(--accent);
+            color: #ffffff;
+            text-decoration: none;
+            font-weight: 600;
+            font-size: 0.92rem;
+            border: 0;
+            cursor: pointer;
+        }
+
+        .btn:hover {
+            opacity: 0.92;
+        }
+
+        .noscript {
+            margin-top: 1.1rem;
+            padding: 0.75rem 0.9rem;
+            border-radius: 10px;
+            background: var(--warn-bg);
+            border: 1px solid var(--warn-border);
+            color: var(--warn-text);
+            font-size: 0.88rem;
+        }
+
+        details {
+            margin-top: 1.35rem;
+            padding-top: 1rem;
+            border-top: 1px solid var(--card-border);
+            text-align: left;
+            font-size: 0.88rem;
+            color: var(--text-muted);
+        }
+
+        summary {
+            cursor: pointer;
+            font-weight: 600;
+            color: var(--text);
+            list-style-position: inside;
+            user-select: none;
+        }
+
+        details p {
+            margin: 0.6rem 0 0;
+        }
+
+        details a,
+        footer a {
+            color: var(--accent);
+            text-decoration: none;
+        }
+
+        details a:hover,
+        footer a:hover {
+            text-decoration: underline;
+        }
+
+        .req-id {
+            margin: 1.1rem 0 0;
+            font-size: 0.78rem;
+            color: var(--text-muted);
+        }
+
+        .req-id code {
+            display: inline-block;
+            margin-top: 0.25rem;
+            padding: 0.2rem 0.45rem;
+            border-radius: 6px;
+            background: var(--code-bg);
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.75rem;
+            color: var(--text);
+            word-break: break-all;
+        }
+
+        footer {
+            margin-top: 1rem;
+            text-align: center;
+            font-size: 0.78rem;
+            color: var(--text-muted);
+        }
+
+        footer p {
+            margin: 0;
+        }
+
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+
+        @keyframes shimmer {
+            0% { transform: translateX(-100%); }
+            100% { transform: translateX(100%); }
+        }
+
+        .brand-mascot,
+        .brand-caption {
+            display: none;
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .spinner-ring {
+                animation-duration: 2.5s;
+            }
+            #pow-bar::after {
+                display: none;
+            }
+        }
+    </style>
+    {{- if .HasThemeCSSAsset }}
+    <link rel="stylesheet" href="/_edge/shield/assets/theme.css"/>
+    {{- end }}
+    {{- if .CustomCSS }}
+    <style>{{ .CustomCSS }}</style>
+    {{- end }}
+</head>
+<body id="top">
+<main{{ if .DoneLogoURL }} class="has-done-logo"{{ end }} data-shield-mode="challenge">
+    <div class="card">
+        <div id="status-icon" aria-hidden="true">
+            <div class="spinner-ring"></div>
+            <div class="brand-mascot" aria-hidden="true"></div>
+            {{- if .LogoURL }}
+            <img class="brand-logo brand-logo-active" src="{{ .LogoURL }}" alt=""/>
+            {{- else }}
+            <svg class="icon icon-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                <path d="M9 12l2 2 4-4"/>
+            </svg>
+            {{- end }}
+            {{- if .DoneLogoURL }}
+            <img class="brand-logo brand-logo-done" src="{{ .DoneLogoURL }}" alt=""/>
+            {{- end }}
+            <svg class="icon icon-done" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10"/>
+                <path d="M8.5 12.5l2.5 2.5 4.5-5"/>
+            </svg>
+            <svg class="icon icon-error" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10"/>
+                <path d="M12 8v5"/>
+                <circle cx="12" cy="16.5" r="0.6" fill="currentColor"/>
+            </svg>
+        </div>
+
+        <h1 id="title">{{ .Title }}</h1>
+        {{- if .Subtitle }}
+        <p class="subtitle">{{ .Subtitle }}</p>
+        {{- end }}
+
+        <p id="status">{{ .Message }}</p>
+        <p class="brand-caption" aria-hidden="true"></p>
+
+        <div id="pow-progress" hidden>
+            <div class="progress-track">
+                <div id="pow-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
+            </div>
+            <div id="pow-stats"></div>
+            <div id="pow-hint" hidden>Still verifying &mdash; please keep this page open (refreshing will restart the check).</div>
+        </div>
+
+        <a id="retry-btn" class="btn" role="button" href="{{ .RetryURL }}" hidden>Try again</a>
+
+        <noscript>
+            <div class="noscript">JavaScript is required to complete this browser verification check. Please enable JavaScript and reload the page.</div>
+        </noscript>
+
+        <details>
+            <summary>Why am I seeing this?</summary>
+            <p>This site uses an automatic browser check to protect against abusive automated traffic. Your browser runs a brief cryptographic verification and will reload automatically once complete.</p>
+        </details>
+
+        {{ if .TraceID }}
+        <p class="req-id">
+            Request ID:<br/>
+            <code>{{ .TraceID }}</code>
+        </p>
+        {{ end }}
+    </div>
+
+    <footer>
+        <p>
+            Protected by Flaron Shield
+            {{- if .TraceID }} :: Request ID <em>{{ .TraceID }}</em>{{- end }}
+            {{- if .ContactURL }} :: <a href="{{ .ContactURL }}">Contact</a>{{- end }}
+        </p>
+    </footer>
+</main>
+<script>window.__FLARON_SHIELD_CONFIG__={{ .ClientConfigJSON }};</script>
+<script type="module" src="/_edge/shield/assets/load.mjs"></script>
+</body>
+</html>

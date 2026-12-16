@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download modules
+        run: go mod download
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Format check
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::The following files are not gofmt-clean:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: latest
+          args: --timeout=5m
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test
+        run: go test -race -count=1 ./...
+
+      - name: Coverage check (internal/corona >= 90%)
+        run: |
+          go test -race -coverprofile=cover.out ./internal/corona/...
+          coverage=$(go tool cover -func=cover.out | awk '/^total:/ {print $3}' | tr -d '%')
+          echo "internal/corona coverage: ${coverage}%"
+          awk -v cov="$coverage" -v thresh="90" 'BEGIN { if (cov+0 < thresh+0) { exit 1 } }' || {
+            echo "::error::internal/corona coverage ${coverage}% is below the 90% threshold"
+            exit 1
+          }
+
+      - name: Build linux-amd64 CI artifact
+        run: |
+          mkdir -p dist
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build \
+            -ldflags "-s -w -X main.Version=ci-${{ github.sha }}" \
+            -o dist/flaron-linux-amd64 ./cmd/flaron/
+
+      - name: Upload linux-amd64 CI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flaron-linux-amd64-ci-${{ github.sha }}
+          path: dist/flaron-linux-amd64
+          retention-days: 7
+          if-no-files-found: error

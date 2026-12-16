@@ -1,0 +1,618 @@
+package main
+
+import (
+	"crypto/tls"
+	"log/slog"
+	"math"
+	"net"
+	"strings"
+	"time"
+
+	"github.com/flaron-cdn/flaron/internal/acme"
+	"github.com/flaron-cdn/flaron/internal/admin"
+	"github.com/flaron-cdn/flaron/internal/analytics"
+	"github.com/flaron-cdn/flaron/internal/aurora"
+	"github.com/flaron-cdn/flaron/internal/cache"
+	"github.com/flaron-cdn/flaron/internal/certimport"
+	"github.com/flaron-cdn/flaron/internal/certstore"
+	"github.com/flaron-cdn/flaron/internal/cluster"
+	"github.com/flaron-cdn/flaron/internal/config"
+	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"github.com/flaron-cdn/flaron/internal/corona"
+	"github.com/flaron-cdn/flaron/internal/dns"
+	"github.com/flaron-cdn/flaron/internal/fetchproxy"
+	"github.com/flaron-cdn/flaron/internal/health"
+	"github.com/flaron-cdn/flaron/internal/probe"
+	"github.com/flaron-cdn/flaron/internal/proxy"
+	"github.com/flaron-cdn/flaron/internal/rum"
+	"github.com/flaron-cdn/flaron/internal/shield"
+	"github.com/flaron-cdn/flaron/internal/waf"
+	"github.com/hashicorp/raft"
+)
+
+// proxyDomainStore adapts config.Store to proxy.DomainStore.
+type proxyDomainStore struct {
+	store                   *config.Store
+	originTLSInsecureVerify bool
+}
+
+func (s *proxyDomainStore) LookupDomain(host string) (*proxy.DomainInfo, bool) {
+	dc, ok := s.store.GetDomain(host)
+	if !ok {
+		return nil, false
+	}
+
+	info := &proxy.DomainInfo{
+		Domain:                      dc.Domain,
+		MaxBodyBytes:                dc.MaxBodyBytes,
+		IPv6Preferred:               dc.Ipv6Preferred,
+		RedirectTo:                  dc.RedirectTo,
+		RedirectStatus:              int(dc.RedirectStatus),
+		Wildcard:                    dc.Wildcard,
+		Websocket:                   dc.Websocket,
+		OriginTLSInsecureSkipVerify: s.originTLSInsecureVerify,
+	}
+
+	// Resolve the origin server address from the store
+	origin, originOk := s.store.GetOrigin(dc.Origin)
+	if originOk {
+		info.OriginAddr = selectOriginAddr(origin, dc.Ipv6Preferred)
+		info.OriginPort = origin.Port
+		info.OriginTLS = origin.Tls
+		info.OriginSNI = origin.SniHostname
+	} else if dc.Origin != "" {
+		info.OriginAddr = dc.Origin
+		info.OriginPort = 80
+	}
+
+	for _, ep := range dc.ExtraPorts {
+		info.ExtraPorts = append(info.ExtraPorts, proxy.PortMapping{
+			Port:       ep.Port,
+			OriginPort: ep.OriginPort,
+			Protocol:   ep.Protocol,
+		})
+	}
+
+	return info, true
+}
+
+// LookupOrigin resolves a named origin server for Aurora's origin://<name>
+// route target. Returns ok=false for unknown names so the proxy can 502
+// instead of silently routing to the domain default.
+func (s *proxyDomainStore) LookupOrigin(name string) (*proxy.OriginInfo, bool) {
+	origin, ok := s.store.GetOrigin(name)
+	if !ok {
+		return nil, false
+	}
+	return &proxy.OriginInfo{
+		Addr:                  selectOriginAddr(origin, false),
+		Port:                  origin.Port,
+		TLS:                   origin.Tls,
+		SNI:                   origin.SniHostname,
+		TLSInsecureSkipVerify: s.originTLSInsecureVerify,
+	}, true
+}
+
+// selectOriginAddr picks the best address from an origin. When IPv6 is
+// preferred and IPv6 addresses are available, the first IPv6 address is
+// returned. Otherwise falls back to IPv4 addresses, then the legacy
+// single-address field.
+func selectOriginAddr(o *pb.OriginServer, preferIPv6 bool) string {
+	if preferIPv6 && len(o.Ipv6Addresses) > 0 {
+		return o.Ipv6Addresses[0]
+	}
+	if len(o.Ipv4Addresses) > 0 {
+		return o.Ipv4Addresses[0]
+	}
+	if len(o.Ipv6Addresses) > 0 {
+		return o.Ipv6Addresses[0]
+	}
+	return o.Address
+}
+
+// proxyCertProvider adapts certstore.Store to proxy.CertProvider.
+type proxyCertProvider struct {
+	store *certstore.Store
+}
+
+func (p *proxyCertProvider) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return p.store.GetTLSCertificate(hello.ServerName)
+}
+
+// nodeRaftChecker adapts cluster.Node to health.RaftChecker.
+type nodeRaftChecker struct {
+	node *cluster.Node
+}
+
+func (n *nodeRaftChecker) RaftState() string { return n.node.RaftState() }
+func (n *nodeRaftChecker) IsLeader() bool    { return n.node.IsLeader() }
+
+// storeCertChecker adapts config.Store to health.CertChecker.
+type storeCertChecker struct {
+	store *config.Store
+}
+
+func (c *storeCertChecker) CertStatuses() []health.CertStatus {
+	metas := c.store.ListCertMeta()
+	statuses := make([]health.CertStatus, 0, len(metas))
+	for _, m := range metas {
+		if m.NotAfter == nil {
+			continue
+		}
+		expiry := m.NotAfter.AsTime()
+		days := int(math.Floor(time.Until(expiry).Hours() / 24))
+		statuses = append(statuses, health.CertStatus{
+			Domain:          m.Domain,
+			ExpiresAt:       expiry,
+			DaysUntilExpiry: days,
+			Warning:         days <= 14,
+		})
+	}
+	return statuses
+}
+
+// healthCheckerUpstream adapts proxy.HealthChecker to health.UpstreamChecker.
+type healthCheckerUpstream struct {
+	checker *proxy.HealthChecker
+}
+
+func (h *healthCheckerUpstream) UpstreamStatuses() map[string]bool {
+	return h.checker.Statuses()
+}
+
+// dnsEdgeHealthAdapter adapts proxy.HealthChecker to dns.EdgeHealthProvider.
+// Maps edge IPs to origin health status — if any origin at a datacenter is
+// unhealthy, the edge IP for that datacenter is considered unhealthy.
+type dnsEdgeHealthAdapter struct {
+	checker *proxy.HealthChecker
+}
+
+func (d *dnsEdgeHealthAdapter) IsEdgeHealthy(ip string) bool {
+	return d.checker.IsHealthy(ip)
+}
+
+// raftPeerLister derives peer addresses from the Raft configuration.
+type raftPeerLister struct {
+	node *cluster.Node
+}
+
+func (r *raftPeerLister) PeerAddresses() []string {
+	return r.node.PeerAddresses()
+}
+
+// uiRaftReader adapts cluster.Node to admin.RaftReader for the dashboard UI.
+type uiRaftReader struct {
+	node *cluster.Node
+}
+
+func (u *uiRaftReader) LocalID() string   { return u.node.LocalID() }
+func (u *uiRaftReader) RaftState() string { return u.node.RaftState() }
+func (u *uiRaftReader) IsLeader() bool    { return u.node.IsLeader() }
+
+func (u *uiRaftReader) LeaderID() string { return u.node.LeaderID() }
+func (u *uiRaftReader) RaftTerm() uint64 { return u.node.RaftTerm() }
+func (u *uiRaftReader) VoterCount() int  { return u.node.VoterCount() }
+
+// storeDomainLister adapts config.Store to acme.DomainLister.
+type storeDomainLister struct {
+	store *config.Store
+}
+
+func (s *storeDomainLister) ListConfiguredDomains() []string {
+	domains := s.store.ListDomains()
+	result := make([]string, 0, len(domains))
+	for _, dc := range domains {
+		result = append(result, dc.Domain)
+	}
+	return result
+}
+
+// certMetadataLister adapts config.Store to certimport.MetadataLister.
+type certMetadataLister struct {
+	store *config.Store
+}
+
+func (c *certMetadataLister) ListCertMetaDomains() []string {
+	metas := c.store.ListCertMeta()
+	domains := make([]string, 0, len(metas))
+	for _, m := range metas {
+		domains = append(domains, m.Domain)
+	}
+	return domains
+}
+
+// Compile-time interface assertions.
+var (
+	_ proxy.DomainStore         = (*proxyDomainStore)(nil)
+	_ proxy.OriginResolver      = (*proxyDomainStore)(nil)
+	_ proxy.CertProvider        = (*proxyCertProvider)(nil)
+	_ health.RaftChecker        = (*nodeRaftChecker)(nil)
+	_ health.CertChecker        = (*storeCertChecker)(nil)
+	_ health.UpstreamChecker    = (*healthCheckerUpstream)(nil)
+	_ waf.DomainConfigProvider  = (*storeWAFConfig)(nil)
+	_ waf.AuditLogger           = (*slogAuditLogger)(nil)
+	_ cache.DomainCacheChecker  = (*storeCacheChecker)(nil)
+	_ probe.ProbeConfig         = (*storeProbeConfig)(nil)
+	_ admin.RaftReader          = (*uiRaftReader)(nil)
+	_ admin.ClusterManager      = (*nodeClusterManager)(nil)
+	_ admin.ClusterInfoProvider = (*cluster.Node)(nil)
+	_ admin.CertRenewer         = (*acme.Manager)(nil)
+	_ admin.WAFReloader         = (*waf.Middleware)(nil)
+	_ admin.AnalyticsQuerier    = (*analytics.Engine)(nil)
+	_ proxy.GeoResolver         = (*proxyGeoAdapter)(nil)
+	_ rum.GeoResolver           = (*rumGeoAdapter)(nil)
+	_ rum.Recorder              = (*rumRecorderAdapter)(nil)
+	_ fetchproxy.KeyValidator   = (*fetchProxyKeyValidator)(nil)
+	_ acme.DomainLister         = (*storeDomainLister)(nil)
+	_ acme.ZoneResolver         = (*storeZoneResolver)(nil)
+	_ shield.OriginResolver     = (*shieldOriginResolver)(nil)
+	_ certimport.MetadataLister = (*certMetadataLister)(nil)
+	_ aurora.DomainResolver     = (*auroraDomainResolver)(nil)
+	_ aurora.GeoResolver        = (*auroraGeoAdapter)(nil)
+	_ corona.EdgeRegistry       = (*coronaEdgeRegistry)(nil)
+)
+
+// storeRenewalLockReader adapts config.Store to acme.RenewalLockReader.
+type storeRenewalLockReader struct {
+	store *config.Store
+}
+
+func (s *storeRenewalLockReader) GetRenewalLock(domain string) (*pb.CertRenewalLock, bool) {
+	return s.store.GetRenewalLock(domain)
+}
+
+// storeCertMetaReader adapts config.Store to acme.CertMetaReader.
+type storeCertMetaReader struct {
+	store *config.Store
+}
+
+func (s *storeCertMetaReader) GetCertMeta(domain string) (*pb.CertMetadata, bool) {
+	return s.store.GetCertMeta(domain)
+}
+
+func (s *storeCertMetaReader) ListCertMeta() []*pb.CertMetadata {
+	return s.store.ListCertMeta()
+}
+
+// storeWAFConfig adapts config.Store to waf.DomainConfigProvider.
+type storeWAFConfig struct {
+	store *config.Store
+}
+
+func (s *storeWAFConfig) WAFConfigForDomain(domain string) (waf.DomainWAFConfig, bool) {
+	dc, ok := s.store.GetDomain(domain)
+	if !ok {
+		return waf.DomainWAFConfig{}, false
+	}
+	return waf.DomainWAFConfig{
+		Enabled:       dc.WafEnabled,
+		ParanoiaLevel: int(dc.WafParanoiaLevel),
+		DetectionOnly: dc.WafDetectionOnly,
+	}, true
+}
+
+// slogAuditLogger implements waf.AuditLogger using structured logging.
+type slogAuditLogger struct {
+	logger *slog.Logger
+}
+
+func (l *slogAuditLogger) Log(entry waf.AuditEntry) {
+	l.logger.Warn("waf match",
+		"domain", entry.Domain,
+		"client_ip", entry.ClientIP,
+		"rule_id", entry.RuleID,
+		"severity", entry.Severity,
+		"action", entry.Action,
+		"uri", entry.URI,
+		"matched_data", entry.MatchedData,
+	)
+}
+
+// storeCacheChecker adapts config.Store to cache.DomainCacheChecker.
+type storeCacheChecker struct {
+	store *config.Store
+}
+
+func (s *storeCacheChecker) IsCacheEnabled(host string) bool {
+	dc, ok := s.store.GetDomain(host)
+	if !ok {
+		return false
+	}
+	return dc.CacheEnabled
+}
+
+// storeProbeConfig adapts config.Store to probe.ProbeConfig.
+type storeProbeConfig struct {
+	store *config.Store
+}
+
+func (s *storeProbeConfig) ProbeInjectEnabled(domain string) bool {
+	dc, ok := s.store.GetDomain(domain)
+	if !ok {
+		return false
+	}
+	return dc.ProbeInject
+}
+
+func (s *storeProbeConfig) ProbeExcludePrefixes(domain string) []string {
+	dc, ok := s.store.GetDomain(domain)
+	if !ok {
+		return nil
+	}
+	return dc.ProbeInjectExcludePrefixes
+}
+
+// proxyGeoAdapter bridges dns.GeoLookup to proxy.GeoResolver.
+type proxyGeoAdapter struct {
+	geo dns.GeoLookup
+}
+
+func (a *proxyGeoAdapter) Lookup(ip net.IP) *proxy.GeoResult {
+	result := a.geo.Lookup(ip)
+	if result == nil {
+		return nil
+	}
+	return &proxy.GeoResult{
+		CountryCode: result.CountryCode,
+		CityName:    result.CityName,
+		Latitude:    result.Latitude,
+		Longitude:   result.Longitude,
+	}
+}
+
+// nodeClusterManager bridges cluster.Node to admin.ClusterManager.
+type nodeClusterManager struct {
+	node *cluster.Node
+}
+
+func (n *nodeClusterManager) LeadershipTransfer() error {
+	future := n.node.Raft().LeadershipTransfer()
+	return future.Error()
+}
+
+func (n *nodeClusterManager) RemoveServer(id string) error {
+	future := n.node.Raft().RemoveServer(raft.ServerID(id), 0, 10*time.Second)
+	if err := future.Error(); err != nil {
+		return err
+	}
+	// Deregister edge node so DNS stops routing to it.
+	// Best-effort: log but don't fail the voter removal.
+	if err := n.node.DeregisterEdgeNode(id); err != nil {
+		slog.Warn("failed to deregister edge node after voter removal", "id", id, "error", err)
+	}
+	return nil
+}
+
+// rumGeoAdapter bridges dns.GeoLookup to rum.GeoResolver.
+type rumGeoAdapter struct {
+	geo dns.GeoLookup
+}
+
+func (a *rumGeoAdapter) Lookup(ip net.IP) (string, string) {
+	result := a.geo.Lookup(ip)
+	if result == nil {
+		return "XX", ""
+	}
+	return result.CountryCode, result.CityName
+}
+
+// rumRecorderAdapter is a no-op rum.Recorder. RUM data is recorded via
+// Prometheus histograms in the rum package; piping it into the proxy analytics
+// engine would pollute request metrics with semantically different data
+// (latency_ms stored as BytesIn, throughput as BytesOut).
+type rumRecorderAdapter struct{}
+
+func (a *rumRecorderAdapter) RecordRUM(string, string, string, float64, float64) {}
+
+// fetchProxyKeyValidator bridges admin.Service to fetchproxy.KeyValidator.
+type fetchProxyKeyValidator struct {
+	auth *admin.Service
+}
+
+func (v *fetchProxyKeyValidator) ValidateKey(key string) bool {
+	_, err := v.auth.VerifyAPIKey(key)
+	return err == nil
+}
+
+// auroraDomainResolver adapts config.Store to aurora.DomainResolver.
+type auroraDomainResolver struct {
+	store *config.Store
+}
+
+func (a *auroraDomainResolver) ResolveDomain(host string) (string, bool) {
+	_, ok := a.store.GetDomain(host)
+	if ok {
+		return host, true
+	}
+	return "", false
+}
+
+// sparkNodeValidator bridges cluster.Node to spark.NodeValidator.
+type sparkNodeValidator struct {
+	node *cluster.Node
+}
+
+func (v *sparkNodeValidator) IsNodeKnown(nodeID string) bool {
+	_, ok := v.node.GetEdgeNode(nodeID)
+	return ok
+}
+
+// coronaEdgeRegistry adapts cluster.Node to corona.EdgeRegistry. It is used by
+// the spark_pull host function to discover the migrate endpoint of another
+// edge node by ID. The migrate handler is mounted on the admin mux which is
+// host-routed via FLARON_ADMIN_HOST on TLS port 443, so the address returned
+// here is "<public-ip>:443". IPv4 is preferred; IPv6 is only used as a
+// fallback when no IPv4 address is configured.
+type coronaEdgeRegistry struct {
+	store *config.Store
+}
+
+func (r *coronaEdgeRegistry) GetEdgeNodeAddr(id string) (string, bool) {
+	node, ok := r.store.GetEdgeNode(id)
+	if !ok {
+		return "", false
+	}
+	if node.PublicIp != "" {
+		return node.PublicIp + ":443", true
+	}
+	if node.PublicIpv6 != "" {
+		return "[" + node.PublicIpv6 + "]:443", true
+	}
+	return "", false
+}
+
+// auroraGeoAdapter bridges dns.GeoLookup to aurora.GeoResolver.
+type auroraGeoAdapter struct {
+	geo dns.GeoLookup
+}
+
+func (a *auroraGeoAdapter) Lookup(ip string) (country, continent string) {
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return "", ""
+	}
+	result := a.geo.Lookup(parsed)
+	if result == nil {
+		return "", ""
+	}
+	return result.CountryCode, result.Continent
+}
+
+// storeZoneResolver adapts config.Store to acme.ZoneResolver for exact
+// authoritative zone matching during DNS-01 subdomain/wildcard challenges.
+type storeZoneResolver struct {
+	store *config.Store
+}
+
+func (r *storeZoneResolver) HasZone(zone string) bool {
+	_, ok := r.store.GetDNSZone(zone)
+	return ok
+}
+
+// shieldOriginResolver resolves a request hostname to its configured origin
+// server for Shield's declarative origin auth verification requests.
+type shieldOriginResolver struct {
+	store                   *config.Store
+	originTLSInsecureVerify bool
+}
+
+func (r *shieldOriginResolver) ResolveOrigin(host string) (shield.OriginTarget, bool) {
+	key := strings.ToLower(strings.TrimSpace(host))
+	dc, ok := r.store.GetDomain(key)
+	if !ok {
+		if idx := strings.IndexByte(key, '.'); idx > 0 && idx+1 < len(key) {
+			dc, ok = r.store.GetDomain("*." + key[idx+1:])
+		}
+	}
+	if !ok || dc.Origin == "" {
+		return shield.OriginTarget{}, false
+	}
+
+	if origin, originOk := r.store.GetOrigin(dc.Origin); originOk {
+		sni := origin.SniHostname
+		if sni == "" {
+			sni = strings.TrimPrefix(dc.Domain, "*.")
+		}
+		return shield.OriginTarget{
+			Addr:               selectOriginAddr(origin, dc.Ipv6Preferred),
+			Port:               origin.Port,
+			TLS:                origin.Tls,
+			SNI:                sni,
+			InsecureSkipVerify: r.originTLSInsecureVerify,
+		}, true
+	}
+
+	return shield.OriginTarget{
+		Addr:               dc.Origin,
+		Port:               80,
+		TLS:                false,
+		SNI:                strings.TrimPrefix(dc.Domain, "*."),
+		InsecureSkipVerify: r.originTLSInsecureVerify,
+	}, true
+}
+
+// cachePolicyFromProto converts a protobuf CachePolicyConfig (and optional
+// ShieldConfig for custom auth cookie names) into a runtime cache.Policy while
+// preserving generic default sensitive bypass prefixes.
+func cachePolicyFromProto(cp *pb.CachePolicyConfig, sc *pb.ShieldConfig) *cache.Policy {
+	authCookies := shieldAuthCookieNames(sc)
+	if cp == nil && len(authCookies) == 0 {
+		return nil
+	}
+
+	seen := make(map[string]struct{}, len(cache.DefaultBypassPathPrefixes))
+	bypasses := make([]string, 0, len(cache.DefaultBypassPathPrefixes))
+	for _, p := range cache.DefaultBypassPathPrefixes {
+		if _, exists := seen[p]; !exists {
+			seen[p] = struct{}{}
+			bypasses = append(bypasses, p)
+		}
+	}
+
+	pol := &cache.Policy{
+		BypassPathPrefixes: bypasses,
+		AuthCookieNames:    authCookies,
+	}
+	if cp == nil {
+		return pol
+	}
+
+	for _, p := range cp.BypassPathPrefixes {
+		if p == "" {
+			continue
+		}
+		if _, exists := seen[p]; !exists {
+			seen[p] = struct{}{}
+			pol.BypassPathPrefixes = append(pol.BypassPathPrefixes, p)
+		}
+	}
+
+	rules := make([]cache.PathRule, 0, len(cp.PathRules))
+	for _, pr := range cp.PathRules {
+		if pr == nil || pr.PathPrefix == "" {
+			continue
+		}
+		rules = append(rules, cache.PathRule{
+			PathPrefix: pr.PathPrefix,
+			TTL:        time.Duration(pr.TtlSeconds) * time.Second,
+			Bypass:     pr.Bypass,
+		})
+	}
+
+	pol.CacheUnauthHTML = cp.CacheUnauthHtml
+	pol.CacheUnauthJSON = cp.CacheUnauthJson
+	pol.DefaultUnauthTTL = time.Duration(cp.DefaultUnauthTtlSeconds) * time.Second
+	pol.StaleWhileRevalidate = time.Duration(cp.StaleWhileRevalidateSeconds) * time.Second
+	pol.PathRules = rules
+	return pol
+}
+
+func shieldAuthCookieNames(sc *pb.ShieldConfig) []string {
+	if sc == nil || sc.Auth == nil || !sc.Auth.Enabled {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(name string) {
+		n := strings.TrimSpace(name)
+		if n == "" {
+			return
+		}
+		lower := strings.ToLower(n)
+		if _, ok := seen[lower]; ok {
+			return
+		}
+		seen[lower] = struct{}{}
+		out = append(out, n)
+	}
+	add(sc.Auth.CookieName)
+	for _, rule := range sc.Auth.Rules {
+		if rule == nil {
+			continue
+		}
+		for _, cname := range rule.CookieNames {
+			add(cname)
+		}
+	}
+	return out
+}

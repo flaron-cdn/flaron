@@ -1,0 +1,2258 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"math/rand"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/flaron-cdn/flaron/internal/acme"
+	"github.com/flaron-cdn/flaron/internal/admin"
+	"github.com/flaron-cdn/flaron/internal/analytics"
+	"github.com/flaron-cdn/flaron/internal/aurora"
+	"github.com/flaron-cdn/flaron/internal/beam"
+	"github.com/flaron-cdn/flaron/internal/cache"
+	"github.com/flaron-cdn/flaron/internal/certimport"
+	"github.com/flaron-cdn/flaron/internal/certstore"
+	"github.com/flaron-cdn/flaron/internal/cluster"
+	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"github.com/flaron-cdn/flaron/internal/configimport"
+	"github.com/flaron-cdn/flaron/internal/corona"
+	"github.com/flaron-cdn/flaron/internal/dns"
+	"github.com/flaron-cdn/flaron/internal/edgeops"
+	"github.com/flaron-cdn/flaron/internal/fetchproxy"
+	"github.com/flaron-cdn/flaron/internal/halo"
+	"github.com/flaron-cdn/flaron/internal/health"
+	"github.com/flaron-cdn/flaron/internal/metrics"
+	"github.com/flaron-cdn/flaron/internal/nebula"
+	nebuladist "github.com/flaron-cdn/flaron/internal/nebula/dist"
+	nebulastore "github.com/flaron-cdn/flaron/internal/nebula/store"
+	"github.com/flaron-cdn/flaron/internal/pipeline"
+	"github.com/flaron-cdn/flaron/internal/plasma"
+	"github.com/flaron-cdn/flaron/internal/probe"
+	speed "github.com/flaron-cdn/flaron/internal/probes/speed"
+	"github.com/flaron-cdn/flaron/internal/proxy"
+	"github.com/flaron-cdn/flaron/internal/rum"
+	"github.com/flaron-cdn/flaron/internal/sdnotify"
+	"github.com/flaron-cdn/flaron/internal/secrets"
+	"github.com/flaron-cdn/flaron/internal/shield"
+	"github.com/flaron-cdn/flaron/internal/spark"
+	"github.com/flaron-cdn/flaron/internal/waf"
+	webrtcpkg "github.com/flaron-cdn/flaron/internal/webrtc"
+	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/net/http2"
+	"golang.org/x/sync/errgroup"
+	"google.golang.org/protobuf/proto"
+)
+
+var Version = "dev"
+
+func main() {
+	if len(os.Args) < 2 {
+		printUsage()
+		os.Exit(1)
+	}
+
+	logger := setupLogger()
+
+	switch os.Args[1] {
+	case "init":
+		if err := runInit(logger); err != nil {
+			logger.Error("init failed", "error", err)
+			os.Exit(1)
+		}
+	case "join":
+		if err := runJoin(logger); err != nil {
+			logger.Error("join failed", "error", err)
+			os.Exit(1)
+		}
+	case "serve":
+		if err := runServe(logger); err != nil {
+			logger.Error("serve failed", "error", err)
+			os.Exit(1)
+		}
+	case "import-certs":
+		if err := runImportCerts(logger); err != nil {
+			logger.Error("import-certs failed", "error", err)
+			os.Exit(1)
+		}
+	case "version":
+		fmt.Printf("flaron %s\n", Version)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n", os.Args[1])
+		printUsage()
+		os.Exit(1)
+	}
+}
+
+func printUsage() {
+	fmt.Fprintf(os.Stderr, `Usage: flaron <command>
+
+Commands:
+  init          Bootstrap a new single-node cluster
+  join          Join an existing cluster
+  serve         Start serving (after init or join)
+  import-certs  Import PEM certs from Caddy dir into encrypted certstore
+  version       Print version
+
+Environment variables:
+  FLARON_NODE_ID         Node identifier (required)
+  FLARON_NODE_SECRET     Symmetric key for cert encryption (required)
+  FLARON_RAFT_BIND       Raft transport bind address (default: 0.0.0.0:4647)
+  FLARON_RAFT_ADVERTISE  Raft advertised address (for NAT/cloud where bind != public)
+  FLARON_PEERS           Comma-separated peer addresses for join
+  FLARON_DATA_DIR        Data directory (default: /var/lib/flaron)
+  FLARON_LOG_LEVEL       Log level: debug, info, warn, error (default: info)
+  FLARON_LOG_FORMAT      Log format: json, text (default: json)
+  FLARON_NS_DOMAIN       Default NS domain for auto-populated zones
+  FLARON_ADMIN_USER      Bootstrap admin username (init only)
+  FLARON_ADMIN_PASS      Bootstrap admin password (init only)
+  FLARON_PUBLIC_IP         Public IPv4 for edge node DNS registration
+  FLARON_PUBLIC_IPV6       Public IPv6 for edge node DNS registration
+  FLARON_LOCATION          Edge node location name (e.g. "sydney")
+  FLARON_ADMIN_HOST        Hostname for admin UI on port 443 (host-routed)
+  FLARON_PROBE_HOST        Hostname for speed probe script injection
+  FLARON_IMPORT_CERTS_DIR  Import PEM certs from this dir on startup (serve)
+  FLARON_CERT_IMPORT_DIR   Alias for import-certs --dir
+`)
+}
+
+func setupLogger() *slog.Logger {
+	level := slog.LevelInfo
+	switch strings.ToLower(envOr("FLARON_LOG_LEVEL", "info")) {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	}
+
+	opts := &slog.HandlerOptions{Level: level}
+
+	var handler slog.Handler
+	if envOr("FLARON_LOG_FORMAT", "json") == "text" {
+		handler = slog.NewTextHandler(os.Stderr, opts)
+	} else {
+		handler = slog.NewJSONHandler(os.Stderr, opts)
+	}
+
+	nodeID := envOr("FLARON_NODE_ID", "unknown")
+	logger := slog.New(handler).With("node_id", nodeID)
+	slog.SetDefault(logger)
+	return logger
+}
+
+func runInit(logger *slog.Logger) error {
+	nodeID := os.Getenv("FLARON_NODE_ID")
+	if nodeID == "" {
+		return fmt.Errorf("FLARON_NODE_ID is required")
+	}
+
+	dataDir := envOr("FLARON_DATA_DIR", "/var/lib/flaron")
+	bindAddr := envOr("FLARON_RAFT_BIND", fmt.Sprintf("0.0.0.0:%d", cluster.DefaultRaftPort))
+
+	clusterTLS, err := resolveClusterTLS(logger)
+	if err != nil {
+		return err
+	}
+
+	logger.Info("bootstrapping new cluster", "node_id", nodeID, "data_dir", dataDir)
+
+	node, err := cluster.NewNode(cluster.NodeConfig{
+		NodeID:        nodeID,
+		BindAddr:      bindAddr,
+		AdvertiseAddr: os.Getenv("FLARON_RAFT_ADVERTISE"),
+		DataDir:       dataDir,
+		Bootstrap:     true,
+		Logger:        logger,
+		TLS:           clusterTLS,
+	})
+	if err != nil {
+		return fmt.Errorf("create node: %w", err)
+	}
+
+	// Single-node bootstrap requires an election cycle (~1-3s) before this
+	// node becomes leader. Apply calls will fail until leadership is acquired.
+	deadline := time.Now().Add(10 * time.Second)
+	for !node.IsLeader() {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for Raft leadership after bootstrap")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	logger.Info("raft leadership acquired")
+
+	if configFile := os.Getenv("FLARON_CONFIG"); configFile != "" {
+		if err := importConfig(node, configFile, logger); err != nil {
+			return fmt.Errorf("import config: %w", err)
+		}
+	}
+
+	if err := bootstrapAdmin(node, logger); err != nil {
+		return fmt.Errorf("bootstrap admin: %w", err)
+	}
+
+	logger.Info("cluster bootstrapped, starting services")
+	return serve(node, logger, clusterTLS)
+}
+
+func bootstrapAdmin(node *cluster.Node, logger *slog.Logger) error {
+	username := os.Getenv("FLARON_ADMIN_USER")
+	password := os.Getenv("FLARON_ADMIN_PASS")
+	if username == "" || password == "" {
+		return nil
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("hash admin password: %w", err)
+	}
+
+	user := &pb.User{
+		Username:       username,
+		PasswordHash:   hash,
+		Role:           pb.UserRole_ADMIN,
+		AllowedDomains: []string{"*"},
+	}
+
+	payload, err := proto.Marshal(user)
+	if err != nil {
+		return fmt.Errorf("marshal admin user: %w", err)
+	}
+
+	entry := &pb.RaftLogEntry{
+		Type:    pb.EntryType_USER_CREATE,
+		Payload: payload,
+	}
+
+	if err := node.Apply(entry, 10*time.Second); err != nil {
+		return fmt.Errorf("apply admin user: %w", err)
+	}
+
+	logger.Info("bootstrapped admin user", "username", username)
+	return nil
+}
+
+func importConfig(node *cluster.Node, path string, logger *slog.Logger) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read config file: %w", err)
+	}
+
+	cfg, err := configimport.Parse(data)
+	if err != nil {
+		return fmt.Errorf("parse config: %w", err)
+	}
+
+	errs := configimport.Validate(cfg)
+	if len(errs) > 0 {
+		for _, e := range errs {
+			logger.Error("config validation error", "error", e)
+		}
+		return fmt.Errorf("config validation failed with %d errors", len(errs))
+	}
+
+	result, err := configimport.ToProto(cfg)
+	if err != nil {
+		return fmt.Errorf("convert config to proto: %w", err)
+	}
+	raftTimeout := 10 * time.Second
+
+	for _, origin := range result.Origins {
+		payload, err := proto.Marshal(origin)
+		if err != nil {
+			return fmt.Errorf("marshal origin %s: %w", origin.Name, err)
+		}
+		entry := &pb.RaftLogEntry{
+			Type:    pb.EntryType_ORIGIN_UPDATE,
+			Payload: payload,
+		}
+		if err := node.Apply(entry, raftTimeout); err != nil {
+			return fmt.Errorf("apply origin %s: %w", origin.Name, err)
+		}
+		logger.Info("imported origin", "name", origin.Name)
+	}
+
+	for _, domain := range result.Domains {
+		payload, err := proto.Marshal(domain)
+		if err != nil {
+			return fmt.Errorf("marshal domain %s: %w", domain.Domain, err)
+		}
+		entry := &pb.RaftLogEntry{
+			Type:    pb.EntryType_CONFIG_UPDATE,
+			Payload: payload,
+		}
+		if err := node.Apply(entry, raftTimeout); err != nil {
+			return fmt.Errorf("apply domain %s: %w", domain.Domain, err)
+		}
+		logger.Info("imported domain", "domain", domain.Domain)
+	}
+
+	for _, group := range result.NameserverGroups {
+		payload, err := proto.Marshal(group)
+		if err != nil {
+			return fmt.Errorf("marshal nameserver group %s: %w", group.Name, err)
+		}
+		entry := &pb.RaftLogEntry{
+			Type:    pb.EntryType_NAMESERVER_GROUP_CHANGE,
+			Payload: payload,
+		}
+		if err := node.Apply(entry, raftTimeout); err != nil {
+			return fmt.Errorf("apply nameserver group %s: %w", group.Name, err)
+		}
+		logger.Info("imported nameserver group", "name", group.Name, "nameservers", len(group.Nameservers))
+	}
+
+	for _, zone := range result.Zones {
+		payload, err := proto.Marshal(zone)
+		if err != nil {
+			return fmt.Errorf("marshal zone %s: %w", zone.Zone, err)
+		}
+		entry := &pb.RaftLogEntry{
+			Type:    pb.EntryType_DNS_ZONE_CHANGE,
+			Payload: payload,
+		}
+		if err := node.Apply(entry, raftTimeout); err != nil {
+			return fmt.Errorf("apply zone %s: %w", zone.Zone, err)
+		}
+		logger.Info("imported zone", "zone", zone.Zone)
+	}
+
+	for _, record := range result.Records {
+		payload, err := proto.Marshal(record)
+		if err != nil {
+			return fmt.Errorf("marshal record %s/%s: %w", record.Zone, record.Name, err)
+		}
+		entry := &pb.RaftLogEntry{
+			Type:    pb.EntryType_DNS_RECORD_CHANGE,
+			Payload: payload,
+		}
+		if err := node.Apply(entry, raftTimeout); err != nil {
+			return fmt.Errorf("apply record %s/%s: %w", record.Zone, record.Name, err)
+		}
+	}
+
+	for _, user := range result.Users {
+		payload, err := proto.Marshal(user)
+		if err != nil {
+			return fmt.Errorf("marshal user %s: %w", user.Username, err)
+		}
+		entry := &pb.RaftLogEntry{
+			Type:    pb.EntryType_USER_CREATE,
+			Payload: payload,
+		}
+		if err := node.Apply(entry, raftTimeout); err != nil {
+			return fmt.Errorf("apply user %s: %w", user.Username, err)
+		}
+		logger.Info("imported user", "username", user.Username, "role", user.Role.String())
+	}
+
+	logger.Info("config import complete",
+		"origins", len(result.Origins),
+		"domains", len(result.Domains),
+		"nameserver_groups", len(result.NameserverGroups),
+		"zones", len(result.Zones),
+		"records", len(result.Records),
+		"users", len(result.Users),
+	)
+	return nil
+}
+
+func runJoin(logger *slog.Logger) error {
+	nodeID := os.Getenv("FLARON_NODE_ID")
+	if nodeID == "" {
+		return fmt.Errorf("FLARON_NODE_ID is required")
+	}
+
+	peers := os.Getenv("FLARON_PEERS")
+	if peers == "" {
+		return fmt.Errorf("FLARON_PEERS is required for join")
+	}
+
+	dataDir := envOr("FLARON_DATA_DIR", "/var/lib/flaron")
+	bindAddr := envOr("FLARON_RAFT_BIND", fmt.Sprintf("0.0.0.0:%d", cluster.DefaultRaftPort))
+
+	clusterTLS, err := resolveClusterTLS(logger)
+	if err != nil {
+		return err
+	}
+
+	logger.Info("joining cluster", "node_id", nodeID, "peers", peers)
+
+	node, err := cluster.NewNode(cluster.NodeConfig{
+		NodeID:        nodeID,
+		BindAddr:      bindAddr,
+		AdvertiseAddr: os.Getenv("FLARON_RAFT_ADVERTISE"),
+		DataDir:       dataDir,
+		Logger:        logger,
+		TLS:           clusterTLS,
+	})
+	if err != nil {
+		return fmt.Errorf("create node: %w", err)
+	}
+
+	joinReq := cluster.JoinRequest{
+		NodeID:  nodeID,
+		Address: string(node.LocalAddr()),
+	}
+
+	body, err := json.Marshal(joinReq)
+	if err != nil {
+		return fmt.Errorf("marshal join request: %w", err)
+	}
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	scheme := "http"
+	if clusterTLS != nil {
+		tc, err := cluster.LoadTLSConfig(*clusterTLS)
+		if err != nil {
+			return fmt.Errorf("load join client TLS: %w", err)
+		}
+		client.Transport = &http.Transport{TLSClientConfig: tc}
+		scheme = "https"
+	}
+
+	var joined bool
+	for _, peer := range strings.Split(peers, ",") {
+		peer = strings.TrimSpace(peer)
+		if peer == "" {
+			continue
+		}
+
+		internalAddr := cluster.InternalAddrFromRaft(peer)
+		url := fmt.Sprintf("%s://%s/internal/join", scheme, internalAddr)
+		resp, err := client.Post(url, "application/json", bytes.NewReader(body))
+		if err != nil {
+			logger.Warn("join request failed", "peer", peer, "error", err)
+			continue
+		}
+		resp.Body.Close()
+
+		if resp.StatusCode == http.StatusOK {
+			logger.Info("joined via peer", "peer", peer)
+			joined = true
+			break
+		}
+		logger.Warn("join rejected by peer", "peer", peer, "status", resp.StatusCode)
+	}
+
+	if !joined {
+		return fmt.Errorf("failed to join any peer from: %s", peers)
+	}
+
+	// Wait for the Raft snapshot to be applied so the config store
+	// has metadata (cert entries, domains, etc.) before services start.
+	snapshotDeadline := time.Now().Add(30 * time.Second)
+	for node.Store().RaftIndex() == 0 {
+		if time.Now().After(snapshotDeadline) {
+			logger.Warn("timed out waiting for snapshot, proceeding with empty store")
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	logger.Info("joined cluster, starting services", "raft_index", node.Store().RaftIndex())
+	return serve(node, logger, clusterTLS)
+}
+
+func runImportCerts(logger *slog.Logger) error {
+	nodeID := os.Getenv("FLARON_NODE_ID")
+	if nodeID == "" {
+		return fmt.Errorf("FLARON_NODE_ID is required")
+	}
+	secret := os.Getenv("FLARON_NODE_SECRET")
+	if secret == "" {
+		return fmt.Errorf("FLARON_NODE_SECRET is required")
+	}
+
+	var certsDir string
+	var force bool
+	for _, arg := range os.Args[2:] {
+		if strings.HasPrefix(arg, "--dir=") {
+			certsDir = strings.TrimPrefix(arg, "--dir=")
+		}
+		if arg == "--force" {
+			force = true
+		}
+	}
+	if certsDir == "" {
+		certsDir = os.Getenv("FLARON_CERT_IMPORT_DIR")
+	}
+	if certsDir == "" {
+		return fmt.Errorf("usage: flaron import-certs --dir=/etc/caddy/certs/ [--force]")
+	}
+
+	dataDir := envOr("FLARON_DATA_DIR", "/var/lib/flaron")
+	bindAddr := envOr("FLARON_RAFT_BIND", fmt.Sprintf("0.0.0.0:%d", cluster.DefaultRaftPort))
+
+	clusterTLS, err := resolveClusterTLS(logger)
+	if err != nil {
+		return err
+	}
+
+	node, err := cluster.NewNode(cluster.NodeConfig{
+		NodeID:        nodeID,
+		BindAddr:      bindAddr,
+		AdvertiseAddr: os.Getenv("FLARON_RAFT_ADVERTISE"),
+		DataDir:       dataDir,
+		Logger:        logger,
+		TLS:           clusterTLS,
+	})
+	if err != nil {
+		return fmt.Errorf("create node: %w", err)
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	for !node.IsLeader() {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for Raft leadership")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	encKey := deriveKey(secret, "certstore")
+	cs, err := certstore.NewStore(dataDir+"/certs", encKey)
+	if err != nil {
+		return fmt.Errorf("create certstore: %w", err)
+	}
+	if err := cs.LoadFromDisk(); err != nil {
+		return fmt.Errorf("load certs from disk: %w", err)
+	}
+
+	httpClient, err := clusterHTTPClient(clusterTLS)
+	if err != nil {
+		return err
+	}
+	certDist := acme.NewHTTPDistributor(httpClient)
+
+	result, importErr := certimport.Import(certimport.Config{
+		Dir:         certsDir,
+		Store:       cs,
+		Raft:        node,
+		Force:       force,
+		Metadata:    &certMetadataLister{store: node.Store()},
+		Distributor: certDist,
+		Peers:       node,
+	})
+	if importErr != nil {
+		return fmt.Errorf("import certs: %w", importErr)
+	}
+
+	for _, e := range result.Errors {
+		logger.Warn("cert import error", "error", e)
+	}
+
+	logger.Info("cert import complete",
+		"imported", result.Imported,
+		"skipped", result.Skipped,
+		"failed", result.Failed,
+		"cleaned", result.Cleaned,
+		"push_errors", result.PushErrors,
+	)
+
+	return node.Shutdown()
+}
+
+func runServe(logger *slog.Logger) error {
+	nodeID := os.Getenv("FLARON_NODE_ID")
+	if nodeID == "" {
+		return fmt.Errorf("FLARON_NODE_ID is required")
+	}
+
+	dataDir := envOr("FLARON_DATA_DIR", "/var/lib/flaron")
+	bindAddr := envOr("FLARON_RAFT_BIND", fmt.Sprintf("0.0.0.0:%d", cluster.DefaultRaftPort))
+
+	clusterTLS, err := resolveClusterTLS(logger)
+	if err != nil {
+		return err
+	}
+
+	logger.Info("starting from existing state", "node_id", nodeID, "data_dir", dataDir)
+
+	node, err := cluster.NewNode(cluster.NodeConfig{
+		NodeID:        nodeID,
+		BindAddr:      bindAddr,
+		AdvertiseAddr: os.Getenv("FLARON_RAFT_ADVERTISE"),
+		DataDir:       dataDir,
+		Logger:        logger,
+		TLS:           clusterTLS,
+	})
+	if err != nil {
+		return fmt.Errorf("create node: %w", err)
+	}
+
+	waitForRaftReplay(node, 15*time.Second, logger)
+
+	return serve(node, logger, clusterTLS)
+}
+
+// waitForRaftReplay waits for a restarted Raft node to finish replaying its
+// persisted BoltDB log / snapshot into the in-memory config.Store before
+// startup inspects domains for extra listeners, Shield/Cache stores, or certs.
+func waitForRaftReplay(node *cluster.Node, timeout time.Duration, logger *slog.Logger) {
+	lastIdx := node.Raft().LastIndex()
+	if lastIdx == 0 {
+		return
+	}
+
+	deadline := time.Now().Add(timeout)
+	for {
+		if node.IsLeader() {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				remaining = time.Second
+			}
+			if err := node.Raft().Barrier(remaining).Error(); err == nil {
+				logger.Info("raft replay complete (leader barrier)",
+					"applied_index", node.Raft().AppliedIndex(),
+					"last_index", lastIdx,
+					"domains", len(node.Store().ListDomains()),
+				)
+				return
+			}
+		}
+
+		applied := node.Raft().AppliedIndex()
+		if applied >= lastIdx {
+			logger.Info("raft replay complete",
+				"applied_index", applied,
+				"last_index", lastIdx,
+				"domains", len(node.Store().ListDomains()),
+			)
+			return
+		}
+
+		if time.Now().After(deadline) {
+			logger.Warn("timed out waiting for raft FSM replay, continuing with current state",
+				"applied_index", applied,
+				"last_index", lastIdx,
+				"raft_state", node.RaftState(),
+			)
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfig) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	g, ctx := errgroup.WithContext(ctx)
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	g.Go(func() error {
+		select {
+		case sig := <-sigCh:
+			logger.Info("received signal, shutting down", "signal", sig)
+			cancel()
+			return nil
+		case <-ctx.Done():
+			return nil
+		}
+	})
+
+	secret := os.Getenv("FLARON_NODE_SECRET")
+	if secret == "" {
+		return fmt.Errorf("FLARON_NODE_SECRET is required")
+	}
+	nodeID := envOr("FLARON_NODE_ID", "unknown")
+	dataDir := envOr("FLARON_DATA_DIR", "/var/lib/flaron")
+
+	secretStore, err := secrets.NewStore(deriveKey(secret, "secrets"))
+	if err != nil {
+		return fmt.Errorf("create secret store: %w", err)
+	}
+	if configSecrets := node.Store().GetDomainSecrets(); len(configSecrets) > 0 {
+		if err := admin.SecretStoreSync(secretStore, configSecrets); err != nil {
+			return fmt.Errorf("sync secrets from config store: %w", err)
+		}
+	}
+	node.FSM().SetSecretChangeFunc(func(domain, key string, encryptedValue []byte) {
+		if len(encryptedValue) == 0 {
+			secretStore.Delete(domain, key)
+			return
+		}
+		plaintext, err := secretStore.Decrypt(encryptedValue)
+		if err != nil {
+			logger.Error("failed to decrypt secret from FSM", "domain", domain, "key", key, "error", err)
+			return
+		}
+		secretStore.Set(domain, key, string(plaintext))
+	})
+
+	snowflakeNodeID := int64(nodeIDHash(nodeID) % 1024)
+	snowflakeGen, err := edgeops.NewSnowflakeGenerator(snowflakeNodeID)
+	if err != nil {
+		return fmt.Errorf("create snowflake generator: %w", err)
+	}
+
+	serveHTTPClient, err := clusterHTTPClient(clusterTLS)
+	if err != nil {
+		return err
+	}
+	serveCertDist := acme.NewHTTPDistributor(serveHTTPClient)
+	cs, geoReader, geoWatcher, err := setupCerts(node, logger, secret, dataDir, serveCertDist)
+	if err != nil {
+		return err
+	}
+	if geoWatcher != nil {
+		defer geoWatcher.Close()
+	}
+
+	metricsReg := prometheus.NewRegistry()
+	metricsCollector := metrics.NewCollector(metricsReg)
+
+	p, err := setupProxy(node, logger, cs, geoReader, nodeID, dataDir, secret, secretStore, snowflakeGen, metricsCollector)
+	if err != nil {
+		return err
+	}
+	defer p.analyticsDB.Close()
+
+	node.FSM().SetDomainDeleteFunc(func(domain string) {
+		p.sparkStore.Clear(domain)
+		p.plasmaStore.DeleteNamespace(domain)
+		logger.Info("domain deleted, cleaned up spark+plasma", "domain", domain)
+	})
+
+	syncAuroraStore(node, p.auroraStore, logger)
+	syncHaloStore(node, p.haloStore, logger)
+	syncShieldStore(node, p.shieldStore, p.cachePolicyStore, logger)
+	syncCachePolicyStore(node, p.cachePolicyStore, logger)
+	syncFlareStore(node, p.coronaRuntime, p.flareStore, logger)
+
+	dnsSrv := setupDNS(node, logger, geoReader, p.healthChecker)
+
+	acmeMgr, err := setupACME(node, logger, cs, nodeID, dataDir, clusterTLS)
+	if err != nil {
+		return err
+	}
+
+	var cachePurgeFn func(string)
+	if p.responseCache != nil {
+		cachePurgeFn = p.responseCache.Purge
+	}
+	adminSrv, err := setupAdmin(node, logger, secret, cs, p.analyticsEngine, p.healthChecker, acmeMgr, p.wafMiddleware, p.auroraStore, secretStore, clusterTLS, metricsReg, p.proxySrv.SetDraining, cachePurgeFn)
+	if err != nil {
+		return err
+	}
+
+	migrateHandler := spark.NewMigrateHandler(p.sparkStore, nodeID, &sparkNodeValidator{node: node}).
+		WithLogger(logger.With("component", "spark-migrate"))
+	adminSrv.mux.Handle("POST /internal/spark/migrate", migrateHandler)
+
+	if _, err := setupNebulaDist(g, ctx, adminSrv.mux, node, logger, dataDir, clusterTLS); err != nil {
+		return err
+	}
+
+	if err := setupOptionalServices(g, ctx, adminSrv.mux, adminSrv.auth, node, logger, geoReader, adminSrv.metricsReg, nodeID); err != nil {
+		return err
+	}
+
+	adminSrv.finalize()
+
+	if adminHost := os.Getenv("FLARON_ADMIN_HOST"); adminHost != "" {
+		p.httpsServer.Handler = &hostRouter{
+			adminHost:    adminHost,
+			adminHandler: adminSrv.publicHandler,
+			proxyHandler: p.httpsServer.Handler,
+		}
+		logger.Info("admin UI host-routed on HTTPS", "admin_host", adminHost)
+
+		// Issue a self-signed cert for the admin hostname so TLS handshakes succeed.
+		if _, err := cs.Get(adminHost); err != nil {
+			selfSigned := acme.NewSelfSignedIssuer(365 * 24 * time.Hour)
+			bundle, issueErr := selfSigned.Issue(context.Background(), adminHost, nil)
+			if issueErr != nil {
+				logger.Warn("failed to issue self-signed cert for admin host", "host", adminHost, "error", issueErr)
+			} else {
+				if _, putErr := cs.Put(adminHost, bundle); putErr != nil {
+					logger.Warn("failed to store admin host cert", "host", adminHost, "error", putErr)
+				} else {
+					logger.Info("issued self-signed cert for admin host", "host", adminHost)
+				}
+			}
+		}
+	}
+
+	p.start(g, ctx, logger)
+	g.Go(func() error { return dnsSrv.Start(ctx) })
+	g.Go(func() error {
+		return acmeMgr.Start(ctx)
+	})
+	g.Go(func() error {
+		acmeMgr.PullMissingCertsRetry(ctx)
+		return nil
+	})
+	g.Go(func() error { p.healthChecker.Start(ctx); return nil })
+	p.startAnalytics(g, ctx, logger)
+	adminSrv.start(g, ctx, logger)
+
+	g.Go(func() error {
+		<-ctx.Done()
+		_ = sdnotify.Stopping()
+
+		logger.Info("shutting down corona runtime")
+		if err := p.coronaRuntime.Close(context.Background()); err != nil {
+			logger.Warn("corona runtime close failed", "error", err)
+		}
+		logger.Info("shutting down spark store")
+		p.sparkStore.Close()
+		if p.responseCache != nil {
+			p.responseCache.Close()
+		}
+
+		if p.plasmaGossip != nil {
+			logger.Info("shutting down plasma gossip")
+			if err := p.plasmaGossip.Shutdown(); err != nil {
+				logger.Warn("plasma gossip shutdown failed", "error", err)
+			}
+		}
+
+		logger.Info("shutting down raft node")
+		if node.IsLeader() {
+			logger.Info("transferring leadership before shutdown")
+			if future := node.Raft().LeadershipTransfer(); future.Error() != nil {
+				logger.Warn("leadership transfer failed", "error", future.Error())
+			}
+		}
+		return node.Shutdown()
+	})
+
+	g.Go(func() error {
+		return registerLocalEdgeNode(ctx, node, nodeID, logger, clusterTLS)
+	})
+
+	logger.Info("flaron started",
+		"raft_bind", node.LocalAddr(),
+		"is_leader", node.IsLeader(),
+		"https", p.httpsAddr,
+		"http", p.httpAddr,
+		"dns", envOr("FLARON_DNS_ADDR", "0.0.0.0:53"),
+		"internal", adminSrv.addr,
+	)
+
+	if err := sdnotify.Ready(); err != nil {
+		logger.Warn("sd_notify ready failed", "error", err)
+	}
+
+	return g.Wait()
+}
+
+// Backoff bounds for the edge-node self-registration retry loop. 1s baseline
+// keeps the first retry snappy after a transient leader blip; 30s ceiling
+// prevents idle hammering when a cluster is genuinely leaderless.
+const (
+	registerMinBackoff = 1 * time.Second
+	registerMaxBackoff = 30 * time.Second
+)
+
+// registerLocalEdgeNode ensures this node is present in the cluster edge
+// registry. It tries the direct Raft Apply fast-path first (succeeds only on
+// the leader). If that returns ErrNotLeader it POSTs to the leader via the
+// /internal/cluster/register endpoint, which follows 307-redirects when the
+// node's view of the leader is stale. Retries forever with exponential
+// backoff until the ctx is cancelled — the self-registration lifetime is
+// bounded by the process lifetime.
+func registerLocalEdgeNode(ctx context.Context, node *cluster.Node, nodeID string, logger *slog.Logger, clusterTLS *cluster.TLSConfig) error {
+	req, ok := buildRegisterRequest(nodeID, node, logger)
+	if !ok {
+		return nil
+	}
+	client, err := clusterHTTPClient(clusterTLS)
+	if err != nil {
+		return err
+	}
+	backoff := registerMinBackoff
+	for attempt := 1; ; attempt++ {
+		err := attemptRegister(ctx, node, client, req, logger)
+		if err == nil {
+			logger.Info("registered edge node",
+				"id", req.NodeID, "location", req.Location,
+				"public_ip", req.PublicIP, "public_ipv6", req.PublicIPv6,
+			)
+			return nil
+		}
+		logger.Warn("edge node registration pending, will retry",
+			"attempt", attempt, "backoff", backoff, "error", err,
+		)
+		if sleepWithJitter(ctx, backoff) {
+			return nil
+		}
+		if backoff *= 2; backoff > registerMaxBackoff {
+			backoff = registerMaxBackoff
+		}
+	}
+}
+
+// sleepWithJitter sleeps for backoff ±10% so a simultaneous cluster restart
+// doesn't have every follower retry in lockstep and hammer the newly-elected
+// leader. Returns true if ctx expired during the sleep.
+func sleepWithJitter(ctx context.Context, backoff time.Duration) bool {
+	jittered := backoff + time.Duration(rand.Int63n(int64(backoff/5)+1)) - backoff/10
+	select {
+	case <-ctx.Done():
+		return true
+	case <-time.After(jittered):
+		return false
+	}
+}
+
+// buildRegisterRequest assembles a RegisterRequest from env vars and applies
+// the same Normalize/Validate pass the HTTP handler enforces, so the leader
+// fast-path can't stamp garbage (whitespace, bad IPs, oversized fields) into
+// its own registry entry. Returns ok=false (and logs a warning) when the
+// public IP is unset or any field fails validation.
+func buildRegisterRequest(nodeID string, node *cluster.Node, logger *slog.Logger) (cluster.RegisterRequest, bool) {
+	if envOr("FLARON_PUBLIC_IP", "") == "" {
+		logger.Warn("FLARON_PUBLIC_IP not set, edge node will not appear in DNS")
+		return cluster.RegisterRequest{}, false
+	}
+	req := cluster.RegisterRequest{
+		NodeID:      nodeID,
+		Location:    envOr("FLARON_LOCATION", ""),
+		PublicIP:    envOr("FLARON_PUBLIC_IP", ""),
+		PublicIPv6:  envOr("FLARON_PUBLIC_IPV6", ""),
+		Continent:   envOr("FLARON_CONTINENT", ""),
+		Country:     envOr("FLARON_COUNTRY", ""),
+		RaftAddress: string(node.LocalAddr()),
+	}
+	if code := req.NormalizeAndValidate(); code != "" {
+		logger.Warn("edge node registration env vars invalid, edge node will not appear in DNS",
+			"reason", code,
+			"node_id", req.NodeID,
+			"public_ip", req.PublicIP,
+			"public_ipv6", req.PublicIPv6,
+		)
+		return cluster.RegisterRequest{}, false
+	}
+	return req, true
+}
+
+// attemptRegister makes one registration attempt. Dispatches to the local
+// Raft Apply fast-path when this node is leader, otherwise POSTs to a peer
+// (which 307-redirects to the real leader).
+func attemptRegister(ctx context.Context, node *cluster.Node, client *http.Client, req cluster.RegisterRequest, logger *slog.Logger) error {
+	if node.IsLeader() {
+		return registerViaApply(node, req)
+	}
+	return registerViaHTTP(ctx, node, client, req, logger)
+}
+
+// registerViaApply is the leader fast-path: proposes a NODE_JOIN entry
+// directly via Raft. The leader stamps its own nodeID as the cert_cn since
+// there's no TLS peer cert to derive from on the in-process path.
+func registerViaApply(node *cluster.Node, req cluster.RegisterRequest) error {
+	if err := node.RegisterEdgeNode(req.ToEdgeNode(req.NodeID)); err != nil {
+		return fmt.Errorf("leader apply: %w", err)
+	}
+	return nil
+}
+
+// registerViaHTTP is the follower path: POSTs to the known leader's internal
+// address, or to the first configured peer when no leader is known (the peer
+// will 307-redirect to the real leader).
+func registerViaHTTP(ctx context.Context, node *cluster.Node, client *http.Client, req cluster.RegisterRequest, logger *slog.Logger) error {
+	var target string
+	if leaderRaft := node.LeaderAddress(); leaderRaft != "" {
+		target = cluster.InternalAddrFromRaft(leaderRaft)
+	} else {
+		peers := node.PeerAddresses()
+		if len(peers) == 0 {
+			logger.Warn("no leader known and no peers configured, will retry")
+			return fmt.Errorf("no leader, no peers configured: %w", cluster.ErrNoLeader)
+		}
+		target = peers[0]
+	}
+
+	url := "https://" + target + "/internal/cluster/register"
+	resp, err := cluster.SelfRegister(ctx, client, url, req)
+	if err != nil {
+		return fmt.Errorf("register via %s: %w", target, err)
+	}
+	if resp.Status != "registered" {
+		return fmt.Errorf("register via %s: unexpected status %q", target, resp.Status)
+	}
+	return nil
+}
+
+func setupCerts(node *cluster.Node, logger *slog.Logger, secret, dataDir string, certDist certimport.CertPusher) (*certstore.Store, *dns.GeoReader, *dns.GeoWatcher, error) {
+	encKey := deriveKey(secret, "certstore")
+	cs, err := certstore.NewStore(dataDir+"/certs", encKey)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("create certstore: %w", err)
+	}
+	if err := cs.LoadFromDisk(); err != nil {
+		return nil, nil, nil, fmt.Errorf("load certs from disk: %w", err)
+	}
+
+	if importDir := os.Getenv("FLARON_IMPORT_CERTS_DIR"); importDir != "" {
+		importResult, importErr := certimport.Import(certimport.Config{
+			Dir:         importDir,
+			Store:       cs,
+			Raft:        node,
+			Distributor: certDist,
+			Peers:       node,
+		})
+		if importErr != nil {
+			logger.Error("cert import failed", "dir", importDir, "error", importErr)
+		} else {
+			logger.Info("cert import complete",
+				"dir", importDir,
+				"imported", importResult.Imported,
+				"skipped", importResult.Skipped,
+				"failed", importResult.Failed,
+			)
+			for _, e := range importResult.Errors {
+				logger.Warn("cert import error", "error", e)
+			}
+		}
+	}
+
+	var geoReader *dns.GeoReader
+	var geoWatcher *dns.GeoWatcher
+	if geoPath := os.Getenv("FLARON_GEOIP_PATH"); geoPath != "" {
+		var geoErr error
+		geoReader, geoErr = dns.NewGeoReader(geoPath)
+		if geoErr != nil {
+			logger.Warn("failed to load GeoIP database, continuing without geo", "path", geoPath, "error", geoErr)
+		} else {
+			logger.Info("loaded GeoIP database", "path", geoPath)
+			var watchErr error
+			geoWatcher, watchErr = dns.NewGeoWatcher(geoPath, geoReader, logger.With("component", "geoip-watcher"))
+			if watchErr != nil {
+				logger.Warn("failed to start GeoIP file watcher", "error", watchErr)
+			}
+		}
+	}
+
+	return cs, geoReader, geoWatcher, nil
+}
+
+type proxySetup struct {
+	httpsServer      *http.Server
+	httpServer       *http.Server
+	proxySrv         *proxy.Server
+	httpsAddr        string
+	httpAddr         string
+	tlsConfig        *tls.Config
+	healthChecker    *proxy.HealthChecker
+	analyticsEngine  *analytics.Engine
+	analyticsDB      *bolt.DB
+	wafMiddleware    *waf.Middleware
+	auroraStore      *aurora.Store
+	haloStore        *halo.Store
+	shieldStore      *shield.Store
+	shieldMW         *shield.Shield
+	responseCache    *cache.Cache
+	cachePolicyStore *cache.PolicyStore
+	coronaRuntime    *corona.Runtime
+	flareStore       *corona.FlareStore
+	sparkStore       *spark.Store
+	plasmaStore      *plasma.Store
+	plasmaGossip     *cluster.Gossip
+	extraPorts       []int32
+	httpsHandler     http.Handler
+}
+
+func newEdgeTLSConfig(certProvider proxy.CertProvider) *tls.Config {
+	return &tls.Config{
+		GetCertificate: certProvider.GetCertificate,
+		MinVersion:     tls.VersionTLS12,
+		NextProtos:     []string{"h2", "http/1.1"},
+	}
+}
+
+func newEdgeHTTPServer(handler http.Handler, tlsCfg *tls.Config) (*http.Server, error) {
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		// WriteTimeout 0 so long-lived SSE, Matrix /sync long-polls, and large
+		// streaming downloads are not killed at 30s; per-request deadlines are
+		// managed by sseWriter and origin transport timeouts.
+		WriteTimeout: 0,
+		IdleTimeout:  120 * time.Second,
+		TLSConfig:    tlsCfg,
+	}
+	if err := http2.ConfigureServer(srv, &http2.Server{}); err != nil {
+		return nil, fmt.Errorf("configure http2: %w", err)
+	}
+	return srv, nil
+}
+
+func (p *proxySetup) start(g *errgroup.Group, ctx context.Context, logger *slog.Logger) {
+	g.Go(func() error {
+		logger.Info("HTTPS proxy starting", "addr", p.httpsAddr)
+		ln, err := tls.Listen("tcp", p.httpsAddr, p.tlsConfig)
+		if err != nil {
+			return fmt.Errorf("listen https: %w", err)
+		}
+		go func() { <-ctx.Done(); _ = p.httpsServer.Close() }()
+		if err := p.httpsServer.Serve(ln); err != http.ErrServerClosed {
+			return fmt.Errorf("https server: %w", err)
+		}
+		return nil
+	})
+
+	for _, port := range p.extraPorts {
+		port := port
+		extraAddr := fmt.Sprintf("0.0.0.0:%d", port)
+		extraHandler := proxy.WithListenerPort(port, p.httpsHandler)
+		extraServer, err := newEdgeHTTPServer(extraHandler, p.tlsConfig)
+		if err != nil {
+			logger.Error("failed to configure extra TLS listener", "port", port, "error", err)
+			continue
+		}
+		g.Go(func() error {
+			logger.Info("extra TLS listener starting", "addr", extraAddr, "port", port)
+			ln, err := tls.Listen("tcp", extraAddr, p.tlsConfig)
+			if err != nil {
+				return fmt.Errorf("listen extra port %d: %w", port, err)
+			}
+			go func() { <-ctx.Done(); _ = extraServer.Close() }()
+			if err := extraServer.Serve(ln); err != http.ErrServerClosed {
+				return fmt.Errorf("extra port %d server: %w", port, err)
+			}
+			return nil
+		})
+	}
+
+	g.Go(func() error {
+		logger.Info("HTTP redirect starting", "addr", p.httpAddr)
+		ln, err := net.Listen("tcp", p.httpAddr)
+		if err != nil {
+			return fmt.Errorf("listen http: %w", err)
+		}
+		go func() { <-ctx.Done(); _ = p.httpServer.Close() }()
+		if err := p.httpServer.Serve(ln); err != http.ErrServerClosed {
+			return fmt.Errorf("http server: %w", err)
+		}
+		return nil
+	})
+}
+
+func (p *proxySetup) startAnalytics(g *errgroup.Group, ctx context.Context, logger *slog.Logger) {
+	g.Go(func() error {
+		return p.analyticsEngine.Start(ctx, time.Minute)
+	})
+	g.Go(func() error {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				if err := p.analyticsEngine.FlushToDB(p.analyticsDB); err != nil {
+					logger.Error("failed to flush analytics on shutdown", "error", err)
+				}
+				return nil
+			case <-ticker.C:
+				if err := p.analyticsEngine.FlushToDB(p.analyticsDB); err != nil {
+					logger.Error("failed to flush analytics", "error", err)
+				}
+			}
+		}
+	})
+}
+
+func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, geoReader *dns.GeoReader, nodeID, dataDir, secret string, secretStore *secrets.Store, snowflakeGen *edgeops.SnowflakeGenerator, metricsCollector *metrics.Collector) (*proxySetup, error) {
+	originTLSInsecure := envOr("FLARON_ORIGIN_TLS_INSECURE", "true") == "true"
+	domainStore := &proxyDomainStore{
+		store:                   node.Store(),
+		originTLSInsecureVerify: originTLSInsecure,
+	}
+	certProvider := &proxyCertProvider{store: cs}
+
+	var proxyGeo proxy.GeoResolver
+	if geoReader != nil {
+		proxyGeo = &proxyGeoAdapter{geo: geoReader}
+	}
+	proxySrv, err := proxy.New(proxy.Config{
+		Store:          domainStore,
+		Geo:            proxyGeo,
+		Certs:          certProvider,
+		OriginResolver: domainStore,
+		NodeID:         nodeID,
+		Logger:         logger.With("component", "proxy"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create proxy: %w", err)
+	}
+	if os.Getenv("FLARON_DRAIN_ON_START") == "true" {
+		proxySrv.SetDraining(true)
+		logger.Info("node starting in draining mode (health.edge.internal will return 503)")
+	}
+
+	var wafMW *waf.Middleware
+	if envOr("ENABLE_WAF", "true") == "true" {
+		wafBodyLimit := envInt64("FLARON_WAF_MAX_BODY_BYTES", waf.DefaultRequestBodyLimit)
+		w, err := waf.NewMiddleware(waf.Config{
+			DomainConfig:     &storeWAFConfig{store: node.Store()},
+			AuditLogger:      &slogAuditLogger{logger: logger.With("component", "waf-audit")},
+			Logger:           logger.With("component", "waf"),
+			CRSPath:          os.Getenv("FLARON_CRS_PATH"),
+			RequestBodyLimit: wafBodyLimit,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("create waf middleware: %w", err)
+		}
+		wafMW = w
+		logger.Info("waf enabled", "max_body_bytes", wafBodyLimit)
+	}
+
+	cachePolicyStore := cache.NewPolicyStore()
+	var responseCache *cache.Cache
+	var cacheChecker *storeCacheChecker
+	if envOr("ENABLE_PROXY_CACHE", "true") == "true" {
+		cacheCfg := cache.DefaultConfig()
+		if v := envInt64("FLARON_CACHE_MAX_BYTES", 0); v > 0 {
+			cacheCfg.MaxTotalSize = v
+		}
+		if v := envInt64("FLARON_CACHE_MAX_ENTRY_BYTES", 0); v > 0 {
+			cacheCfg.MaxEntrySize = v
+		}
+		responseCache = cache.New(cacheCfg)
+		responseCache.SetPolicyStore(cachePolicyStore)
+		responseCache.SetAuthChecker(func(r *http.Request) bool {
+			return shield.IsAuthenticated(r.Context())
+		})
+		cacheChecker = &storeCacheChecker{store: node.Store()}
+		logger.Info("proxy cache enabled",
+			"max_total_bytes", cacheCfg.MaxTotalSize,
+			"max_entry_bytes", cacheCfg.MaxEntrySize,
+		)
+	}
+
+	shieldStore := shield.NewStore()
+	shieldThemes := shield.MustNewThemeManager()
+	shieldVerifier := shield.NewOriginVerifier(shield.OriginVerifierConfig{
+		Resolver: &shieldOriginResolver{
+			store:                   node.Store(),
+			originTLSInsecureVerify: originTLSInsecure,
+		},
+	})
+	shieldMW := shield.New(shield.Config{
+		Store:         shieldStore,
+		Verifier:      shieldVerifier,
+		Themes:        shieldThemes,
+		ClusterSecret: deriveKey(secret, "shield"),
+		Logger:        logger.With("component", "shield"),
+		OnDecision:    shieldMetricsObserver(metricsCollector),
+	})
+
+	var probeInjector *probe.Injector
+	if envOr("ENABLE_PROBE_INJECT", "true") == "true" {
+		probeInjector = probe.NewInjector(&storeProbeConfig{store: node.Store()}, os.Getenv("FLARON_PROBE_HOST"))
+		logger.Info("probe injection enabled")
+	}
+
+	healthChecker := proxy.NewHealthChecker(proxy.HealthCheckConfig{})
+	for _, dc := range node.Store().ListDomains() {
+		origin, originOk := node.Store().GetOrigin(dc.Origin)
+		if !originOk || dc.HealthCheck == nil || dc.HealthCheck.Path == "" {
+			continue
+		}
+		scheme := "http"
+		if origin.Tls {
+			scheme = "https"
+		}
+		addr := strings.Trim(selectOriginAddr(origin, dc.Ipv6Preferred), "[]")
+		hostPort := net.JoinHostPort(addr, strconv.Itoa(int(origin.Port)))
+		healthURL := fmt.Sprintf("%s://%s%s", scheme, hostPort, dc.HealthCheck.Path)
+		healthChecker.AddOrigin(dc.Origin, healthURL)
+	}
+
+	analyticsEngine := analytics.New(analytics.Config{
+		Logger: logger.With("component", "analytics"),
+	})
+	analyticsDBPath := filepath.Join(dataDir, "analytics.db")
+	analyticsDB, err := bolt.Open(analyticsDBPath, 0600, &bolt.Options{Timeout: 5 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("open analytics db: %w", err)
+	}
+	if err := analyticsEngine.LoadFromDB(analyticsDB); err != nil {
+		logger.Warn("failed to load analytics from disk", "error", err)
+	}
+
+	auroraStore := aurora.NewStore()
+	var auroraGeo aurora.GeoResolver
+	if geoReader != nil {
+		auroraGeo = &auroraGeoAdapter{geo: geoReader}
+	}
+	auroraMW := aurora.NewMiddleware(auroraStore, &auroraDomainResolver{store: node.Store()}, auroraGeo)
+
+	haloStore := halo.NewStore()
+	haloMW := halo.NewMiddleware(haloStore)
+
+	// Spark (local per-node KV)
+	sparkPath := filepath.Join(dataDir, "spark.db")
+	sparkStore, err := spark.Open(sparkPath)
+	if err != nil {
+		return nil, fmt.Errorf("open spark store: %w", err)
+	}
+
+	// Plasma (cross-edge CRDT KV)
+	plasmaStore := plasma.NewStore(plasma.StoreConfig{
+		NodeID: nodeID,
+	})
+	// Wire the gossip delegate as the store's broadcaster so local mutations
+	// are enqueued for cross-edge replication. The delegate is also the
+	// memberlist callback target for incoming deltas.
+	plasmaDelegate := plasma.NewDelegate(plasmaStore, nodeID, logger.With("component", "plasma"))
+	plasmaStore.SetBroadcaster(plasmaDelegate)
+
+	// Start the memberlist-backed gossip transport so deltas actually reach
+	// other edges. The bind address defaults to 0.0.0.0:4649 but can be
+	// overridden via FLARON_GOSSIP_BIND. FLARON_GOSSIP_ADVERTISE lets
+	// NAT'd nodes report a reachable external address.
+	gossipBind := envOr("FLARON_GOSSIP_BIND", fmt.Sprintf("0.0.0.0:%d", cluster.DefaultGossipPort))
+	gossipAdvertise := os.Getenv("FLARON_GOSSIP_ADVERTISE")
+	gossipSecret := []byte(os.Getenv("FLARON_GOSSIP_SECRET"))
+	if len(gossipSecret) == 0 {
+		// Derive a per-cluster secret from the CA cert so every node in the
+		// same trust domain lands on the same AES key without operators
+		// having to plumb a separate secret. If no CA is configured, gossip
+		// falls back to unencrypted — acceptable only for single-node dev.
+		if caFile := os.Getenv("FLARON_CA_CERT"); caFile != "" {
+			if caBytes, err := os.ReadFile(caFile); err == nil {
+				gossipSecret = caBytes
+			}
+		}
+	}
+	plasmaGossip, err := cluster.NewGossip(cluster.GossipConfig{
+		NodeID:        nodeID,
+		BindAddr:      gossipBind,
+		AdvertiseAddr: gossipAdvertise,
+		Delegate:      plasmaDelegate,
+		SharedSecret:  gossipSecret,
+		Logger:        logger.With("component", "plasma-gossip"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("start plasma gossip: %w", err)
+	}
+	// Join any edge nodes already known to Raft. On first boot this is
+	// empty and the node becomes the seed; when joining an existing
+	// cluster the Raft edge-node registry has already been replicated via
+	// the snapshot, so peers are available immediately.
+	peers := cluster.PeersFromEdgeNodes(node.Store().ListEdgeNodes(), nodeID, gossipPortFrom(gossipBind))
+	if _, err := plasmaGossip.Join(peers); err != nil {
+		logger.Warn("plasma gossip join returned errors (continuing)", "error", err)
+	}
+
+	// Corona (Wasm edge function runtime)
+	coronaCacheDir := filepath.Join(dataDir, "corona-cache")
+	if err := os.MkdirAll(coronaCacheDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create corona cache dir: %w", err)
+	}
+	coronaRT, err := corona.NewRuntime(corona.RuntimeConfig{
+		CacheDir: coronaCacheDir,
+		Logger:   logger.With("component", "corona"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create corona runtime: %w", err)
+	}
+
+	beamClient := beam.NewClient(beam.Config{})
+	edgeReg := &coronaEdgeRegistry{store: node.Store()}
+	coronaRT.SetHostAPIConfig(corona.HostAPIConfig{
+		BeamClient:    beamClient,
+		Secrets:       secretStore,
+		Snowflake:     snowflakeGen,
+		SparkStore:    sparkStore,
+		PlasmaStore:   plasmaStore,
+		EdgeRegistry:  edgeReg,
+		NodeID:        nodeID,
+		PullTLSConfig: nil, // uses system roots; cluster certs are publicly trusted
+		Logger:        logger.With("component", "corona-host"),
+	})
+
+	flareStore := corona.NewFlareStore()
+	coronaMW := corona.NewMiddleware(coronaRT, flareStore, nodeID, logger.With("component", "corona"))
+
+	wsConnMgr := corona.NewWSConnManager(corona.WSConnManagerConfig{
+		Logger: logger.With("component", "corona-ws"),
+	})
+
+	// Build the WS-specific handler chain. Aurora rules run on the upgrade
+	// request before the router decides flare-vs-origin. Flare router falls
+	// back to the proxy's origin handler when no WS-capable flare matches.
+	wsRouter := corona.NewWSRouter(corona.WSRouterConfig{
+		Runtime:  coronaRT,
+		Store:    flareStore,
+		ConnMgr:  wsConnMgr,
+		Fallback: proxySrv.WebSocketOriginHandler(),
+		Logger:   logger.With("component", "corona-ws"),
+	})
+	var wsChain http.Handler = wsRouter
+	wsChain = auroraMW.Wrap(wsChain)
+
+	// Middleware chain composed via the pipeline package: per-request hook
+	// state and response routing are injected once at the top of the chain
+	// rather than threaded through each middleware. Stages run outermost
+	// first; the terminal generator is the proxy HTTPS handler.
+	//
+	// Order: trace_id → analytics → waf → halo → aurora → corona → shield_ingress → cache → shield_challenge → probe → proxy
+	// WebSocket bypass is wrapped OUTSIDE the pipeline so WS hijacks
+	// don't traverse the response router (which doesn't implement
+	// http.Hijacker for the body capture path).
+	httpsHandler := buildEdgePipeline(
+		analyticsEngine,
+		wafMW,
+		haloMW,
+		auroraMW,
+		coronaMW,
+		shieldMW,
+		responseCache,
+		cacheChecker,
+		probeInjector,
+		proxySrv.HTTPSHandler(),
+		logger.With("component", "pipeline"),
+	)
+	httpsHandler = proxySrv.WithWebSocketRouter(httpsHandler, wsChain)
+
+	httpsAddr := envOr("FLARON_HTTPS_ADDR", "0.0.0.0:443")
+	httpAddr := envOr("FLARON_HTTP_ADDR", "0.0.0.0:80")
+	tlsCfg := newEdgeTLSConfig(certProvider)
+	httpsServer, err := newEdgeHTTPServer(httpsHandler, tlsCfg)
+	if err != nil {
+		return nil, fmt.Errorf("create https server: %w", err)
+	}
+
+	return &proxySetup{
+		httpsServer: httpsServer,
+		httpServer: &http.Server{
+			Addr:         httpAddr,
+			Handler:      proxySrv.HTTPHandler(),
+			ReadTimeout:  5 * time.Second,
+			WriteTimeout: 5 * time.Second,
+		},
+		proxySrv:         proxySrv,
+		httpsAddr:        httpsAddr,
+		httpAddr:         httpAddr,
+		tlsConfig:        tlsCfg,
+		healthChecker:    healthChecker,
+		analyticsEngine:  analyticsEngine,
+		analyticsDB:      analyticsDB,
+		wafMiddleware:    wafMW,
+		auroraStore:      auroraStore,
+		haloStore:        haloStore,
+		shieldStore:      shieldStore,
+		shieldMW:         shieldMW,
+		responseCache:    responseCache,
+		cachePolicyStore: cachePolicyStore,
+		coronaRuntime:    coronaRT,
+		flareStore:       flareStore,
+		sparkStore:       sparkStore,
+		plasmaStore:      plasmaStore,
+		plasmaGossip:     plasmaGossip,
+		extraPorts:       collectExtraPorts(node),
+		httpsHandler:     httpsHandler,
+	}, nil
+}
+
+// buildEdgePipeline composes the canonical HTTP middleware pipeline in strict order:
+// trace_id → analytics → waf → halo → aurora → corona → shield_ingress → cache → shield_challenge → probe → terminal.
+func buildEdgePipeline(
+	analyticsEngine *analytics.Engine,
+	wafMW *waf.Middleware,
+	haloMW *halo.Middleware,
+	auroraMW *aurora.Middleware,
+	coronaMW *corona.Middleware,
+	shieldMW *shield.Shield,
+	responseCache *cache.Cache,
+	cacheChecker cache.DomainCacheChecker,
+	probeInjector *probe.Injector,
+	terminal http.Handler,
+	logger *slog.Logger,
+) http.Handler {
+	pipelineStages := []pipeline.Stage{
+		{Name: "trace_id", Wrap: proxy.TraceID},
+	}
+	if analyticsEngine != nil {
+		pipelineStages = append(pipelineStages, pipeline.Stage{
+			Name: "analytics",
+			Wrap: func(next http.Handler) http.Handler {
+				return analytics.Middleware(analyticsEngine, next)
+			},
+		})
+	}
+	if wafMW != nil {
+		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "waf", Wrap: wafMW.Wrap})
+	}
+	if haloMW != nil {
+		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "halo", Wrap: haloMW.Wrap})
+	}
+	if auroraMW != nil {
+		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "aurora", Wrap: auroraMW.Wrap})
+	}
+	if coronaMW != nil {
+		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "corona", Wrap: coronaMW.Handler})
+	}
+	if shieldMW != nil {
+		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "shield_ingress", Wrap: shieldMW.IngressMiddleware})
+	}
+	if responseCache != nil && cacheChecker != nil {
+		pipelineStages = append(pipelineStages, pipeline.Stage{
+			Name: "cache",
+			Wrap: func(next http.Handler) http.Handler {
+				return responseCache.Middleware(cacheChecker, next)
+			},
+		})
+	}
+	if shieldMW != nil {
+		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "shield_challenge", Wrap: shieldMW.ChallengeMiddleware})
+	}
+	if probeInjector != nil {
+		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "probe", Wrap: probeInjector.Wrap})
+	}
+
+	chain := pipeline.New(
+		pipelineStages,
+		pipeline.WithLogger(logger),
+		pipeline.WithStaticHook(proxy.SecurityHeadersHook()),
+	)
+	return chain.Handler(terminal)
+}
+
+// gossipPortFrom extracts the port number from a "host:port" bind address.
+// Returns DefaultGossipPort on parse failure so mis-configured env vars
+// don't silently route peer discovery to the wrong port.
+func gossipPortFrom(bindAddr string) int {
+	_, portStr, err := net.SplitHostPort(bindAddr)
+	if err != nil {
+		return cluster.DefaultGossipPort
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return cluster.DefaultGossipPort
+	}
+	return port
+}
+
+func syncAuroraStore(node *cluster.Node, aStore *aurora.Store, logger *slog.Logger) {
+	for _, rs := range node.Store().ListAuroraRuleSets() {
+		runtimeRS := aurora.RuleSetFromProto(rs)
+		if err := aStore.SetRuleSet(runtimeRS); err != nil {
+			logger.Warn("failed to load aurora rule set", "domain", rs.Domain, "error", err)
+		}
+	}
+
+	node.FSM().SetAuroraChangeFunc(func(entryType pb.EntryType, rs *pb.AuroraRuleSet) {
+		switch entryType {
+		case pb.EntryType_AURORA_DEPLOY:
+			runtimeRS := aurora.RuleSetFromProto(rs)
+			if err := aStore.SetRuleSet(runtimeRS); err != nil {
+				logger.Error("failed to sync aurora deploy", "domain", rs.Domain, "error", err)
+			}
+		case pb.EntryType_AURORA_DELETE:
+			aStore.DeleteRuleSet(rs.Domain)
+		}
+	})
+
+	logger.Info("aurora store synced", "rule_sets", len(node.Store().ListAuroraRuleSets()))
+}
+
+func syncHaloStore(node *cluster.Node, hStore *halo.Store, logger *slog.Logger) {
+	var count int
+	for _, dc := range node.Store().ListDomains() {
+		if dc.Halo != nil {
+			hStore.Sync(dc.Domain, dc.Halo)
+			count++
+		}
+	}
+
+	node.FSM().SetHaloChangeFunc(func(domain string, haloCfg *pb.HaloConfig) {
+		hStore.Sync(domain, haloCfg)
+	})
+
+	logger.Info("halo store synced", "domains", count)
+}
+
+func syncShieldStore(node *cluster.Node, sStore *shield.Store, cpStore *cache.PolicyStore, logger *slog.Logger) {
+	var count int
+	for _, dc := range node.Store().ListDomains() {
+		if dc.Shield != nil {
+			sStore.Sync(dc.Domain, dc.Shield)
+			count++
+		}
+	}
+
+	node.FSM().SetShieldChangeFunc(func(domain string, shieldCfg *pb.ShieldConfig) {
+		sStore.Sync(domain, shieldCfg)
+		if cpStore != nil {
+			var cp *pb.CachePolicyConfig
+			if dc, ok := node.Store().GetDomain(domain); ok {
+				cp = dc.CachePolicy
+			}
+			cpStore.Sync(domain, cachePolicyFromProto(cp, shieldCfg))
+		}
+	})
+
+	logger.Info("shield store synced", "domains", count)
+}
+
+func syncCachePolicyStore(node *cluster.Node, cpStore *cache.PolicyStore, logger *slog.Logger) {
+	var count int
+	for _, dc := range node.Store().ListDomains() {
+		if pol := cachePolicyFromProto(dc.CachePolicy, dc.Shield); pol != nil {
+			cpStore.Sync(dc.Domain, pol)
+			count++
+		}
+	}
+
+	node.FSM().SetCachePolicyChangeFunc(func(domain string, policyCfg *pb.CachePolicyConfig) {
+		var sc *pb.ShieldConfig
+		if dc, ok := node.Store().GetDomain(domain); ok {
+			sc = dc.Shield
+		}
+		cpStore.Sync(domain, cachePolicyFromProto(policyCfg, sc))
+	})
+
+	logger.Info("cache policy store synced", "domains", count)
+}
+
+func syncFlareStore(node *cluster.Node, rt *corona.Runtime, fStore *corona.FlareStore, logger *slog.Logger) {
+	ctx := context.Background()
+	for _, fc := range node.Store().ListFlares() {
+		cfg := corona.FlareConfigFromProto(fc)
+		fStore.SetFlare(cfg)
+		if err := rt.LoadModule(ctx, cfg); err != nil {
+			logger.Warn("failed to load flare module", "flare", fc.Name, "error", err)
+		}
+	}
+
+	node.FSM().SetFlareChangeFunc(func(entryType pb.EntryType, fc *pb.FlareConfig) {
+		switch entryType {
+		case pb.EntryType_FLARE_DEPLOY:
+			cfg := corona.FlareConfigFromProto(fc)
+			fStore.SetFlare(cfg)
+			if err := rt.LoadModule(context.Background(), cfg); err != nil {
+				logger.Error("failed to load flare module on deploy", "flare", fc.Name, "error", err)
+			}
+		case pb.EntryType_FLARE_DELETE:
+			fStore.DeleteFlare(fc.Name)
+			rt.UnloadModule(context.Background(), fc.Name)
+			logger.Info("flare deleted", "flare", fc.Name, "id", fc.Id)
+		}
+	})
+
+	logger.Info("flare store synced", "flares", len(node.Store().ListFlares()))
+}
+
+func setupDNS(node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader, healthChecker *proxy.HealthChecker) *dns.Server {
+	dnsAddr := envOr("FLARON_DNS_ADDR", "0.0.0.0:53")
+	var dnsGeo dns.GeoLookup
+	if geoReader != nil {
+		dnsGeo = geoReader
+	}
+	var dnsOpts []dns.HandlerOption
+	if envOr("ENABLE_GEODNS_HEALTH_CHECK", "true") == "true" {
+		dnsOpts = append(dnsOpts, dns.WithEdgeHealth(&dnsEdgeHealthAdapter{checker: healthChecker}))
+		logger.Info("geodns health checking enabled")
+	}
+	dnsHandler := dns.NewHandler(node.Store(), dnsGeo, logger.With("component", "dns"), dnsOpts...)
+	return dns.NewServer(dnsAddr, dnsHandler, logger.With("component", "dns"))
+}
+
+func setupACME(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, nodeID, dataDir string, clusterTLS *cluster.TLSConfig) (*acme.Manager, error) {
+	httpClient, err := clusterHTTPClient(clusterTLS)
+	if err != nil {
+		return nil, err
+	}
+	certDistributor := acme.NewHTTPDistributor(httpClient)
+
+	var certIssuer acme.Issuer
+	if email := os.Getenv("FLARON_ACME_EMAIL"); email != "" {
+		cp := acme.NewRaftChallengeProvider(
+			node,
+			acme.WithZoneResolver(&storeZoneResolver{store: node.Store()}),
+		)
+		provider := acme.NewLegoDNSProvider(cp)
+		staging := os.Getenv("FLARON_ACME_STAGING") == "true"
+		accountKeyPath := envOr("FLARON_ACME_ACCOUNT_KEY_PATH", filepath.Join(dataDir, "acme-account.key"))
+		issuer, err := acme.NewLegoIssuer(acme.LegoIssuerConfig{
+			Email:          email,
+			Staging:        staging,
+			AccountKeyPath: accountKeyPath,
+		}, provider)
+		if err != nil {
+			logger.Error("failed to create ACME issuer, falling back to self-signed", "error", err)
+			certIssuer = acme.NewSelfSignedIssuer(365 * 24 * time.Hour)
+		} else {
+			if staging {
+				logger.Info("ACME issuer configured (staging)", "email", email)
+			} else {
+				logger.Info("ACME issuer configured (production)", "email", email)
+			}
+			certIssuer = issuer
+		}
+	} else {
+		certIssuer = acme.NewSelfSignedIssuer(365 * 24 * time.Hour)
+	}
+
+	selfSigned := acme.NewSelfSignedIssuer(365 * 24 * time.Hour)
+
+	return acme.NewManager(acme.ManagerConfig{
+		NodeID:        nodeID,
+		Raft:          node,
+		CertMeta:      &storeCertMetaReader{store: node.Store()},
+		RenewalLocks:  &storeRenewalLockReader{store: node.Store()},
+		CertStore:     cs,
+		Issuer:        certIssuer,
+		Fallback:      selfSigned,
+		Domains:       &storeDomainLister{store: node.Store()},
+		PeerTransport: certDistributor,
+		PeerLister:    &raftPeerLister{node: node},
+		Logger:        logger.With("component", "acme"),
+	}), nil
+}
+
+type adminSetup struct {
+	server        *http.Server
+	mux           *http.ServeMux
+	addr          string
+	auth          *admin.Service
+	metricsReg    *prometheus.Registry
+	apiMux        http.Handler
+	middleware    *admin.Middleware
+	uiRoutes      http.Handler
+	tlsConfig     *tls.Config
+	publicHandler http.Handler
+}
+
+// clusterJoinAuditor adapts the in-memory admin.AuditLog to the cluster
+// package's JoinAuditor interface. Every join attempt (admit or reject) is
+// recorded via the same ring buffer that already powers the admin UI audit
+// view, so operators see cluster membership events alongside login events.
+type clusterJoinAuditor struct {
+	log *admin.AuditLog
+}
+
+func (c *clusterJoinAuditor) RecordJoin(e cluster.JoinAuditEntry) {
+	if c == nil || c.log == nil {
+		return
+	}
+	c.log.Record(admin.AuditEntry{
+		Timestamp: e.Timestamp,
+		User:      e.NodeID,
+		KeyID:     e.PeerCN,
+		Action:    "cluster_join",
+		SourceIP:  e.SourceIP,
+		Result:    e.Outcome,
+	})
+}
+
+func (a *adminSetup) finalize() {
+	apiChain := a.middleware.SecurityHeaders(
+		a.middleware.RequireCSRF(
+			a.middleware.RequireAuth(
+				a.middleware.RateLimit(a.apiMux))))
+
+	a.mux.Handle("/api/", apiChain)
+	a.mux.Handle("/", a.uiRoutes)
+	a.server = &http.Server{
+		Addr:        a.addr,
+		Handler:     a.mux,
+		ReadTimeout: 10 * time.Second,
+		// WriteTimeout 0 — internal server serves SSE streams that must not be killed by a write deadline.
+	}
+
+	// Build a separate handler for port 443 host routing — admin UI + API only,
+	// no internal cluster endpoints (join, certs, health, metrics).
+	pubMux := http.NewServeMux()
+	pubMux.Handle("/api/", apiChain)
+	pubMux.Handle("/", a.uiRoutes)
+	a.publicHandler = pubMux
+}
+
+func (a *adminSetup) start(g *errgroup.Group, ctx context.Context, logger *slog.Logger) {
+	g.Go(func() error {
+		if a.tlsConfig == nil {
+			if err := requireLoopbackBind(a.addr); err != nil {
+				return fmt.Errorf("internal listener refuses non-loopback bind without mTLS: %w (set FLARON_TLS_CERT, FLARON_TLS_KEY, FLARON_CA_CERT, or bind to 127.0.0.1)", err)
+			}
+		}
+
+		ln, err := net.Listen("tcp", a.addr)
+		if err != nil {
+			return fmt.Errorf("listen internal: %w", err)
+		}
+
+		if a.tlsConfig != nil {
+			ln = tls.NewListener(ln, a.tlsConfig)
+			logger.Info("internal HTTP server starting with mTLS", "addr", a.addr)
+		} else {
+			logger.Warn("internal HTTP server starting WITHOUT mTLS — loopback only",
+				"addr", a.addr,
+				"hint", "set FLARON_TLS_CERT, FLARON_TLS_KEY, FLARON_CA_CERT to enable mTLS",
+			)
+		}
+
+		go func() { <-ctx.Done(); _ = a.server.Close() }()
+		if err := a.server.Serve(ln); err != http.ErrServerClosed {
+			return fmt.Errorf("internal server: %w", err)
+		}
+		return nil
+	})
+}
+
+// requireLoopbackBind returns an error if addr does not bind to a loopback
+// interface. It accepts host:port and resolves hostnames to check every
+// resulting IP. An empty host or 0.0.0.0 is rejected because it would bind
+// to every interface on the machine.
+func requireLoopbackBind(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid internal addr %q: %w", addr, err)
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return fmt.Errorf("addr %q binds to all interfaces", addr)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !ip.IsLoopback() {
+			return fmt.Errorf("addr %q bound to non-loopback IP %s", addr, ip)
+		}
+		return nil
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return fmt.Errorf("resolve %q: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return fmt.Errorf("host %q has no addresses", host)
+	}
+	for _, ip := range ips {
+		if !ip.IsLoopback() {
+			return fmt.Errorf("host %q resolves to non-loopback IP %s", host, ip)
+		}
+	}
+	return nil
+}
+
+func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *certstore.Store, analyticsEngine *analytics.Engine, healthChecker *proxy.HealthChecker, acmeMgr *acme.Manager, wafMW *waf.Middleware, auroraStore *aurora.Store, secretStore *secrets.Store, clusterTLS *cluster.TLSConfig, metricsReg *prometheus.Registry, drainFn func(bool), cachePurgeFn func(string)) (*adminSetup, error) {
+	if metricsReg == nil {
+		metricsReg = prometheus.NewRegistry()
+		_ = metrics.NewCollector(metricsReg)
+	}
+
+	healthHandler := health.NewHandler(
+		&nodeRaftChecker{node: node},
+		&storeCertChecker{store: node.Store()},
+		&healthCheckerUpstream{checker: healthChecker},
+	)
+
+	signingSecret := os.Getenv("FLARON_ADMIN_SECRET")
+	if signingSecret == "" {
+		signingSecret = secret
+	}
+	signingKey := deriveKey(signingSecret, "session")
+
+	adminAuthSvc := admin.NewService(node.Store(), node.Store(), admin.ServiceConfig{
+		LockoutThreshold: 10,
+		LockoutDuration:  15 * time.Minute,
+	})
+	auditLog := admin.NewAuditLog(1000)
+	adminAuthSvc.SetAuditLog(auditLog)
+	adminSession := admin.NewSessionManager(signingKey, 4*time.Hour)
+
+	var adminOpts []admin.Option
+	if nsDomain := os.Getenv("FLARON_NS_DOMAIN"); nsDomain != "" {
+		adminOpts = append(adminOpts, admin.WithDefaultNSDomain(nsDomain))
+	}
+	adminOpts = append(adminOpts, admin.WithCertCheckTrigger(acmeMgr.TriggerCheck))
+	adminOpts = append(adminOpts, admin.WithClusterManager(&nodeClusterManager{node: node}))
+	adminOpts = append(adminOpts, admin.WithClusterInfo(node))
+	adminOpts = append(adminOpts, admin.WithCertRenewer(acmeMgr))
+	if wafMW != nil {
+		adminOpts = append(adminOpts, admin.WithWAFReloader(wafMW))
+	}
+	if drainFn != nil {
+		adminOpts = append(adminOpts, admin.WithDrainFunc(drainFn))
+	}
+	if cachePurgeFn != nil {
+		adminOpts = append(adminOpts, admin.WithCachePurgeFunc(cachePurgeFn))
+	}
+	adminOpts = append(adminOpts, admin.WithAnalytics(analyticsEngine))
+	adminOpts = append(adminOpts, admin.WithAuroraStore(auroraStore))
+	adminOpts = append(adminOpts, admin.WithSecretStore(secretStore))
+	adminOpts = append(adminOpts, admin.WithLogger(logger.With("component", "admin-api")))
+	adminHTTPClient, err := clusterHTTPClient(clusterTLS)
+	if err != nil {
+		return nil, err
+	}
+	adminOpts = append(adminOpts, admin.WithInternalClient(adminHTTPClient))
+	adminOpts = append(adminOpts, admin.WithClusterTLS(clusterTLS != nil))
+	adminAPIHandler := admin.NewHandler(node.Store(), node, adminOpts...)
+
+	adminMiddleware := admin.NewMiddleware(adminAuthSvc, adminSession, admin.MiddlewareConfig{
+		RateLimit:       20,
+		RateLimitWindow: time.Minute,
+	})
+
+	adminUI, err := admin.NewUIServer(admin.UIServerConfig{
+		Store:     node.Store(),
+		Auth:      adminAuthSvc,
+		Session:   adminSession,
+		Raft:      &uiRaftReader{node: node},
+		Analytics: analyticsEngine,
+		AuditLog:  auditLog,
+		StartTime: time.Now(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create admin ui: %w", err)
+	}
+
+	internalAddr := envOr("FLARON_INTERNAL_ADDR", fmt.Sprintf("127.0.0.1:%d", cluster.DefaultInternalPort))
+	mux := http.NewServeMux()
+
+	joinRateLimiter := cluster.NewIPRateLimiter(10, time.Minute)
+	joinAuditor := &clusterJoinAuditor{log: auditLog}
+	joinChain := cluster.JoinAuditMiddleware(
+		joinRateLimiter.Middleware(cluster.NewJoinHandler(node)),
+		joinAuditor,
+	)
+	mux.Handle("/internal/join", joinChain)
+	mux.Handle("/internal/cluster/register",
+		joinRateLimiter.Middleware(
+			cluster.NewRegisterHandler(node).WithLogger(logger.With("component", "register-handler")),
+		),
+	)
+
+	knownNodes := cluster.NodeIDListerFunc(func(id string) bool {
+		return node.KnownNodeIDSet().ContainsNodeID(id)
+	})
+	certHandler := cluster.RequireClusterPeerCN(acme.NewCertHandler(cs), knownNodes)
+	mux.Handle("PUT /certs/{domain}", certHandler)
+	mux.Handle("GET /certs/{domain}", certHandler)
+	mux.Handle("GET /certs/{domain}/fingerprint", certHandler)
+	mux.Handle("/health", healthHandler)
+	mux.Handle("/metrics", metrics.Handler(metricsReg))
+	mux.Handle("GET /api/analytics", analytics.NewQueryHandler(analyticsEngine))
+
+	as := &adminSetup{
+		mux:        mux,
+		addr:       internalAddr,
+		auth:       adminAuthSvc,
+		metricsReg: metricsReg,
+		apiMux:     adminAPIHandler.Routes(),
+		middleware: adminMiddleware,
+		uiRoutes:   adminUI.Routes(),
+	}
+
+	if clusterTLS != nil {
+		tc, err := cluster.LoadTLSConfig(*clusterTLS)
+		if err != nil {
+			return nil, fmt.Errorf("load internal server TLS: %w", err)
+		}
+		as.tlsConfig = tc
+	}
+
+	return as, nil
+}
+
+func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.ServeMux, adminAuth *admin.Service, node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader, metricsReg *prometheus.Registry, nodeID string) error {
+	if envOr("ENABLE_SPEED_PROBES", "true") == "true" {
+		speedRunner := speed.NewRunner(speed.Config{
+			EdgeLocation: nodeID,
+		})
+		g.Go(func() error {
+			speedRunner.Start(ctx)
+			return nil
+		})
+		mux.Handle("/speed/", speedRunner.ResultsHandler())
+		logger.Info("speed probes enabled")
+	}
+
+	if envOr("ENABLE_RUM_COLLECTION", "true") == "true" {
+		var rumGeo rum.GeoResolver
+		if geoReader != nil {
+			rumGeo = &rumGeoAdapter{geo: geoReader}
+		}
+		rumHandler, rumErr := rum.NewHandler(rum.Config{
+			Geo:             rumGeo,
+			Recorder:        &rumRecorderAdapter{},
+			EdgeID:          nodeID,
+			Registry:        metricsReg,
+			RateLimitPerIP:  60,
+			RateLimitWindow: time.Minute,
+			Logger:          logger.With("component", "rum"),
+		})
+		if rumErr != nil {
+			return fmt.Errorf("create rum handler: %w", rumErr)
+		}
+		mux.Handle("POST /probe/report", rumHandler)
+		mux.Handle("OPTIONS /probe/report", rumHandler)
+		logger.Info("rum collection enabled")
+	}
+
+	if envOr("ENABLE_WEBRTC_PROBES", "true") == "true" {
+		webrtcPort := 10000
+		if v := os.Getenv("FLARON_WEBRTC_UDP_PORT"); v != "" {
+			if p, pErr := strconv.Atoi(v); pErr == nil {
+				webrtcPort = p
+			}
+		}
+		webrtcSub, webrtcErr := webrtcpkg.New(webrtcpkg.Config{
+			EdgeID:   nodeID,
+			UDPPort:  webrtcPort,
+			PublicIP: envOr("FLARON_PUBLIC_IP", ""),
+			Logger:   logger.With("component", "webrtc"),
+		})
+		if webrtcErr != nil {
+			return fmt.Errorf("create webrtc subsystem: %w", webrtcErr)
+		}
+		g.Go(func() error {
+			return webrtcSub.Start(ctx)
+		})
+		mux.Handle("/webrtc/probe", webrtcSub.SignalingHandler())
+		mux.Handle("/webrtc/health", webrtcSub.HealthHandler())
+		logger.Info("webrtc probes enabled", "udp_port", webrtcPort)
+	}
+
+	if envOr("ENABLE_FETCH_PROXY", "true") == "true" {
+		allowedHosts := make(map[string]struct{})
+		for _, h := range strings.Split(envOr("FLARON_FETCH_PROXY_ALLOWED_HOSTS", "*"), ",") {
+			h = strings.TrimSpace(h)
+			if h != "" {
+				allowedHosts[h] = struct{}{}
+			}
+		}
+		fetchHandler := fetchproxy.NewHandler(fetchproxy.Config{
+			Validator:    &fetchProxyKeyValidator{auth: adminAuth},
+			AllowedHosts: allowedHosts,
+			Logger:       logger.With("component", "fetchproxy"),
+		})
+		mux.Handle("POST /fetch", fetchHandler)
+		logger.Info("fetch proxy enabled")
+	}
+
+	return nil
+}
+
+// setupNebulaDist wires the Nebula asset distribution plane onto an
+// already-constructed internal mux. It opens the on-disk content-addressed
+// store at <dataDir>/nebula, registers the blob serving handler behind the
+// cluster peer CN check, constructs a Puller with an mTLS-configured HTTP
+// client, wires the FSM nebula deployment callback to drive background
+// pulls, and schedules worker pool start/shutdown on the errgroup.
+func setupNebulaDist(g *errgroup.Group, ctx context.Context, mux *http.ServeMux, node *cluster.Node, logger *slog.Logger, dataDir string, clusterTLS *cluster.TLSConfig) (*nebuladist.Puller, error) {
+	storeDir := filepath.Join(dataDir, "nebula")
+	store, err := nebulastore.New(storeDir)
+	if err != nil {
+		return nil, fmt.Errorf("create nebula store: %w", err)
+	}
+
+	httpClient, err := clusterHTTPClient(clusterTLS)
+	if err != nil {
+		return nil, fmt.Errorf("nebula dist http client: %w", err)
+	}
+
+	distLogger := logger.With("component", "nebula-dist")
+	puller := nebuladist.New(store, httpClient, node, nebuladist.Options{
+		Logger: distLogger,
+	})
+
+	node.FSM().SetNebulaChangeFunc(puller.OnDeploy)
+
+	handler := nebuladist.NewHandler(store, distLogger)
+	knownNodes := cluster.NodeIDListerFunc(func(id string) bool {
+		return node.KnownNodeIDSet().ContainsNodeID(id)
+	})
+	nebuladist.Register(mux, cluster.RequireClusterPeerCN(handler, knownNodes))
+
+	puller.Start(ctx)
+	g.Go(func() error {
+		<-ctx.Done()
+		puller.Shutdown()
+		return nil
+	})
+
+	gc := nebula.NewGC(node.Store(), node, nebula.GCConfig{
+		Logger: logger.With("component", "nebula-gc"),
+	})
+	node.FSM().SetNebulaGCFunc(func(siteID string, hashes []string) {
+		for _, h := range hashes {
+			if err := store.Delete(h); err != nil {
+				logger.Warn("nebula gc: failed to delete blob",
+					"site", siteID, "hash", h, "err", err)
+			}
+		}
+	})
+	gc.Start(ctx)
+	g.Go(func() error {
+		<-ctx.Done()
+		gc.Shutdown()
+		return nil
+	})
+
+	logger.Info("nebula dist enabled", "store_dir", storeDir)
+	return puller, nil
+}
+
+func collectExtraPorts(node *cluster.Node) []int32 {
+	seen := make(map[int32]struct{})
+	for _, dc := range node.Store().ListDomains() {
+		for _, ep := range dc.ExtraPorts {
+			seen[ep.Port] = struct{}{}
+		}
+	}
+	ports := make([]int32, 0, len(seen))
+	for p := range seen {
+		ports = append(ports, p)
+	}
+	return ports
+}
+
+func deriveKey(secret, purpose string) []byte {
+	h := sha256.New()
+	h.Write([]byte(purpose))
+	h.Write([]byte{0}) // separator
+	h.Write([]byte(secret))
+	sum := h.Sum(nil)
+	return sum
+}
+
+func nodeIDHash(id string) uint64 {
+	h := sha256.Sum256([]byte(id))
+	return uint64(h[0])<<8 | uint64(h[1])
+}
+
+// resolveClusterTLS reads FLARON_TLS_CERT, FLARON_TLS_KEY, and FLARON_CA_CERT
+// and returns the cluster TLS config, or an error if the configuration is
+// incomplete or missing. This is the fail-closed entry point for F5.1: a
+// partial configuration is a fatal misconfiguration, and an empty
+// configuration is only tolerated when FLARON_CLUSTER_INSECURE=true is set
+// explicitly, which emits a prominent startup warning.
+//
+// Callers MUST check the error and fail fast. A nil return with a nil error
+// is only returned when insecure mode has been explicitly opted into.
+func resolveClusterTLS(logger *slog.Logger) (*cluster.TLSConfig, error) {
+	certFile := os.Getenv("FLARON_TLS_CERT")
+	keyFile := os.Getenv("FLARON_TLS_KEY")
+	caFile := os.Getenv("FLARON_CA_CERT")
+
+	if certFile != "" && keyFile != "" && caFile != "" {
+		return &cluster.TLSConfig{
+			CertFile: certFile,
+			KeyFile:  keyFile,
+			CAFile:   caFile,
+		}, nil
+	}
+
+	if certFile != "" || keyFile != "" || caFile != "" {
+		missing := make([]string, 0, 3)
+		if certFile == "" {
+			missing = append(missing, "FLARON_TLS_CERT")
+		}
+		if keyFile == "" {
+			missing = append(missing, "FLARON_TLS_KEY")
+		}
+		if caFile == "" {
+			missing = append(missing, "FLARON_CA_CERT")
+		}
+		return nil, fmt.Errorf("partial cluster TLS configuration: missing %s (all of FLARON_TLS_CERT, FLARON_TLS_KEY, FLARON_CA_CERT must be set together)", strings.Join(missing, ", "))
+	}
+
+	if os.Getenv("FLARON_CLUSTER_INSECURE") == "true" {
+		logger.Warn("========================================================================")
+		logger.Warn("FLARON CLUSTER RUNNING WITHOUT mTLS — FLARON_CLUSTER_INSECURE=true")
+		logger.Warn("Raft transport and internal HTTP listener will accept plaintext peers.")
+		logger.Warn("This is NEVER safe on a multi-node or network-reachable deployment.")
+		logger.Warn("Set FLARON_TLS_CERT, FLARON_TLS_KEY, and FLARON_CA_CERT to enable mTLS.")
+		logger.Warn("========================================================================")
+		return nil, nil
+	}
+
+	return nil, fmt.Errorf("cluster TLS is required: set FLARON_TLS_CERT, FLARON_TLS_KEY, and FLARON_CA_CERT, or set FLARON_CLUSTER_INSECURE=true to opt out (not recommended)")
+}
+
+// clusterHTTPClient returns an *http.Client configured with mTLS when tlsCfg
+// is non-nil, or a plain client with timeout when the cluster has been
+// explicitly opted into insecure mode.
+func clusterHTTPClient(tlsCfg *cluster.TLSConfig) (*http.Client, error) {
+	client := &http.Client{Timeout: 30 * time.Second}
+	if tlsCfg == nil {
+		return client, nil
+	}
+	tc, err := cluster.LoadTLSConfig(*tlsCfg)
+	if err != nil {
+		return nil, fmt.Errorf("load cluster HTTP client TLS: %w", err)
+	}
+	client.Transport = &http.Transport{TLSClientConfig: tc}
+	return client, nil
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envInt64(key string, fallback int64) int64 {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+// shieldMetricsObserver maps Shield decision callbacks to Prometheus counters
+// registered on metrics.Collector.
+func shieldMetricsObserver(c *metrics.Collector) shield.DecisionObserver {
+	if c == nil {
+		return nil
+	}
+	return func(_ string, action, reason string) {
+		switch action {
+		case "drop":
+			c.IncShieldRequests("drop")
+		case "rate_limit":
+			c.IncShieldRequests("ratelimit")
+		case "pow_challenge":
+			c.IncShieldRequests("challenge")
+		case "auth_bypass":
+			c.IncShieldRequests("auth_bypass")
+		case "pow_pass":
+			c.IncShieldRequests("pass")
+		case "pow_issued":
+			c.IncShieldPoW("issued")
+		case "pow_verify":
+			if reason == "passed" {
+				c.IncShieldPoW("passed")
+			} else {
+				c.IncShieldPoW("failed")
+			}
+		case "verify_session":
+			switch reason {
+			case "ok":
+				c.IncShieldAuthVerify("valid")
+			case "throttled":
+				c.IncShieldAuthVerify("rate_limited")
+			default:
+				c.IncShieldAuthVerify("invalid")
+			}
+		}
+	}
+}

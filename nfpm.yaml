@@ -1,0 +1,27 @@
+name: flaron
+arch: amd64
+platform: linux
+version: "${VERSION}"
+maintainer: Flaron Contributors
+description: Consensus-based edge proxy with GeoDNS, HTTPS reverse proxy, WAF, and analytics.
+vendor: Atikayda
+homepage: https://github.com/flaron-cdn/flaron
+license: Apache-2.0
+
+contents:
+  - src: dist/flaron-linux-amd64
+    dst: /usr/local/bin/flaron
+    file_info:
+      mode: 0755
+
+  - src: deploy/flaron.service
+    dst: /etc/systemd/system/flaron.service
+
+  - src: deploy/flaron.env.example
+    dst: /etc/flaron/env.example
+    type: config|noreplace
+
+scripts:
+  preinstall: deploy/preinstall.sh
+  postinstall: deploy/postinstall.sh
+  preremove: deploy/preremove.sh

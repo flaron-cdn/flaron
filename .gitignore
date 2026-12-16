@@ -1,0 +1,54 @@
+# Build artifacts
+dist/
+bin/
+build/
+*.exe
+/flaron
+/flaron-*
+
+# Test outputs
+cover.out
+coverage.out
+*.test
+*.prof
+
+# E2E (Playwright)
+e2e/.auth/
+e2e/test-results/
+e2e/playwright-report/
+
+# Claude Code local config
+.claude/
+
+# Vendored dependencies
+vendor/
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local env / secrets
+.env
+.env.*.local
+*.pem
+*.key
+
+# Logs
+*.log
+
+# Temporary
+/tmp/
+*.tmp
+
+# Python
+__pycache__/
+*.pyc
+
+# Private working notes (separate private repo flaron-cdn/working)
+/working/
