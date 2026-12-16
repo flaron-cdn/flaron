@@ -121,7 +121,7 @@ func NewMiddleware(cfg Config) (*Middleware, error) {
 		noFilesLimit = bodyLimit
 	}
 
-	var globalCfg GlobalConfig
+	globalCfg := GlobalConfig{GlobalEnabled: true}
 	if cfg.GlobalConfig != nil {
 		globalCfg = *cfg.GlobalConfig
 	}

@@ -1,15 +1,20 @@
 package proxy
 
 import (
+	"compress/gzip"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/flaron-cdn/flaron/internal/pipeline"
 )
 
 func TestOriginURL_IPv6Formatting(t *testing.T) {
@@ -450,4 +455,259 @@ func (s *extraPortDomainStore) LookupDomain(host string) (*DomainInfo, bool) {
 		return s.info, true
 	}
 	return nil, false
+}
+
+func TestCompressWriter_HTTP2_Pipeline_FlushIntervalRegression(t *testing.T) {
+	// Build an 80 KB HTML payload written in small chunks (<1024B first chunk + Flush)
+	// with explicit Content-Length and Vary: Origin.
+	payload := "<!doctype html><html><body>" + strings.Repeat("<p>flaron-edge-chunk-test-line</p>\n", 2200) + "</body></html>"
+	if len(payload) < 70000 {
+		t.Fatalf("expected >=70KB payload, got %d", len(payload))
+	}
+
+	var gotXFP, gotXFH string
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/known-length":
+			gotXFP = r.Header.Get("X-Forwarded-Proto")
+			gotXFH = r.Header.Get("X-Forwarded-Host")
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			// First chunk deliberately < compressMinSize followed by Flush().
+			_, _ = w.Write([]byte(payload[:128]))
+			if fl != nil {
+				fl.Flush()
+			}
+			for off := 128; off < len(payload); off += 4096 {
+				end := off + 4096
+				if end > len(payload) {
+					end = len(payload)
+				}
+				_, _ = w.Write([]byte(payload[off:end]))
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+		case "/chunked-small":
+			// Unknown Content-Length, first chunk < compressMinSize (256B) flushed immediately.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			for i := 0; i < 6; i++ {
+				_, _ = fmt.Fprintf(w, `{"event":%d,"pad":"%s"}`+"\n", i, strings.Repeat("x", 80))
+				if fl != nil {
+					fl.Flush()
+				}
+				if i == 0 {
+					time.Sleep(20 * time.Millisecond)
+				}
+			}
+		case "/upload-large":
+			n, _ := io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, "%d", n)
+		case "/no-content":
+			w.WriteHeader(http.StatusNoContent)
+		case "/not-modified":
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusNotModified)
+		}
+	}))
+	defer origin.Close()
+
+	originAddr, originPort := parseHostPort(t, origin.URL)
+	store := &extraPortDomainStore{
+		info: &DomainInfo{
+			Domain:     "app.example.com",
+			OriginAddr: originAddr,
+			OriginPort: originPort,
+		},
+	}
+	srv := newTestServer(t, store, &mockGeo{}, "edge-test")
+
+	// Wrap proxy.HTTPSHandler() inside pipeline.New() exactly as cmd/flaron does.
+	chain := pipeline.New(nil, pipeline.WithStaticHook(SecurityHeadersHook()))
+	edgeSrv := httptest.NewUnstartedServer(chain.Handler(srv.HTTPSHandler()))
+	edgeSrv.EnableHTTP2 = true
+	edgeSrv.StartTLS()
+	defer edgeSrv.Close()
+
+	// Disable Go http.Transport auto-decompression so we inspect raw Content-Encoding & wire bytes.
+	client := edgeSrv.Client()
+	tr := client.Transport.(*http.Transport).Clone()
+	tr.DisableCompression = true
+	tr.ForceAttemptHTTP2 = true
+	client.Transport = tr
+
+	// 1. Known Content-Length large HTML written in small flushed chunks over HTTP/2.
+	req, _ := http.NewRequest(http.MethodGet, edgeSrv.URL+"/known-length", nil)
+	req.Host = "app.example.com"
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("HTTP/2 GET /known-length failed (possible PROTOCOL_ERROR): %v", err)
+	}
+	rawBody, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read body /known-length: %v", err)
+	}
+	if resp.ProtoMajor != 2 {
+		t.Fatalf("expected HTTP/2, got %s", resp.Proto)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if ce := resp.Header.Get("Content-Encoding"); ce != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", ce)
+	}
+	if cl := resp.Header.Get("Content-Length"); cl == strconv.Itoa(len(payload)) {
+		t.Fatalf("Content-Length still equals uncompressed length %s", cl)
+	}
+	vary := strings.ToLower(strings.Join(resp.Header.Values("Vary"), ", "))
+	if !strings.Contains(vary, "origin") || !strings.Contains(vary, "accept-encoding") {
+		t.Fatalf("Vary = %q, want both Origin and Accept-Encoding preserved", vary)
+	}
+	gr, err := gzip.NewReader(strings.NewReader(string(rawBody)))
+	if err != nil {
+		t.Fatalf("gzip.NewReader failed on wire body: %v", err)
+	}
+	decoded, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil {
+		t.Fatalf("gunzip body failed: %v", err)
+	}
+	if string(decoded) != payload {
+		t.Fatalf("gunzipped body mismatch: got %d bytes, want %d bytes", len(decoded), len(payload))
+	}
+	if gotXFP != "https" {
+		t.Fatalf("upstream X-Forwarded-Proto = %q, want https", gotXFP)
+	}
+	if gotXFH != "app.example.com" {
+		t.Fatalf("upstream X-Forwarded-Host = %q, want app.example.com", gotXFH)
+	}
+
+	// 1b. Default unlimited max body allows >10 MiB upload when Domain.MaxBodyBytes == 0.
+	largeUploadSize := (11 << 20)
+	reqLarge, _ := http.NewRequest(http.MethodPost, edgeSrv.URL+"/upload-large", strings.NewReader(strings.Repeat("a", largeUploadSize)))
+	reqLarge.Host = "app.example.com"
+	respLarge, err := client.Do(reqLarge)
+	if err != nil {
+		t.Fatalf("POST /upload-large: %v", err)
+	}
+	largeBody, _ := io.ReadAll(respLarge.Body)
+	_ = respLarge.Body.Close()
+	if respLarge.StatusCode != http.StatusOK || string(largeBody) != strconv.Itoa(largeUploadSize) {
+		t.Fatalf("expected 11 MiB upload accepted by default, got status=%d body=%q", respLarge.StatusCode, string(largeBody))
+	}
+
+	// 2. Streaming chunked response with <1024B first chunk + Flush commits cleanly as uncompressed bypass.
+	reqChunked, _ := http.NewRequest(http.MethodGet, edgeSrv.URL+"/chunked-small", nil)
+	reqChunked.Host = "app.example.com"
+	reqChunked.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	respChunked, err := client.Do(reqChunked)
+	if err != nil {
+		t.Fatalf("HTTP/2 GET /chunked-small failed: %v", err)
+	}
+	chunkedBody, err := io.ReadAll(respChunked.Body)
+	_ = respChunked.Body.Close()
+	if err != nil {
+		t.Fatalf("read /chunked-small: %v", err)
+	}
+	if ce := respChunked.Header.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("expected uncompressed bypass for flushed small chunked stream, got Content-Encoding=%q", ce)
+	}
+	if !strings.HasPrefix(string(chunkedBody), `{"event":0,`) || !strings.Contains(string(chunkedBody), `{"event":5,`) {
+		t.Fatalf("corrupted chunked stream body: %q", string(chunkedBody[:min(len(chunkedBody), 80)]))
+	}
+
+	// 3. HEAD, 204, 304, and Accept-Encoding: gzip;q=0 must bypass compression cleanly.
+	reqHead, _ := http.NewRequest(http.MethodHead, edgeSrv.URL+"/known-length", nil)
+	reqHead.Host = "app.example.com"
+	reqHead.Header.Set("Accept-Encoding", "gzip")
+	respHead, err := client.Do(reqHead)
+	if err != nil {
+		t.Fatalf("HEAD /known-length: %v", err)
+	}
+	_ = respHead.Body.Close()
+	if ce := respHead.Header.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("HEAD must not compress, got Content-Encoding=%q", ce)
+	}
+
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/no-content", http.StatusNoContent},
+		{"/not-modified", http.StatusNotModified},
+	} {
+		rq, _ := http.NewRequest(http.MethodGet, edgeSrv.URL+tc.path, nil)
+		rq.Host = "app.example.com"
+		rq.Header.Set("Accept-Encoding", "gzip")
+		rs, err := client.Do(rq)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		_ = rs.Body.Close()
+		if rs.StatusCode != tc.status || rs.Header.Get("Content-Encoding") != "" {
+			t.Fatalf("GET %s: status=%d ce=%q", tc.path, rs.StatusCode, rs.Header.Get("Content-Encoding"))
+		}
+	}
+
+	reqQ0, _ := http.NewRequest(http.MethodGet, edgeSrv.URL+"/known-length", nil)
+	reqQ0.Host = "app.example.com"
+	reqQ0.Header.Set("Accept-Encoding", "gzip;q=0, deflate")
+	respQ0, err := client.Do(reqQ0)
+	if err != nil {
+		t.Fatalf("GET gzip;q=0: %v", err)
+	}
+	bodyQ0, _ := io.ReadAll(respQ0.Body)
+	_ = respQ0.Body.Close()
+	if respQ0.Header.Get("Content-Encoding") != "" || string(bodyQ0) != payload {
+		t.Fatalf("gzip;q=0 must bypass gzip: ce=%q len=%d", respQ0.Header.Get("Content-Encoding"), len(bodyQ0))
+	}
+}
+
+func TestProxy_ErrorHandler_ClientCancelDoesNotWrite502(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+	}))
+	defer origin.Close()
+	defer close(release)
+
+	originAddr, originPort := parseHostPort(t, origin.URL)
+	store := &extraPortDomainStore{
+		info: &DomainInfo{
+			Domain:     "sync.example.com",
+			OriginAddr: originAddr,
+			OriginPort: originPort,
+		},
+	}
+	srv := newTestServer(t, store, &mockGeo{}, "edge-test")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "https://sync.example.com/_matrix/client/v3/sync", nil).WithContext(ctx)
+	req.Host = "sync.example.com"
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		srv.ServeHTTPS(rec, req)
+		close(done)
+	}()
+
+	<-started
+	cancel()
+	<-done
+
+	if rec.Code == http.StatusBadGateway {
+		t.Fatalf("client-canceled request must not write 502 Bad Gateway, got %d", rec.Code)
+	}
 }

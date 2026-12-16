@@ -270,14 +270,18 @@ func TestRaftChallengeProvider_SubdomainAndWildcardSplitting(t *testing.T) {
 				t.Fatalf("CleanupChallenge: %v", err)
 			}
 
-			entries := raft.entriesOfType(pb.EntryType_DNS_RECORD_CHANGE)
-			if len(entries) != 2 {
-				t.Fatalf("expected 2 DNS_RECORD_CHANGE entries (set + cleanup), got %d", len(entries))
+			setEntries := raft.entriesOfType(pb.EntryType_DNS_RECORD_CHANGE)
+			if len(setEntries) != 1 {
+				t.Fatalf("expected 1 DNS_RECORD_CHANGE entry for set, got %d", len(setEntries))
+			}
+			cleanEntries := raft.entriesOfType(pb.EntryType_DNS_RECORD_DELETE_EXACT)
+			if len(cleanEntries) != 1 {
+				t.Fatalf("expected 1 DNS_RECORD_DELETE_EXACT entry for cleanup, got %d", len(cleanEntries))
 			}
 
 			var setRec, cleanRec pb.DNSRecord
-			_ = proto.Unmarshal(entries[0].Payload, &setRec)
-			_ = proto.Unmarshal(entries[1].Payload, &cleanRec)
+			_ = proto.Unmarshal(setEntries[0].Payload, &setRec)
+			_ = proto.Unmarshal(cleanEntries[0].Payload, &cleanRec)
 
 			if setRec.Zone != tc.wantZone || setRec.Name != tc.wantName {
 				t.Errorf("SetChallenge(%q) = (%q, %q), want (%q, %q)",
@@ -287,8 +291,8 @@ func TestRaftChallengeProvider_SubdomainAndWildcardSplitting(t *testing.T) {
 				t.Errorf("CleanupChallenge(%q) = (%q, %q), want (%q, %q)",
 					tc.domain, cleanRec.Zone, cleanRec.Name, tc.wantZone, tc.wantName)
 			}
-			if cleanRec.GetValue() != "" {
-				t.Errorf("CleanupChallenge value = %q, want empty", cleanRec.GetValue())
+			if cleanRec.GetValue() != "keyauth" {
+				t.Errorf("CleanupChallenge value = %q, want keyauth", cleanRec.GetValue())
 			}
 		})
 	}

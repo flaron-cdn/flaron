@@ -65,32 +65,47 @@ func (p *RaftChallengeProvider) SetChallenge(ctx context.Context, domain, token,
 	return p.proposeDNSChange(record)
 }
 
-func (p *RaftChallengeProvider) CleanupChallenge(ctx context.Context, domain, token, keyAuth string) error {
+func (p *RaftChallengeProvider) CleanupChallenge(ctx context.Context, domain, token, value string) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("cleanup challenge: %w", err)
 	}
 
 	zone, name := p.challengeZoneAndName(domain)
 
-	// Nil Rdata signals deletion to the FSM — removes the _acme-challenge
-	// TXT record instead of leaving a stale empty record.
+	// When a specific TXT value is provided, remove only that exact value via
+	// DNS_RECORD_DELETE_EXACT so concurrent challenges on the same owner name
+	// (e.g. apex + wildcard SANs) never delete each other's TXT records.
+	if value != "" {
+		record := &pb.DNSRecord{
+			Zone:  zone,
+			Name:  name,
+			Type:  pb.DNSRecordType_TXT,
+			Rdata: &pb.DNSRecord_Value{Value: value},
+		}
+		return p.proposeDNSEntry(pb.EntryType_DNS_RECORD_DELETE_EXACT, record)
+	}
+
+	// Fallback when no value is specified: nil Rdata deletes the full RRset.
 	record := &pb.DNSRecord{
 		Zone: zone,
 		Name: name,
 		Type: pb.DNSRecordType_TXT,
 	}
-
-	return p.proposeDNSChange(record)
+	return p.proposeDNSEntry(pb.EntryType_DNS_RECORD_CHANGE, record)
 }
 
 func (p *RaftChallengeProvider) proposeDNSChange(record *pb.DNSRecord) error {
+	return p.proposeDNSEntry(pb.EntryType_DNS_RECORD_CHANGE, record)
+}
+
+func (p *RaftChallengeProvider) proposeDNSEntry(entryType pb.EntryType, record *pb.DNSRecord) error {
 	payload, err := proto.Marshal(record)
 	if err != nil {
 		return fmt.Errorf("marshal dns record: %w", err)
 	}
 
 	entry := &pb.RaftLogEntry{
-		Type:    pb.EntryType_DNS_RECORD_CHANGE,
+		Type:    entryType,
 		Payload: payload,
 	}
 

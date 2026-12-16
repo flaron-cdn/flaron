@@ -142,3 +142,49 @@ func TestInject_SSEStreamsThroughWithoutBuffering(t *testing.T) {
 		t.Fatal("probe.js must not be injected into SSE stream")
 	}
 }
+
+func TestInject_PreservesAcceptEncodingOnAssetsAndJSON(t *testing.T) {
+	cfg := &mockProbeConfig{
+		globalEnabled: true,
+		enabled:       map[string]bool{"example.com": true},
+	}
+	middleware := probe.NewInjector(cfg, "speed.probe.test")
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		accept string
+	}{
+		{"js asset", http.MethodGet, "/assets/app.js", "*/*"},
+		{"css asset", http.MethodGet, "/assets/app.css", "text/css,*/*;q=0.1"},
+		{"json path", http.MethodGet, "/api/data.json", "*/*"},
+		{"json accept header", http.MethodGet, "/api/v1/feed", "application/json"},
+		{"post request", http.MethodPost, "/api/submit", "text/html"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotAE string
+			downstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotAE = r.Header.Get("Accept-Encoding")
+				w.Header().Set("Content-Type", "application/javascript")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "console.log('ok');")
+			})
+
+			req := httptest.NewRequest(tc.method, "https://example.com"+tc.path, nil)
+			req.Host = "example.com"
+			req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+			if tc.accept != "" {
+				req.Header.Set("Accept", tc.accept)
+			}
+			rec := httptest.NewRecorder()
+			middleware.Wrap(downstream).ServeHTTP(rec, req)
+
+			if gotAE != "gzip, deflate, br" {
+				t.Fatalf("expected Accept-Encoding preserved for %s, got %q", tc.name, gotAE)
+			}
+		})
+	}
+}

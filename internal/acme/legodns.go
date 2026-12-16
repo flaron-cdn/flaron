@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/go-acme/lego/v4/challenge/dns01"
 )
 
 // LegoDNSProvider adapts RaftChallengeProvider to the lego challenge.Provider
@@ -19,7 +21,9 @@ func NewLegoDNSProvider(cp *RaftChallengeProvider) *LegoDNSProvider {
 func (p *LegoDNSProvider) Present(domain, token, keyAuth string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := p.cp.SetChallenge(ctx, domain, token, keyAuth); err != nil {
+	// RFC 8555 §8.4: DNS-01 TXT value is base64url(sha256(keyAuth)).
+	info := dns01.GetChallengeInfo(domain, keyAuth)
+	if err := p.cp.SetChallenge(ctx, domain, token, info.Value); err != nil {
 		return fmt.Errorf("lego present: %w", err)
 	}
 	return nil
@@ -28,7 +32,8 @@ func (p *LegoDNSProvider) Present(domain, token, keyAuth string) error {
 func (p *LegoDNSProvider) CleanUp(domain, token, keyAuth string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := p.cp.CleanupChallenge(ctx, domain, token, keyAuth); err != nil {
+	info := dns01.GetChallengeInfo(domain, keyAuth)
+	if err := p.cp.CleanupChallenge(ctx, domain, token, info.Value); err != nil {
 		return fmt.Errorf("lego cleanup: %w", err)
 	}
 	return nil

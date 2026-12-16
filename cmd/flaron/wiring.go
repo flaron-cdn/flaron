@@ -56,9 +56,11 @@ var (
 )
 
 // wafGlobalFromProto converts the Raft-replicated pb.WAFConfig to waf.GlobalConfig.
+// When cfg is nil (never configured in Raft), global_enabled defaults to true
+// (Configured=false) so upgrades never silently disable per-domain WAF protection.
 func wafGlobalFromProto(cfg *pb.WAFConfig) waf.GlobalConfig {
 	if cfg == nil {
-		return waf.GlobalConfig{}
+		return waf.GlobalConfig{GlobalEnabled: true}
 	}
 	out := waf.GlobalConfig{
 		Configured:           true,
@@ -468,9 +470,7 @@ func (r *runtimeReloader) Apply(g *pb.GlobalSettings) {
 	defer r.mu.Unlock()
 
 	if r.proxySrv != nil {
-		if g.DefaultMaxBodyBytes > 0 {
-			r.proxySrv.SetDefaultMaxBodyBytes(g.DefaultMaxBodyBytes)
-		}
+		r.proxySrv.SetDefaultMaxBodyBytes(g.DefaultMaxBodyBytes)
 		if g.ProxyTimeoutSeconds > 0 {
 			r.proxySrv.SetProxyTimeout(time.Duration(g.ProxyTimeoutSeconds) * time.Second)
 		}

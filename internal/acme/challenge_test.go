@@ -49,14 +49,14 @@ func TestRaftChallengeProvider_CleanupChallenge(t *testing.T) {
 	raft := &mockRaftProposer{leader: true}
 	provider := acme.NewRaftChallengeProvider(raft)
 
-	err := provider.CleanupChallenge(context.Background(), "example.com", "token123", "keyauth456")
+	err := provider.CleanupChallenge(context.Background(), "example.com", "token123", "digest456")
 	if err != nil {
 		t.Fatalf("cleanup: %v", err)
 	}
 
-	entries := raft.entriesOfType(pb.EntryType_DNS_RECORD_CHANGE)
+	entries := raft.entriesOfType(pb.EntryType_DNS_RECORD_DELETE_EXACT)
 	if len(entries) != 1 {
-		t.Fatalf("expected 1 DNS_RECORD_CHANGE entry, got %d", len(entries))
+		t.Fatalf("expected 1 DNS_RECORD_DELETE_EXACT entry, got %d", len(entries))
 	}
 
 	var record pb.DNSRecord
@@ -70,9 +70,11 @@ func TestRaftChallengeProvider_CleanupChallenge(t *testing.T) {
 	if record.Name != "_acme-challenge" {
 		t.Fatalf("name: got %s, want _acme-challenge", record.Name)
 	}
-	// Cleanup sets empty value to signal deletion
-	if record.GetValue() != "" {
-		t.Fatalf("value should be empty for cleanup, got %s", record.GetValue())
+	if record.Type != pb.DNSRecordType_TXT {
+		t.Fatalf("type: got %v, want TXT", record.Type)
+	}
+	if record.GetValue() != "digest456" {
+		t.Fatalf("value: got %q, want digest456", record.GetValue())
 	}
 }
 
