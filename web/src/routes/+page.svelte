@@ -26,6 +26,7 @@
 		StatCard
 	} from '$lib/components';
 	import type {
+		AnalyticsBucket,
 		AnalyticsResponse,
 		ClusterStatusResponse,
 		EdgeNode,
@@ -35,7 +36,7 @@
 
 	let clusterFallback = $state<ClusterStatusResponse | null>(null);
 	let edgesFallback = $state<EdgeNode[]>([]);
-	let analytics24h = $state<AnalyticsResponse | null>(null);
+	let analytics24h = $state<AnalyticsResponse | AnalyticsBucket[] | null>(null);
 	let settings = $state<GlobalSettings | null>(null);
 	let activeMitigations = $state<MitigationRule[]>([]);
 	let loading = $state(true);
@@ -58,7 +59,9 @@
 		const requests: Promise<unknown>[] = [
 			api.get<ClusterStatusResponse>('/api/v1/cluster/status'),
 			api.get<EdgeNode[]>('/api/v1/edges'),
-			api.get<AnalyticsResponse>(`/api/v1/analytics?from=${dayAgo}&to=${now}&tier=1`)
+			api.get<AnalyticsResponse | AnalyticsBucket[]>(
+				`/api/v1/analytics?from=${dayAgo}&to=${now}&tier=1&node=all`
+			)
 		];
 		if (authStore.isAdmin) {
 			requests.push(
@@ -72,7 +75,10 @@
 			const val = results[1].value;
 			edgesFallback = Array.isArray(val) ? (val as EdgeNode[]) : [];
 		}
-		if (results[2].status === 'fulfilled') analytics24h = results[2].value as AnalyticsResponse;
+		if (results[2].status === 'fulfilled') {
+			const val = results[2].value as AnalyticsResponse | AnalyticsBucket[] | null;
+			analytics24h = Array.isArray(val) ? { buckets: val } : (val ?? { buckets: [] });
+		}
 		if (authStore.isAdmin && results[3]?.status === 'fulfilled') {
 			settings = results[3].value as GlobalSettings;
 		}
@@ -106,14 +112,17 @@
 	let drainingNodes = $derived(nodes.filter((n) => n.draining));
 
 	let trafficSummary = $derived.by(() => {
-		const buckets = analytics24h?.buckets ?? [];
-		let totalReq = analytics24h?.total_requests ?? 0;
-		let hits = analytics24h?.cache_hits ?? 0;
-		let misses = analytics24h?.cache_misses ?? 0;
-		let bytesOut = analytics24h?.bytes_out ?? 0;
-		let wafBlocks = analytics24h?.waf_blocks ?? 0;
-		let shieldDrops = analytics24h?.shield_drops ?? 0;
-		let rateLimits = analytics24h?.shield_ratelimits ?? 0;
+		const wrapped = Array.isArray(analytics24h) ? null : analytics24h;
+		const buckets: AnalyticsBucket[] = Array.isArray(analytics24h)
+			? analytics24h
+			: (wrapped?.buckets ?? []);
+		let totalReq = wrapped?.total_requests ?? 0;
+		let hits = wrapped?.cache_hits ?? 0;
+		let misses = wrapped?.cache_misses ?? 0;
+		let bytesOut = wrapped?.bytes_out ?? 0;
+		let wafBlocks = wrapped?.waf_blocks ?? 0;
+		let shieldDrops = wrapped?.shield_drops ?? 0;
+		let rateLimits = wrapped?.shield_ratelimits ?? 0;
 		if (totalReq === 0 && buckets.length > 0) {
 			for (const b of buckets) {
 				for (const c of b.requests ?? []) totalReq += c;
