@@ -54,20 +54,26 @@ type NebulaGCFunc func(siteID string, hashes []string)
 // updated, or deleted. On delete the config carries only the bucket ID.
 type QuasarChangeFunc func(entryType pb.EntryType, bc *pb.BucketConfig)
 
+// PeerAllowlistChangeFunc is called by the FSM whenever the effective cluster
+// peer allowlist changes (explicit allowed peer add/remove, edge node join/leave,
+// or snapshot restore).
+type PeerAllowlistChangeFunc func()
+
 // FSM implements raft.FSM backed by a config.Store.
 type FSM struct {
-	store               *config.Store
-	logger              *slog.Logger
-	onAuroraChange      AuroraChangeFunc
-	onFlareChange       FlareChangeFunc
-	onSecretChange      SecretChangeFunc
-	onHaloChange        HaloChangeFunc
-	onShieldChange      ShieldChangeFunc
-	onCachePolicyChange CachePolicyChangeFunc
-	onDomainDelete      DomainDeleteFunc
-	onNebulaChange      NebulaChangeFunc
-	onNebulaGC          NebulaGCFunc
-	onQuasarChange      QuasarChangeFunc
+	store                 *config.Store
+	logger                *slog.Logger
+	onAuroraChange        AuroraChangeFunc
+	onFlareChange         FlareChangeFunc
+	onSecretChange        SecretChangeFunc
+	onHaloChange          HaloChangeFunc
+	onShieldChange        ShieldChangeFunc
+	onCachePolicyChange   CachePolicyChangeFunc
+	onDomainDelete        DomainDeleteFunc
+	onNebulaChange        NebulaChangeFunc
+	onNebulaGC            NebulaGCFunc
+	onQuasarChange        QuasarChangeFunc
+	onPeerAllowlistChange PeerAllowlistChangeFunc
 }
 
 func NewFSM(store *config.Store, logger *slog.Logger) *FSM {
@@ -128,6 +134,12 @@ func (f *FSM) SetNebulaGCFunc(fn NebulaGCFunc) {
 // update, or delete entry is applied.
 func (f *FSM) SetQuasarChangeFunc(fn QuasarChangeFunc) {
 	f.onQuasarChange = fn
+}
+
+// SetPeerAllowlistChangeFunc sets a callback invoked whenever AllowedPeers or
+// EdgeNodes change in the FSM (including snapshot restore).
+func (f *FSM) SetPeerAllowlistChangeFunc(fn PeerAllowlistChangeFunc) {
+	f.onPeerAllowlistChange = fn
 }
 
 func (f *FSM) Store() *config.Store {
@@ -199,6 +211,10 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 		err = f.applyQuasarBucketUpdate(entry.Payload)
 	case pb.EntryType_QUASAR_BUCKET_DELETE:
 		err = f.applyQuasarBucketDelete(entry.Payload)
+	case pb.EntryType_ALLOWED_PEER_ADD:
+		err = f.applyAllowedPeerAdd(entry.Payload)
+	case pb.EntryType_ALLOWED_PEER_REMOVE:
+		err = f.applyAllowedPeerRemove(entry.Payload)
 	default:
 		// Rolling upgrade safety: an old binary must skip entry types introduced
 		// in a newer binary rather than wedge the FSM.
@@ -286,6 +302,9 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 		for _, bc := range f.store.ListBuckets() {
 			f.onQuasarChange(pb.EntryType_QUASAR_BUCKET_CREATE, bc)
 		}
+	}
+	if f.onPeerAllowlistChange != nil {
+		f.onPeerAllowlistChange()
 	}
 	f.logger.Info("restored snapshot", "raft_index", snap.RaftIndex, "domains", len(snap.Domains), "quasar_buckets", len(f.store.ListBuckets()))
 	return nil
@@ -493,6 +512,9 @@ func (f *FSM) applyNodeJoin(payload []byte) error {
 		return fmt.Errorf("unmarshal edge node: %w", err)
 	}
 	f.store.SetEdgeNode(&n)
+	if f.onPeerAllowlistChange != nil {
+		f.onPeerAllowlistChange()
+	}
 	f.logger.Info("node joined", "id", n.Id, "location", n.Location)
 	return nil
 }
@@ -503,6 +525,9 @@ func (f *FSM) applyNodeLeave(payload []byte) error {
 		return fmt.Errorf("unmarshal edge node: %w", err)
 	}
 	f.store.DeleteEdgeNode(n.Id)
+	if f.onPeerAllowlistChange != nil {
+		f.onPeerAllowlistChange()
+	}
 	f.logger.Info("node left", "id", n.Id)
 	return nil
 }
@@ -931,6 +956,41 @@ func (f *FSM) applyQuasarBucketDelete(payload []byte) error {
 		f.onQuasarChange(pb.EntryType_QUASAR_BUCKET_DELETE, bc)
 	}
 	f.logger.Info("quasar bucket deleted", "id", bc.Id)
+	return nil
+}
+
+func (f *FSM) applyAllowedPeerAdd(payload []byte) error {
+	var p pb.AllowedPeer
+	if err := proto.Unmarshal(payload, &p); err != nil {
+		return fmt.Errorf("unmarshal allowed peer: %w", err)
+	}
+	canonical, _, err := config.NormalizePeerIP(p.Ip)
+	if err != nil {
+		return fmt.Errorf("invalid allowed peer ip: %w", err)
+	}
+	p.Ip = canonical
+	f.store.SetAllowedPeer(&p)
+	if f.onPeerAllowlistChange != nil {
+		f.onPeerAllowlistChange()
+	}
+	f.logger.Info("allowed peer added", "ip", p.Ip, "label", p.Label, "added_by", p.AddedBy)
+	return nil
+}
+
+func (f *FSM) applyAllowedPeerRemove(payload []byte) error {
+	var p pb.AllowedPeer
+	if err := proto.Unmarshal(payload, &p); err != nil {
+		return fmt.Errorf("unmarshal allowed peer remove: %w", err)
+	}
+	canonical, _, err := config.NormalizePeerIP(p.Ip)
+	if err != nil {
+		return fmt.Errorf("invalid allowed peer ip: %w", err)
+	}
+	f.store.DeleteAllowedPeer(canonical)
+	if f.onPeerAllowlistChange != nil {
+		f.onPeerAllowlistChange()
+	}
+	f.logger.Info("allowed peer removed", "ip", canonical)
 	return nil
 }
 

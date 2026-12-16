@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 
@@ -34,6 +36,7 @@ type Store struct {
 	nebulaRetention     map[string]*pb.NebulaSiteRetention
 	quasarBuckets       map[string]*pb.BucketConfig
 	quasarClusterConfig *pb.QuasarClusterConfig
+	allowedPeers        map[string]*pb.AllowedPeer
 	raftIndex           uint64
 }
 
@@ -56,6 +59,7 @@ func NewStore() *Store {
 		nebulaDeployments: make(map[string]*pb.NebulaDeployment),
 		nebulaRetention:   make(map[string]*pb.NebulaSiteRetention),
 		quasarBuckets:     make(map[string]*pb.BucketConfig),
+		allowedPeers:      make(map[string]*pb.AllowedPeer),
 	}
 }
 
@@ -804,6 +808,7 @@ func (s *Store) Snapshot() *pb.Snapshot {
 		NebulaRetention:     make(map[string]*pb.NebulaSiteRetention, len(s.nebulaRetention)),
 		QuasarBuckets:       make(map[string]*pb.BucketConfig, len(s.quasarBuckets)),
 		QuasarClusterConfig: s.quasarClusterConfig,
+		AllowedPeers:        make(map[string]*pb.AllowedPeer, len(s.allowedPeers)),
 		GlobalSettings:      s.global,
 		RaftIndex:           s.raftIndex,
 		SchemaVersion:       1,
@@ -856,6 +861,9 @@ func (s *Store) Snapshot() *pb.Snapshot {
 	}
 	for k, v := range s.quasarBuckets {
 		snap.QuasarBuckets[k] = v
+	}
+	for k, v := range s.allowedPeers {
+		snap.AllowedPeers[k] = v
 	}
 	if len(s.domainSecrets) > 0 {
 		snap.DomainSecrets = make(map[string]*pb.DomainSecretMap, len(s.domainSecrets))
@@ -973,6 +981,28 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 	}
 	s.quasarClusterConfig = snap.QuasarClusterConfig
 
+	s.allowedPeers = make(map[string]*pb.AllowedPeer, len(snap.AllowedPeers))
+	for k, v := range snap.AllowedPeers {
+		if v == nil {
+			continue
+		}
+		if canonical, _, err := NormalizePeerIP(v.Ip); err == nil {
+			s.allowedPeers[canonical] = &pb.AllowedPeer{
+				Ip:      canonical,
+				Label:   v.Label,
+				AddedAt: v.AddedAt,
+				AddedBy: v.AddedBy,
+			}
+		} else if canonical, _, err := NormalizePeerIP(k); err == nil {
+			s.allowedPeers[canonical] = &pb.AllowedPeer{
+				Ip:      canonical,
+				Label:   v.Label,
+				AddedAt: v.AddedAt,
+				AddedBy: v.AddedBy,
+			}
+		}
+	}
+
 	s.global = snap.GlobalSettings
 	s.raftIndex = snap.RaftIndex
 }
@@ -1020,4 +1050,100 @@ func (s *Store) GetCachePolicyConfig(domain string) (*pb.CachePolicyConfig, bool
 		return nil, false
 	}
 	return d.CachePolicy, true
+}
+
+// NormalizePeerIP validates and canonicalizes an IPv4, IPv6, or CIDR string
+// so IPv6 representations and IPv4-mapped IPv6 addresses match reliably.
+// Single-host CIDRs (/32 for IPv4, /128 for IPv6) normalize to bare IP form.
+func NormalizePeerIP(raw string) (string, netip.Prefix, error) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "[")
+	s = strings.TrimSuffix(s, "]")
+	if s == "" {
+		return "", netip.Prefix{}, fmt.Errorf("empty peer IP")
+	}
+
+	if strings.Contains(s, "/") {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			return "", netip.Prefix{}, fmt.Errorf("invalid peer CIDR %q: %w", raw, err)
+		}
+		if p.Addr().Is4In6() {
+			bits := p.Bits() - 96
+			if bits < 0 {
+				bits = 0
+			}
+			p = netip.PrefixFrom(p.Addr().Unmap(), bits)
+		}
+		p = p.Masked()
+		if p.IsSingleIP() {
+			return p.Addr().String(), p, nil
+		}
+		return p.String(), p, nil
+	}
+
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return "", netip.Prefix{}, fmt.Errorf("invalid peer IP %q: %w", raw, err)
+	}
+	addr = addr.Unmap()
+	p := netip.PrefixFrom(addr, addr.BitLen())
+	return addr.String(), p, nil
+}
+
+// GetAllowedPeer returns an explicitly authorized peer IP/CIDR entry, if present.
+func (s *Store) GetAllowedPeer(ip string) (*pb.AllowedPeer, bool) {
+	canonical, _, err := NormalizePeerIP(ip)
+	if err != nil {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.allowedPeers[canonical]
+	return p, ok
+}
+
+// ListAllowedPeers returns all explicitly authorized peer IP/CIDR entries sorted by IP.
+func (s *Store) ListAllowedPeers() []*pb.AllowedPeer {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.AllowedPeer, 0, len(s.allowedPeers))
+	for _, p := range s.allowedPeers {
+		result = append(result, p)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Ip < result[j].Ip
+	})
+	return result
+}
+
+// SetAllowedPeer stores or updates an explicitly authorized peer IP/CIDR entry.
+func (s *Store) SetAllowedPeer(p *pb.AllowedPeer) {
+	if p == nil {
+		return
+	}
+	canonical, _, err := NormalizePeerIP(p.Ip)
+	if err != nil {
+		return
+	}
+	cp := &pb.AllowedPeer{
+		Ip:      canonical,
+		Label:   p.Label,
+		AddedAt: p.AddedAt,
+		AddedBy: p.AddedBy,
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.allowedPeers[canonical] = cp
+}
+
+// DeleteAllowedPeer removes an explicitly authorized peer IP/CIDR entry.
+func (s *Store) DeleteAllowedPeer(ip string) {
+	canonical, _, err := NormalizePeerIP(ip)
+	if err != nil {
+		canonical = strings.TrimSpace(ip)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.allowedPeers, canonical)
 }

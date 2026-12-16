@@ -26,15 +26,17 @@ type NodeConfig struct {
 	Peers         []raft.Server
 	Logger        *slog.Logger
 	TLS           *TLSConfig
+	PeerFilter    *PeerFilter
 }
 
 // Node wraps a hashicorp/raft instance with the flaron FSM.
 type Node struct {
-	raft      *raft.Raft
-	fsm       *FSM
-	config    NodeConfig
-	logger    *slog.Logger
-	localAddr raft.ServerAddress
+	raft       *raft.Raft
+	fsm        *FSM
+	config     NodeConfig
+	logger     *slog.Logger
+	localAddr  raft.ServerAddress
+	peerFilter *PeerFilter
 }
 
 func NewNode(cfg NodeConfig) (*Node, error) {
@@ -96,13 +98,50 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		}
 	}
 
-	return &Node{
-		raft:      r,
-		fsm:       fsm,
-		config:    cfg,
-		logger:    cfg.Logger,
-		localAddr: localAddr,
-	}, nil
+	node := &Node{
+		raft:       r,
+		fsm:        fsm,
+		config:     cfg,
+		logger:     cfg.Logger,
+		localAddr:  localAddr,
+		peerFilter: cfg.PeerFilter,
+	}
+
+	if cfg.PeerFilter != nil {
+		node.syncPeerFilter()
+		fsm.SetPeerAllowlistChangeFunc(func() {
+			node.syncPeerFilter()
+		})
+	}
+
+	return node, nil
+}
+
+// PeerFilter returns the node's in-process cluster peer IP allowlist, if configured.
+func (n *Node) PeerFilter() *PeerFilter {
+	return n.peerFilter
+}
+
+// SyncPeerFilter refreshes the node's PeerFilter from both the current Raft
+// voter configuration and the FSM config store (EdgeNodes + AllowedPeers).
+func (n *Node) SyncPeerFilter() {
+	n.syncPeerFilter()
+}
+
+func (n *Node) syncPeerFilter() {
+	if n == nil || n.peerFilter == nil {
+		return
+	}
+	if future := n.raft.GetConfiguration(); future.Error() == nil {
+		addrs := make([]string, 0, len(future.Configuration().Servers))
+		for _, srv := range future.Configuration().Servers {
+			if srv.Address != "" {
+				addrs = append(addrs, string(srv.Address))
+			}
+		}
+		n.peerFilter.SetVoterAddrs(addrs)
+	}
+	n.peerFilter.SyncFromStore(n.fsm.Store())
 }
 
 func (n *Node) Raft() *raft.Raft {
@@ -205,6 +244,49 @@ func (n *Node) DeregisterEdgeNode(id string) error {
 	return n.Apply(entry, 10*time.Second)
 }
 
+// AddAllowedPeer proposes an ALLOWED_PEER_ADD Raft entry authorizing ip/CIDR
+// across all cluster nodes.
+func (n *Node) AddAllowedPeer(peer *pb.AllowedPeer) error {
+	if peer == nil {
+		return fmt.Errorf("allowed peer is required")
+	}
+	canonical, _, err := config.NormalizePeerIP(peer.Ip)
+	if err != nil {
+		return err
+	}
+	cp := &pb.AllowedPeer{
+		Ip:      canonical,
+		Label:   peer.Label,
+		AddedAt: peer.AddedAt,
+		AddedBy: peer.AddedBy,
+	}
+	payload, err := proto.Marshal(cp)
+	if err != nil {
+		return fmt.Errorf("marshal allowed peer: %w", err)
+	}
+	return n.Apply(&pb.RaftLogEntry{
+		Type:    pb.EntryType_ALLOWED_PEER_ADD,
+		Payload: payload,
+	}, 10*time.Second)
+}
+
+// RemoveAllowedPeer proposes an ALLOWED_PEER_REMOVE Raft entry revoking an
+// authorized peer IP/CIDR across all cluster nodes.
+func (n *Node) RemoveAllowedPeer(ip string) error {
+	canonical, _, err := config.NormalizePeerIP(ip)
+	if err != nil {
+		return err
+	}
+	payload, err := proto.Marshal(&pb.AllowedPeer{Ip: canonical})
+	if err != nil {
+		return fmt.Errorf("marshal allowed peer remove: %w", err)
+	}
+	return n.Apply(&pb.RaftLogEntry{
+		Type:    pb.EntryType_ALLOWED_PEER_REMOVE,
+		Payload: payload,
+	}, 10*time.Second)
+}
+
 // LeaderID returns the ServerID of the current Raft leader.
 func (n *Node) LeaderID() string {
 	_, id := n.raft.LeaderWithID()
@@ -299,7 +381,7 @@ func createTransport(cfg NodeConfig, logOutput *slogWriter) (raft.Transport, raf
 			return nil, "", fmt.Errorf("load TLS config: %w", err)
 		}
 
-		stream, err := newTLSStreamLayer(cfg.BindAddr, tlsCfg)
+		stream, err := newTLSStreamLayer(cfg.BindAddr, tlsCfg, cfg.PeerFilter)
 		if err != nil {
 			return nil, "", fmt.Errorf("create TLS stream: %w", err)
 		}
@@ -310,6 +392,15 @@ func createTransport(cfg NodeConfig, logOutput *slogWriter) (raft.Transport, raf
 			localAddr = raft.ServerAddress(advertise.String())
 		}
 		return transport, localAddr, nil
+	}
+
+	if cfg.PeerFilter != nil {
+		stream, err := newPlainStreamLayer(cfg.BindAddr, advertise, cfg.PeerFilter)
+		if err != nil {
+			return nil, "", fmt.Errorf("create filtered tcp stream: %w", err)
+		}
+		transport := raft.NewNetworkTransport(stream, 3, 10*time.Second, logOutput)
+		return transport, raft.ServerAddress(stream.Addr().String()), nil
 	}
 
 	transport, err := raft.NewTCPTransport(cfg.BindAddr, advertise, 3, 10*time.Second, logOutput)

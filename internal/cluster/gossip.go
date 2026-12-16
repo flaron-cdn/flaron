@@ -4,10 +4,13 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/hashicorp/memberlist"
@@ -43,6 +46,10 @@ type GossipConfig struct {
 
 	// Logger is the slog sink used for gossip events. Defaults to slog.Default().
 	Logger *slog.Logger
+
+	// PeerFilter optionally wraps the gossip TCP+UDP transport to silently drop
+	// incoming packets and connections from unwhitelisted remote IPs.
+	PeerFilter *PeerFilter
 }
 
 // Gossip owns a memberlist instance configured for Plasma delta propagation.
@@ -114,6 +121,18 @@ func NewGossip(cfg GossipConfig) (*Gossip, error) {
 		mlCfg.SecretKey = sum[:]
 		mlCfg.GossipVerifyIncoming = true
 		mlCfg.GossipVerifyOutgoing = true
+	}
+
+	if cfg.PeerFilter != nil {
+		netTr, err := memberlist.NewNetTransport(&memberlist.NetTransportConfig{
+			BindAddrs: []string{bindHost},
+			BindPort:  bindPort,
+			Logger:    log.New(mlCfg.LogOutput, "", 0),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("gossip: create net transport: %w", err)
+		}
+		mlCfg.Transport = newFilteredGossipTransport(netTr, cfg.PeerFilter)
 	}
 
 	ml, err := memberlist.Create(mlCfg)
@@ -258,4 +277,126 @@ func (w slogWriterAdapter) Write(p []byte) (int, error) {
 		w.logger.Debug(msg)
 	}
 	return len(p), nil
+}
+
+// filteredGossipTransport wraps memberlist.NetTransport to silently drop
+// incoming UDP packets and immediately close incoming TCP connections from
+// remote IPs not permitted by PeerFilter (zero reply bytes).
+type filteredGossipTransport struct {
+	inner    *memberlist.NetTransport
+	filter   *PeerFilter
+	packetCh chan *memberlist.Packet
+	streamCh chan net.Conn
+	done     chan struct{}
+	once     sync.Once
+}
+
+var _ memberlist.NodeAwareTransport = (*filteredGossipTransport)(nil)
+
+func newFilteredGossipTransport(inner *memberlist.NetTransport, filter *PeerFilter) *filteredGossipTransport {
+	t := &filteredGossipTransport{
+		inner:    inner,
+		filter:   filter,
+		packetCh: make(chan *memberlist.Packet),
+		streamCh: make(chan net.Conn),
+		done:     make(chan struct{}),
+	}
+	go t.pumpPackets()
+	go t.pumpStreams()
+	return t
+}
+
+func (t *filteredGossipTransport) pumpPackets() {
+	in := t.inner.PacketCh()
+	for {
+		select {
+		case <-t.done:
+			return
+		case pkt, ok := <-in:
+			if !ok {
+				return
+			}
+			if pkt == nil {
+				continue
+			}
+			if !t.filter.AllowAddr(pkt.From) {
+				if ip, ok := addrToNetip(pkt.From); ok {
+					t.filter.logDrop("gossip-udp", ip)
+				}
+				continue
+			}
+			select {
+			case t.packetCh <- pkt:
+			case <-t.done:
+				return
+			}
+		}
+	}
+}
+
+func (t *filteredGossipTransport) pumpStreams() {
+	in := t.inner.StreamCh()
+	for {
+		select {
+		case <-t.done:
+			return
+		case conn, ok := <-in:
+			if !ok {
+				return
+			}
+			if conn == nil {
+				continue
+			}
+			if !t.filter.AllowAddr(conn.RemoteAddr()) {
+				if ip, ok := addrToNetip(conn.RemoteAddr()); ok {
+					t.filter.logDrop("gossip-tcp", ip)
+				}
+				_ = conn.Close()
+				continue
+			}
+			select {
+			case t.streamCh <- conn:
+			case <-t.done:
+				_ = conn.Close()
+				return
+			}
+		}
+	}
+}
+
+func (t *filteredGossipTransport) FinalAdvertiseAddr(ip string, port int) (net.IP, int, error) {
+	return t.inner.FinalAdvertiseAddr(ip, port)
+}
+
+func (t *filteredGossipTransport) WriteTo(b []byte, addr string) (time.Time, error) {
+	return t.inner.WriteTo(b, addr)
+}
+
+func (t *filteredGossipTransport) WriteToAddress(b []byte, addr memberlist.Address) (time.Time, error) {
+	return t.inner.WriteToAddress(b, addr)
+}
+
+func (t *filteredGossipTransport) PacketCh() <-chan *memberlist.Packet {
+	return t.packetCh
+}
+
+func (t *filteredGossipTransport) DialTimeout(addr string, timeout time.Duration) (net.Conn, error) {
+	return t.inner.DialTimeout(addr, timeout)
+}
+
+func (t *filteredGossipTransport) DialAddressTimeout(addr memberlist.Address, timeout time.Duration) (net.Conn, error) {
+	return t.inner.DialAddressTimeout(addr, timeout)
+}
+
+func (t *filteredGossipTransport) StreamCh() <-chan net.Conn {
+	return t.streamCh
+}
+
+func (t *filteredGossipTransport) Shutdown() error {
+	var err error
+	t.once.Do(func() {
+		close(t.done)
+		err = t.inner.Shutdown()
+	})
+	return err
 }
