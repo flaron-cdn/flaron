@@ -337,7 +337,7 @@ func (s *Server) WithWebSocketRouter(inner http.Handler, wsHandler http.Handler)
 			return
 		}
 
-		scrubIncomingHeaders(r)
+		ScrubUntrustedIngressHeaders(r)
 		clientAddr := clientIP(r)
 		s.enrichGeoHeaders(r, clientAddr)
 
@@ -493,8 +493,34 @@ func (s *Server) lookupDomain(host string) (*DomainInfo, bool) {
 	return nil, false
 }
 
-// scrubIncomingHeaders removes spoofable edge-internal headers before
-// forwarding a request to an origin.
+// ScrubUntrustedIngressHeaders removes all spoofable Flaron/edge/geo headers
+// supplied by external clients. Must run as the outermost ingress stage BEFORE
+// Flaron's own geo, analytics, shield, or proxy middlewares stamp authoritative values.
+func ScrubUntrustedIngressHeaders(r *http.Request) {
+	for k := range r.Header {
+		lower := strings.ToLower(k)
+		if strings.HasPrefix(lower, "x-flaron-") ||
+			strings.HasPrefix(lower, "x-away-") ||
+			strings.HasPrefix(lower, "x-tls-fingerprint-") ||
+			strings.HasPrefix(lower, "x-geo-") ||
+			lower == "x-edge-location" {
+			delete(r.Header, k)
+		}
+	}
+}
+
+// ScrubIngressHeaders is an HTTP middleware that strips untrusted client-forged
+// Flaron/geo/legacy headers at the outermost pipeline boundary.
+func ScrubIngressHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ScrubUntrustedIngressHeaders(r)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// scrubIncomingHeaders removes spoofable legacy edge headers right before
+// forwarding a request to an origin (defense-in-depth; intentionally preserves
+// authoritative X-Flaron-* and X-Geo-* headers stamped by earlier Flaron stages).
 func scrubIncomingHeaders(r *http.Request) {
 	for k := range r.Header {
 		lower := strings.ToLower(k)

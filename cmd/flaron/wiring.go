@@ -640,33 +640,54 @@ func buildShieldRequestMetaProvider(geoReader *dns.GeoReader, asnReader *analyti
 	}
 }
 
-// injectClientGeoMiddleware populates analytics.SetClientGeo early in the
-// pipeline so both analytics and Shield share a single GeoIP + ASN lookup.
+// injectClientGeoMiddleware populates analytics.SetClientGeo and stamps
+// authoritative upstream attribution headers (X-Flaron-JA4, X-Flaron-UA-Class,
+// X-Flaron-UA-Spoof, X-Geo-ASN, X-Geo-ASN-Org) early in the pipeline, right
+// after ScrubIngressHeaders has stripped any client-forged headers.
 func injectClientGeoMiddleware(geoReader *dns.GeoReader, asnReader *analytics.ASNReader, next http.Handler) http.Handler {
-	if geoReader == nil && asnReader == nil {
-		return next
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			host = r.RemoteAddr
-		}
-		if ip := net.ParseIP(strings.TrimSpace(host)); ip != nil {
-			var country, asn, org string
-			if geoReader != nil {
-				if res := geoReader.Lookup(ip); res != nil {
-					country = res.CountryCode
+		var country, asn, org string
+		if geoReader != nil || asnReader != nil {
+			host, _, err := net.SplitHostPort(r.RemoteAddr)
+			if err != nil {
+				host = r.RemoteAddr
+			}
+			if ip := net.ParseIP(strings.TrimSpace(host)); ip != nil {
+				if geoReader != nil {
+					if res := geoReader.Lookup(ip); res != nil {
+						country = res.CountryCode
+					}
+				}
+				if asnReader != nil {
+					info := asnReader.Lookup(ip)
+					asn = info.Code
+					org = info.Org
+				}
+				if country != "" || asn != "" || org != "" {
+					analytics.SetClientGeo(r, country, asn, org)
 				}
 			}
-			if asnReader != nil {
-				info := asnReader.Lookup(ip)
-				asn = info.Code
-				org = info.Org
-			}
-			if country != "" || asn != "" || org != "" {
-				analytics.SetClientGeo(r, country, asn, org)
-			}
 		}
+
+		if asn != "" && !strings.EqualFold(asn, "AS0") {
+			r.Header.Set("X-Geo-ASN", asn)
+		}
+		if org != "" {
+			r.Header.Set("X-Geo-ASN-Org", org)
+		}
+
+		ja4 := analytics.JA4FromRequest(r)
+		if ja4 != "" {
+			r.Header.Set("X-Flaron-JA4", ja4)
+		}
+		uaClass := analytics.ClassifyUA(r.UserAgent(), r.Header, r.Proto, ja4)
+		if uaClass.Class != "" {
+			r.Header.Set("X-Flaron-UA-Class", uaClass.Class)
+		}
+		if uaClass.SpoofMismatch && len(uaClass.MismatchFlags) > 0 {
+			r.Header.Set("X-Flaron-UA-Spoof", strings.Join(uaClass.MismatchFlags, ","))
+		}
+
 		next.ServeHTTP(w, r)
 	})
 }

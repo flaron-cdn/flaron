@@ -407,3 +407,127 @@ func TestShieldMitigationsJA4AndClusterRLWiring(t *testing.T) {
 		t.Fatalf("expected 1 total / 1 rate-limited in fanout summary, got %+v", sum)
 	}
 }
+
+func TestEdgePipeline_ScrubsForgedHeadersAndStampsAuthoritativeUpstreamHeaders(t *testing.T) {
+	var upstreamHeaders http.Header
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHeaders = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer origin.Close()
+
+	origHost, origPortStr, err := net.SplitHostPort(strings.TrimPrefix(origin.URL, "http://"))
+	if err != nil {
+		t.Fatalf("parse origin URL: %v", err)
+	}
+	var origPort int32
+	for _, ch := range origPortStr {
+		origPort = origPort*10 + int32(ch-'0')
+	}
+
+	node := startTestRaftNode(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	origBytes, _ := proto.Marshal(&pb.OriginServer{Name: "orig-attr", Address: origHost, Port: origPort})
+	if err := node.Apply(&pb.RaftLogEntry{Type: pb.EntryType_ORIGIN_UPDATE, Payload: origBytes}, 5*time.Second); err != nil {
+		t.Fatalf("apply origin: %v", err)
+	}
+	dcBytes, _ := proto.Marshal(&pb.DomainConfig{Domain: "attr.example.com", Origin: "orig-attr"})
+	if err := node.Apply(&pb.RaftLogEntry{Type: pb.EntryType_CONFIG_UPDATE, Payload: dcBytes}, 5*time.Second); err != nil {
+		t.Fatalf("apply domain: %v", err)
+	}
+
+	proxySrv, err := proxy.New(proxy.Config{
+		Store:  &proxyDomainStore{store: node.Store()},
+		NodeID: "edge-test-1",
+		Logger: logger,
+	})
+	if err != nil {
+		t.Fatalf("proxy.New: %v", err)
+	}
+
+	shieldStore := shield.NewStore()
+	shieldStore.SyncConfig(&shield.DomainShieldConfig{
+		Domain:              "attr.example.com",
+		Enabled:             true,
+		Mode:                shield.ModeEnforce,
+		ExemptAPIFromPoW:    true,
+		ExemptNonGetFromPoW: true,
+		PoW: shield.DomainPoWConfig{
+			Enabled:       true,
+			Difficulty:    16,
+			CookieBinding: shield.CookieBindNone,
+			ClearanceTTL:  time.Hour,
+		},
+	})
+	shieldMW := shield.New(shield.Config{
+		Store:         shieldStore,
+		ClusterSecret: []byte("test-secret-key-32-bytes-long!!!"),
+		Logger:        logger,
+	})
+	eng := analytics.New(analytics.Config{NodeID: "edge-test-1", Logger: logger})
+
+	handler := buildEdgePipelineWithOptions(
+		eng, nil, nil,
+		nil, nil, nil, nil,
+		shieldMW, nil, nil, nil,
+		proxySrv.HTTPSHandler(),
+		logger,
+	)
+
+	// Send a request with forged client X-Flaron-*, X-Geo-*, X-Away-*, X-Edge-Location
+	// AND a spoofed modern Chrome UA over HTTP/1.0 (triggers X-Flaron-UA-Spoof).
+	req := httptest.NewRequest(http.MethodPost, "https://attr.example.com/api/v1/signup", nil)
+	req.Proto = "HTTP/1.0"
+	req.ProtoMajor = 1
+	req.ProtoMinor = 0
+	req.Host = "attr.example.com"
+	req.RemoteAddr = "203.0.113.55:44444"
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
+	req.Header.Set("X-Flaron-JA4", "forged-ja4")
+	req.Header.Set("X-Flaron-Shield-Status", "pow=pass")
+	req.Header.Set("X-Flaron-Shield-Difficulty", "24")
+	req.Header.Set("X-Geo-Country", "ZZ")
+	req.Header.Set("X-Geo-ASN", "AS99999")
+	req.Header.Set("X-Geo-ASN-Org", "Forged ISP")
+	req.Header.Set("X-Edge-Location", "forged-edge")
+	req.Header.Set("X-Away-Challenge-Pow-Result", "pass")
+	req = req.WithContext(analytics.WithJA4(req.Context(), "t13d1516h2_8daaf6152771_e5627efa2ab1"))
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	if got := upstreamHeaders.Get("X-Flaron-JA4"); got != "t13d1516h2_8daaf6152771_e5627efa2ab1" {
+		t.Fatalf("X-Flaron-JA4 = %q, want authoritative JA4", got)
+	}
+	if got := upstreamHeaders.Get("X-Flaron-UA-Class"); got != analytics.UAClassSpoofed {
+		t.Fatalf("X-Flaron-UA-Class = %q, want %q", got, analytics.UAClassSpoofed)
+	}
+	if got := upstreamHeaders.Get("X-Flaron-UA-Spoof"); got == "" {
+		t.Fatal("expected non-empty X-Flaron-UA-Spoof for Chrome-over-HTTP/1.0")
+	}
+	if got := upstreamHeaders.Get("X-Flaron-Shield-Status"); got != "exempt=api" {
+		t.Fatalf("X-Flaron-Shield-Status = %q, want exempt=api (forged pow=pass scrubbed)", got)
+	}
+	if got := upstreamHeaders.Get("X-Flaron-Shield-Difficulty"); got != "" {
+		t.Fatalf("forged X-Flaron-Shield-Difficulty leaked: %q", got)
+	}
+	if got := upstreamHeaders.Get("X-Geo-Country"); got != "" {
+		t.Fatalf("forged X-Geo-Country leaked: %q", got)
+	}
+	if got := upstreamHeaders.Get("X-Geo-ASN"); got != "" {
+		t.Fatalf("forged X-Geo-ASN leaked: %q", got)
+	}
+	if got := upstreamHeaders.Get("X-Geo-ASN-Org"); got != "" {
+		t.Fatalf("forged X-Geo-ASN-Org leaked: %q", got)
+	}
+	if got := upstreamHeaders.Get("X-Edge-Location"); got != "edge-test-1" {
+		t.Fatalf("X-Edge-Location = %q, want edge-test-1", got)
+	}
+	if got := upstreamHeaders.Get("X-Away-Challenge-Pow-Result"); got != "" {
+		t.Fatalf("forged X-Away-* leaked: %q", got)
+	}
+}

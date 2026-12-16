@@ -59,6 +59,7 @@ type Classification struct {
 	DropReason      string
 	ExemptRateLimit bool
 	ExemptPoW       bool
+	ExemptReason    string
 	IsStatic        bool
 }
 
@@ -72,7 +73,7 @@ type Classification struct {
 //  7. Non-GET/HEAD methods -> exempt from PoW
 func Classify(r *http.Request, cfg *DomainShieldConfig) Classification {
 	if cfg == nil {
-		return Classification{ExemptRateLimit: true, ExemptPoW: true}
+		return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "disabled"}
 	}
 
 	reqPath := cleanPath(r.URL.Path)
@@ -81,18 +82,18 @@ func Classify(r *http.Request, cfg *DomainShieldConfig) Classification {
 
 	// 1. Well-known paths (ACME, discovery, etc.)
 	if cfg.ExemptWellKnown && strings.HasPrefix(reqPath, "/.well-known/") {
-		return Classification{ExemptRateLimit: true, ExemptPoW: true}
+		return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "well_known"}
 	}
 
 	// 2. Static assets
 	if cfg.ExemptStaticAssets && isStaticAssetPath(reqPath) {
-		return Classification{ExemptRateLimit: true, ExemptPoW: true, IsStatic: true}
+		return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "static", IsStatic: true}
 	}
 
 	// 3. Per-domain allowed path prefixes
 	for _, prefix := range cfg.AllowPathPrefixes {
 		if prefix != "" && matchPathPrefix(reqPath, prefix) {
-			return Classification{ExemptRateLimit: true, ExemptPoW: true}
+			return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "allow_path"}
 		}
 	}
 
@@ -103,7 +104,7 @@ func Classify(r *http.Request, cfg *DomainShieldConfig) Classification {
 			for _, token := range cfg.ExemptAcceptHeaders {
 				tok := strings.ToLower(strings.TrimSpace(token))
 				if tok != "" && strings.Contains(accept, tok) {
-					return Classification{ExemptRateLimit: true, ExemptPoW: true}
+					return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "accept"}
 				}
 			}
 		}
@@ -113,7 +114,7 @@ func Classify(r *http.Request, cfg *DomainShieldConfig) Classification {
 	for _, allowed := range cfg.AllowUserAgents {
 		a := strings.ToLower(strings.TrimSpace(allowed))
 		if a != "" && strings.Contains(uaLower, a) {
-			return Classification{ExemptRateLimit: true, ExemptPoW: true}
+			return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "allow_ua"}
 		}
 	}
 
@@ -134,7 +135,7 @@ func Classify(r *http.Request, cfg *DomainShieldConfig) Classification {
 
 	// 7. Generic machine metadata & syndication feeds
 	if cfg.ExemptMachineMetadata && isMachineMetadataPath(reqPath) {
-		return Classification{ExemptRateLimit: true, ExemptPoW: true}
+		return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "metadata"}
 	}
 
 	var c Classification
@@ -142,11 +143,15 @@ func Classify(r *http.Request, cfg *DomainShieldConfig) Classification {
 	// 8. API paths: exempt from HTML PoW, still eligible for unauth global rate limits
 	if cfg.ExemptAPIFromPoW && isAPIPath(reqPath) {
 		c.ExemptPoW = true
+		c.ExemptReason = "api"
 	}
 
 	// 9. Non-GET/HEAD methods: exempt from HTML PoW
 	if cfg.ExemptNonGetFromPoW && r.Method != http.MethodGet && r.Method != http.MethodHead {
 		c.ExemptPoW = true
+		if c.ExemptReason == "" {
+			c.ExemptReason = "non_get"
+		}
 	}
 
 	return c

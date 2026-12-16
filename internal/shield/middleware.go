@@ -31,14 +31,48 @@ var (
 )
 
 type reqSecurityState struct {
-	meta         RequestMeta
-	uaClass      analytics.UAClassification
-	mitigation   MitigationRule
-	hasMit       bool
-	forcePoW     bool
-	powBonus     uint8
-	strictRL     bool
-	cookieReplay bool
+	meta             RequestMeta
+	uaClass          analytics.UAClassification
+	mitigation       MitigationRule
+	hasMit           bool
+	forcePoW         bool
+	powBonus         uint8
+	strictRL         bool
+	cookieReplay     bool
+	clearanceChecked bool
+	clearanceValid   bool
+	clearanceClaims  ClearanceClaims
+}
+
+// Upstream Shield provenance headers stamped authoritatively on forwarded requests.
+const (
+	HeaderShieldStatus     = "X-Flaron-Shield-Status"
+	HeaderShieldDifficulty = "X-Flaron-Shield-Difficulty"
+	HeaderHeadlessScore    = "X-Flaron-Headless-Score"
+	HeaderHeadlessSignals  = "X-Flaron-Headless-Signals"
+)
+
+func stampShieldHeaders(r *http.Request, status string, claims *ClearanceClaims) {
+	r.Header.Del(HeaderShieldDifficulty)
+	r.Header.Del(HeaderHeadlessScore)
+	r.Header.Del(HeaderHeadlessSignals)
+	r.Header.Set(HeaderShieldStatus, status)
+	if claims != nil {
+		if claims.Difficulty > 0 {
+			r.Header.Set(HeaderShieldDifficulty, strconv.Itoa(int(claims.Difficulty)))
+		}
+		r.Header.Set(HeaderHeadlessScore, strconv.Itoa(claims.HeadlessScore))
+		if len(claims.HeadlessSignals) > 0 {
+			r.Header.Set(HeaderHeadlessSignals, strings.Join(claims.HeadlessSignals, ","))
+		}
+	}
+}
+
+func exemptStatusLabel(reason string) string {
+	if reason == "" {
+		return "exempt"
+	}
+	return "exempt=" + reason
 }
 
 // DecisionObserver receives telemetry for Shield decisions (e.g. Prometheus counters).
@@ -312,6 +346,7 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 		authState := s.AuthenticateRequest(w, r, host, clientIP, cfg)
 		if authState.Authenticated {
 			r = r.WithContext(WithAuthState(r.Context(), authState))
+			stampShieldHeaders(r, "auth=pass", nil)
 			s.recordDecisionWithAnalytics(r, host, "auth_bypass", authState.Source, authState.RuleName)
 			next.ServeHTTP(w, r)
 			return
@@ -370,10 +405,18 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
+		// Always check for a valid PoW clearance cookie — even on PoW-exempt or
+		// monitor-mode requests — so upstream origins (e.g. signup API POSTs)
+		// can distinguish real PoW-verified browsers from unchallenged API bots.
+		claims, validClearance := s.verifyClearance(r, host, clientIP, meta.ASN, cfg)
+		secState.clearanceChecked = true
+		secState.clearanceValid = validClearance
+		secState.clearanceClaims = claims
+
 		// Optional pre-cache PoW enforcement (or dynamic challenge mitigation).
 		preCachePoW := (cfg.PoW.Enabled && cfg.PoW.ChallengeBeforeCache) || (cfg.PoW.Enabled && secState.forcePoW)
 		if preCachePoW && !class.ExemptPoW {
-			if !s.hasValidClearance(r, host, clientIP, meta.ASN, cfg) {
+			if !validClearance {
 				ruleID := ""
 				reason := "pre_cache"
 				if secState.forcePoW && secState.hasMit {
@@ -388,6 +431,20 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 				s.logger.Info("shield monitor: would challenge request (pre-cache)",
 					"domain", host, "ip", clientIP, "path", reqPath)
 			}
+		}
+
+		// Stamp authoritative upstream Shield provenance headers before forwarding.
+		switch {
+		case validClearance:
+			stampShieldHeaders(r, "pow=pass", &claims)
+		case class.ExemptPoW:
+			stampShieldHeaders(r, exemptStatusLabel(class.ExemptReason), nil)
+		case !cfg.PoW.Enabled:
+			stampShieldHeaders(r, "none", nil)
+		case cfg.EffectiveMode() == ModeMonitor:
+			stampShieldHeaders(r, "monitor", nil)
+		default:
+			stampShieldHeaders(r, "none", nil)
 		}
 
 		next.ServeHTTP(w, r)
@@ -407,6 +464,9 @@ func (s *Shield) ChallengeMiddleware(next http.Handler) http.Handler {
 		}
 
 		if IsAuthenticated(r.Context()) {
+			if r.Header.Get(HeaderShieldStatus) == "" {
+				stampShieldHeaders(r, "auth=pass", nil)
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -415,18 +475,40 @@ func (s *Shield) ChallengeMiddleware(next http.Handler) http.Handler {
 		if !hasClass {
 			class = Classify(r, cfg)
 		}
+
+		clientIP := extractClientIP(r)
+		meta := s.resolveRequestMeta(r)
+		var (
+			validClearance bool
+			claims         ClearanceClaims
+		)
+		if secState, ok := r.Context().Value(reqSecurityCtxKey).(*reqSecurityState); ok && secState != nil {
+			meta = secState.meta
+			if secState.clearanceChecked {
+				validClearance = secState.clearanceValid
+				claims = secState.clearanceClaims
+			} else {
+				claims, validClearance = s.verifyClearance(r, host, clientIP, meta.ASN, cfg)
+				secState.clearanceChecked = true
+				secState.clearanceValid = validClearance
+				secState.clearanceClaims = claims
+			}
+		} else {
+			claims, validClearance = s.verifyClearance(r, host, clientIP, meta.ASN, cfg)
+		}
+
 		if class.ExemptPoW {
+			if validClearance {
+				stampShieldHeaders(r, "pow=pass", &claims)
+			} else if r.Header.Get(HeaderShieldStatus) == "" {
+				stampShieldHeaders(r, exemptStatusLabel(class.ExemptReason), nil)
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		clientIP := extractClientIP(r)
-		meta := s.resolveRequestMeta(r)
-		if secState, ok := r.Context().Value(reqSecurityCtxKey).(*reqSecurityState); ok && secState != nil {
-			meta = secState.meta
-		}
-
-		if s.hasValidClearance(r, host, clientIP, meta.ASN, cfg) {
+		if validClearance {
+			stampShieldHeaders(r, "pow=pass", &claims)
 			s.recordDecisionWithAnalytics(r, host, "pow_pass", "clearance_cookie", "")
 			next.ServeHTTP(w, r)
 			return
@@ -437,6 +519,7 @@ func (s *Shield) ChallengeMiddleware(next http.Handler) http.Handler {
 			s.serveChallenge(w, r, cfg)
 			return
 		}
+		stampShieldHeaders(r, "monitor", nil)
 		s.logger.Info("shield monitor: would challenge request (post-cache)",
 			"domain", host, "ip", clientIP, "path", r.URL.Path)
 		next.ServeHTTP(w, r)
@@ -588,7 +671,22 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 	bindKey := CookieBindingKey(bindMode, clientIP, meta.ASN)
 	uaFamily := ExtractUAFamily(r.UserAgent())
 
-	ok, err := s.pow.VerifySolution(host, bindKey, uaFamily, req.Token, req.ChallengeToken)
+	var (
+		ok         bool
+		solvedDiff uint8
+		err        error
+	)
+	if metaVerifier, hasMeta := s.pow.(interface {
+		VerifySolutionWithMeta(domain, clientIP, uaFamily, token, challengeToken string) (bool, uint8, error)
+	}); hasMeta {
+		ok, solvedDiff, err = metaVerifier.VerifySolutionWithMeta(host, bindKey, uaFamily, req.Token, req.ChallengeToken)
+	} else {
+		ok, err = s.pow.VerifySolution(host, bindKey, uaFamily, req.Token, req.ChallengeToken)
+		solvedDiff = cfg.PoW.Difficulty
+		if solvedDiff == 0 {
+			solvedDiff = defaultPoWDifficulty
+		}
+	}
 	if err != nil || !ok {
 		s.recordDecision(host, "pow_verify", "rejected")
 		analytics.RecordShield(r, analytics.ShieldSignal{
@@ -674,7 +772,7 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 	if ttl <= 0 {
 		ttl = time.Duration(defaultClearanceTTLHours) * time.Hour
 	}
-	signed := s.signer.SignClearanceCookie(host, uaFamily, bindKey, s.now(), ttl)
+	signed := s.signer.SignClearanceCookieWithMeta(host, uaFamily, bindKey, solvedDiff, assessment.Score, assessment.Signals, s.now(), ttl)
 	SetSignedCookie(w, DefaultClearanceCookieName, signed, int(ttl.Seconds()))
 
 	s.recordDecision(host, "pow_verify", "passed")
@@ -692,20 +790,26 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 }
 
 func (s *Shield) hasValidClearance(r *http.Request, host, clientIP, asn string, cfg *DomainShieldConfig) bool {
+	_, ok := s.verifyClearance(r, host, clientIP, asn, cfg)
+	return ok
+}
+
+func (s *Shield) verifyClearance(r *http.Request, host, clientIP, asn string, cfg *DomainShieldConfig) (ClearanceClaims, bool) {
 	if s.signer == nil {
-		return false
+		return ClearanceClaims{}, false
 	}
 	c, err := r.Cookie(DefaultClearanceCookieName)
 	if err != nil || c.Value == "" {
-		return false
+		return ClearanceClaims{}, false
 	}
 	uaFamily := ExtractUAFamily(r.UserAgent())
 	bindMode := ResolveCookieBinding(cfg.PoW.CookieBinding, cfg.PoW.BindIPPrefix)
 	bindKey := CookieBindingKey(bindMode, clientIP, asn)
 	bindRequired := bindMode != CookieBindNone
 
-	if _, err := s.signer.VerifyClearanceCookie(c.Value, host, uaFamily, bindKey, bindRequired, s.now()); err != nil {
-		return false
+	claims, err := s.signer.VerifyClearanceCookie(c.Value, host, uaFamily, bindKey, bindRequired, s.now())
+	if err != nil {
+		return ClearanceClaims{}, false
 	}
 
 	// Track cross-IP / cross-ASN clearance cookie replay.
@@ -720,11 +824,11 @@ func (s *Shield) hasValidClearance(r *http.Request, host, clientIP, asn string, 
 			})
 			if cfg.EffectiveMode() == ModeEnforce && (cfg.UnderAttack || cfg.PoW.HeadlessAction == HeadlessActionDrop || cfg.PoW.HeadlessAction == HeadlessActionBumpPoW) {
 				s.suspicion.Mark(suspicionKey(host, clientIP), defaultHeadlessPoWBonus, true, 15*time.Minute, s.now())
-				return false
+				return ClearanceClaims{}, false
 			}
 		}
 	}
-	return true
+	return claims, true
 }
 
 func suspicionKey(host, clientIP string) string {
@@ -797,6 +901,8 @@ func scrubIngressHeaders(r *http.Request) {
 	for k := range r.Header {
 		lower := strings.ToLower(k)
 		if lower == "x-flaron-auth" ||
+			strings.HasPrefix(lower, "x-flaron-shield-") ||
+			strings.HasPrefix(lower, "x-flaron-headless-") ||
 			strings.HasPrefix(lower, "x-away-") ||
 			strings.HasPrefix(lower, "x-tls-fingerprint-") {
 			r.Header.Del(k)
