@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -257,8 +258,10 @@ func Validate(cfg *Config) []string {
 			if d.Origin == "" && d.RedirectTo == "" {
 				errs = append(errs, fmt.Sprintf("proxy_domains.%s[%d] (%s): origin or redirect_to is required", group, i, d.Domain))
 			}
-			if d.Origin != "" && net.ParseIP(d.Origin) == nil {
-				errs = append(errs, fmt.Sprintf("proxy_domains.%s[%d] (%s): invalid origin IP %q", group, i, d.Domain, d.Origin))
+			if d.Origin != "" {
+				if _, isNamed := cfg.OriginServers[d.Origin]; !isNamed && net.ParseIP(d.Origin) == nil {
+					errs = append(errs, fmt.Sprintf("proxy_domains.%s[%d] (%s): invalid origin %q (must be an IP or named origin_server)", group, i, d.Domain, d.Origin))
+				}
 			}
 			for j, ep := range d.ExtraPorts {
 				if ep.Port <= 0 || ep.Port > 65535 {
@@ -318,7 +321,15 @@ type ProtoResult struct {
 func ToProto(cfg *Config) (*ProtoResult, error) {
 	result := &ProtoResult{}
 
-	for name, origin := range cfg.OriginServers {
+	originNames := make([]string, 0, len(cfg.OriginServers))
+	for name := range cfg.OriginServers {
+		originNames = append(originNames, name)
+	}
+	sort.Strings(originNames)
+
+	ipToOrigin := make(map[string]string, len(cfg.OriginServers)*2)
+	for _, name := range originNames {
+		origin := cfg.OriginServers[name]
 		addr := origin.V4
 		if cfg.PreferIPv6Origins && origin.V6 != "" {
 			addr = origin.V6
@@ -340,18 +351,33 @@ func ToProto(cfg *Config) (*ProtoResult, error) {
 		}
 		if origin.V4 != "" {
 			o.Ipv4Addresses = []string{origin.V4}
+			if _, exists := ipToOrigin[origin.V4]; !exists {
+				ipToOrigin[origin.V4] = name
+			}
 		}
 		if origin.V6 != "" {
 			o.Ipv6Addresses = []string{origin.V6}
+			if _, exists := ipToOrigin[origin.V6]; !exists {
+				ipToOrigin[origin.V6] = name
+			}
 		}
 		result.Origins = append(result.Origins, o)
 	}
 
-	for _, domains := range cfg.ProxyDomains {
+	for group, domains := range cfg.ProxyDomains {
 		for _, d := range domains {
+			originRef := d.Origin
+			if _, isNamed := cfg.OriginServers[originRef]; !isNamed && originRef != "" {
+				if grpOrigin, ok := cfg.OriginServers[group]; ok && (grpOrigin.V4 == originRef || grpOrigin.V6 == originRef) {
+					originRef = group
+				} else if mapped, ok := ipToOrigin[originRef]; ok {
+					originRef = mapped
+				}
+			}
+
 			dc := &pb.DomainConfig{
 				Domain:         d.Domain,
-				Origin:         d.Origin,
+				Origin:         originRef,
 				Websocket:      d.Websocket,
 				WafEnabled:     d.WAF == nil || *d.WAF,
 				CacheEnabled:   d.Cache == nil || *d.Cache,
