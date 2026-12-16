@@ -247,8 +247,11 @@ func TestHandler_NS_Record(t *testing.T) {
 	if r.Rcode != dns.RcodeSuccess {
 		t.Fatalf("expected NOERROR, got %s", dns.RcodeToString[r.Rcode])
 	}
-	if len(r.Ns) != 2 {
-		t.Fatalf("expected 2 NS records in authority, got %d", len(r.Ns))
+	if !r.Authoritative {
+		t.Fatal("expected Authoritative=true for apex NS query")
+	}
+	if len(r.Answer) != 2 {
+		t.Fatalf("expected 2 NS records in answer, got %d", len(r.Answer))
 	}
 }
 
@@ -264,18 +267,24 @@ func TestHandler_Unconfigured_Zone_Returns_REFUSED(t *testing.T) {
 	}
 }
 
-func TestHandler_Nonexistent_Record_Returns_NOERROR_Empty(t *testing.T) {
+func TestHandler_Nonexistent_Record_Returns_NXDOMAIN_WithSOA(t *testing.T) {
 	store := setupTestStore()
 	addr, cleanup := startTestServer(t, store, nil)
 	defer cleanup()
 
 	r := query(t, addr, "nonexistent.example.org", dns.TypeA)
 
-	if r.Rcode != dns.RcodeSuccess {
-		t.Fatalf("expected NOERROR, got %s", dns.RcodeToString[r.Rcode])
+	if r.Rcode != dns.RcodeNameError {
+		t.Fatalf("expected NXDOMAIN, got %s", dns.RcodeToString[r.Rcode])
 	}
 	if len(r.Answer) != 0 {
 		t.Fatalf("expected 0 answers for nonexistent name, got %d", len(r.Answer))
+	}
+	if len(r.Ns) != 1 {
+		t.Fatalf("expected 1 SOA in authority for NXDOMAIN, got %d", len(r.Ns))
+	}
+	if _, ok := r.Ns[0].(*dns.SOA); !ok {
+		t.Fatalf("expected *dns.SOA in authority, got %T", r.Ns[0])
 	}
 }
 
@@ -318,14 +327,17 @@ func TestHandler_ACME_Challenge_Not_Present(t *testing.T) {
 	addr, cleanup := startTestServer(t, store, nil)
 	defer cleanup()
 
-	// No ACME challenge set — should return NOERROR with empty answer
+	// No ACME challenge set — should return NXDOMAIN with SOA in authority
 	r := query(t, addr, "_acme-challenge.example.org", dns.TypeTXT)
 
-	if r.Rcode != dns.RcodeSuccess {
-		t.Fatalf("expected NOERROR, got %s", dns.RcodeToString[r.Rcode])
+	if r.Rcode != dns.RcodeNameError {
+		t.Fatalf("expected NXDOMAIN, got %s", dns.RcodeToString[r.Rcode])
 	}
 	if len(r.Answer) != 0 {
 		t.Fatalf("expected 0 answers (no challenge set), got %d", len(r.Answer))
+	}
+	if len(r.Ns) != 1 {
+		t.Fatalf("expected 1 SOA in authority, got %d", len(r.Ns))
 	}
 }
 
@@ -531,7 +543,7 @@ func TestServer_StartAndQuery(t *testing.T) {
 		{"TXT record", "example.org", dns.TypeTXT, dns.RcodeSuccess, 1},
 		{"SOA record", "example.org", dns.TypeSOA, dns.RcodeSuccess, 1},
 		{"unconfigured zone", "example.com", dns.TypeA, dns.RcodeRefused, 0},
-		{"nonexistent name", "nope.example.org", dns.TypeA, dns.RcodeSuccess, 0},
+		{"nonexistent name", "nope.example.org", dns.TypeA, dns.RcodeNameError, 0},
 	}
 
 	for _, tc := range tests {

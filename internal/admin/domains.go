@@ -3,6 +3,7 @@ package admin
 import (
 	"encoding/json"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -501,6 +502,15 @@ func (h *Handler) autoCreateDYNA(domain string) {
 		return
 	}
 
+	// Never shadow existing static A, AAAA, or CNAME records at this owner name.
+	if len(h.store.GetDNSRecords(matchedZone, subdomain, pb.DNSRecordType_A)) > 0 ||
+		len(h.store.GetDNSRecords(matchedZone, subdomain, pb.DNSRecordType_AAAA)) > 0 ||
+		len(h.store.GetDNSRecords(matchedZone, subdomain, pb.DNSRecordType_CNAME)) > 0 {
+		h.logger.Info("skipping auto-created DYNA record; static A/AAAA/CNAME already exists",
+			"domain", domain, "zone", matchedZone, "name", subdomain)
+		return
+	}
+
 	h.logger.Debug("matched zone for DYNA", "domain", domain, "zone", matchedZone, "subdomain", subdomain)
 
 	targets := h.buildEdgeTargets()
@@ -541,9 +551,18 @@ func (h *Handler) buildEdgeTargets() []*pb.GeoTarget {
 			if n.PublicIpv6 != "" {
 				gt.Ips = append(gt.Ips, n.PublicIpv6)
 			}
+			if n.Continent != "" {
+				gt.Continents = []string{n.Continent}
+			}
+			if n.Country != "" {
+				gt.Countries = []string{n.Country}
+			}
 			targets = append(targets, gt)
 		}
 		if len(targets) > 0 {
+			sort.Slice(targets, func(i, j int) bool {
+				return targets[i].Datacenter < targets[j].Datacenter
+			})
 			return targets
 		}
 	}

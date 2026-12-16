@@ -19,6 +19,8 @@ type Store struct {
 	origins             map[string]*pb.OriginServer
 	dnsZones            map[string]*pb.ZoneConfig
 	dnsRecords          map[string][]*pb.DNSRecord // keyed by "zone:name:type"
+	dnsZoneOwners       map[string]map[string]struct{}
+	dnsZoneENTs         map[string]map[string]struct{}
 	edgeNodes           map[string]*pb.EdgeNode
 	geoRouting          *pb.GeoRoutingConfig
 	certMeta            map[string]*pb.CertMetadata
@@ -47,6 +49,8 @@ func NewStore() *Store {
 		origins:           make(map[string]*pb.OriginServer),
 		dnsZones:          make(map[string]*pb.ZoneConfig),
 		dnsRecords:        make(map[string][]*pb.DNSRecord),
+		dnsZoneOwners:     make(map[string]map[string]struct{}),
+		dnsZoneENTs:       make(map[string]map[string]struct{}),
 		edgeNodes:         make(map[string]*pb.EdgeNode),
 		certMeta:          make(map[string]*pb.CertMetadata),
 		renewalLocks:      make(map[string]*pb.CertRenewalLock),
@@ -113,6 +117,28 @@ func (s *Store) GetDNSRecords(zone, name string, rtype pb.DNSRecordType) []*pb.D
 	defer s.mu.RUnlock()
 	key := dnsRecordKey(zone, name, rtype)
 	return s.dnsRecords[key]
+}
+
+// HasDNSOwner reports whether owner name exists in zone either as an exact
+// record owner (exact=true) or as an RFC 4592 Empty Non-Terminal ancestor of
+// one or more records in zone (ent=true). The zone apex ("@") is always an
+// exact owner when the zone exists.
+func (s *Store) HasDNSOwner(zone, name string) (exact bool, ent bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	z := strings.ToLower(zone)
+	n := strings.ToLower(name)
+	if n == "@" {
+		_, ok := s.dnsZones[z]
+		return ok, false
+	}
+	if owners := s.dnsZoneOwners[z]; owners != nil {
+		_, exact = owners[n]
+	}
+	if ents := s.dnsZoneENTs[z]; ents != nil {
+		_, ent = ents[n]
+	}
+	return exact, ent
 }
 
 func (s *Store) GetAllDNSRecordsForZone(zone string) []*pb.DNSRecord {
@@ -435,9 +461,58 @@ func (s *Store) DeleteDNSZone(zone string) {
 func (s *Store) DeleteDNSRecordsForZone(zone string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	z := strings.ToLower(zone)
 	for key, records := range s.dnsRecords {
-		if len(records) > 0 && records[0].Zone == zone {
+		if len(records) > 0 && strings.EqualFold(records[0].Zone, zone) {
 			delete(s.dnsRecords, key)
+		}
+	}
+	delete(s.dnsZoneOwners, z)
+	delete(s.dnsZoneENTs, z)
+}
+
+func (s *Store) indexDNSOwnerLocked(zone, name string) {
+	z := strings.ToLower(zone)
+	n := strings.ToLower(name)
+	if z == "" || n == "" {
+		return
+	}
+	owners := s.dnsZoneOwners[z]
+	if owners == nil {
+		owners = make(map[string]struct{})
+		s.dnsZoneOwners[z] = owners
+	}
+	owners[n] = struct{}{}
+	if n == "@" {
+		return
+	}
+	// Record every proper ancestor label suffix as an Empty Non-Terminal (RFC 4592).
+	cur := n
+	for {
+		idx := strings.IndexByte(cur, '.')
+		if idx < 0 {
+			break
+		}
+		cur = cur[idx+1:]
+		if cur == "" {
+			break
+		}
+		ents := s.dnsZoneENTs[z]
+		if ents == nil {
+			ents = make(map[string]struct{})
+			s.dnsZoneENTs[z] = ents
+		}
+		ents[cur] = struct{}{}
+	}
+}
+
+func (s *Store) rebuildZoneOwnerIndexLocked(zone string) {
+	z := strings.ToLower(zone)
+	delete(s.dnsZoneOwners, z)
+	delete(s.dnsZoneENTs, z)
+	for _, recs := range s.dnsRecords {
+		if len(recs) > 0 && strings.ToLower(recs[0].Zone) == z {
+			s.indexDNSOwnerLocked(recs[0].Zone, recs[0].Name)
 		}
 	}
 }
@@ -451,6 +526,7 @@ func (s *Store) SetDNSRecord(r *pb.DNSRecord) {
 	switch r.Type {
 	case pb.DNSRecordType_CNAME, pb.DNSRecordType_DYNA:
 		s.dnsRecords[key] = []*pb.DNSRecord{r}
+		s.indexDNSOwnerLocked(r.Zone, r.Name)
 		return
 	}
 
@@ -465,10 +541,12 @@ func (s *Store) SetDNSRecord(r *pb.DNSRecord) {
 		if dnsRecordRdataKey(cur) == rdataKey {
 			updated[i] = r
 			s.dnsRecords[key] = updated
+			s.indexDNSOwnerLocked(r.Zone, r.Name)
 			return
 		}
 	}
 	s.dnsRecords[key] = append(updated, r)
+	s.indexDNSOwnerLocked(r.Zone, r.Name)
 }
 
 func (s *Store) DeleteDNSRecord(zone, name string, rtype pb.DNSRecordType) {
@@ -476,6 +554,7 @@ func (s *Store) DeleteDNSRecord(zone, name string, rtype pb.DNSRecordType) {
 	defer s.mu.Unlock()
 	key := dnsRecordKey(zone, name, rtype)
 	delete(s.dnsRecords, key)
+	s.rebuildZoneOwnerIndexLocked(zone)
 }
 
 // DeleteDNSRecordExact removes only the single record in (zone, name, type)
@@ -496,6 +575,7 @@ func (s *Store) DeleteDNSRecordExact(r *pb.DNSRecord) bool {
 
 	if r.Type == pb.DNSRecordType_CNAME || r.Type == pb.DNSRecordType_DYNA {
 		delete(s.dnsRecords, key)
+		s.rebuildZoneOwnerIndexLocked(r.Zone)
 		return true
 	}
 
@@ -514,6 +594,7 @@ func (s *Store) DeleteDNSRecordExact(r *pb.DNSRecord) bool {
 	}
 	if len(updated) == 0 {
 		delete(s.dnsRecords, key)
+		s.rebuildZoneOwnerIndexLocked(r.Zone)
 	} else {
 		s.dnsRecords[key] = updated
 	}
@@ -563,6 +644,10 @@ func (s *Store) UpdateDNSRecordExact(oldRec, newRec *pb.DNSRecord) bool {
 	switch newRec.Type {
 	case pb.DNSRecordType_CNAME, pb.DNSRecordType_DYNA:
 		s.dnsRecords[newKey] = []*pb.DNSRecord{newRec}
+		if oldRec != nil {
+			s.rebuildZoneOwnerIndexLocked(oldRec.Zone)
+		}
+		s.indexDNSOwnerLocked(newRec.Zone, newRec.Name)
 		return found
 	}
 
@@ -574,10 +659,18 @@ func (s *Store) UpdateDNSRecordExact(oldRec, newRec *pb.DNSRecord) bool {
 		if dnsRecordRdataKey(cur) == rdataKey {
 			updated[i] = newRec
 			s.dnsRecords[newKey] = updated
+			if oldRec != nil {
+				s.rebuildZoneOwnerIndexLocked(oldRec.Zone)
+			}
+			s.indexDNSOwnerLocked(newRec.Zone, newRec.Name)
 			return found
 		}
 	}
 	s.dnsRecords[newKey] = append(updated, newRec)
+	if oldRec != nil {
+		s.rebuildZoneOwnerIndexLocked(oldRec.Zone)
+	}
+	s.indexDNSOwnerLocked(newRec.Zone, newRec.Name)
 	return found
 }
 
@@ -1042,9 +1135,12 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 	}
 
 	s.dnsRecords = make(map[string][]*pb.DNSRecord)
+	s.dnsZoneOwners = make(map[string]map[string]struct{})
+	s.dnsZoneENTs = make(map[string]map[string]struct{})
 	for _, r := range snap.DnsRecords {
 		key := dnsRecordKey(r.Zone, r.Name, r.Type)
 		s.dnsRecords[key] = append(s.dnsRecords[key], r)
+		s.indexDNSOwnerLocked(r.Zone, r.Name)
 	}
 
 	s.edgeNodes = snap.EdgeNodes
@@ -1174,7 +1270,7 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 }
 
 func dnsRecordKey(zone, name string, rtype pb.DNSRecordType) string {
-	return zone + ":" + name + ":" + rtype.String()
+	return strings.ToLower(zone) + ":" + strings.ToLower(name) + ":" + rtype.String()
 }
 
 // DNSRecordRdataKey returns a canonical identity string for a record's rdata
