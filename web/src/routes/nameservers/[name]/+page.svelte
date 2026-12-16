@@ -2,13 +2,13 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { ArrowLeft, Save, Trash2, Globe } from 'lucide-svelte';
+	import { Save, Trash2, Globe } from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { joinLines, splitLinesOrCommas } from '$lib/format';
-	import { Badge, DirtyGuard } from '$lib/components';
+	import { Badge, DirtyGuard, PageHeader } from '$lib/components';
 	import type { NameserverGroup } from '$lib/types';
 
 	let groupName = $derived(decodeURIComponent(page.params.name ?? ''));
@@ -77,9 +77,9 @@
 			title: `Delete nameserver group "${groupName}"?`,
 			message:
 				zoneCount > 0
-					? `Warning: ${zoneCount} DNS zone(s) reference this group. Reassign them before deleting.`
+					? `${zoneCount} DNS zone(s) still reference this group. Reassign them before deleting.`
 					: 'This nameserver group will be permanently removed.',
-			confirmLabel: 'Delete group',
+			confirmLabel: 'Delete Group',
 			danger: true
 		});
 		if (!ok) return;
@@ -96,23 +96,22 @@
 </script>
 
 <svelte:head>
-	<title>{groupName} · Nameservers · Flaron Admin</title>
+	<title>{groupName} · Nameserver Groups · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div class="flex items-center gap-3">
-			<a href="/nameservers" class="btn btn-sm btn-secondary" aria-label="Back to nameserver groups">
-				<ArrowLeft class="h-4 w-4" />
-			</a>
-			<div>
-				<h1 class="font-mono text-2xl font-bold tracking-tight">{groupName}</h1>
-				<p class="mt-0.5 text-xs" style="color: var(--text-muted);">Nameserver Group Details</p>
-			</div>
-		</div>
-
-		{#if authStore.isAdmin && !loading && !notFound}
-			<div class="flex items-center gap-2">
+	<PageHeader
+		title={groupName}
+		monoTitle
+		subtitle="Authoritative nameserver list and assigned DNS zones."
+		breadcrumbs={[
+			{ label: 'DNS & Routing', href: '/dns' },
+			{ label: 'Nameservers', href: '/nameservers' },
+			{ label: groupName }
+		]}
+	>
+		{#snippet actions()}
+			{#if authStore.isAdmin && !loading && !notFound}
 				<button type="button" class="btn btn-danger-ghost" onclick={handleDelete}>
 					<Trash2 class="h-4 w-4" />
 					Delete Group
@@ -126,9 +125,9 @@
 					<Save class="h-4 w-4" />
 					{saving ? 'Saving…' : 'Save Changes'}
 				</button>
-			</div>
-		{/if}
-	</div>
+			{/if}
+		{/snippet}
+	</PageHeader>
 
 	{#if loading}
 		<div class="card p-6">
@@ -137,7 +136,7 @@
 	{:else if notFound}
 		<div class="card p-8 text-center">
 			<p class="text-base font-semibold">Nameserver group "{groupName}" was not found.</p>
-			<a href="/nameservers" class="btn btn-secondary mt-4">Back to Nameservers</a>
+			<a href="/nameservers" class="btn btn-secondary mt-4">Back to Nameserver Groups</a>
 		</div>
 	{:else}
 		<div class="grid grid-cols-1 gap-6 lg:grid-cols-3">
@@ -161,7 +160,7 @@
 				</div>
 			</div>
 
-			<div class="card">
+			<div class="card h-fit">
 				<div class="card-header">
 					<h2 class="flex items-center gap-2 text-sm font-semibold">
 						<Globe class="h-4 w-4" />

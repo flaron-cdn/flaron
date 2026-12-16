@@ -6,21 +6,40 @@
 		Network,
 		Lock,
 		Cpu,
-		ShieldCheck,
+		ShieldAlert,
 		ArrowRight,
-		RefreshCw
+		RefreshCw,
+		AlertTriangle,
+		Zap,
+		Plus
 	} from 'lucide-svelte';
 	import { sseStore } from '$lib/sse.svelte';
+	import { authStore } from '$lib/auth.svelte';
 	import { api } from '$lib/api';
 	import { nodeColor } from '$lib/theme.svelte';
 	import { formatBytes, formatNumber } from '$lib/format';
-	import { Badge, StatCard, EmptyState } from '$lib/components';
-	import type { AnalyticsResponse, ClusterStatusResponse, EdgeNode } from '$lib/types';
+	import {
+		Badge,
+		CollapsibleSection,
+		EmptyState,
+		PageHeader,
+		StatCard
+	} from '$lib/components';
+	import type {
+		AnalyticsResponse,
+		ClusterStatusResponse,
+		EdgeNode,
+		GlobalSettings,
+		MitigationRule
+	} from '$lib/types';
 
 	let clusterFallback = $state<ClusterStatusResponse | null>(null);
 	let edgesFallback = $state<EdgeNode[]>([]);
 	let analytics24h = $state<AnalyticsResponse | null>(null);
+	let settings = $state<GlobalSettings | null>(null);
+	let activeMitigations = $state<MitigationRule[]>([]);
 	let loading = $state(true);
+	let consensusOpen = $state(false);
 
 	function formatUptime(sec: number | undefined): string {
 		if (!sec || sec <= 0) return '—';
@@ -36,14 +55,31 @@
 		loading = true;
 		const now = Math.floor(Date.now() / 1000);
 		const dayAgo = now - 86400;
-		const [statusRes, edgesRes, analyticsRes] = await Promise.allSettled([
+		const requests: Promise<unknown>[] = [
 			api.get<ClusterStatusResponse>('/api/v1/cluster/status'),
 			api.get<EdgeNode[]>('/api/v1/edges'),
 			api.get<AnalyticsResponse>(`/api/v1/analytics?from=${dayAgo}&to=${now}&tier=1`)
-		]);
-		if (statusRes.status === 'fulfilled') clusterFallback = statusRes.value;
-		if (edgesRes.status === 'fulfilled') edgesFallback = Array.isArray(edgesRes.value) ? edgesRes.value : [];
-		if (analyticsRes.status === 'fulfilled') analytics24h = analyticsRes.value;
+		];
+		if (authStore.isAdmin) {
+			requests.push(
+				api.get<GlobalSettings>('/api/v1/settings'),
+				api.get<MitigationRule[]>('/api/v1/security/mitigations')
+			);
+		}
+		const results = await Promise.allSettled(requests);
+		if (results[0].status === 'fulfilled') clusterFallback = results[0].value as ClusterStatusResponse;
+		if (results[1].status === 'fulfilled') {
+			const val = results[1].value;
+			edgesFallback = Array.isArray(val) ? (val as EdgeNode[]) : [];
+		}
+		if (results[2].status === 'fulfilled') analytics24h = results[2].value as AnalyticsResponse;
+		if (authStore.isAdmin && results[3]?.status === 'fulfilled') {
+			settings = results[3].value as GlobalSettings;
+		}
+		if (authStore.isAdmin && results[4]?.status === 'fulfilled') {
+			const m = results[4].value;
+			activeMitigations = Array.isArray(m) ? (m as MitigationRule[]) : [];
+		}
 		loading = false;
 	}
 
@@ -62,6 +98,10 @@
 		}));
 	});
 
+	let healthyNodeCount = $derived(nodes.filter((n) => n.healthy && !n.draining).length);
+	let degradedNodes = $derived(nodes.filter((n) => !n.healthy));
+	let drainingNodes = $derived(nodes.filter((n) => n.draining));
+
 	let trafficSummary = $derived.by(() => {
 		const buckets = analytics24h?.buckets ?? [];
 		let totalReq = analytics24h?.total_requests ?? 0;
@@ -69,6 +109,8 @@
 		let misses = analytics24h?.cache_misses ?? 0;
 		let bytesOut = analytics24h?.bytes_out ?? 0;
 		let wafBlocks = analytics24h?.waf_blocks ?? 0;
+		let shieldDrops = analytics24h?.shield_drops ?? 0;
+		let rateLimits = analytics24h?.shield_ratelimits ?? 0;
 		if (totalReq === 0 && buckets.length > 0) {
 			for (const b of buckets) {
 				for (const c of b.requests ?? []) totalReq += c;
@@ -76,98 +118,250 @@
 				misses += b.cache_misses ?? 0;
 				bytesOut += b.bytes_out ?? 0;
 				wafBlocks += b.waf_blocks ?? 0;
+				shieldDrops += b.shield_drops ?? 0;
+				rateLimits += b.shield_ratelimits ?? 0;
 			}
 		}
 		const cacheTotal = hits + misses;
 		const hitRate = cacheTotal > 0 ? Math.round((hits / cacheTotal) * 100) : 0;
-		return { totalReq, hitRate, bytesOut, wafBlocks };
+		const threatsBlocked = wafBlocks + shieldDrops + rateLimits;
+		const originSavedPct =
+			totalReq > 0 ? Math.min(100, Math.round(((hits + threatsBlocked) / totalReq) * 100)) : 0;
+		return { totalReq, hitRate, bytesOut, wafBlocks, shieldDrops, rateLimits, threatsBlocked, originSavedPct };
 	});
 
 	let healthTone = $derived<'success' | 'warning'>(
-		(live?.health_status ?? (clusterFallback?.state === 'Leader' || clusterFallback?.state === 'Follower' ? 'healthy' : 'warning')) === 'healthy'
+		(live?.health_status ??
+			(clusterFallback?.state === 'Leader' || clusterFallback?.state === 'Follower'
+				? 'healthy'
+				: 'warning')) === 'healthy' && degradedNodes.length === 0
 			? 'success'
 			: 'warning'
+	);
+
+	interface AttentionItem {
+		id: string;
+		tone: 'danger' | 'warning';
+		message: string;
+		href: string;
+		cta: string;
+	}
+
+	let attentionItems = $derived.by<AttentionItem[]>(() => {
+		const list: AttentionItem[] = [];
+		if (degradedNodes.length > 0) {
+			list.push({
+				id: 'degraded-nodes',
+				tone: 'danger',
+				message: `${degradedNodes.length} edge ${degradedNodes.length === 1 ? 'node is' : 'nodes are'} reporting degraded health (${degradedNodes.map((n) => n.id).join(', ')}).`,
+				href: '/nodes',
+				cta: 'Inspect Nodes'
+			});
+		}
+		if (drainingNodes.length > 0) {
+			list.push({
+				id: 'draining-nodes',
+				tone: 'warning',
+				message: `${drainingNodes.length} edge ${drainingNodes.length === 1 ? 'node is' : 'nodes are'} currently draining traffic (${drainingNodes.map((n) => n.id).join(', ')}).`,
+				href: '/nodes',
+				cta: 'Manage Fleet'
+			});
+		}
+		if ((live?.expiring_cert_count ?? 0) > 0) {
+			const c = live!.expiring_cert_count;
+			list.push({
+				id: 'expiring-certs',
+				tone: 'warning',
+				message: `${c} TLS ${c === 1 ? 'certificate is' : 'certificates are'} expiring soon.`,
+				href: '/certs',
+				cta: 'Review Certificates'
+			});
+		}
+		if (settings?.acme_staging) {
+			list.push({
+				id: 'acme-staging',
+				tone: 'warning',
+				message:
+					'ACME Staging mode is enabled — newly issued TLS certificates will not be trusted by public browsers.',
+				href: '/settings',
+				cta: 'Cluster Settings'
+			});
+		}
+		if (activeMitigations.length > 0) {
+			list.push({
+				id: 'active-mitigations',
+				tone: 'warning',
+				message: `${activeMitigations.length} temporary security block ${activeMitigations.length === 1 ? 'rule is' : 'rules are'} actively enforced across the fleet.`,
+				href: '/security',
+				cta: 'View Active Blocks'
+			});
+		}
+		return list;
+	});
+
+	let consensusSummary = $derived(
+		`Leader: ${live?.leader_id || clusterFallback?.leader || '—'} · Term ${live?.raft_term ?? clusterFallback?.term ?? '—'} · ${live?.voter_count ?? clusterFallback?.voters ?? '—'} voters · Uptime ${formatUptime(live?.uptime_seconds)}`
 	);
 </script>
 
 <svelte:head>
-	<title>Dashboard | Flaron</title>
+	<title>Overview · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<!-- Page header -->
-	<div class="flex flex-wrap items-center justify-between gap-3">
-		<div>
-			<h1 class="text-xl font-bold tracking-tight" style="color: var(--text-primary);">
-				Cluster Overview
-			</h1>
-			<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
-				Real-time Raft consensus, edge fleet health, and 24-hour traffic telemetry.
-			</p>
-		</div>
-		<div class="flex flex-wrap items-center gap-2">
+	<PageHeader
+		title="Overview"
+		subtitle="Live edge fleet health, 24-hour traffic performance, and active alerts."
+	>
+		{#snippet badges()}
 			<Badge variant={healthTone} dot>
-				{healthTone === 'success' ? 'Cluster Healthy' : 'Cluster Degraded'}
+				{healthTone === 'success' ? 'Fleet Healthy' : 'Attention Needed'}
 			</Badge>
+		{/snippet}
+		{#snippet actions()}
 			<button type="button" class="btn btn-sm btn-secondary" onclick={loadSnapshot} disabled={loading}>
 				<RefreshCw class="h-3.5 w-3.5 {loading ? 'animate-spin' : ''}" />
 				<span>Refresh</span>
 			</button>
-		</div>
-	</div>
+			<a href="/domains?new=1" class="btn btn-sm btn-primary">
+				<Plus class="h-3.5 w-3.5" />
+				<span>Add Website</span>
+			</a>
+		{/snippet}
+	</PageHeader>
 
-	<!-- Primary KPIs -->
+	<!-- Contextual Attention Banners -->
+	{#if attentionItems.length > 0}
+		<div class="space-y-2">
+			{#each attentionItems as item (item.id)}
+				<div
+					class="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs"
+					style={item.tone === 'danger'
+						? 'background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);'
+						: 'background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);'}
+					role="alert"
+				>
+					<div class="flex items-center gap-2.5 font-medium">
+						<AlertTriangle class="h-4 w-4 shrink-0" />
+						<span>{item.message}</span>
+					</div>
+					<a href={item.href} class="btn btn-sm btn-secondary shrink-0">
+						<span>{item.cta}</span>
+						<ArrowRight class="h-3.5 w-3.5" />
+					</a>
+				</div>
+			{/each}
+		</div>
+	{/if}
+
+	<!-- 4 Clickable Hero KPIs -->
 	<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
 		<StatCard
-			label="Proxy Domains"
-			value={live?.domain_count ?? '—'}
-			sub="Configured edge routes"
-		>
-			{#snippet icon()}<Globe class="h-4 w-4" />{/snippet}
-		</StatCard>
-		<StatCard
-			label="DNS Zones"
-			value={live?.zone_count ?? '—'}
-			sub="Authoritative zones"
-		>
-			{#snippet icon()}<Network class="h-4 w-4" />{/snippet}
-		</StatCard>
-		<StatCard
-			label="TLS Certificates"
-			value={live?.cert_count ?? '—'}
-			sub={live?.expiring_cert_count ? `${live.expiring_cert_count} expiring soon` : 'All active certs healthy'}
-			tone={live?.expiring_cert_count ? 'warning' : 'success'}
-		>
-			{#snippet icon()}<Lock class="h-4 w-4" />{/snippet}
-		</StatCard>
-		<StatCard
-			label="Raft Index"
-			value={live?.raft_index ?? '—'}
-			sub={`Term ${live?.raft_term ?? clusterFallback?.term ?? '—'} · ${live?.voter_count ?? clusterFallback?.voters ?? '—'} voters · Uptime ${formatUptime(live?.uptime_seconds)}`}
-			mono
+			label="Requests (24h)"
+			value={formatNumber(trafficSummary.totalReq)}
+			sub="Bandwidth out: {formatBytes(trafficSummary.bytesOut)}"
+			href="/analytics"
 		>
 			{#snippet icon()}<Activity class="h-4 w-4" />{/snippet}
 		</StatCard>
-	</div>
-
-	<!-- 24h Traffic & Cache Strip -->
-	<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-		<StatCard label="Requests (24h)" value={formatNumber(trafficSummary.totalReq)} sub="Edge HTTP traffic" />
-		<StatCard label="Bandwidth Out (24h)" value={formatBytes(trafficSummary.bytesOut)} sub="Egress served" />
 		<StatCard
 			label="Cache Hit Rate (24h)"
 			value="{trafficSummary.hitRate}%"
-			sub="Auth-aware edge cache"
+			sub="Origin load saved: {trafficSummary.originSavedPct}%"
 			tone={trafficSummary.hitRate >= 50 ? 'success' : 'default'}
-		/>
-		<StatCard
-			label="WAF Blocks (24h)"
-			value={formatNumber(trafficSummary.wafBlocks)}
-			sub="Blocked malicious requests"
-			tone={trafficSummary.wafBlocks > 0 ? 'warning' : 'default'}
+			href="/analytics"
 		>
-			{#snippet icon()}<ShieldCheck class="h-4 w-4" />{/snippet}
+			{#snippet icon()}<Zap class="h-4 w-4" />{/snippet}
 		</StatCard>
+		<StatCard
+			label="Threats Blocked (24h)"
+			value={formatNumber(trafficSummary.threatsBlocked)}
+			sub="WAF {formatNumber(trafficSummary.wafBlocks)} · Drops {formatNumber(trafficSummary.shieldDrops)} · 429 {formatNumber(trafficSummary.rateLimits)}"
+			tone={trafficSummary.threatsBlocked > 0 ? 'warning' : 'default'}
+			href="/security"
+		>
+			{#snippet icon()}<ShieldAlert class="h-4 w-4" />{/snippet}
+		</StatCard>
+		<StatCard
+			label="Edge Fleet Online"
+			value="{healthyNodeCount} / {nodes.length}"
+			sub="{live?.domain_count ?? '—'} sites · {live?.cert_count ?? '—'} certs · {live?.zone_count ?? '—'} zones"
+			tone={degradedNodes.length > 0 ? 'danger' : nodes.length > 0 ? 'success' : 'default'}
+			href="/nodes"
+		>
+			{#snippet icon()}<Cpu class="h-4 w-4" />{/snippet}
+		</StatCard>
+	</div>
+
+	<!-- Compact Resource Summary Strip -->
+	<div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+		<a
+			href="/domains"
+			class="card flex items-center justify-between px-4 py-3 transition-colors hover:border-[var(--accent-text)] hover:bg-[var(--bg-raised)]"
+		>
+			<div class="flex items-center gap-3">
+				<div
+					class="flex h-9 w-9 items-center justify-center rounded-lg"
+					style="background: var(--bg-raised); color: var(--accent-text);"
+				>
+					<Globe class="h-4 w-4" />
+				</div>
+				<div>
+					<div class="text-xs" style="color: var(--text-muted);">Sites &amp; Domains</div>
+					<div class="text-base font-semibold" style="color: var(--text-primary);">
+						{live?.domain_count ?? '—'}
+					</div>
+				</div>
+			</div>
+			<ArrowRight class="h-4 w-4" style="color: var(--text-muted);" />
+		</a>
+
+		<a
+			href="/dns"
+			class="card flex items-center justify-between px-4 py-3 transition-colors hover:border-[var(--accent-text)] hover:bg-[var(--bg-raised)]"
+		>
+			<div class="flex items-center gap-3">
+				<div
+					class="flex h-9 w-9 items-center justify-center rounded-lg"
+					style="background: var(--bg-raised); color: var(--accent-text);"
+				>
+					<Network class="h-4 w-4" />
+				</div>
+				<div>
+					<div class="text-xs" style="color: var(--text-muted);">Authoritative DNS Zones</div>
+					<div class="text-base font-semibold" style="color: var(--text-primary);">
+						{live?.zone_count ?? '—'}
+					</div>
+				</div>
+			</div>
+			<ArrowRight class="h-4 w-4" style="color: var(--text-muted);" />
+		</a>
+
+		<a
+			href="/certs"
+			class="card flex items-center justify-between px-4 py-3 transition-colors hover:border-[var(--accent-text)] hover:bg-[var(--bg-raised)]"
+		>
+			<div class="flex items-center gap-3">
+				<div
+					class="flex h-9 w-9 items-center justify-center rounded-lg"
+					style="background: var(--bg-raised); color: {live?.expiring_cert_count
+						? 'var(--warning-text)'
+						: 'var(--success-text)'};"
+				>
+					<Lock class="h-4 w-4" />
+				</div>
+				<div>
+					<div class="text-xs" style="color: var(--text-muted);">TLS Certificates</div>
+					<div class="flex items-center gap-2 text-base font-semibold" style="color: var(--text-primary);">
+						<span>{live?.cert_count ?? '—'}</span>
+						{#if live?.expiring_cert_count}
+							<Badge variant="warning">{live.expiring_cert_count} expiring</Badge>
+						{/if}
+					</div>
+				</div>
+			</div>
+			<ArrowRight class="h-4 w-4" style="color: var(--text-muted);" />
+		</a>
 	</div>
 
 	<!-- Edge Fleet Cards -->
@@ -178,11 +372,11 @@
 					Edge Fleet ({nodes.length})
 				</h2>
 				<p class="text-xs" style="color: var(--text-muted);">
-					Leader: <span class="font-mono">{live?.leader_id || clusterFallback?.leader || '—'}</span> · State: {live?.raft_state || clusterFallback?.state || '—'}
+					Live status of all edge nodes serving HTTP, HTTPS, and DNS traffic.
 				</p>
 			</div>
 			<a href="/nodes" class="btn btn-sm btn-secondary">
-				<span>Manage Nodes &amp; Peers</span>
+				<span>Manage Edge Nodes</span>
 				<ArrowRight class="h-3.5 w-3.5" />
 			</a>
 		</div>
@@ -190,9 +384,12 @@
 			{#if nodes.length === 0}
 				<EmptyState
 					title="No edge nodes registered"
-					description="Authorize peer IPs in Edge Nodes & Peers to join nodes into the Raft cluster."
+					description="Authorize a node's IP address on the Edge Nodes page to join it into the cluster."
 				>
 					{#snippet icon()}<Cpu class="h-5 w-5" />{/snippet}
+					{#snippet action()}
+						<a href="/nodes" class="btn btn-sm btn-primary">Add Edge Node</a>
+					{/snippet}
 				</EmptyState>
 			{:else}
 				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -200,7 +397,9 @@
 						{@const isSelf = live?.node_id === node.id}
 						<div
 							class="rounded-xl border p-3.5 transition-colors"
-							style="background: var(--bg-raised); border-color: {isSelf ? 'var(--accent)' : 'var(--border)'};"
+							style="background: var(--bg-raised); border-color: {isSelf
+								? 'var(--accent)'
+								: 'var(--border)'};"
 						>
 							<div class="flex items-center justify-between gap-2">
 								<div class="flex min-w-0 items-center gap-2">
@@ -212,22 +411,22 @@
 										{node.location || node.id}
 									</span>
 									{#if isSelf}
-										<Badge variant="primary">This Node</Badge>
+										<Badge variant="neutral">Connected</Badge>
 									{/if}
 								</div>
 								<div class="flex items-center gap-1.5">
 									{#if node.draining}
 										<Badge variant="warning">Draining</Badge>
 									{/if}
-									<Badge variant={node.raft_role === 'leader' ? 'success' : 'neutral'}>
-										{node.raft_role}
+									<Badge variant={node.healthy ? 'success' : 'danger'} dot>
+										{node.healthy ? 'Healthy' : 'Degraded'}
 									</Badge>
 								</div>
 							</div>
 
-							<dl class="mt-3 grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
+							<dl class="mt-2.5 grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
 								<div>
-									<dt style="color: var(--text-muted);">ID</dt>
+									<dt style="color: var(--text-muted);">Node ID</dt>
 									<dd class="truncate font-mono" style="color: var(--text-secondary);">{node.id}</dd>
 								</div>
 								<div>
@@ -237,17 +436,15 @@
 									</dd>
 								</div>
 								<div>
-									<dt style="color: var(--text-muted);">IPv4</dt>
+									<dt style="color: var(--text-muted);">Public IPv4</dt>
 									<dd class="truncate font-mono" style="color: var(--text-secondary);">
 										{node.public_ip || '—'}
 									</dd>
 								</div>
 								<div>
-									<dt style="color: var(--text-muted);">Status</dt>
-									<dd>
-										<Badge variant={node.healthy ? 'success' : 'danger'} dot>
-											{node.healthy ? 'Healthy' : 'Degraded'}
-										</Badge>
+									<dt style="color: var(--text-muted);">Role</dt>
+									<dd class="capitalize" style="color: var(--text-secondary);">
+										{node.raft_role}
 									</dd>
 								</div>
 							</dl>
@@ -258,35 +455,50 @@
 		</div>
 	</div>
 
-	<!-- Quick Actions -->
-	<div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-		<a href="/domains" class="card flex items-center justify-between p-4 transition-colors hover:bg-[var(--bg-hover)]">
+	<!-- Collapsed Raft Consensus Details (demoted from hero row, zero fields lost) -->
+	<CollapsibleSection
+		title="Consensus Details (Raft)"
+		subtitle="Distributed cluster state replication metadata."
+		summary={consensusSummary}
+		bind:open={consensusOpen}
+	>
+		<dl class="grid grid-cols-2 gap-4 text-xs sm:grid-cols-3 lg:grid-cols-6">
 			<div>
-				<div class="text-sm font-semibold" style="color: var(--text-primary);">Proxy Domains</div>
-				<div class="text-xs" style="color: var(--text-muted);">Routing, Shield, Cache, Halo</div>
+				<dt style="color: var(--text-muted);">Leader Node</dt>
+				<dd class="mt-1 font-mono font-semibold" style="color: var(--text-primary);">
+					{live?.leader_id || clusterFallback?.leader || '—'}
+				</dd>
 			</div>
-			<ArrowRight class="h-4 w-4" style="color: var(--text-muted);" />
-		</a>
-		<a href="/dns" class="card flex items-center justify-between p-4 transition-colors hover:bg-[var(--bg-hover)]">
 			<div>
-				<div class="text-sm font-semibold" style="color: var(--text-primary);">DNS Zones</div>
-				<div class="text-xs" style="color: var(--text-muted);">SOA, Records &amp; GeoDNS DYNA</div>
+				<dt style="color: var(--text-muted);">Local State</dt>
+				<dd class="mt-1 font-mono font-semibold" style="color: var(--text-primary);">
+					{live?.raft_state || clusterFallback?.state || '—'}
+				</dd>
 			</div>
-			<ArrowRight class="h-4 w-4" style="color: var(--text-muted);" />
-		</a>
-		<a href="/certs" class="card flex items-center justify-between p-4 transition-colors hover:bg-[var(--bg-hover)]">
 			<div>
-				<div class="text-sm font-semibold" style="color: var(--text-primary);">Certificates</div>
-				<div class="text-xs" style="color: var(--text-muted);">ACME renewal, PEM import, locks</div>
+				<dt style="color: var(--text-muted);">Raft Term</dt>
+				<dd class="mt-1 font-mono font-semibold" style="color: var(--text-primary);">
+					{live?.raft_term ?? clusterFallback?.term ?? '—'}
+				</dd>
 			</div>
-			<ArrowRight class="h-4 w-4" style="color: var(--text-muted);" />
-		</a>
-		<a href="/analytics" class="card flex items-center justify-between p-4 transition-colors hover:bg-[var(--bg-hover)]">
 			<div>
-				<div class="text-sm font-semibold" style="color: var(--text-primary);">Analytics</div>
-				<div class="text-xs" style="color: var(--text-muted);">Status codes, cache &amp; geo charts</div>
+				<dt style="color: var(--text-muted);">Raft Index</dt>
+				<dd class="mt-1 font-mono font-semibold" style="color: var(--text-primary);">
+					{live?.raft_index ?? '—'}
+				</dd>
 			</div>
-			<ArrowRight class="h-4 w-4" style="color: var(--text-muted);" />
-		</a>
-	</div>
+			<div>
+				<dt style="color: var(--text-muted);">Quorum Voters</dt>
+				<dd class="mt-1 font-mono font-semibold" style="color: var(--text-primary);">
+					{live?.voter_count ?? clusterFallback?.voters ?? '—'}
+				</dd>
+			</div>
+			<div>
+				<dt style="color: var(--text-muted);">Connected Node Uptime</dt>
+				<dd class="mt-1 font-mono font-semibold" style="color: var(--text-primary);">
+					{formatUptime(live?.uptime_seconds)}
+				</dd>
+			</div>
+		</dl>
+	</CollapsibleSection>
 </div>

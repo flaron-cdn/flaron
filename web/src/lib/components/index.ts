@@ -1,15 +1,26 @@
 export { default as AppShell } from './AppShell.svelte';
 export { default as Badge } from './Badge.svelte';
+export { default as ByteInput } from './ByteInput.svelte';
 export { default as CodeEditor } from './CodeEditor.svelte';
+export { default as CollapsibleSection } from './CollapsibleSection.svelte';
 export { default as ConfirmDialog } from './ConfirmDialog.svelte';
 export { default as DataTable } from './DataTable.svelte';
 export { default as DirtyGuard } from './DirtyGuard.svelte';
+export { default as DurationInput } from './DurationInput.svelte';
 export { default as EmptyState } from './EmptyState.svelte';
+export { default as FilterableMultiSelect } from './FilterableMultiSelect.svelte';
+export { default as FilterableSelect } from './FilterableSelect.svelte';
 export { default as Modal } from './Modal.svelte';
+export { default as PageHeader } from './PageHeader.svelte';
+export { default as SectionTabs } from './SectionTabs.svelte';
 export { default as SlideOver } from './SlideOver.svelte';
 export { default as StatCard } from './StatCard.svelte';
 export { default as SvgChart } from './SvgChart.svelte';
 export { default as ToastContainer } from './ToastContainer.svelte';
+export { default as ToggleSwitch } from './ToggleSwitch.svelte';
 
 export type { ColumnDef, FacetChip } from './DataTable.svelte';
+export type { SelectOption } from './FilterableSelect.svelte';
+export type { BreadcrumbItem } from './PageHeader.svelte';
+export type { SectionTabItem } from './SectionTabs.svelte';
 export type { ChartSeries, DonutSlice } from './SvgChart.svelte';

@@ -4,25 +4,56 @@
 	import { api, ApiError } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
-	import { DirtyGuard } from '$lib/components';
-	import type { GeoRoutingConfig, GeoRoutingRule } from '$lib/types';
+	import {
+		Badge,
+		DirtyGuard,
+		FilterableSelect,
+		PageHeader,
+		SectionTabs
+	} from '$lib/components';
+	import type { SectionTabItem, SelectOption } from '$lib/components';
+	import type { EdgeNode, GeoRoutingConfig, GeoRoutingRule } from '$lib/types';
 
-	const CONTINENTS = [
-		{ code: '', label: 'Any Continent' },
-		{ code: 'NA', label: 'NA — North America' },
-		{ code: 'SA', label: 'SA — South America' },
-		{ code: 'EU', label: 'EU — Europe' },
-		{ code: 'AF', label: 'AF — Africa' },
-		{ code: 'AS', label: 'AS — Asia' },
-		{ code: 'OC', label: 'OC — Oceania' }
+	const CONTINENT_OPTIONS: SelectOption[] = [
+		{ value: '', label: 'Any Continent' },
+		{ value: 'NA', label: 'NA — North America' },
+		{ value: 'SA', label: 'SA — South America' },
+		{ value: 'EU', label: 'EU — Europe' },
+		{ value: 'AF', label: 'AF — Africa' },
+		{ value: 'AS', label: 'AS — Asia' },
+		{ value: 'OC', label: 'OC — Oceania' }
+	];
+
+	const DNS_TABS: SectionTabItem[] = [
+		{ id: 'zones', label: 'DNS Zones', href: '/dns' },
+		{ id: 'nameservers', label: 'Nameserver Groups', href: '/nameservers' },
+		{ id: 'georouting', label: 'Geo-Routing Policy', href: '/georouting' }
 	];
 
 	let loading = $state(true);
 	let saving = $state(false);
 	let defaultDatacenter = $state('');
 	let rules = $state<GeoRoutingRule[]>([]);
+	let edges = $state<EdgeNode[]>([]);
 	let originalConfig = $state<GeoRoutingConfig | null>(null);
 	let initialSnapshot = $state('');
+
+	let datacenterOptions = $derived.by<SelectOption[]>(() => {
+		const seen = new Set<string>();
+		const opts: SelectOption[] = [];
+		for (const e of edges) {
+			const loc = (e.location || e.id || '').trim();
+			if (loc && !seen.has(loc)) {
+				seen.add(loc);
+				opts.push({
+					value: loc,
+					label: loc,
+					description: [e.country, e.continent].filter(Boolean).join(' · ') || e.id
+				});
+			}
+		}
+		return opts;
+	});
 
 	function buildPayload(): GeoRoutingConfig {
 		return {
@@ -57,10 +88,14 @@
 	async function loadConfig() {
 		loading = true;
 		try {
-			const cfg = await api.get<GeoRoutingConfig>('/api/v1/georouting');
+			const [cfg, edgeList] = await Promise.all([
+				api.get<GeoRoutingConfig>('/api/v1/georouting'),
+				api.get<EdgeNode[]>('/api/v1/edges').catch(() => [] as EdgeNode[])
+			]);
+			edges = edgeList ?? [];
 			applyConfig(cfg);
 		} catch (err) {
-			toastStore.error(err instanceof ApiError ? err.message : 'Failed to load geo-routing config');
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to load geo-routing policy');
 		} finally {
 			loading = false;
 		}
@@ -84,7 +119,6 @@
 		if (target < 0 || target >= rules.length) return;
 		const copy = [...rules];
 		[copy[index], copy[target]] = [copy[target], copy[index]];
-		// Re-number priorities cleanly in ascending order
 		rules = copy.map((r, i) => ({ ...r, priority: (i + 1) * 10 }));
 	}
 
@@ -95,7 +129,7 @@
 			applyConfig(updated);
 			toastStore.success('Cluster Geo-Routing policy saved and applied to DNS.');
 		} catch (err) {
-			toastStore.error(err instanceof ApiError ? err.message : 'Failed to save geo-routing');
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to save geo-routing policy');
 		} finally {
 			saving = false;
 		}
@@ -103,29 +137,33 @@
 </script>
 
 <svelte:head>
-	<title>Geo-Routing · Flaron Admin</title>
+	<title>Geo-Routing Policy · DNS & Routing · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div>
-			<h1 class="text-2xl font-bold tracking-tight">Geo-Routing Policy</h1>
-			<p class="mt-1 text-sm" style="color: var(--text-muted);">
-				Cluster-wide default GeoDNS policy mapping client continents and countries to edge datacenters.
-			</p>
-		</div>
-		{#if authStore.isAdmin}
-			<button
-				type="button"
-				class="btn btn-primary"
-				disabled={saving || !dirty}
-				onclick={handleSave}
-			>
-				<Save class="h-4 w-4" />
-				{saving ? 'Saving…' : 'Save Policy'}
-			</button>
-		{/if}
-	</div>
+	<PageHeader
+		title="DNS & Routing"
+		subtitle="Default cluster-wide GeoDNS policy mapping visitor regions to your nearest edge datacenters."
+	>
+		{#snippet badges()}
+			<Badge variant="neutral">Cluster-Wide</Badge>
+		{/snippet}
+		{#snippet actions()}
+			{#if authStore.isAdmin}
+				<button
+					type="button"
+					class="btn btn-primary"
+					disabled={saving || !dirty}
+					onclick={handleSave}
+				>
+					<Save class="h-4 w-4" />
+					{saving ? 'Saving…' : 'Save Policy'}
+				</button>
+			{/if}
+		{/snippet}
+	</PageHeader>
+
+	<SectionTabs tabs={DNS_TABS} activeId="georouting" ariaLabel="DNS and Routing sections" />
 
 	{#if loading}
 		<div class="card p-6">
@@ -141,15 +179,19 @@
 			</div>
 			<div class="card-body max-w-md">
 				<label class="label" for="geo-default-dc">Default Datacenter</label>
-				<input
+				<FilterableSelect
 					id="geo-default-dc"
-					class="input font-mono"
-					placeholder="us-east-1"
+					mono
+					allowCustom
+					clearable
+					customLabel="Use custom datacenter"
+					placeholder="Select or type datacenter (e.g. us-east-1)"
+					options={datacenterOptions}
 					disabled={!authStore.isAdmin}
 					bind:value={defaultDatacenter}
 				/>
 				<p class="field-hint">
-					Used whenever a DNS client's GeoIP location does not match any ordered rule below.
+					Used whenever a visitor's GeoIP location doesn't match any ordered rule below.
 				</p>
 			</div>
 		</div>
@@ -157,9 +199,9 @@
 		<div class="card">
 			<div class="card-header">
 				<div>
-					<h2 class="text-sm font-semibold">Ordered Geo-Routing Rules ({rules.length})</h2>
+					<h2 class="text-sm font-semibold">Ordered Routing Rules ({rules.length})</h2>
 					<p class="text-xs" style="color: var(--text-muted);">
-						Evaluated in ascending priority order (lower number = higher priority).
+						Evaluated top-to-bottom in ascending priority order (lower number wins).
 					</p>
 				</div>
 				{#if authStore.isAdmin}
@@ -172,7 +214,7 @@
 			<div class="card-body space-y-3">
 				{#if rules.length === 0}
 					<p class="text-sm" style="color: var(--text-muted);">
-						No geo-routing rules configured. All queries fall back to the default datacenter.
+						No geo-routing rules configured. All automatic DYNA queries fall back to the default datacenter.
 					</p>
 				{:else}
 					{#each rules as rule, i (i)}
@@ -192,16 +234,14 @@
 							</div>
 							<div class="md:col-span-3">
 								<label class="label" for="geo-cont-{i}">Continent</label>
-								<select
+								<FilterableSelect
 									id="geo-cont-{i}"
-									class="select text-xs"
+									size="sm"
+									options={CONTINENT_OPTIONS}
 									disabled={!authStore.isAdmin}
-									bind:value={rule.continent}
-								>
-									{#each CONTINENTS as c (c.code)}
-										<option value={c.code}>{c.label}</option>
-									{/each}
-								</select>
+									value={rule.continent ?? ''}
+									onchange={(v) => (rule.continent = v)}
+								/>
 							</div>
 							<div class="md:col-span-2">
 								<label class="label" for="geo-ctry-{i}">Country (ISO-2)</label>
@@ -216,10 +256,14 @@
 							</div>
 							<div class="md:col-span-3">
 								<label class="label" for="geo-dc-{i}">Target Datacenter</label>
-								<input
+								<FilterableSelect
 									id="geo-dc-{i}"
-									class="input font-mono text-xs"
+									size="sm"
+									mono
+									allowCustom
+									customLabel="Use custom datacenter"
 									placeholder="eu-central-1"
+									options={datacenterOptions}
 									disabled={!authStore.isAdmin}
 									bind:value={rule.datacenter}
 								/>

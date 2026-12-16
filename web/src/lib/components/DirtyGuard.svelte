@@ -1,6 +1,7 @@
 <script lang="ts">
-	import { beforeNavigate } from '$app/navigation';
+	import { beforeNavigate, goto } from '$app/navigation';
 	import { AlertTriangle } from 'lucide-svelte';
+	import { confirmStore } from '$lib/confirm.svelte';
 
 	interface Props {
 		dirty: boolean;
@@ -18,11 +19,29 @@
 		onReset
 	}: Props = $props();
 
-	beforeNavigate(({ cancel }) => {
-		if (!dirty) return;
-		if (!window.confirm('You have unsaved changes. Leave this page and discard them?')) {
-			cancel();
+	let bypassNextNav = $state(false);
+
+	beforeNavigate(({ to, cancel }) => {
+		if (!dirty || bypassNextNav) {
+			bypassNextNav = false;
+			return;
 		}
+		if (!to) return;
+		cancel();
+		const targetHref = `${to.url.pathname}${to.url.search}${to.url.hash}`;
+		confirmStore
+			.ask({
+				title: 'Discard unsaved changes?',
+				message: 'You have unsaved edits on this page. Leave anyway and discard them?',
+				confirmLabel: 'Discard & Leave',
+				danger: true
+			})
+			.then((ok) => {
+				if (ok) {
+					bypassNextNav = true;
+					goto(targetHref);
+				}
+			});
 	});
 
 	function handleBeforeUnload(e: BeforeUnloadEvent) {

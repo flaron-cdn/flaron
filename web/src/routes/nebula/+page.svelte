@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { page } from '$app/state';
 	import {
 		FolderArchive,
 		Upload,
@@ -11,13 +12,30 @@
 		FileCode2,
 		PowerOff,
 		Plus,
-		KeyRound
+		Terminal,
+		Copy,
+		Check
 	} from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { formatBytes, formatDateTime, joinLines, splitLinesOrCommas } from '$lib/format';
-	import { Badge, DirtyGuard, StatCard } from '$lib/components';
+	import {
+		Badge,
+		CollapsibleSection,
+		DirtyGuard,
+		FilterableSelect,
+		PageHeader,
+		SectionTabs,
+		StatCard,
+		ToggleSwitch
+	} from '$lib/components';
+	import type { SectionTabItem, SelectOption } from '$lib/components';
+
+	const NEBULA_SECTION_TABS: SectionTabItem[] = [
+		{ id: 'sites', label: 'Sites & Deployments', href: '/nebula' },
+		{ id: 'keys', label: 'Deploy Keys', href: '/nebula/keys' }
+	];
 
 	interface DeploymentSummary {
 		manifest_hash: string;
@@ -87,7 +105,7 @@
 	let activeTab = $state<'config' | 'deploy' | 'retention' | 'hits'>('config');
 	let loading = $state(true);
 
-	// Detail data for selected site
+	// Detail data
 	let siteStatus = $state<NebulaSiteItem | null>(null);
 	let deploymentDetail = $state<DeploymentDetail | null>(null);
 	let retention = $state<RetentionResponse | null>(null);
@@ -102,12 +120,40 @@
 	let cfgErrorPages = $state<{ code: string; path: string }[]>([]);
 	let cfgInitialSnapshot = $state('');
 	let savingCfg = $state(false);
+	let advancedCfgOpen = $state(false);
 
 	// Upload tarball state
 	let tarFile = $state<File | null>(null);
 	let versionTag = $state('');
 	let uploading = $state(false);
+	let dragging = $state(false);
+	let cliOpen = $state(false);
+	let copiedCli = $state(false);
 	let busy = $state(false);
+
+	let siteOptions = $derived<SelectOption[]>(
+		sites.map((s) => ({
+			value: s.site_id,
+			label: s.site_id,
+			badge: s.enabled ? 'Live' : 'Off',
+			description: s.deployment
+				? `${s.deployment.file_count} files · ${formatBytes(s.deployment.total_bytes)}`
+				: 'No deployment yet'
+		}))
+	);
+
+	let advancedSummary = $derived.by(() => {
+		const bCount = splitLinesOrCommas(cfgBypassText).length;
+		const eCount = cfgErrorPages.filter((e) => e.code.trim() && e.path.trim()).length;
+		const parts: string[] = [];
+		if (bCount) parts.push(`${bCount} bypass prefix(es)`);
+		if (eCount) parts.push(`${eCount} error page(s)`);
+		return parts.length > 0 ? parts.join(' · ') : 'None';
+	});
+
+	let cliSnippet = $derived(
+		`tar -cf site.tar -C dist .\ncurl -X POST \\\n  -H "Authorization: Bearer <YOUR_DEPLOY_KEY>" \\\n  -H "Content-Type: application/x-tar" \\\n  -H "X-Nebula-Version-Tag: v1.0.0" \\\n  --data-binary @site.tar \\\n  "https://<admin-host>/api/v1/sites/${selectedSiteId || 'site.example.com'}/nebula/deploy"`
+	);
 
 	function buildConfigPayload() {
 		const error_pages: Record<number, string> = {};
@@ -140,6 +186,8 @@
 			code,
 			path
 		}));
+		advancedCfgOpen =
+			(st.bypass_path_prefixes?.length ?? 0) > 0 || Object.keys(st.error_pages ?? {}).length > 0;
 		cfgInitialSnapshot = JSON.stringify(buildConfigPayload());
 	}
 
@@ -148,14 +196,17 @@
 		try {
 			const list = await api.get<NebulaSiteItem[]>('/api/v1/nebula/sites');
 			sites = list ?? [];
-			if (!selectedSiteId && sites.length > 0) {
+			const urlSite = page.url.searchParams.get('site') || page.url.searchParams.get('domain');
+			if (urlSite && sites.some((s) => s.site_id === urlSite)) {
+				selectedSiteId = urlSite;
+			} else if (!selectedSiteId && sites.length > 0) {
 				selectedSiteId = sites[0].site_id;
 			}
 			if (selectedSiteId) {
 				await loadSiteDetails(selectedSiteId);
 			}
 		} catch (err) {
-			toastStore.error(err instanceof ApiError ? err.message : 'Failed to load Nebula sites');
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to load static sites');
 		} finally {
 			loading = false;
 		}
@@ -215,15 +266,22 @@
 		savingCfg = true;
 		try {
 			await api.put(`/api/v1/sites/${enc(selectedSiteId)}/nebula/config`, buildConfigPayload());
-			toastStore.success(`Nebula config updated for ${selectedSiteId}.`);
+			toastStore.success(`Static hosting settings updated for ${selectedSiteId}.`);
 			await loadSiteDetails(selectedSiteId);
 			const list = await api.get<NebulaSiteItem[]>('/api/v1/nebula/sites').catch(() => sites);
 			sites = list;
 		} catch (err) {
-			toastStore.error(err instanceof ApiError ? err.message : 'Failed to update Nebula config');
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to update settings');
 		} finally {
 			savingCfg = false;
 		}
+	}
+
+	function handleDrop(e: DragEvent) {
+		e.preventDefault();
+		dragging = false;
+		const f = e.dataTransfer?.files?.[0];
+		if (f) tarFile = f;
 	}
 
 	async function handleUploadTarball(e: SubmitEvent) {
@@ -267,7 +325,7 @@
 			toastStore.success(`Re-broadcasted deployment manifest for ${selectedSiteId}.`);
 			await loadSiteDetails(selectedSiteId);
 		} catch (err) {
-			toastStore.error(err instanceof ApiError ? err.message : 'Failed to broadcast purge');
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to broadcast manifest');
 		} finally {
 			busy = false;
 		}
@@ -281,7 +339,7 @@
 				...buildConfigPayload(),
 				enabled: false
 			});
-			toastStore.success(`Disabled Nebula serving for ${selectedSiteId}.`);
+			toastStore.success(`Disabled static hosting for ${selectedSiteId}.`);
 			await loadSiteDetails(selectedSiteId);
 		} catch (err) {
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to disable site');
@@ -295,8 +353,8 @@
 		const ok = await confirmStore.ask({
 			title: `Delete active deployment for "${selectedSiteId}"?`,
 			message:
-				'This disables Nebula serving, clears the active manifest, and marks deployed blobs deprecated so GC can reclaim them.',
-			confirmLabel: 'Delete deployment',
+				'This turns off static serving, clears the active manifest, and marks old files deprecated so garbage collection can reclaim disk space.',
+			confirmLabel: 'Delete Deployment',
 			danger: true
 		});
 		if (!ok) return;
@@ -316,9 +374,9 @@
 	async function handleRunGC() {
 		if (!selectedSiteId) return;
 		const ok = await confirmStore.ask({
-			title: `Trigger retention GC for "${selectedSiteId}"?`,
-			message: 'Marks all deprecated retention blobs as expired so edge nodes can reclaim disk space.',
-			confirmLabel: 'Run GC'
+			title: `Run storage cleanup (GC) for "${selectedSiteId}"?`,
+			message: 'Marks deprecated static files as expired so edge nodes can free disk space.',
+			confirmLabel: 'Run Cleanup'
 		});
 		if (!ok) return;
 
@@ -329,8 +387,8 @@
 			);
 			toastStore.success(
 				res.expired_count > 0
-					? `Retention GC marked ${res.expired_count} blob(s) expired.`
-					: 'Retention GC complete — no deprecated blobs to expire.'
+					? `Storage GC marked ${res.expired_count} deprecated blob(s) expired.`
+					: 'Storage GC complete — no deprecated blobs to reclaim.'
 			);
 			await loadSiteDetails(selectedSiteId);
 		} catch (err) {
@@ -339,52 +397,46 @@
 			busy = false;
 		}
 	}
+
+	async function copyCli() {
+		await navigator.clipboard.writeText(cliSnippet);
+		copiedCli = true;
+		setTimeout(() => (copiedCli = false), 1500);
+	}
 </script>
 
 <svelte:head>
-	<title>Nebula Static Sites · Flaron Admin</title>
+	<title>Static Hosting (Nebula) · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div>
-			<h1 class="text-2xl font-bold tracking-tight">Nebula Static Sites</h1>
-			<p class="mt-1 text-sm" style="color: var(--text-muted);">
-				Content-addressed static site hosting with tarball deployments, custom error pages, retention GC, and hit stats.
-			</p>
-		</div>
+	<PageHeader
+		title="Static Hosting (Nebula)"
+		subtitle="Host static websites and single-page apps directly from edge storage with zero origin server."
+	>
+		{#snippet actions()}
+			<div class="w-60">
+				<FilterableSelect
+					id="nebula-site-select"
+					ariaLabel="Select static site"
+					size="sm"
+					mono
+					placeholder="Select a site…"
+					options={siteOptions}
+					bind:value={selectedSiteId}
+					onchange={(v) => loadSiteDetails(v)}
+				/>
+			</div>
+		{/snippet}
+	</PageHeader>
 
-		<div class="flex flex-wrap items-center gap-2">
-			<label class="sr-only" for="nebula-site-select">Select Site</label>
-			<select
-				id="nebula-site-select"
-				class="select !w-56 font-mono text-xs"
-				bind:value={selectedSiteId}
-				onchange={() => loadSiteDetails(selectedSiteId)}
-			>
-				{#if sites.length === 0}
-					<option value="">No domains available</option>
-				{:else}
-					{#each sites as s (s.site_id)}
-						<option value={s.site_id}>
-							{s.site_id} {s.enabled ? '(ON)' : '(OFF)'}
-						</option>
-					{/each}
-				{/if}
-			</select>
-
-			<a href="/nebula/keys" class="btn btn-secondary">
-				<KeyRound class="h-4 w-4" />
-				Deploy Keys
-			</a>
-		</div>
-	</div>
+	<SectionTabs tabs={NEBULA_SECTION_TABS} activeId="sites" ariaLabel="Static Hosting sections" />
 
 	{#if siteStatus}
 		<div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
 			<StatCard
 				label="Serving State"
-				value={siteStatus.enabled ? 'Enabled' : 'Disabled'}
+				value={siteStatus.enabled ? 'Live' : 'Off'}
 				tone={siteStatus.enabled ? 'success' : 'default'}
 			>
 				{#snippet icon()}<FolderArchive class="h-4 w-4" />{/snippet}
@@ -395,12 +447,11 @@
 				sub={formatBytes(siteStatus.deployment?.total_bytes ?? 0)}
 			/>
 			<StatCard
-				label="Active Blobs"
+				label="Active Storage"
 				value={formatBytes(retention?.total_active_bytes ?? siteStatus.retention?.active_bytes ?? 0)}
-				tone="primary"
 			/>
 			<StatCard
-				label="Deprecated Blobs"
+				label="Reclaimable"
 				value={formatBytes(
 					retention?.total_deprecated_bytes ?? siteStatus.retention?.deprecated_bytes ?? 0
 				)}
@@ -409,56 +460,31 @@
 		</div>
 	{/if}
 
-	<!-- Tabs -->
-	<div class="flex flex-wrap gap-1 border-b" style="border-color: var(--border);" role="tablist">
-		<button
-			type="button"
-			role="tab"
-			aria-selected={activeTab === 'config'}
-			class="border-b-2 px-4 py-2.5 text-sm font-medium"
-			style={activeTab === 'config'
-				? 'border-color: var(--accent); color: var(--accent-text);'
-				: 'border-color: transparent; color: var(--text-muted);'}
-			onclick={() => (activeTab = 'config')}
-		>
-			Configuration
-		</button>
-		<button
-			type="button"
-			role="tab"
-			aria-selected={activeTab === 'deploy'}
-			class="border-b-2 px-4 py-2.5 text-sm font-medium"
-			style={activeTab === 'deploy'
-				? 'border-color: var(--accent); color: var(--accent-text);'
-				: 'border-color: transparent; color: var(--text-muted);'}
-			onclick={() => (activeTab = 'deploy')}
-		>
-			Deploy &amp; Manifest
-		</button>
-		<button
-			type="button"
-			role="tab"
-			aria-selected={activeTab === 'retention'}
-			class="border-b-2 px-4 py-2.5 text-sm font-medium"
-			style={activeTab === 'retention'
-				? 'border-color: var(--accent); color: var(--accent-text);'
-				: 'border-color: transparent; color: var(--text-muted);'}
-			onclick={() => (activeTab = 'retention')}
-		>
-			Retention &amp; GC ({retention?.entries.length ?? 0})
-		</button>
-		<button
-			type="button"
-			role="tab"
-			aria-selected={activeTab === 'hits'}
-			class="border-b-2 px-4 py-2.5 text-sm font-medium"
-			style={activeTab === 'hits'
-				? 'border-color: var(--accent); color: var(--accent-text);'
-				: 'border-color: transparent; color: var(--text-muted);'}
-			onclick={() => (activeTab = 'hits')}
-		>
-			Hit Stats ({hits.length})
-		</button>
+	<!-- Sub-tabs -->
+	<div
+		class="inline-flex flex-wrap rounded-lg border p-1"
+		style="border-color: var(--border); background: var(--bg-raised);"
+		role="tablist"
+	>
+		{#each [
+			{ id: 'config', label: 'Configuration' },
+			{ id: 'deploy', label: 'Deploy & Files' },
+			{ id: 'retention', label: `Storage & GC (${retention?.entries.length ?? 0})` },
+			{ id: 'hits', label: `Top Hits (${hits.length})` }
+		] as t (t.id)}
+			<button
+				type="button"
+				role="tab"
+				aria-selected={activeTab === t.id}
+				class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+				style={activeTab === t.id
+					? 'background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--shadow-sm);'
+					: 'color: var(--text-muted);'}
+				onclick={() => (activeTab = t.id as typeof activeTab)}
+			>
+				{t.label}
+			</button>
+		{/each}
 	</div>
 
 	{#if loading}
@@ -467,59 +493,112 @@
 		</div>
 	{:else if !selectedSiteId}
 		<div class="card p-8 text-center">
-			<p class="text-sm" style="color: var(--text-muted);">
-				Create a Proxy Domain first to configure Nebula static site hosting.
+			<p class="text-sm font-medium">No sites available for static hosting yet.</p>
+			<p class="mt-1 text-xs" style="color: var(--text-muted);">
+				Add a domain in Sites &amp; Domains (choose Static Site mode) to start deploying bundles.
 			</p>
+			<a href="/domains" class="btn btn-primary mt-4">Add a Site</a>
 		</div>
 	{:else if activeTab === 'config'}
-		<div class="card">
-			<div class="card-header">
-				<h2 class="text-sm font-semibold">Nebula Configuration for {selectedSiteId}</h2>
-				<button
-					type="button"
-					class="btn btn-sm btn-primary"
-					disabled={savingCfg || !cfgDirty}
-					onclick={handleSaveConfig}
-				>
-					<Save class="h-3.5 w-3.5" />
-					{savingCfg ? 'Saving…' : 'Save Configuration'}
-				</button>
-			</div>
-			<div class="card-body space-y-5">
-				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-					<label class="flex cursor-pointer items-start gap-3 rounded-lg border p-3" style="border-color: var(--border); background: var(--bg-raised);">
-						<input type="checkbox" class="mt-0.5" bind:checked={cfgEnabled} />
-						<span>
-							<span class="block text-sm font-medium">Enable Nebula Static Serving</span>
-							<span class="block text-xs" style="color: var(--text-muted);">
-								Serve deployed static assets directly from edge disk storage.
-							</span>
-						</span>
-					</label>
-
-					<label class="flex cursor-pointer items-start gap-3 rounded-lg border p-3" style="border-color: var(--border); background: var(--bg-raised);">
-						<input type="checkbox" class="mt-0.5" bind:checked={cfgOverlayMode} />
-						<span>
-							<span class="block text-sm font-medium">Overlay Mode</span>
-							<span class="block text-xs" style="color: var(--text-muted);">
-								Fall through to upstream origin when a requested path is not in the static manifest.
-							</span>
-						</span>
-					</label>
+		<div class="space-y-4">
+			<div class="card">
+				<div class="card-header">
+					<h2 class="text-sm font-semibold">Static Serving for {selectedSiteId}</h2>
+					<button
+						type="button"
+						class="btn btn-sm btn-primary"
+						disabled={savingCfg || !cfgDirty}
+						onclick={handleSaveConfig}
+					>
+						<Save class="h-3.5 w-3.5" />
+						{savingCfg ? 'Saving…' : 'Save Configuration'}
+					</button>
 				</div>
+				<div class="card-body space-y-5">
+					<ToggleSwitch
+						id="neb-enabled"
+						label="Enable Static Hosting (Nebula)"
+						description="Serve uploaded static files directly from every edge node's content-addressed disk store."
+						bind:checked={cfgEnabled}
+					/>
 
-				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 					<div>
-						<label class="label" for="neb-spa">SPA Fallback Path</label>
+						<span class="label">Serving Mode</span>
+						<div class="grid grid-cols-1 gap-3 sm:grid-cols-2" role="radiogroup" aria-label="Serving mode">
+							<label
+								class="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3"
+								style={!cfgOverlayMode
+									? 'border-color: var(--accent); background: var(--accent-muted);'
+									: 'border-color: var(--border); background: var(--bg-raised);'}
+							>
+								<input
+									type="radio"
+									name="nebula-mode"
+									class="mt-0.5"
+									checked={!cfgOverlayMode}
+									onchange={() => (cfgOverlayMode = false)}
+								/>
+								<span>
+									<span class="block text-sm font-semibold">Standalone Static Site</span>
+									<span class="mt-0.5 block text-xs" style="color: var(--text-muted);">
+										All requests are served from your uploaded static bundle (returns 404 or SPA fallback if missing).
+									</span>
+								</span>
+							</label>
+							<label
+								class="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3"
+								style={cfgOverlayMode
+									? 'border-color: var(--accent); background: var(--accent-muted);'
+									: 'border-color: var(--border); background: var(--bg-raised);'}
+							>
+								<input
+									type="radio"
+									name="nebula-mode"
+									class="mt-0.5"
+									checked={cfgOverlayMode}
+									onchange={() => (cfgOverlayMode = true)}
+								/>
+								<span>
+									<span class="block text-sm font-semibold">Overlay on Backend Origin</span>
+									<span class="mt-0.5 block text-xs" style="color: var(--text-muted);">
+										Serve matching static files from edge storage and forward missing paths to the site's origin.
+									</span>
+								</span>
+							</label>
+						</div>
+					</div>
+
+					<div class="max-w-lg">
+						<div class="mb-1 flex items-center justify-between">
+							<label class="label !mb-0" for="neb-spa">SPA Fallback Path (optional)</label>
+							<button
+								type="button"
+								class="btn btn-sm btn-ghost !py-0.5 text-xs"
+								onclick={() => (cfgSpaFallback = '/index.html')}
+							>
+								Use /index.html
+							</button>
+						</div>
 						<input
 							id="neb-spa"
 							class="input font-mono text-xs"
 							placeholder="/index.html"
 							bind:value={cfgSpaFallback}
 						/>
-						<p class="field-hint">Served for unmatched client-side routes (e.g. React/SvelteKit SPAs).</p>
+						<p class="field-hint">
+							Served when visitors navigate to client-side routes in React, Vue, or SvelteKit apps.
+						</p>
 					</div>
+				</div>
+			</div>
 
+			<CollapsibleSection
+				title="Bypass Prefixes & Custom Error Pages"
+				subtitle="Forward specific URL prefixes to origin or map HTTP 4xx/5xx errors to custom static HTML files."
+				summary={advancedSummary}
+				bind:open={advancedCfgOpen}
+			>
+				<div class="space-y-5">
 					<div>
 						<label class="label" for="neb-bypass">Bypass Path Prefixes (one per line)</label>
 						<textarea
@@ -529,69 +608,72 @@
 							placeholder="/api/&#10;/webhooks/"
 							bind:value={cfgBypassText}
 						></textarea>
-						<p class="field-hint">Requests under these prefixes bypass Nebula and proxy to origin.</p>
-					</div>
-				</div>
-
-				<div class="space-y-2.5">
-					<div class="flex items-center justify-between">
-						<div>
-							<h3 class="text-sm font-semibold">Custom Error Pages</h3>
-							<p class="text-xs" style="color: var(--text-muted);">
-								Map any HTTP 4xx/5xx status code (e.g. 404, 403, 500) to a static file path in your bundle.
-							</p>
-						</div>
-						<button
-							type="button"
-							class="btn btn-sm btn-secondary"
-							onclick={() => (cfgErrorPages = [...cfgErrorPages, { code: '404', path: '/404.html' }])}
-						>
-							<Plus class="h-3.5 w-3.5" />
-							Add Status Page
-						</button>
+						<p class="field-hint">
+							Requests matching these prefixes skip static hosting and proxy directly to origin.
+						</p>
 					</div>
 
-					{#if cfgErrorPages.length === 0}
-						<p class="text-xs" style="color: var(--text-muted);">No custom error pages mapped.</p>
-					{:else}
-						{#each cfgErrorPages as ep, i (i)}
-							<div class="grid grid-cols-12 items-center gap-2">
-								<div class="col-span-3">
-									<label class="sr-only" for="ep-code-{i}">Status Code</label>
-									<input
-										id="ep-code-{i}"
-										type="number"
-										min="400"
-										max="599"
-										class="input font-mono text-xs"
-										placeholder="404"
-										bind:value={ep.code}
-									/>
-								</div>
-								<div class="col-span-8">
-									<label class="sr-only" for="ep-path-{i}">File Path</label>
-									<input
-										id="ep-path-{i}"
-										class="input font-mono text-xs"
-										placeholder="/404.html"
-										bind:value={ep.path}
-									/>
-								</div>
-								<div class="col-span-1 text-right">
-									<button
-										type="button"
-										class="btn btn-sm btn-danger-ghost !px-1.5"
-										aria-label="Remove error page {i + 1}"
-										onclick={() => (cfgErrorPages = cfgErrorPages.filter((_, idx) => idx !== i))}
-									>
-										<Trash2 class="h-3.5 w-3.5" />
-									</button>
-								</div>
+					<div class="space-y-2.5">
+						<div class="flex items-center justify-between">
+							<div>
+								<h3 class="text-sm font-semibold">Custom Error Pages</h3>
+								<p class="text-xs" style="color: var(--text-muted);">
+									Map any HTTP 400–599 status code to a file inside your static bundle.
+								</p>
 							</div>
-						{/each}
-					{/if}
+							<button
+								type="button"
+								class="btn btn-sm btn-secondary"
+								onclick={() =>
+									(cfgErrorPages = [...cfgErrorPages, { code: '404', path: '/404.html' }])}
+							>
+								<Plus class="h-3.5 w-3.5" />
+								Add Status Page
+							</button>
+						</div>
+
+						{#if cfgErrorPages.length === 0}
+							<p class="text-xs" style="color: var(--text-muted);">No custom error pages mapped.</p>
+						{:else}
+							{#each cfgErrorPages as ep, i (i)}
+								<div class="grid grid-cols-12 items-center gap-2">
+									<div class="col-span-3">
+										<label class="sr-only" for="ep-code-{i}">Status Code</label>
+										<input
+											id="ep-code-{i}"
+											type="number"
+											min="400"
+											max="599"
+											class="input font-mono text-xs"
+											placeholder="404"
+											bind:value={ep.code}
+										/>
+									</div>
+									<div class="col-span-8">
+										<label class="sr-only" for="ep-path-{i}">File Path</label>
+										<input
+											id="ep-path-{i}"
+											class="input font-mono text-xs"
+											placeholder="/404.html"
+											bind:value={ep.path}
+										/>
+									</div>
+									<div class="col-span-1 text-right">
+										<button
+											type="button"
+											class="btn btn-sm btn-danger-ghost !px-1.5"
+											aria-label="Remove error page {i + 1}"
+											onclick={() => (cfgErrorPages = cfgErrorPages.filter((_, idx) => idx !== i))}
+										>
+											<Trash2 class="h-3.5 w-3.5" />
+										</button>
+									</div>
+								</div>
+							{/each}
+						{/if}
+					</div>
 				</div>
-			</div>
+			</CollapsibleSection>
 		</div>
 
 		<DirtyGuard
@@ -602,60 +684,104 @@
 		/>
 	{:else if activeTab === 'deploy'}
 		<div class="grid grid-cols-1 gap-6 lg:grid-cols-3">
-			<div class="card">
-				<div class="card-header">
-					<h2 class="flex items-center gap-2 text-sm font-semibold">
-						<Upload class="h-4 w-4" />
-						Deploy Tarball (.tar)
-					</h2>
-				</div>
-				<form class="card-body space-y-4" onsubmit={handleUploadTarball}>
-					<div>
-						<label class="label" for="neb-version-tag">Version Tag (optional)</label>
-						<input
-							id="neb-version-tag"
-							class="input font-mono text-xs"
-							placeholder="v1.4.2 or git-sha"
-							bind:value={versionTag}
-						/>
+			<div class="space-y-4">
+				<div class="card">
+					<div class="card-header">
+						<h2 class="flex items-center gap-2 text-sm font-semibold">
+							<Upload class="h-4 w-4" />
+							Upload Static Bundle (.tar)
+						</h2>
 					</div>
+					<form class="card-body space-y-4" onsubmit={handleUploadTarball}>
+						<div>
+							<label class="label" for="neb-version-tag">Version Tag (optional)</label>
+							<input
+								id="neb-version-tag"
+								class="input font-mono text-xs"
+								placeholder="v1.4.2 or git-sha"
+								bind:value={versionTag}
+							/>
+						</div>
 
-					<div>
-						<label class="label" for="neb-tarball">Uncompressed TAR Archive (application/x-tar)</label>
-						<input
-							id="neb-tarball"
-							type="file"
-							accept=".tar,application/x-tar"
-							class="input text-xs"
-							onchange={(e) => {
-								const files = (e.currentTarget as HTMLInputElement).files;
-								tarFile = files && files[0] ? files[0] : null;
+						<!-- Drag-and-drop tar zone -->
+						<div
+							role="region"
+							aria-label="Tarball drop zone"
+							class="rounded-lg border-2 border-dashed p-4 text-center transition-colors"
+							style={dragging
+								? 'border-color: var(--accent); background: var(--accent-muted);'
+								: 'border-color: var(--border-strong); background: var(--bg-raised);'}
+							ondragover={(e) => {
+								e.preventDefault();
+								dragging = true;
 							}}
-						/>
-						<p class="field-hint">
-							Create with <code>tar -cf site.tar -C dist .</code> (max 256 MiB).
-						</p>
-					</div>
+							ondragleave={() => (dragging = false)}
+							ondrop={handleDrop}
+						>
+							<Upload class="mx-auto h-6 w-6" style="color: var(--text-muted);" />
+							<p class="mt-2 text-xs font-medium">
+								{tarFile
+									? `${tarFile.name} (${formatBytes(tarFile.size)})`
+									: 'Drop an uncompressed .tar bundle here'}
+							</p>
+							<label class="btn btn-sm btn-secondary mt-3 cursor-pointer">
+								Choose .tar File
+								<input
+									id="neb-tarball"
+									type="file"
+									accept=".tar,application/x-tar"
+									class="sr-only"
+									onchange={(e) => {
+										const files = (e.currentTarget as HTMLInputElement).files;
+										tarFile = files && files[0] ? files[0] : null;
+									}}
+								/>
+							</label>
+							<p class="mt-2 text-[11px]" style="color: var(--text-muted);">
+								Build with <code>tar -cf site.tar -C dist .</code> (max 256 MiB)
+							</p>
+						</div>
 
-					<button
-						type="submit"
-						class="btn btn-primary w-full"
-						disabled={uploading || !tarFile}
-					>
-						<Upload class="h-4 w-4" />
-						{uploading ? 'Uploading & Replicating…' : 'Upload & Deploy Site'}
-					</button>
-				</form>
+						<button
+							type="submit"
+							class="btn btn-primary w-full"
+							disabled={uploading || !tarFile}
+						>
+							<Upload class="h-4 w-4" />
+							{uploading ? 'Uploading & Replicating…' : 'Upload & Deploy'}
+						</button>
+					</form>
+				</div>
+
+				<CollapsibleSection
+					title="Deploy from CLI / CI"
+					subtitle="Automate deployments with a scoped deploy key."
+					bind:open={cliOpen}
+				>
+					<div class="space-y-3">
+						<div class="flex items-center justify-between">
+							<a href="/nebula/keys" class="text-xs font-medium hover:underline" style="color: var(--accent-text);">
+								Manage Deploy Keys →
+							</a>
+							<button type="button" class="btn btn-sm btn-secondary" onclick={copyCli}>
+								{#if copiedCli}<Check class="h-3.5 w-3.5" />{:else}<Copy class="h-3.5 w-3.5" />{/if}
+								{copiedCli ? 'Copied' : 'Copy'}
+							</button>
+						</div>
+						<pre
+							class="overflow-x-auto rounded-lg border p-2.5 font-mono text-[11px]"
+							style="background: var(--bg-inset); border-color: var(--border);"
+						>{cliSnippet}</pre>
+					</div>
+				</CollapsibleSection>
 			</div>
 
 			<div class="card lg:col-span-2">
 				<div class="card-header">
-					<div>
-						<h2 class="flex items-center gap-2 text-sm font-semibold">
-							<FileCode2 class="h-4 w-4" />
-							Active Deployment
-						</h2>
-					</div>
+					<h2 class="flex items-center gap-2 text-sm font-semibold">
+						<FileCode2 class="h-4 w-4" />
+						Active Deployment
+					</h2>
 					<div class="flex flex-wrap items-center gap-1.5">
 						<button
 							type="button"
@@ -673,7 +799,7 @@
 							onclick={handleDisableSite}
 						>
 							<PowerOff class="h-3.5 w-3.5" />
-							Disable
+							Pause
 						</button>
 						<button
 							type="button"
@@ -690,10 +816,13 @@
 					{#if !siteStatus?.deployment && !deploymentDetail}
 						<p class="text-sm" style="color: var(--text-muted);">
 							No active deployment for <code class="font-mono">{selectedSiteId}</code>. Upload a
-							<code>.tar</code> bundle to deploy.
+							<code>.tar</code> bundle on the left or deploy from CI.
 						</p>
 					{:else}
-						<div class="grid grid-cols-2 gap-3 rounded-lg border p-3 text-xs sm:grid-cols-4" style="border-color: var(--border); background: var(--bg-raised);">
+						<div
+							class="grid grid-cols-2 gap-3 rounded-lg border p-3 text-xs sm:grid-cols-4"
+							style="border-color: var(--border); background: var(--bg-raised);"
+						>
 							<div>
 								<div style="color: var(--text-muted);">Manifest Hash</div>
 								<div class="mt-0.5 font-mono font-semibold">
@@ -707,7 +836,7 @@
 								</div>
 							</div>
 							<div>
-								<div style="color: var(--text-muted);">Uploaded From Edge</div>
+								<div style="color: var(--text-muted);">Uploaded From</div>
 								<div class="mt-0.5 font-mono">
 									{deploymentDetail?.uploaded_from_edge || siteStatus?.deployment?.uploaded_from_edge || '—'}
 								</div>
@@ -721,7 +850,7 @@
 						</div>
 
 						{#if deploymentDetail?.files?.length}
-							<div class="max-h-80 overflow-y-auto rounded-lg border" style="border-color: var(--border);">
+							<div class="max-h-96 overflow-y-auto rounded-lg border" style="border-color: var(--border);">
 								<table class="w-full border-collapse text-left text-xs">
 									<thead>
 										<tr
@@ -757,7 +886,7 @@
 				<div>
 					<h2 class="flex items-center gap-2 text-sm font-semibold">
 						<Recycle class="h-4 w-4" />
-						Retention Entries ({retention?.entries.length ?? 0})
+						Stored File Blobs ({retention?.entries.length ?? 0})
 					</h2>
 					<p class="text-xs" style="color: var(--text-muted);">
 						Active: {formatBytes(retention?.total_active_bytes ?? 0)} · Deprecated:
@@ -766,7 +895,7 @@
 				</div>
 				<button type="button" class="btn btn-sm btn-primary" disabled={busy} onclick={handleRunGC}>
 					<Recycle class="h-3.5 w-3.5" />
-					Trigger Manual GC
+					Run Cleanup (GC)
 				</button>
 			</div>
 			<div class="overflow-x-auto">
@@ -822,7 +951,7 @@
 			<div class="card-header">
 				<h2 class="flex items-center gap-2 text-sm font-semibold">
 					<BarChart3 class="h-4 w-4" />
-					Static Asset Hit Counters
+					Top Static Asset Hits
 				</h2>
 				<button
 					type="button"
@@ -836,7 +965,7 @@
 			<div class="overflow-x-auto">
 				{#if hitsUnavailable}
 					<div class="p-6 text-center text-sm" style="color: var(--text-muted);">
-						Plasma counter store is not enabled on this node.
+						Global synced counter store (Plasma) is not enabled on this node.
 					</div>
 				{:else if hits.length === 0}
 					<div class="p-6 text-center text-sm" style="color: var(--text-muted);">

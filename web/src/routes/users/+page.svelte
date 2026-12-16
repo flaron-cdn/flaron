@@ -9,16 +9,23 @@
 		Lock,
 		Unlock,
 		Copy,
-		Check,
-		ShieldCheck
+		Check
 	} from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
-	import { formatDateTime, formatRelativeTime, joinLines, splitLinesOrCommas } from '$lib/format';
-	import { Badge, DataTable, Modal } from '$lib/components';
-	import type { ColumnDef } from '$lib/components';
+	import { formatDateTime, formatRelativeTime } from '$lib/format';
+	import {
+		Badge,
+		DataTable,
+		FilterableMultiSelect,
+		FilterableSelect,
+		Modal,
+		PageHeader,
+		SectionTabs
+	} from '$lib/components';
+	import type { ColumnDef, SectionTabItem, SelectOption } from '$lib/components';
 	import type { APIKey, DomainConfig } from '$lib/types';
 
 	interface UserRow extends Record<string, unknown> {
@@ -35,14 +42,27 @@
 
 	type KeyRow = APIKey & Record<string, unknown>;
 
-	const ALL_SCOPES = [
-		{ id: 'read', label: 'read — Read-only API access' },
-		{ id: 'write', label: 'write — Mutate domains/DNS/rules' },
-		{ id: 'admin', label: 'admin — Full cluster & user administration' },
-		{ id: 'deploy_sites', label: 'deploy_sites — Upload Nebula static bundles' }
+	const ROLE_OPTIONS: SelectOption[] = [
+		{
+			value: 'operator',
+			label: 'Operator (Site-Scoped)',
+			description: 'Manage only assigned sites, DNS zones, and edge rules'
+		},
+		{
+			value: 'admin',
+			label: 'Administrator (Full Cluster)',
+			description: 'Full control over cluster settings, nodes, firewall, and users'
+		}
 	];
 
-	let activeTab = $state<'users' | 'keys' | 'password'>('users');
+	const ALL_SCOPES = [
+		{ id: 'read', label: 'read — Read-only API access' },
+		{ id: 'write', label: 'write — Update sites, DNS, and edge rules' },
+		{ id: 'admin', label: 'admin — Full cluster & user administration' },
+		{ id: 'deploy_sites', label: 'deploy_sites — Upload Nebula static site bundles' }
+	];
+
+	let activeTab = $state<'users' | 'keys'>('users');
 	let users = $state<UserRow[]>([]);
 	let keys = $state<KeyRow[]>([]);
 	let domains = $state<DomainConfig[]>([]);
@@ -55,8 +75,8 @@
 	let userError = $state('');
 	let uUsername = $state('');
 	let uPassword = $state('');
-	let uRole = $state<'admin' | 'operator'>('operator');
-	let uDomainsText = $state('');
+	let uRole = $state<string>('operator');
+	let uAllowedDomains = $state<string[]>([]);
 
 	// API key create modal
 	let keyModalOpen = $state(false);
@@ -68,11 +88,24 @@
 	let revealedKey = $state<APIKey | null>(null);
 	let copied = $state(false);
 
-	// Self-service password change
-	let curPass = $state('');
-	let newPass = $state('');
-	let confirmPass = $state('');
-	let changingPass = $state(false);
+	let adminTabs = $derived<SectionTabItem[]>(
+		authStore.isAdmin
+			? [
+					{ id: 'settings', label: 'Cluster Settings', href: '/settings' },
+					{ id: 'users', label: 'Users & API Keys', href: '/users' },
+					{ id: 'audit', label: 'Audit Log', href: '/audit' }
+				]
+			: [{ id: 'users', label: 'API Keys', href: '/users' }]
+	);
+
+	let domainOptions = $derived<SelectOption[]>([
+		{ value: '*', label: '* (All Sites)', description: 'Grant access to every site in the cluster' },
+		...domains.map((d) => ({ value: d.domain, label: d.domain }))
+	]);
+
+	let siteOnlyOptions = $derived<SelectOption[]>(
+		domains.map((d) => ({ value: d.domain, label: d.domain }))
+	);
 
 	async function loadAll() {
 		loading = true;
@@ -85,7 +118,7 @@
 			users = uList ?? [];
 			keys = (kList ?? []).map((k) => ({ ...k }));
 			domains = dList ?? [];
-			if (!authStore.isAdmin && activeTab === 'users') {
+			if (!authStore.isAdmin) {
 				activeTab = 'keys';
 			}
 		} catch (err) {
@@ -109,7 +142,7 @@
 		uUsername = '';
 		uPassword = '';
 		uRole = 'operator';
-		uDomainsText = '';
+		uAllowedDomains = [];
 		userModalOpen = true;
 	}
 
@@ -119,7 +152,7 @@
 		uUsername = u.username;
 		uPassword = '';
 		uRole = u.role === 'admin' ? 'admin' : 'operator';
-		uDomainsText = joinLines(u.allowed_domains);
+		uAllowedDomains = [...(u.allowed_domains ?? [])];
 		userModalOpen = true;
 	}
 
@@ -137,7 +170,7 @@
 
 		savingUser = true;
 		try {
-			const allowed_domains = uRole === 'admin' ? [] : splitLinesOrCommas(uDomainsText);
+			const allowed_domains = uRole === 'admin' ? [] : uAllowedDomains;
 			if (editingUser) {
 				const payload: Record<string, unknown> = {
 					role: uRole,
@@ -178,7 +211,7 @@
 		const ok = await confirmStore.ask({
 			title: `Delete user "${u.username}"?`,
 			message: 'This user will immediately lose admin access to the cluster.',
-			confirmLabel: 'Delete user',
+			confirmLabel: 'Delete User',
 			danger: true
 		});
 		if (!ok) return;
@@ -200,12 +233,12 @@
 		}
 	}
 
-	function toggleAllowedSite(domain: string) {
-		if (kAllowedSites.includes(domain)) {
-			kAllowedSites = kAllowedSites.filter((s) => s !== domain);
-		} else {
-			kAllowedSites = [...kAllowedSites, domain];
-		}
+	function openCreateKey() {
+		keyError = '';
+		kDesc = '';
+		kScopes = ['read'];
+		kAllowedSites = [];
+		keyModalOpen = true;
 	}
 
 	async function handleCreateKey(e: SubmitEvent) {
@@ -239,8 +272,8 @@
 	async function handleDeleteKey(k: KeyRow) {
 		const ok = await confirmStore.ask({
 			title: `Revoke API key "${k.description || k.key_id}"?`,
-			message: 'Any script or automation using this key will immediately fail authentication.',
-			confirmLabel: 'Revoke key',
+			message: 'Any script or automation using this bearer key will immediately receive 401 Unauthorized.',
+			confirmLabel: 'Revoke Key',
 			danger: true
 		});
 		if (!ok) return;
@@ -254,33 +287,6 @@
 		}
 	}
 
-	async function handleChangeOwnPassword(e: SubmitEvent) {
-		e.preventDefault();
-		if (newPass.length < 12) {
-			toastStore.error('New password must be at least 12 characters.');
-			return;
-		}
-		if (newPass !== confirmPass) {
-			toastStore.error('New passwords do not match.');
-			return;
-		}
-		changingPass = true;
-		try {
-			await api.put('/api/v1/me/password', {
-				current_password: curPass,
-				new_password: newPass
-			});
-			curPass = '';
-			newPass = '';
-			confirmPass = '';
-			toastStore.success('Your password has been updated.');
-		} catch (err) {
-			toastStore.error(err instanceof ApiError ? err.message : 'Password update failed');
-		} finally {
-			changingPass = false;
-		}
-	}
-
 	async function copyKeySecret() {
 		if (!revealedKey?.plaintext_key) return;
 		await navigator.clipboard.writeText(revealedKey.plaintext_key);
@@ -291,9 +297,9 @@
 	const userColumns: ColumnDef<UserRow>[] = [
 		{ key: 'username', label: 'Username', sortable: true },
 		{ key: 'role', label: 'Role', sortable: true },
-		{ key: 'allowed_domains', label: 'Scope', hideOnMobile: true },
+		{ key: 'allowed_domains', label: 'Site Scope', hideOnMobile: true },
 		{ key: 'last_login', label: 'Last Login', sortable: true, hideOnMobile: true },
-		{ key: 'status', label: 'Lockout' },
+		{ key: 'status', label: 'Status' },
 		{ key: 'actions', label: 'Actions', align: 'right' }
 	];
 
@@ -307,56 +313,49 @@
 </script>
 
 <svelte:head>
-	<title>Users &amp; API Keys · Flaron Admin</title>
+	<title>Users & API Keys · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div>
-			<h1 class="text-2xl font-bold tracking-tight">Users &amp; API Keys</h1>
-			<p class="mt-1 text-sm" style="color: var(--text-muted);">
-				Manage admin accounts, login lockout states, scoped bearer API keys, and your own password.
-			</p>
-		</div>
-
-		<div class="flex items-center gap-2">
+	<PageHeader
+		title="Settings & Access"
+		subtitle="Manage operator accounts, login lockouts, and scoped API keys. Change your own password anytime from the top-right account menu."
+	>
+		{#snippet actions()}
 			{#if activeTab === 'users' && authStore.isAdmin}
 				<button type="button" class="btn btn-primary" onclick={openCreateUser}>
 					<Plus class="h-4 w-4" />
 					New User
 				</button>
-			{:else if activeTab === 'keys'}
-				<button
-					type="button"
-					class="btn btn-primary"
-					onclick={() => {
-						keyError = '';
-						kDesc = '';
-						kScopes = ['read'];
-						kAllowedSites = [];
-						keyModalOpen = true;
-					}}
-				>
+			{:else}
+				<button type="button" class="btn btn-primary" onclick={openCreateKey}>
 					<Plus class="h-4 w-4" />
 					Create API Key
 				</button>
 			{/if}
-		</div>
-	</div>
+		{/snippet}
+	</PageHeader>
 
-	<div class="flex flex-wrap gap-1 border-b" style="border-color: var(--border);" role="tablist">
+	<SectionTabs tabs={adminTabs} activeId="users" ariaLabel="Settings and Access sections" />
+
+	<!-- Sub-tab switcher -->
+	<div
+		class="inline-flex rounded-lg border p-1"
+		style="border-color: var(--border); background: var(--bg-raised);"
+		role="tablist"
+	>
 		{#if authStore.isAdmin}
 			<button
 				type="button"
 				role="tab"
 				aria-selected={activeTab === 'users'}
-				class="inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium"
+				class="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
 				style={activeTab === 'users'
-					? 'border-color: var(--accent); color: var(--accent-text);'
-					: 'border-color: transparent; color: var(--text-muted);'}
+					? 'background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--shadow-sm);'
+					: 'color: var(--text-muted);'}
 				onclick={() => (activeTab = 'users')}
 			>
-				<Users class="h-4 w-4" />
+				<Users class="h-3.5 w-3.5" />
 				Users ({users.length})
 			</button>
 		{/if}
@@ -364,27 +363,14 @@
 			type="button"
 			role="tab"
 			aria-selected={activeTab === 'keys'}
-			class="inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium"
+			class="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
 			style={activeTab === 'keys'
-				? 'border-color: var(--accent); color: var(--accent-text);'
-				: 'border-color: transparent; color: var(--text-muted);'}
+				? 'background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--shadow-sm);'
+				: 'color: var(--text-muted);'}
 			onclick={() => (activeTab = 'keys')}
 		>
-			<KeyRound class="h-4 w-4" />
+			<KeyRound class="h-3.5 w-3.5" />
 			API Keys ({keys.length})
-		</button>
-		<button
-			type="button"
-			role="tab"
-			aria-selected={activeTab === 'password'}
-			class="inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium"
-			style={activeTab === 'password'
-				? 'border-color: var(--accent); color: var(--accent-text);'
-				: 'border-color: transparent; color: var(--text-muted);'}
-			onclick={() => (activeTab = 'password')}
-		>
-			<ShieldCheck class="h-4 w-4" />
-			Change My Password
 		</button>
 	</div>
 
@@ -394,11 +380,18 @@
 			columns={userColumns}
 			rowKey={(r) => r.username}
 			defaultSort="username"
-			searchPlaceholder="Search users by username, role, or allowed domain…"
+			searchPlaceholder="Filter users by username, role, or allowed site…"
 			searchText={(r) => [r.username, r.role, ...(r.allowed_domains ?? [])].join(' ')}
 			{loading}
 			emptyTitle="No users found"
 		>
+			{#snippet emptyAction()}
+				<button type="button" class="btn btn-primary" onclick={openCreateUser}>
+					<Plus class="h-4 w-4" />
+					Create User
+				</button>
+			{/snippet}
+
 			{#snippet rowSnippet(row)}
 				{@const locked = isUserLocked(row)}
 				<td class="px-4 py-3 font-mono text-sm font-semibold">{row.username}</td>
@@ -407,7 +400,7 @@
 				</td>
 				<td class="hidden px-4 py-3 text-xs md:table-cell" style="color: var(--text-secondary);">
 					{#if row.role === 'admin'}
-						All domains
+						All sites
 					{:else if row.allowed_domains?.length}
 						{row.allowed_domains.join(', ')}
 					{:else}
@@ -456,14 +449,14 @@
 				</td>
 			{/snippet}
 		</DataTable>
-	{:else if activeTab === 'keys'}
+	{:else}
 		<DataTable
 			rows={keys}
 			columns={keyColumns}
 			rowKey={(r) => r.key_id}
 			defaultSort="created_at"
 			defaultDir="desc"
-			searchPlaceholder="Search API keys by description, owner, scope, or site…"
+			searchPlaceholder="Filter API keys by description, owner, scope, or site…"
 			searchText={(r) =>
 				[
 					r.key_id,
@@ -474,8 +467,15 @@
 				].join(' ')}
 			{loading}
 			emptyTitle="No API keys yet"
-			emptyDescription="Create a scoped bearer API key for automation, CLI tooling, or Nebula site deployments."
+			emptyDescription="Create a scoped bearer API key for automation, CLI scripts, or Nebula site deployments."
 		>
+			{#snippet emptyAction()}
+				<button type="button" class="btn btn-primary" onclick={openCreateKey}>
+					<Plus class="h-4 w-4" />
+					Create Your First API Key
+				</button>
+			{/snippet}
+
 			{#snippet rowSnippet(row)}
 				<td class="px-4 py-3">
 					<div class="font-medium">{row.description || 'API Key'}</div>
@@ -485,12 +485,12 @@
 				<td class="px-4 py-3">
 					<div class="flex flex-wrap gap-1">
 						{#each row.scopes ?? [] as sc (sc)}
-							<Badge variant={sc === 'admin' ? 'danger' : sc === 'deploy_sites' ? 'primary' : 'neutral'} mono>
+							<Badge variant={sc === 'admin' ? 'danger' : 'neutral'} mono>
 								{sc}
 							</Badge>
 						{/each}
 						{#each row.allowed_sites ?? [] as site (site)}
-							<Badge variant="success" mono>site:{site}</Badge>
+							<Badge variant="neutral" mono>site:{site}</Badge>
 						{/each}
 					</div>
 				</td>
@@ -509,54 +509,6 @@
 				</td>
 			{/snippet}
 		</DataTable>
-	{:else}
-		<div class="card max-w-lg">
-			<div class="card-header">
-				<h2 class="text-sm font-semibold">
-					Update Password for <code class="font-mono">{authStore.user?.username}</code>
-				</h2>
-			</div>
-			<form class="card-body space-y-4" onsubmit={handleChangeOwnPassword}>
-				<div>
-					<label class="label" for="pw-cur">Current Password</label>
-					<input
-						id="pw-cur"
-						type="password"
-						autocomplete="current-password"
-						class="input"
-						required
-						bind:value={curPass}
-					/>
-				</div>
-				<div>
-					<label class="label" for="pw-new">New Password (min 12 characters)</label>
-					<input
-						id="pw-new"
-						type="password"
-						autocomplete="new-password"
-						minlength="12"
-						class="input"
-						required
-						bind:value={newPass}
-					/>
-				</div>
-				<div>
-					<label class="label" for="pw-confirm">Confirm New Password</label>
-					<input
-						id="pw-confirm"
-						type="password"
-						autocomplete="new-password"
-						minlength="12"
-						class="input"
-						required
-						bind:value={confirmPass}
-					/>
-				</div>
-				<button type="submit" class="btn btn-primary" disabled={changingPass}>
-					{changingPass ? 'Updating…' : 'Update Password'}
-				</button>
-			</form>
-		</div>
 	{/if}
 </div>
 
@@ -596,27 +548,26 @@
 				id="u-password"
 				type="password"
 				class="input"
+				minlength="12"
 				required={!editingUser}
 				bind:value={uPassword}
 			/>
 		</div>
 		<div>
 			<label class="label" for="u-role">Role</label>
-			<select id="u-role" class="select" bind:value={uRole}>
-				<option value="operator">Operator (domain-scoped)</option>
-				<option value="admin">Admin (full cluster control)</option>
-			</select>
+			<FilterableSelect id="u-role" options={ROLE_OPTIONS} bind:value={uRole} />
 		</div>
 		{#if uRole !== 'admin'}
 			<div>
-				<label class="label" for="u-domains">Allowed Domains (one per line, or * for all)</label>
-				<textarea
+				<label class="label" for="u-domains">Allowed Sites</label>
+				<FilterableMultiSelect
 					id="u-domains"
-					rows="3"
-					class="textarea font-mono text-xs"
-					placeholder="app.example.com&#10;docs.example.com"
-					bind:value={uDomainsText}
-				></textarea>
+					mono
+					allowCustom
+					placeholder="Select sites or * for all sites…"
+					options={domainOptions}
+					bind:selected={uAllowedDomains}
+				/>
 			</div>
 		{/if}
 	</form>
@@ -673,19 +624,15 @@
 
 		{#if kScopes.includes('deploy_sites')}
 			<div>
-				<span class="label">Allowed Nebula Sites (optional — blank permits all accessible sites)</span>
-				<div class="max-h-40 space-y-1 overflow-y-auto rounded-lg border p-2" style="border-color: var(--border); background: var(--bg-inset);">
-					{#each domains as d (d.domain)}
-						<label class="flex cursor-pointer items-center gap-2 rounded px-2 py-1 text-xs hover:bg-[var(--bg-hover)]">
-							<input
-								type="checkbox"
-								checked={kAllowedSites.includes(d.domain)}
-								onchange={() => toggleAllowedSite(d.domain)}
-							/>
-							<span class="font-mono">{d.domain}</span>
-						</label>
-					{/each}
-				</div>
+				<label class="label" for="k-sites">Allowed Static Sites (optional)</label>
+				<FilterableMultiSelect
+					id="k-sites"
+					mono
+					allowCustom
+					placeholder="Select sites (leave empty for all accessible sites)…"
+					options={siteOnlyOptions}
+					bind:selected={kAllowedSites}
+				/>
 			</div>
 		{/if}
 	</form>

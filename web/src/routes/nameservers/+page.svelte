@@ -6,8 +6,8 @@
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { splitLinesOrCommas } from '$lib/format';
-	import { Badge, DataTable, Modal } from '$lib/components';
-	import type { ColumnDef } from '$lib/components';
+	import { Badge, DataTable, Modal, PageHeader, SectionTabs } from '$lib/components';
+	import type { ColumnDef, SectionTabItem } from '$lib/components';
 	import type { NameserverGroup } from '$lib/types';
 
 	type NSRow = NameserverGroup & Record<string, unknown>;
@@ -20,6 +20,19 @@
 	let formError = $state('');
 	let newName = $state('');
 	let newNsText = $state('');
+
+	let dnsTabs = $derived<SectionTabItem[]>([
+		{ id: 'zones', label: 'DNS Zones', href: '/dns' },
+		{
+			id: 'nameservers',
+			label: 'Nameserver Groups',
+			href: '/nameservers',
+			badge: groups.length || undefined
+		},
+		...(authStore.isAdmin
+			? [{ id: 'georouting', label: 'Geo-Routing Policy', href: '/georouting' }]
+			: [])
+	]);
 
 	async function loadGroups() {
 		loading = true;
@@ -36,6 +49,13 @@
 	onMount(() => {
 		loadGroups();
 	});
+
+	function openCreateModal() {
+		formError = '';
+		newName = '';
+		newNsText = '';
+		createOpen = true;
+	}
 
 	async function handleCreate(e: SubmitEvent) {
 		e.preventDefault();
@@ -64,8 +84,8 @@
 	async function handleDelete(g: NSRow) {
 		const ok = await confirmStore.ask({
 			title: `Delete nameserver group "${g.name}"?`,
-			message: 'Zones referencing this group must be reassigned before deleting.',
-			confirmLabel: 'Delete group',
+			message: 'DNS zones assigned to this group must be reassigned before deleting.',
+			confirmLabel: 'Delete Group',
 			danger: true
 		});
 		if (!ok) return;
@@ -83,7 +103,7 @@
 		{ key: 'name', label: 'Group Name', sortable: true },
 		{
 			key: 'nameservers',
-			label: 'Nameservers',
+			label: 'Authoritative Nameservers',
 			sortValue: (r) => r.nameservers?.length ?? 0
 		},
 		{ key: 'actions', label: 'Actions', align: 'right' }
@@ -91,45 +111,46 @@
 </script>
 
 <svelte:head>
-	<title>Nameserver Groups · Flaron Admin</title>
+	<title>Nameserver Groups · DNS & Routing · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div>
-			<h1 class="text-2xl font-bold tracking-tight">Nameserver Groups</h1>
-			<p class="mt-1 text-sm" style="color: var(--text-muted);">
-				Reusable authoritative nameserver sets that can be shared across multiple DNS zones.
-			</p>
-		</div>
-		{#if authStore.isAdmin}
-			<button
-				type="button"
-				class="btn btn-primary"
-				onclick={() => {
-					formError = '';
-					newName = '';
-					newNsText = '';
-					createOpen = true;
-				}}
-			>
-				<Plus class="h-4 w-4" />
-				New NS Group
-			</button>
-		{/if}
-	</div>
+	<PageHeader
+		title="DNS & Routing"
+		subtitle="Reusable authoritative nameserver sets shared across multiple DNS zones."
+	>
+		{#snippet actions()}
+			{#if authStore.isAdmin}
+				<button type="button" class="btn btn-primary" onclick={openCreateModal}>
+					<Plus class="h-4 w-4" />
+					New NS Group
+				</button>
+			{/if}
+		{/snippet}
+	</PageHeader>
+
+	<SectionTabs tabs={dnsTabs} activeId="nameservers" ariaLabel="DNS and Routing sections" />
 
 	<DataTable
 		rows={groups}
 		{columns}
 		rowKey={(r) => r.name}
 		defaultSort="name"
-		searchPlaceholder="Search nameserver groups…"
+		searchPlaceholder="Filter nameserver groups…"
 		searchText={(r) => [r.name, ...(r.nameservers ?? [])].join(' ')}
 		{loading}
 		emptyTitle="No nameserver groups configured"
-		emptyDescription="Create a reusable nameserver group to manage NS records consistently across zones."
+		emptyDescription="Create a reusable nameserver set so you don't have to repeat NS hostnames on every zone."
 	>
+		{#snippet emptyAction()}
+			{#if authStore.isAdmin}
+				<button type="button" class="btn btn-primary" onclick={openCreateModal}>
+					<Plus class="h-4 w-4" />
+					Create Nameserver Group
+				</button>
+			{/if}
+		{/snippet}
+
 		{#snippet rowSnippet(row)}
 			<td class="px-4 py-3">
 				<a

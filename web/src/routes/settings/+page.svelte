@@ -1,21 +1,37 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { Settings, Save, KeyRound, AlertTriangle } from 'lucide-svelte';
+	import { Settings, Save, KeyRound, AlertTriangle, Shield } from 'lucide-svelte';
 	import { api, ApiError } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
-	import { formatBytes } from '$lib/format';
-	import { DirtyGuard } from '$lib/components';
+	import {
+		Badge,
+		ByteInput,
+		CollapsibleSection,
+		DirtyGuard,
+		DurationInput,
+		PageHeader,
+		SectionTabs,
+		ToggleSwitch
+	} from '$lib/components';
+	import type { SectionTabItem } from '$lib/components';
 	import type { GlobalSettings } from '$lib/types';
+
+	const ADMIN_TABS: SectionTabItem[] = [
+		{ id: 'settings', label: 'Cluster Settings', href: '/settings' },
+		{ id: 'users', label: 'Users & API Keys', href: '/users' },
+		{ id: 'audit', label: 'Audit Log', href: '/audit' }
+	];
 
 	let loading = $state(true);
 	let saving = $state(false);
 	let rotating = $state(false);
+	let advancedOpen = $state(false);
 	let original = $state<GlobalSettings | null>(null);
 	let initialSnapshot = $state('');
 
-	// All 14 live GlobalSettings fields
+	// All 14 live GlobalSettings fields preserved 100%
 	let adminEmail = $state('');
 	let defaultTtl = $state(300);
 	let defaultMaxBodyBytes = $state(10_485_760);
@@ -79,7 +95,7 @@
 			const data = await api.get<GlobalSettings>('/api/v1/settings');
 			applySettings(data);
 		} catch (err) {
-			toastStore.error(err instanceof ApiError ? err.message : 'Failed to load global settings');
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to load cluster settings');
 		} finally {
 			loading = false;
 		}
@@ -94,7 +110,7 @@
 		try {
 			const updated = await api.put<GlobalSettings>('/api/v1/settings', buildPayload());
 			applySettings(updated);
-			toastStore.success('Global settings saved and hot-reloaded across the cluster.');
+			toastStore.success('Cluster settings saved and applied live across all edge nodes.');
 		} catch (err) {
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to save settings');
 		} finally {
@@ -106,7 +122,7 @@
 		const ok = await confirmStore.ask({
 			title: 'Rotate Admin Session Signing Key?',
 			message:
-				'Rotating the HMAC session signing key immediately invalidates ALL active browser admin sessions across the cluster (including yours). You will need to sign in again.',
+				'Rotating the signing key immediately signs out ALL active browser admin sessions across the cluster (including yours). You will need to sign in again.',
 			confirmLabel: 'Rotate Signing Key',
 			danger: true,
 			requireText: 'ROTATE'
@@ -116,7 +132,7 @@
 		rotating = true;
 		try {
 			await api.post('/api/v1/settings/rotate-session-key');
-			toastStore.warning('Session signing key rotated. Redirecting to login…');
+			toastStore.warning('Session signing key rotated. Redirecting to sign in…');
 			await authStore.logout();
 		} catch (err) {
 			toastStore.error(err instanceof ApiError ? err.message : 'Key rotation failed');
@@ -127,47 +143,67 @@
 </script>
 
 <svelte:head>
-	<title>Global Settings · Flaron Admin</title>
+	<title>Cluster Settings · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div>
-			<h1 class="text-2xl font-bold tracking-tight">Global Cluster Settings</h1>
-			<p class="mt-1 text-sm" style="color: var(--text-muted);">
-				All 14 cluster-wide settings hot-reload live across every edge node via Raft replication.
-			</p>
-		</div>
-		{#if authStore.isAdmin}
-			<button
-				type="button"
-				class="btn btn-primary"
-				disabled={saving || !dirty}
-				onclick={handleSave}
-			>
-				<Save class="h-4 w-4" />
-				{saving ? 'Saving…' : 'Save Settings'}
-			</button>
-		{/if}
-	</div>
+	<PageHeader
+		title="Settings & Access"
+		subtitle="Cluster-wide proxy defaults, ACME certificate settings, and admin security policies."
+	>
+		{#snippet badges()}
+			<Badge variant="neutral">Cluster-Wide</Badge>
+			{#if !loading && acmeStaging}
+				<Badge variant="warning" dot>ACME Staging Active</Badge>
+			{/if}
+		{/snippet}
+		{#snippet actions()}
+			{#if authStore.isAdmin}
+				<button
+					type="button"
+					class="btn btn-primary"
+					disabled={saving || !dirty}
+					onclick={handleSave}
+				>
+					<Save class="h-4 w-4" />
+					{saving ? 'Saving…' : 'Save Settings'}
+				</button>
+			{/if}
+		{/snippet}
+	</PageHeader>
+
+	<SectionTabs tabs={ADMIN_TABS} activeId="settings" ariaLabel="Settings and Access sections" />
 
 	{#if loading}
 		<div class="card p-6">
 			<div class="h-64 animate-pulse rounded" style="background: var(--bg-raised);"></div>
 		</div>
 	{:else}
+		{#if acmeStaging}
+			<div
+				class="flex items-center gap-2.5 rounded-xl border px-4 py-3 text-xs font-medium"
+				style="background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);"
+				role="alert"
+			>
+				<AlertTriangle class="h-4 w-4 shrink-0" />
+				<span>
+					ACME Staging Mode is enabled. Newly issued TLS certificates will not be trusted by browsers — turn this off for production sites.
+				</span>
+			</div>
+		{/if}
+
 		<div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
-			<!-- Proxy, DNS & ACME -->
+			<!-- Card 1: Core Cluster Defaults -->
 			<div class="card">
 				<div class="card-header">
 					<h2 class="flex items-center gap-2 text-sm font-semibold">
 						<Settings class="h-4 w-4" />
-						Proxy, DNS &amp; ACME Defaults
+						Core Cluster Defaults
 					</h2>
 				</div>
 				<div class="card-body space-y-4">
 					<div>
-						<label class="label" for="s-admin-email">Admin / ACME Contact Email</label>
+						<label class="label" for="s-admin-email">Administrator / ACME Email</label>
 						<input
 							id="s-admin-email"
 							type="email"
@@ -176,87 +212,61 @@
 							disabled={!authStore.isAdmin}
 							bind:value={adminEmail}
 						/>
+						<p class="field-hint">Used for Let's Encrypt TLS certificate registration and renewal notices.</p>
 					</div>
 
 					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-						<div>
-							<label class="label" for="s-default-ttl">Default DNS TTL (seconds)</label>
-							<input
-								id="s-default-ttl"
-								type="number"
-								min="1"
-								class="input font-mono"
-								disabled={!authStore.isAdmin}
-								bind:value={defaultTtl}
-							/>
-						</div>
-						<div>
-							<label class="label" for="s-proxy-timeout">Proxy Timeout (seconds)</label>
-							<input
-								id="s-proxy-timeout"
-								type="number"
-								min="1"
-								class="input font-mono"
-								disabled={!authStore.isAdmin}
-								bind:value={proxyTimeoutSeconds}
-							/>
-						</div>
-					</div>
-
-					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-						<div>
-							<label class="label" for="s-max-body">Default Max Body (bytes)</label>
-							<input
-								id="s-max-body"
-								type="number"
-								min="0"
-								class="input font-mono"
-								disabled={!authStore.isAdmin}
-								bind:value={defaultMaxBodyBytes}
-							/>
-							<p class="field-hint">{formatBytes(defaultMaxBodyBytes)}</p>
-						</div>
-						<div>
-							<label class="label" for="s-fetch-max">Fetch Proxy Max Response (bytes)</label>
-							<input
-								id="s-fetch-max"
-								type="number"
-								min="0"
-								class="input font-mono"
-								disabled={!authStore.isAdmin}
-								bind:value={fetchProxyMaxResponseBytes}
-							/>
-							<p class="field-hint">{formatBytes(fetchProxyMaxResponseBytes)}</p>
-						</div>
-					</div>
-
-					<label class="flex cursor-pointer items-start gap-3 rounded-lg border p-3" style="border-color: var(--border); background: var(--bg-raised);">
-						<input
-							id="s-acme-staging"
-							type="checkbox"
-							class="mt-0.5"
+						<DurationInput
+							id="s-default-ttl"
+							label="Default DNS TTL"
+							defaultUnit="m"
+							min={1}
 							disabled={!authStore.isAdmin}
-							bind:checked={acmeStaging}
+							bind:value={defaultTtl}
 						/>
-						<span>
-							<span class="block text-sm font-medium">Use ACME Staging Directory</span>
-							<span class="block text-xs" style="color: var(--text-muted);">
-								Issue untrusted test certificates (avoid Let's Encrypt production rate limits while testing).
-							</span>
-						</span>
-					</label>
+						<DurationInput
+							id="s-proxy-timeout"
+							label="Upstream Proxy Timeout"
+							defaultUnit="s"
+							min={1}
+							disabled={!authStore.isAdmin}
+							bind:value={proxyTimeoutSeconds}
+						/>
+					</div>
+
+					<ByteInput
+						id="s-max-body"
+						label="Default Max Request Body Size"
+						defaultUnit="MiB"
+						allowZeroDefault
+						hint="0 = unlimited unless overridden on a specific site."
+						disabled={!authStore.isAdmin}
+						bind:value={defaultMaxBodyBytes}
+					/>
+
+					<ToggleSwitch
+						id="s-acme-staging"
+						label="Use ACME Staging Directory"
+						description="Issue untrusted test certificates to avoid Let's Encrypt rate limits during staging."
+						tone="danger"
+						disabled={!authStore.isAdmin}
+						bind:checked={acmeStaging}
+					/>
 				</div>
 			</div>
 
-			<!-- Auth, Sessions & Intervals -->
+			<!-- Card 2: Admin Security -->
 			<div class="card">
 				<div class="card-header">
-					<h2 class="text-sm font-semibold">Admin Auth, Rate Limits &amp; Telemetry Intervals</h2>
+					<h2 class="flex items-center gap-2 text-sm font-semibold">
+						<Shield class="h-4 w-4" />
+						Admin Security &amp; Sessions
+					</h2>
 				</div>
 				<div class="card-body space-y-4">
 					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 						<div>
-							<label class="label" for="s-session-ttl">Session TTL (hours)</label>
+							<label class="label" for="s-session-ttl">Session Lifetime (hours)</label>
 							<input
 								id="s-session-ttl"
 								type="number"
@@ -281,7 +291,7 @@
 
 					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 						<div>
-							<label class="label" for="s-lockout-thresh">Auth Lockout Threshold (failures)</label>
+							<label class="label" for="s-lockout-thresh">Failed Login Lockout Threshold</label>
 							<input
 								id="s-lockout-thresh"
 								type="number"
@@ -290,9 +300,10 @@
 								disabled={!authStore.isAdmin}
 								bind:value={authLockoutThreshold}
 							/>
+							<p class="field-hint">Consecutive failures before temporary lockout.</p>
 						</div>
 						<div>
-							<label class="label" for="s-lockout-min">Auth Lockout Duration (minutes)</label>
+							<label class="label" for="s-lockout-min">Lockout Duration (minutes)</label>
 							<input
 								id="s-lockout-min"
 								type="number"
@@ -303,74 +314,77 @@
 							/>
 						</div>
 					</div>
-
-					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-						<div>
-							<label class="label" for="s-hc-int">Health Check Interval (seconds)</label>
-							<input
-								id="s-hc-int"
-								type="number"
-								min="5"
-								class="input font-mono"
-								disabled={!authStore.isAdmin}
-								bind:value={healthCheckIntervalSeconds}
-							/>
-						</div>
-						<div>
-							<label class="label" for="s-probe-int">Speed Probe Interval (seconds)</label>
-							<input
-								id="s-probe-int"
-								type="number"
-								min="5"
-								class="input font-mono"
-								disabled={!authStore.isAdmin}
-								bind:value={speedProbeIntervalSeconds}
-							/>
-						</div>
-					</div>
-
-					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-						<div>
-							<label class="label" for="s-metrics-int">Metrics Rollup Interval (seconds)</label>
-							<input
-								id="s-metrics-int"
-								type="number"
-								min="5"
-								class="input font-mono"
-								disabled={!authStore.isAdmin}
-								bind:value={metricsRollupIntervalSeconds}
-							/>
-						</div>
-						<div>
-							<label class="label" for="s-webrtc-to">WebRTC Session Timeout (seconds)</label>
-							<input
-								id="s-webrtc-to"
-								type="number"
-								min="5"
-								class="input font-mono"
-								disabled={!authStore.isAdmin}
-								bind:value={webrtcSessionTimeoutSeconds}
-							/>
-						</div>
-					</div>
 				</div>
 			</div>
 		</div>
 
-		<!-- Security Action: Rotate Session Signing Key -->
+		<!-- Advanced System Intervals & Fetch Proxy Limits -->
+		<CollapsibleSection
+			title="Advanced System Intervals & Fetch Proxy Limits"
+			subtitle="Background health check cadence, speed probes, analytics rollup interval, WebRTC timeouts, and edge fetch ceiling."
+			summary="Health {healthCheckIntervalSeconds}s · Rollup {metricsRollupIntervalSeconds}s"
+			bind:open={advancedOpen}
+		>
+			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+				<DurationInput
+					id="s-hc-int"
+					label="Health Check Interval"
+					defaultUnit="s"
+					min={5}
+					disabled={!authStore.isAdmin}
+					bind:value={healthCheckIntervalSeconds}
+				/>
+				<DurationInput
+					id="s-probe-int"
+					label="Speed Probe Interval"
+					defaultUnit="s"
+					min={5}
+					disabled={!authStore.isAdmin}
+					bind:value={speedProbeIntervalSeconds}
+				/>
+				<DurationInput
+					id="s-metrics-int"
+					label="Metrics Rollup Interval"
+					defaultUnit="s"
+					min={5}
+					disabled={!authStore.isAdmin}
+					bind:value={metricsRollupIntervalSeconds}
+				/>
+				<DurationInput
+					id="s-webrtc-to"
+					label="WebRTC Session Timeout"
+					defaultUnit="s"
+					min={5}
+					disabled={!authStore.isAdmin}
+					bind:value={webrtcSessionTimeoutSeconds}
+				/>
+				<div class="sm:col-span-2">
+					<ByteInput
+						id="s-fetch-max"
+						label="Fetch Proxy Max Response Size"
+						defaultUnit="MiB"
+						allowZeroDefault
+						disabled={!authStore.isAdmin}
+						bind:value={fetchProxyMaxResponseBytes}
+					/>
+				</div>
+			</div>
+		</CollapsibleSection>
+
+		<!-- Danger Zone: Rotate Session Signing Key -->
 		{#if authStore.isAdmin}
 			<div class="card" style="border-color: var(--danger-text);">
 				<div class="card-header">
 					<h2 class="flex items-center gap-2 text-sm font-semibold" style="color: var(--danger-text);">
 						<AlertTriangle class="h-4 w-4" />
-						Security Credentials
+						Danger Zone
 					</h2>
 				</div>
 				<div class="card-body flex flex-wrap items-center justify-between gap-4">
 					<div>
 						<div class="text-sm font-semibold">Rotate Session Signing Key</div>
 						<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
-							Generates a fresh 256-bit cryptographic signing key in Raft and immediately signs out all active browser sessions.
+							Generates a fresh cryptographic signing key across the cluster and immediately signs out all active browser sessions.
 						</p>
 					</div>
 					<button
@@ -380,7 +394,7 @@
 						onclick={handleRotateSigningKey}
 					>
 						<KeyRound class="h-4 w-4" />
-						{rotating ? 'Rotating…' : 'Rotate Session Signing Key'}
+						{rotating ? 'Rotating…' : 'Rotate Signing Key'}
 					</button>
 				</div>
 			</div>

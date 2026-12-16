@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { Plus, Trash2, RefreshCw, KeyRound, RotateCw } from 'lucide-svelte';
+	import { Plus, Trash2, RefreshCw, KeyRound, RotateCw, Copy } from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
@@ -43,6 +43,15 @@
 		load();
 	});
 
+	async function copyRef(key: string) {
+		try {
+			await navigator.clipboard.writeText(`{{secret.${key}}}`);
+			toastStore.success(`Copied {{secret.${key}}} reference.`);
+		} catch {
+			toastStore.info(`Reference: {{secret.${key}}}`);
+		}
+	}
+
 	async function createSecret(e: SubmitEvent) {
 		e.preventDefault();
 		const k = newKey.trim();
@@ -81,8 +90,8 @@
 
 	async function deleteSecret(key: string) {
 		const ok = await confirmStore.ask({
-			title: 'Delete Domain Secret',
-			message: `Permanently delete secret "${key}" from ${domainName}? Flares or Aurora rules referencing it will stop receiving a value.`,
+			title: 'Delete Site Secret',
+			message: `Permanently delete secret "${key}" from ${domainName}? Edge Functions or Edge Rules referencing it will stop receiving a value.`,
 			confirmLabel: 'Delete Secret',
 			danger: true
 		});
@@ -103,10 +112,11 @@
 			<div>
 				<h2 class="flex items-center gap-2 text-sm font-semibold" style="color: var(--text-primary);">
 					<KeyRound class="h-4 w-4" style="color: var(--accent-text);" />
-					<span>Encrypted Domain Secrets ({keys.length})</span>
+					<span>Encrypted Site Secrets ({keys.length})</span>
 				</h2>
 				<p class="text-xs" style="color: var(--text-muted);">
-					Write-only AES-GCM encrypted secrets accessible to authorized Flares and Aurora rules. Plaintext values are never returned.
+					Write-only AES-GCM encrypted secrets for Edge Functions (Flares) and Edge Rules (reference as
+					<code class="font-mono">&#123;&#123;secret.&lt;KEY&gt;&#125;&#125;</code>). Plaintext values are never shown again after saving.
 				</p>
 			</div>
 			<button type="button" class="btn btn-sm btn-secondary" onclick={load} disabled={loading}>
@@ -117,7 +127,7 @@
 		<div class="card-body space-y-5">
 			<form class="grid grid-cols-1 items-end gap-3 sm:grid-cols-3" onsubmit={createSecret}>
 				<div>
-					<label class="label" for="sec-key">Secret Key</label>
+					<label class="label" for="sec-key">Secret Name</label>
 					<input
 						id="sec-key"
 						type="text"
@@ -141,27 +151,42 @@
 				<div>
 					<button type="submit" class="btn btn-primary w-full" disabled={creating}>
 						<Plus class="h-4 w-4" />
-						<span>{creating ? 'Encrypting…' : 'Add Secret'}</span>
+						<span>{creating ? 'Encrypting…' : 'Store Secret'}</span>
 					</button>
 				</div>
 			</form>
 
 			{#if !loading && keys.length === 0}
 				<EmptyState
-					title="No secrets stored"
-					description="Store API tokens, HMAC keys, or webhook secrets encrypted at rest per domain."
+					title="No secrets stored yet"
+					description="Store API tokens, webhook signing keys, or backend credentials encrypted at rest for this site."
 				>
 					{#snippet icon()}<KeyRound class="h-5 w-5" />{/snippet}
 				</EmptyState>
 			{:else}
 				<div class="divide-y rounded-lg border" style="border-color: var(--border);">
 					{#each keys as s (s.key)}
-						<div class="flex items-center justify-between gap-3 px-4 py-2.5">
-							<div>
-								<span class="font-mono text-sm font-medium" style="color: var(--text-primary);">{s.key}</span>
-								<span class="ml-2 font-mono text-xs" style="color: var(--text-muted);">••••••••</span>
+						<div class="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+							<div class="flex flex-wrap items-center gap-2">
+								<span class="font-mono text-sm font-medium" style="color: var(--text-primary);">
+									{s.key}
+								</span>
+								<code
+									class="rounded px-1.5 py-0.5 font-mono text-[11px]"
+									style="background: var(--bg-raised); color: var(--text-muted);"
+								>
+									&#123;&#123;secret.{s.key}&#125;&#125;
+								</code>
 							</div>
 							<div class="flex items-center gap-1.5">
+								<button
+									type="button"
+									class="btn btn-sm btn-ghost"
+									title="Copy template reference"
+									onclick={() => copyRef(s.key)}
+								>
+									<Copy class="h-3.5 w-3.5" />
+								</button>
 								<button
 									type="button"
 									class="btn btn-sm btn-secondary"

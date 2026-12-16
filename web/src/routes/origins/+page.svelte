@@ -6,7 +6,15 @@
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { splitLinesOrCommas } from '$lib/format';
-	import { Badge, DataTable, Modal, StatCard } from '$lib/components';
+	import {
+		Badge,
+		CollapsibleSection,
+		DataTable,
+		Modal,
+		PageHeader,
+		StatCard,
+		ToggleSwitch
+	} from '$lib/components';
 	import type { ColumnDef, FacetChip } from '$lib/components';
 	import type { OriginServer } from '$lib/types';
 
@@ -17,6 +25,7 @@
 
 	// Create modal state
 	let createOpen = $state(false);
+	let advancedOpen = $state(false);
 	let saving = $state(false);
 	let formError = $state('');
 	let newName = $state('');
@@ -51,7 +60,13 @@
 		newSni = '';
 		newIPv4 = '';
 		newIPv6 = '';
+		advancedOpen = false;
 		formError = '';
+	}
+
+	function openCreateModal() {
+		resetForm();
+		createOpen = true;
 	}
 
 	async function handleCreate(e: SubmitEvent) {
@@ -60,7 +75,7 @@
 		const name = newName.trim();
 		const address = newAddress.trim();
 		if (!name || !address) {
-			formError = 'Name and address are required.';
+			formError = 'Origin name and server address are required.';
 			return;
 		}
 		if (newPort < 1 || newPort > 65535) {
@@ -79,7 +94,7 @@
 				ipv4_addresses: splitLinesOrCommas(newIPv4),
 				ipv6_addresses: splitLinesOrCommas(newIPv6)
 			});
-			toastStore.success(`Origin "${name}" created.`);
+			toastStore.success(`Backend origin "${name}" created.`);
 			createOpen = false;
 			resetForm();
 			await loadOrigins();
@@ -92,17 +107,17 @@
 
 	async function handleDelete(o: OriginRow) {
 		const ok = await confirmStore.ask({
-			title: `Delete origin "${o.name}"?`,
+			title: `Delete backend origin "${o.name}"?`,
 			message:
-				'Domains referencing this origin must be reassigned first. This action cannot be undone.',
-			confirmLabel: 'Delete origin',
+				'Sites currently pointing to this backend must be reassigned before deleting. This action cannot be undone.',
+			confirmLabel: 'Delete Origin',
 			danger: true
 		});
 		if (!ok) return;
 
 		try {
 			await api.del(`/api/v1/origins/${enc(o.name)}`);
-			toastStore.success(`Deleted origin "${o.name}".`);
+			toastStore.success(`Deleted backend origin "${o.name}".`);
 			await loadOrigins();
 		} catch (err) {
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to delete origin');
@@ -111,11 +126,11 @@
 
 	const columns: ColumnDef<OriginRow>[] = [
 		{ key: 'name', label: 'Origin Name', sortable: true },
-		{ key: 'address', label: 'Upstream Address', sortable: true },
-		{ key: 'tls', label: 'TLS / SNI', sortable: true, sortValue: (r) => (r.tls ? 1 : 0) },
+		{ key: 'address', label: 'Server Address', sortable: true },
+		{ key: 'tls', label: 'Transport', sortable: true, sortValue: (r) => (r.tls ? 1 : 0) },
 		{
 			key: 'ips',
-			label: 'Pinned IPs',
+			label: 'Static IP Pool',
 			hideOnMobile: true,
 			sortValue: (r) => (r.ipv4_addresses?.length ?? 0) + (r.ipv6_addresses?.length ?? 0)
 		},
@@ -123,11 +138,11 @@
 	];
 
 	const facets: FacetChip<OriginRow>[] = [
-		{ id: 'tls', label: 'TLS Enabled', predicate: (r) => Boolean(r.tls) },
+		{ id: 'tls', label: 'HTTPS / TLS', predicate: (r) => Boolean(r.tls) },
 		{ id: 'plain', label: 'Plain HTTP', predicate: (r) => !r.tls },
 		{
 			id: 'pinned',
-			label: 'Static IP Pool',
+			label: 'Pinned IP Pool',
 			predicate: (r) => (r.ipv4_addresses?.length ?? 0) + (r.ipv6_addresses?.length ?? 0) > 0
 		}
 	];
@@ -137,45 +152,45 @@
 		origins.filter((o) => (o.ipv4_addresses?.length ?? 0) + (o.ipv6_addresses?.length ?? 0) > 0)
 			.length
 	);
+
+	let advancedSummary = $derived.by(() => {
+		const parts: string[] = [];
+		if (newSni.trim()) parts.push(`SNI: ${newSni.trim()}`);
+		const v4 = splitLinesOrCommas(newIPv4).length;
+		const v6 = splitLinesOrCommas(newIPv6).length;
+		if (v4) parts.push(`${v4} IPv4`);
+		if (v6) parts.push(`${v6} IPv6`);
+		return parts.length > 0 ? parts.join(' · ') : 'Optional';
+	});
 </script>
 
 <svelte:head>
-	<title>Origins · Flaron Admin</title>
+	<title>Backend Origins · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div>
-			<h1 class="text-2xl font-bold tracking-tight" style="color: var(--text-primary);">
-				Origin Servers
-			</h1>
-			<p class="mt-1 text-sm" style="color: var(--text-muted);">
-				Manage upstream backend servers, TLS/SNI verification, and pinned IPv4/IPv6 address pools.
-			</p>
-		</div>
-		{#if authStore.isAdmin}
-			<button
-				type="button"
-				class="btn btn-primary"
-				onclick={() => {
-					resetForm();
-					createOpen = true;
-				}}
-			>
-				<Plus class="h-4 w-4" />
-				New Origin
-			</button>
-		{/if}
-	</div>
+	<PageHeader
+		title="Backend Origins"
+		subtitle="Your upstream web servers or IPs that Flaron fetches content from when proxying visitor traffic."
+	>
+		{#snippet actions()}
+			{#if authStore.isAdmin}
+				<button type="button" class="btn btn-primary" onclick={openCreateModal}>
+					<Plus class="h-4 w-4" />
+					Add Origin
+				</button>
+			{/if}
+		{/snippet}
+	</PageHeader>
 
 	<div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
-		<StatCard label="Total Origins" value={origins.length}>
+		<StatCard label="Backend Origins" value={origins.length}>
 			{#snippet icon()}<Server class="h-4 w-4" />{/snippet}
 		</StatCard>
-		<StatCard label="TLS Upstream" value={tlsCount} tone="success">
+		<StatCard label="Encrypted (HTTPS)" value={tlsCount} tone="success">
 			{#snippet icon()}<Lock class="h-4 w-4" />{/snippet}
 		</StatCard>
-		<StatCard label="Pinned IP Pools" value={pinnedCount} tone="primary" sub="Bypassing origin DNS" />
+		<StatCard label="Pinned IP Pools" value={pinnedCount} sub="Bypassing origin DNS lookups" />
 	</div>
 
 	<DataTable
@@ -184,7 +199,7 @@
 		{facets}
 		rowKey={(r) => r.name}
 		defaultSort="name"
-		searchPlaceholder="Search origins by name, host, SNI, or IP…"
+		searchPlaceholder="Filter origins by name, host, SNI, or IP…"
 		searchText={(r) =>
 			[
 				r.name,
@@ -194,9 +209,18 @@
 				...(r.ipv6_addresses ?? [])
 			].join(' ')}
 		{loading}
-		emptyTitle="No origin servers configured"
-		emptyDescription="Create an origin server to route proxy domains to your upstream infrastructure."
+		emptyTitle="No backend origins configured"
+		emptyDescription="Add an upstream server (hostname or IP) so your proxied sites know where to fetch content."
 	>
+		{#snippet emptyAction()}
+			{#if authStore.isAdmin}
+				<button type="button" class="btn btn-primary" onclick={openCreateModal}>
+					<Plus class="h-4 w-4" />
+					Add Your First Origin
+				</button>
+			{/if}
+		{/snippet}
+
 		{#snippet rowSnippet(row)}
 			<td class="px-4 py-3 font-medium">
 				<a
@@ -215,7 +239,7 @@
 					{#if row.tls}
 						<Badge variant="success">
 							<Lock class="h-3 w-3" />
-							TLS
+							HTTPS
 						</Badge>
 					{:else}
 						<Badge variant="neutral">
@@ -231,10 +255,10 @@
 			<td class="hidden px-4 py-3 md:table-cell">
 				<div class="flex flex-wrap items-center gap-1.5 text-xs">
 					{#if row.ipv4_addresses?.length}
-						<Badge variant="primary" mono>{row.ipv4_addresses.length} IPv4</Badge>
+						<Badge variant="neutral" mono>{row.ipv4_addresses.length} IPv4</Badge>
 					{/if}
 					{#if row.ipv6_addresses?.length}
-						<Badge variant="primary" mono>{row.ipv6_addresses.length} IPv6</Badge>
+						<Badge variant="neutral" mono>{row.ipv6_addresses.length} IPv6</Badge>
 					{/if}
 					{#if !row.ipv4_addresses?.length && !row.ipv6_addresses?.length}
 						<span style="color: var(--text-muted);">DNS resolved</span>
@@ -265,8 +289,8 @@
 
 <Modal
 	open={createOpen}
-	title="Create Origin Server"
-	subtitle="Configure an upstream server target for proxy domains."
+	title="Add Backend Origin"
+	subtitle="Connect an upstream web server or load balancer for your proxied sites."
 	size="lg"
 	onClose={() => (createOpen = false)}
 >
@@ -291,10 +315,10 @@
 					required
 					bind:value={newName}
 				/>
-				<p class="field-hint">Unique identifier referenced by proxy domains.</p>
+				<p class="field-hint">Short identifier selected when configuring sites.</p>
 			</div>
 			<div>
-				<label class="label" for="origin-address">Address (Hostname or IP)</label>
+				<label class="label" for="origin-address">Server Hostname or IP</label>
 				<input
 					id="origin-address"
 					class="input font-mono"
@@ -305,7 +329,7 @@
 			</div>
 		</div>
 
-		<div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+		<div class="grid grid-cols-1 items-center gap-4 sm:grid-cols-2">
 			<div>
 				<label class="label" for="origin-port">Port</label>
 				<input
@@ -317,56 +341,67 @@
 					bind:value={newPort}
 				/>
 			</div>
-			<div class="flex items-end pb-2">
-				<label class="inline-flex cursor-pointer items-center gap-2 text-sm font-medium">
-					<input
-						id="origin-tls"
-						type="checkbox"
-						bind:checked={newTls}
-						onchange={() => {
-							if (newTls && newPort === 80) newPort = 443;
-							if (!newTls && newPort === 443) newPort = 80;
-						}}
-					/>
-					Connect via TLS (HTTPS)
-				</label>
-			</div>
-			<div>
-				<label class="label" for="origin-sni">SNI Hostname (optional)</label>
-				<input
-					id="origin-sni"
-					class="input font-mono"
-					placeholder="origin.example.com"
-					disabled={!newTls}
-					bind:value={newSni}
+			<div class="pt-4">
+				<ToggleSwitch
+					id="origin-tls"
+					label="Connect over HTTPS (TLS)"
+					description="Encrypt traffic between Flaron edge nodes and this backend."
+					bind:checked={newTls}
+					onchange={(v) => {
+						if (v && newPort === 80) newPort = 443;
+						if (!v && newPort === 443) newPort = 80;
+					}}
 				/>
 			</div>
 		</div>
 
-		<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-			<div>
-				<label class="label" for="origin-ipv4">Pinned IPv4 Addresses (optional)</label>
-				<textarea
-					id="origin-ipv4"
-					rows="3"
-					class="textarea font-mono text-xs"
-					placeholder="192.0.2.10&#10;192.0.2.11"
-					bind:value={newIPv4}
-				></textarea>
-				<p class="field-hint">One IPv4 per line or comma-separated.</p>
+		<CollapsibleSection
+			title="Advanced Networking (SNI & Static IP Pools)"
+			subtitle="Override TLS SNI verification or pin static IPv4/IPv6 addresses to skip origin DNS lookups."
+			summary={advancedSummary}
+			bind:open={advancedOpen}
+		>
+			<div class="space-y-4">
+				<div>
+					<label class="label" for="origin-sni">TLS SNI Hostname Override</label>
+					<input
+						id="origin-sni"
+						class="input font-mono"
+						placeholder="origin.example.com"
+						disabled={!newTls}
+						bind:value={newSni}
+					/>
+					<p class="field-hint">
+						Leave blank to use the upstream address as the TLS server name.
+					</p>
+				</div>
+
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+					<div>
+						<label class="label" for="origin-ipv4">Pinned IPv4 Addresses</label>
+						<textarea
+							id="origin-ipv4"
+							rows="3"
+							class="textarea font-mono text-xs"
+							placeholder="192.0.2.10&#10;192.0.2.11"
+							bind:value={newIPv4}
+						></textarea>
+						<p class="field-hint">One IPv4 per line or comma-separated.</p>
+					</div>
+					<div>
+						<label class="label" for="origin-ipv6">Pinned IPv6 Addresses</label>
+						<textarea
+							id="origin-ipv6"
+							rows="3"
+							class="textarea font-mono text-xs"
+							placeholder="2001:db8::10&#10;2001:db8::11"
+							bind:value={newIPv6}
+						></textarea>
+						<p class="field-hint">One IPv6 per line or comma-separated.</p>
+					</div>
+				</div>
 			</div>
-			<div>
-				<label class="label" for="origin-ipv6">Pinned IPv6 Addresses (optional)</label>
-				<textarea
-					id="origin-ipv6"
-					rows="3"
-					class="textarea font-mono text-xs"
-					placeholder="2001:db8::10&#10;2001:db8::11"
-					bind:value={newIPv6}
-				></textarea>
-				<p class="field-hint">One IPv6 per line or comma-separated.</p>
-			</div>
-		</div>
+		</CollapsibleSection>
 	</form>
 
 	{#snippet footer()}

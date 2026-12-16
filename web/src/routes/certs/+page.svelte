@@ -15,7 +15,7 @@
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { daysUntil, formatDateTime, splitLinesOrCommas } from '$lib/format';
-	import { Badge, CodeEditor, DataTable, Modal, StatCard } from '$lib/components';
+	import { Badge, CodeEditor, DataTable, Modal, PageHeader, StatCard } from '$lib/components';
 	import type { ColumnDef, FacetChip } from '$lib/components';
 
 	interface CertRow extends Record<string, unknown> {
@@ -110,7 +110,7 @@
 		try {
 			const sans = splitLinesOrCommas(renewSansText);
 			await api.post(`/api/v1/certs/${enc(renewDomain)}/renew`, sans.length > 0 ? { sans } : {});
-			toastStore.success(`Certificate renewal triggered for ${renewDomain}.`);
+			toastStore.success(`Certificate renewal requested for ${renewDomain}.`);
 			renewOpen = false;
 			await loadAll();
 		} catch (err) {
@@ -123,8 +123,8 @@
 	async function handleBulkRenew(domains: string[], clear: () => void) {
 		const ok = await confirmStore.ask({
 			title: `Renew ${domains.length} certificate(s)?`,
-			message: `Trigger ACME renewal for: ${domains.join(', ')}`,
-			confirmLabel: 'Renew selected'
+			message: `Trigger automatic ACME renewal for: ${domains.join(', ')}`,
+			confirmLabel: 'Renew Selected'
 		});
 		if (!ok) return;
 
@@ -165,7 +165,7 @@
 				cert_pem: uploadCertPem,
 				key_pem: uploadKeyPem
 			});
-			toastStore.success(`Imported certificate for ${domain}.`);
+			toastStore.success(`Imported TLS certificate for ${domain}.`);
 			uploadOpen = false;
 			uploadDomain = '';
 			uploadCertPem = '';
@@ -182,8 +182,8 @@
 		const ok = await confirmStore.ask({
 			title: `Delete certificate for "${domain}"?`,
 			message:
-				'This removes the TLS certificate metadata and stored keypair from the cluster. HTTPS traffic for this domain will fail until re-issued.',
-			confirmLabel: 'Delete certificate',
+				'This removes the TLS certificate and private key from the cluster. HTTPS traffic for this site will fail until a replacement certificate is issued or imported.',
+			confirmLabel: 'Delete Certificate',
 			danger: true
 		});
 		if (!ok) return;
@@ -199,10 +199,10 @@
 
 	async function handleForceUnlock(domain: string) {
 		const ok = await confirmStore.ask({
-			title: `Force unlock renewal lock for "${domain}"?`,
+			title: `Force release renewal lock for "${domain}"?`,
 			message:
-				'Only force unlock if the node holding this lock crashed or is unreachable. Concurrent ACME renewals for the same domain can hit rate limits.',
-			confirmLabel: 'Force unlock',
+				'Only unlock if the node holding this renewal lock crashed or is unreachable. Concurrent ACME renewals for the same domain can hit rate limits.',
+			confirmLabel: 'Force Unlock',
 			danger: true
 		});
 		if (!ok) return;
@@ -243,38 +243,72 @@
 	];
 
 	let validCount = $derived(certs.filter((c) => certStatus(c) === 'valid').length);
-	let expiringCount = $derived(certs.filter((c) => certStatus(c) === 'expiring').length);
-	let expiredCount = $derived(certs.filter((c) => certStatus(c) === 'expired').length);
+	let expiringCerts = $derived(certs.filter((c) => certStatus(c) === 'expiring'));
+	let expiredCerts = $derived(certs.filter((c) => certStatus(c) === 'expired'));
 </script>
 
 <svelte:head>
-	<title>Certificates · Flaron Admin</title>
+	<title>TLS Certificates · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div>
-			<h1 class="text-2xl font-bold tracking-tight" style="color: var(--text-primary);">
-				TLS Certificates
-			</h1>
-			<p class="mt-1 text-sm" style="color: var(--text-muted);">
-				Monitor ACME certificates, trigger renewals with SANs, import custom PEM keypairs, and manage renewal locks.
-			</p>
+	<PageHeader
+		title="TLS Certificates"
+		subtitle="Automatic HTTPS certificates issued via ACME, custom PEM imports, and renewal locks."
+	>
+		{#snippet actions()}
+			{#if authStore.isAdmin}
+				<button
+					type="button"
+					class="btn btn-primary"
+					onclick={() => {
+						uploadError = '';
+						uploadOpen = true;
+					}}
+				>
+					<Upload class="h-4 w-4" />
+					Import PEM
+				</button>
+			{/if}
+		{/snippet}
+	</PageHeader>
+
+	{#if !loading && (expiredCerts.length > 0 || expiringCerts.length > 0)}
+		<div
+			class="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm"
+			style={expiredCerts.length > 0
+				? 'background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);'
+				: 'background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);'}
+			role="alert"
+		>
+			<div class="flex items-center gap-2 font-medium">
+				<AlertTriangle class="h-4 w-4 shrink-0" />
+				<span>
+					{#if expiredCerts.length > 0}
+						{expiredCerts.length} certificate(s) have expired
+						{#if expiringCerts.length > 0}and {expiringCerts.length} expire within 14 days{/if}.
+					{:else}
+						{expiringCerts.length} certificate(s) expire within 14 days.
+					{/if}
+				</span>
+			</div>
+			{#if authStore.isAdmin}
+				<button
+					type="button"
+					class="btn btn-sm btn-secondary"
+					disabled={busy}
+					onclick={() =>
+						handleBulkRenew(
+							[...expiredCerts, ...expiringCerts].map((c) => c.domain),
+							() => {}
+						)}
+				>
+					<RefreshCw class="h-3.5 w-3.5" />
+					Renew At-Risk Certs
+				</button>
+			{/if}
 		</div>
-		{#if authStore.isAdmin}
-			<button
-				type="button"
-				class="btn btn-primary"
-				onclick={() => {
-					uploadError = '';
-					uploadOpen = true;
-				}}
-			>
-				<Upload class="h-4 w-4" />
-				Upload / Import PEM
-			</button>
-		{/if}
-	</div>
+	{/if}
 
 	<div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
 		<StatCard label="Valid Certs" value={validCount} tone="success">
@@ -282,20 +316,20 @@
 		</StatCard>
 		<StatCard
 			label="Expiring <14d"
-			value={expiringCount}
-			tone={expiringCount > 0 ? 'warning' : 'default'}
+			value={expiringCerts.length}
+			tone={expiringCerts.length > 0 ? 'warning' : 'default'}
 		>
 			{#snippet icon()}<AlertTriangle class="h-4 w-4" />{/snippet}
 		</StatCard>
 		<StatCard
 			label="Expired"
-			value={expiredCount}
-			tone={expiredCount > 0 ? 'danger' : 'default'}
+			value={expiredCerts.length}
+			tone={expiredCerts.length > 0 ? 'danger' : 'default'}
 		/>
 		<StatCard
 			label="Active Renewal Locks"
 			value={locks.length}
-			tone={locks.length > 0 ? 'primary' : 'default'}
+			tone={locks.length > 0 ? 'warning' : 'default'}
 		>
 			{#snippet icon()}<Lock class="h-4 w-4" />{/snippet}
 		</StatCard>
@@ -306,7 +340,7 @@
 			<div class="card-header">
 				<div class="flex items-center gap-2">
 					<Lock class="h-4 w-4" style="color: var(--warning-text);" />
-					<h2 class="text-sm font-semibold">Active Certificate Renewal Locks ({locks.length})</h2>
+					<h2 class="text-sm font-semibold">Active Renewal Locks ({locks.length})</h2>
 				</div>
 				<button type="button" class="btn btn-sm btn-secondary" onclick={loadAll}>
 					<RefreshCw class="h-3.5 w-3.5" />
@@ -321,9 +355,9 @@
 							style="background: var(--bg-raised); border-color: var(--border); color: var(--text-muted);"
 						>
 							<th class="px-4 py-2">Domain</th>
-							<th class="px-4 py-2">Locked By Node</th>
-							<th class="px-4 py-2">Locked At</th>
-							<th class="px-4 py-2">Expires At</th>
+							<th class="px-4 py-2">Held By Node</th>
+							<th class="px-4 py-2">Acquired</th>
+							<th class="px-4 py-2">Expires</th>
 							<th class="px-4 py-2 text-right">Action</th>
 						</tr>
 					</thead>
@@ -368,13 +402,29 @@
 		defaultSort="not_after"
 		selectable={authStore.isAdmin}
 		bind:selectedKeys={selectedDomains}
-		searchPlaceholder="Search certificates by domain, SAN, issuer, or fingerprint…"
+		searchPlaceholder="Filter certificates by domain, SAN, issuer, or fingerprint…"
 		searchText={(r) =>
 			[r.domain, r.issuer ?? '', r.fingerprint ?? '', ...(r.sans ?? [])].join(' ')}
 		{loading}
-		emptyTitle="No TLS certificates found"
-		emptyDescription="Certificates appear automatically once issued via ACME or imported via PEM."
+		emptyTitle="No TLS certificates yet"
+		emptyDescription="Certificates are issued automatically once a site's DNS points to Flaron, or you can import an existing PEM certificate."
 	>
+		{#snippet emptyAction()}
+			{#if authStore.isAdmin}
+				<button
+					type="button"
+					class="btn btn-primary"
+					onclick={() => {
+						uploadError = '';
+						uploadOpen = true;
+					}}
+				>
+					<Upload class="h-4 w-4" />
+					Import PEM Certificate
+				</button>
+			{/if}
+		{/snippet}
+
 		{#snippet bulkActions(keys, clear)}
 			<button
 				type="button"
@@ -460,8 +510,8 @@
 
 <Modal
 	open={uploadOpen}
-	title="Upload / Import PEM Certificate"
-	subtitle="Import a PEM-encoded certificate chain and matching private key into the Raft cluster."
+	title="Import PEM Certificate"
+	subtitle="Upload a PEM-encoded certificate chain and matching private key to replicate across edge nodes."
 	size="lg"
 	onClose={() => (uploadOpen = false)}
 >
@@ -544,7 +594,7 @@
 				bind:value={renewSansText}
 			></textarea>
 			<p class="field-hint">
-				Leave blank to renew with existing SANs, or specify one hostname per line.
+				Leave blank to renew with existing SANs, or list one hostname per line.
 			</p>
 		</div>
 	</form>

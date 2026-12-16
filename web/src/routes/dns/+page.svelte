@@ -6,8 +6,18 @@
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { splitLinesOrCommas } from '$lib/format';
-	import { Badge, DataTable, Modal, StatCard } from '$lib/components';
-	import type { ColumnDef, FacetChip } from '$lib/components';
+	import {
+		Badge,
+		CollapsibleSection,
+		DataTable,
+		DurationInput,
+		FilterableSelect,
+		Modal,
+		PageHeader,
+		SectionTabs,
+		StatCard
+	} from '$lib/components';
+	import type { ColumnDef, FacetChip, SectionTabItem, SelectOption } from '$lib/components';
 	import type { DNSZone, NameserverGroup } from '$lib/types';
 
 	type ZoneRow = DNSZone & Record<string, unknown>;
@@ -18,6 +28,7 @@
 
 	// Create zone modal
 	let createOpen = $state(false);
+	let soaOpen = $state(false);
 	let saving = $state(false);
 	let formError = $state('');
 
@@ -30,6 +41,33 @@
 	let zMinTtl = $state(300);
 	let zNsGroup = $state('');
 	let zNameservers = $state('');
+
+	let dnsTabs = $derived<SectionTabItem[]>([
+		{ id: 'zones', label: 'DNS Zones', href: '/dns', badge: zones.length || undefined },
+		{
+			id: 'nameservers',
+			label: 'Nameserver Groups',
+			href: '/nameservers',
+			badge: nsGroups.length || undefined
+		},
+		...(authStore.isAdmin
+			? [{ id: 'georouting', label: 'Geo-Routing Policy', href: '/georouting' }]
+			: [])
+	]);
+
+	let nsGroupOptions = $derived<SelectOption[]>([
+		{
+			value: '',
+			label: 'None (use custom nameservers)',
+			description: 'Specify authoritative NS hostnames manually'
+		},
+		...nsGroups.map((g) => ({
+			value: g.name,
+			label: g.name,
+			description: g.nameservers.join(', '),
+			badge: `${g.nameservers.length} NS`
+		}))
+	]);
 
 	async function loadAll() {
 		loading = true;
@@ -59,9 +97,15 @@
 		zRetry = 900;
 		zExpire = 1209600;
 		zMinTtl = 300;
-		zNsGroup = '';
+		zNsGroup = nsGroups.length > 0 ? nsGroups[0].name : '';
 		zNameservers = '';
+		soaOpen = false;
 		formError = '';
+	}
+
+	function openCreateModal() {
+		resetForm();
+		createOpen = true;
 	}
 
 	async function handleCreate(e: SubmitEvent) {
@@ -101,7 +145,7 @@
 			title: `Delete DNS zone "${z.zone}"?`,
 			message:
 				'All records inside this authoritative zone will be permanently deleted across the cluster.',
-			confirmLabel: 'Delete zone',
+			confirmLabel: 'Delete Zone',
 			danger: true,
 			requireText: z.zone
 		});
@@ -131,40 +175,34 @@
 </script>
 
 <svelte:head>
-	<title>DNS Zones · Flaron Admin</title>
+	<title>DNS & Routing · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div>
-			<h1 class="text-2xl font-bold tracking-tight">DNS Zones</h1>
-			<p class="mt-1 text-sm" style="color: var(--text-muted);">
-				Authoritative DNS zones, SOA parameters, and GeoDNS / DYNA record management.
-			</p>
-		</div>
-		<button
-			type="button"
-			class="btn btn-primary"
-			onclick={() => {
-				resetForm();
-				createOpen = true;
-			}}
-		>
-			<Plus class="h-4 w-4" />
-			New DNS Zone
-		</button>
-	</div>
+	<PageHeader
+		title="DNS & Routing"
+		subtitle="Authoritative DNS zones, reusable nameserver groups, and smart geographic traffic routing."
+	>
+		{#snippet actions()}
+			<button type="button" class="btn btn-primary" onclick={openCreateModal}>
+				<Plus class="h-4 w-4" />
+				New DNS Zone
+			</button>
+		{/snippet}
+	</PageHeader>
+
+	<SectionTabs tabs={dnsTabs} activeId="zones" ariaLabel="DNS and Routing sections" />
 
 	<div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
-		<StatCard label="Total Zones" value={zones.length}>
+		<StatCard label="Authoritative Zones" value={zones.length}>
 			{#snippet icon()}<Globe class="h-4 w-4" />{/snippet}
 		</StatCard>
 		<StatCard
 			label="Using NS Group"
 			value={zones.filter((z) => z.nameserver_group).length}
-			tone="primary"
+			href="/nameservers"
 		/>
-		<StatCard label="Nameserver Groups" value={nsGroups.length} />
+		<StatCard label="Nameserver Groups" value={nsGroups.length} href="/nameservers" />
 	</div>
 
 	<DataTable
@@ -173,13 +211,20 @@
 		{facets}
 		rowKey={(r) => r.zone}
 		defaultSort="zone"
-		searchPlaceholder="Search zones by name, primary NS, or NS group…"
+		searchPlaceholder="Filter zones by name, primary NS, or NS group…"
 		searchText={(r) =>
 			[r.zone, r.primary_ns ?? '', r.nameserver_group ?? '', ...(r.nameservers ?? [])].join(' ')}
 		{loading}
-		emptyTitle="No DNS zones yet"
-		emptyDescription="Create an authoritative DNS zone to serve A, AAAA, CNAME, MX, TXT, SRV, NS, and DYNA records."
+		emptyTitle="No DNS zones configured"
+		emptyDescription="Create an authoritative DNS zone to serve standard DNS records and geo-routed DYNA records."
 	>
+		{#snippet emptyAction()}
+			<button type="button" class="btn btn-primary" onclick={openCreateModal}>
+				<Plus class="h-4 w-4" />
+				Create Your First DNS Zone
+			</button>
+		{/snippet}
+
 		{#snippet rowSnippet(row)}
 			<td class="px-4 py-3">
 				<a
@@ -195,7 +240,7 @@
 			</td>
 			<td class="px-4 py-3">
 				{#if row.nameserver_group}
-					<Badge variant="primary" mono>group:{row.nameserver_group}</Badge>
+					<Badge variant="neutral" mono>group:{row.nameserver_group}</Badge>
 				{:else if row.nameservers?.length}
 					<Badge variant="neutral">{row.nameservers.length} custom NS</Badge>
 				{:else}
@@ -209,7 +254,7 @@
 				<div class="inline-flex items-center gap-1">
 					<a href="/dns/{enc(row.zone)}" class="btn btn-sm btn-ghost">
 						<ExternalLink class="h-3.5 w-3.5" />
-						Manage
+						Records
 					</a>
 					{#if authStore.isAdmin}
 						<button
@@ -230,7 +275,7 @@
 <Modal
 	open={createOpen}
 	title="Create DNS Zone"
-	subtitle="Configure SOA settings and nameserver assignment for a new authoritative zone."
+	subtitle="Enter your root domain and pick a nameserver group. Standard SOA timers are pre-filled."
 	size="lg"
 	onClose={() => (createOpen = false)}
 >
@@ -245,47 +290,25 @@
 			</div>
 		{/if}
 
-		<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-			<div>
-				<label class="label" for="z-zone">Zone Name</label>
-				<input
-					id="z-zone"
-					class="input font-mono"
-					placeholder="example.com"
-					required
-					bind:value={zZone}
-				/>
-			</div>
-			<div>
-				<label class="label" for="z-primary-ns">Primary NS (SOA MNAME)</label>
-				<input
-					id="z-primary-ns"
-					class="input font-mono"
-					placeholder="ns1.example.com"
-					bind:value={zPrimaryNs}
-				/>
-			</div>
+		<div>
+			<label class="label" for="z-zone">Zone Name</label>
+			<input
+				id="z-zone"
+				class="input font-mono"
+				placeholder="example.com"
+				required
+				bind:value={zZone}
+			/>
 		</div>
 
-		<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-			<div>
-				<label class="label" for="z-admin-email">Admin Email (SOA RNAME)</label>
-				<input
-					id="z-admin-email"
-					class="input font-mono"
-					placeholder="hostmaster@example.com"
-					bind:value={zAdminEmail}
-				/>
-			</div>
-			<div>
-				<label class="label" for="z-ns-group">Nameserver Group (optional)</label>
-				<select id="z-ns-group" class="select" bind:value={zNsGroup}>
-					<option value="">None (use custom nameservers below)</option>
-					{#each nsGroups as g (g.name)}
-						<option value={g.name}>{g.name} ({g.nameservers.length} NS)</option>
-					{/each}
-				</select>
-			</div>
+		<div>
+			<label class="label" for="z-ns-group">Nameserver Group</label>
+			<FilterableSelect
+				id="z-ns-group"
+				options={nsGroupOptions}
+				placeholder="Select a nameserver group…"
+				bind:value={zNsGroup}
+			/>
 		</div>
 
 		{#if !zNsGroup}
@@ -301,24 +324,42 @@
 			</div>
 		{/if}
 
-		<div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
-			<div>
-				<label class="label" for="z-refresh">Refresh (s)</label>
-				<input id="z-refresh" type="number" class="input font-mono" bind:value={zRefresh} />
+		<CollapsibleSection
+			title="SOA Parameters & Timers (Optional)"
+			subtitle="Override primary nameserver, hostmaster email, and RFC SOA refresh/retry/expire intervals."
+			summary="Defaults applied"
+			bind:open={soaOpen}
+		>
+			<div class="space-y-4">
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+					<div>
+						<label class="label" for="z-primary-ns">Primary Nameserver (SOA)</label>
+						<input
+							id="z-primary-ns"
+							class="input font-mono"
+							placeholder="ns1.example.com"
+							bind:value={zPrimaryNs}
+						/>
+					</div>
+					<div>
+						<label class="label" for="z-admin-email">Hostmaster Email (SOA)</label>
+						<input
+							id="z-admin-email"
+							class="input font-mono"
+							placeholder="hostmaster@example.com"
+							bind:value={zAdminEmail}
+						/>
+					</div>
+				</div>
+
+				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+					<DurationInput id="z-refresh" label="Refresh Interval" defaultUnit="h" bind:value={zRefresh} />
+					<DurationInput id="z-retry" label="Retry Interval" defaultUnit="m" bind:value={zRetry} />
+					<DurationInput id="z-expire" label="Expire Window" defaultUnit="d" bind:value={zExpire} />
+					<DurationInput id="z-minttl" label="Minimum TTL" defaultUnit="m" bind:value={zMinTtl} />
+				</div>
 			</div>
-			<div>
-				<label class="label" for="z-retry">Retry (s)</label>
-				<input id="z-retry" type="number" class="input font-mono" bind:value={zRetry} />
-			</div>
-			<div>
-				<label class="label" for="z-expire">Expire (s)</label>
-				<input id="z-expire" type="number" class="input font-mono" bind:value={zExpire} />
-			</div>
-			<div>
-				<label class="label" for="z-minttl">Min TTL (s)</label>
-				<input id="z-minttl" type="number" class="input font-mono" bind:value={zMinTtl} />
-			</div>
-		</div>
+		</CollapsibleSection>
 	</form>
 
 	{#snippet footer()}

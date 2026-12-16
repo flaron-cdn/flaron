@@ -40,7 +40,7 @@
 </script>
 
 <svelte:head>
-	<title>Sign in | Flaron</title>
+	<title>Sign in · Flaron</title>
 </svelte:head>
 
 <div
@@ -57,7 +57,7 @@
 				FLARON
 			</h1>
 			<p class="mt-1 text-xs" style="color: var(--text-muted);">
-				Edge CDN &amp; DNS Control Plane
+				Edge CDN, Security &amp; DNS Control Plane
 			</p>
 		</div>
 
