@@ -2,13 +2,13 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { ArrowLeft, RefreshCw, Trash2, Lock, Unlock, Copy, Check } from 'lucide-svelte';
+	import { RefreshCw, Trash2, Lock, Unlock, Copy, Check, ExternalLink } from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { daysUntil, formatDateTime, splitLinesOrCommas } from '$lib/format';
-	import { Badge, Modal } from '$lib/components';
+	import { Badge, Modal, PageHeader } from '$lib/components';
 
 	interface CertDetail {
 		domain: string;
@@ -80,7 +80,7 @@
 		const ok = await confirmStore.ask({
 			title: `Force unlock "${domain}"?`,
 			message: 'Release the active ACME renewal lock held by another node.',
-			confirmLabel: 'Force unlock',
+			confirmLabel: 'Force Unlock',
 			danger: true
 		});
 		if (!ok) return;
@@ -98,7 +98,7 @@
 		const ok = await confirmStore.ask({
 			title: `Delete certificate for "${domain}"?`,
 			message: 'This permanently removes the stored certificate and private key from the cluster.',
-			confirmLabel: 'Delete certificate',
+			confirmLabel: 'Delete Certificate',
 			danger: true
 		});
 		if (!ok) return;
@@ -116,40 +116,42 @@
 </script>
 
 <svelte:head>
-	<title>{domain} · Certificates · Flaron Admin</title>
+	<title>{domain} · TLS Certificates · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div class="flex items-center gap-3">
-			<a href="/certs" class="btn btn-sm btn-secondary" aria-label="Back to certificates">
-				<ArrowLeft class="h-4 w-4" />
+	<PageHeader
+		title={domain}
+		monoTitle
+		subtitle="X.509 certificate metadata, SAN coverage, and renewal controls."
+		breadcrumbs={[
+			{ label: 'TLS Certificates', href: '/certs' },
+			{ label: domain }
+		]}
+	>
+		{#snippet badges()}
+			{#if cert && daysLeft !== null}
+				{#if daysLeft <= 0}
+					<Badge variant="danger" dot>Expired</Badge>
+				{:else if daysLeft < 14}
+					<Badge variant="warning" dot>Expiring in {daysLeft}d</Badge>
+				{:else}
+					<Badge variant="success" dot>Valid ({daysLeft}d remaining)</Badge>
+				{/if}
+			{/if}
+			{#if cert?.locked}
+				<Badge variant="warning">
+					<Lock class="h-3 w-3" />
+					Renewal Locked
+				</Badge>
+			{/if}
+		{/snippet}
+		{#snippet actions()}
+			<a href="/domains/{enc(domain)}" class="btn btn-secondary">
+				<ExternalLink class="h-4 w-4" />
+				Open Site
 			</a>
-			<div>
-				<div class="flex flex-wrap items-center gap-2">
-					<h1 class="font-mono text-2xl font-bold tracking-tight">{domain}</h1>
-					{#if cert && daysLeft !== null}
-						{#if daysLeft <= 0}
-							<Badge variant="danger" dot>Expired</Badge>
-						{:else if daysLeft < 14}
-							<Badge variant="warning" dot>Expiring in {daysLeft}d</Badge>
-						{:else}
-							<Badge variant="success" dot>Valid ({daysLeft}d remaining)</Badge>
-						{/if}
-					{/if}
-					{#if cert?.locked}
-						<Badge variant="warning">
-							<Lock class="h-3 w-3" />
-							Renewal Locked
-						</Badge>
-					{/if}
-				</div>
-				<p class="mt-0.5 text-xs" style="color: var(--text-muted);">TLS Certificate Details</p>
-			</div>
-		</div>
-
-		{#if authStore.isAdmin && cert}
-			<div class="flex flex-wrap items-center gap-2">
+			{#if authStore.isAdmin && cert}
 				{#if cert.locked}
 					<button type="button" class="btn btn-secondary" onclick={handleForceUnlock}>
 						<Unlock class="h-4 w-4" />
@@ -158,15 +160,15 @@
 				{/if}
 				<button type="button" class="btn btn-primary" onclick={() => (renewOpen = true)}>
 					<RefreshCw class="h-4 w-4" />
-					Renew Certificate
+					Renew
 				</button>
 				<button type="button" class="btn btn-danger-ghost" onclick={handleDelete}>
 					<Trash2 class="h-4 w-4" />
 					Delete
 				</button>
-			</div>
-		{/if}
-	</div>
+			{/if}
+		{/snippet}
+	</PageHeader>
 
 	{#if loading}
 		<div class="card p-6">
@@ -175,13 +177,13 @@
 	{:else if notFound || !cert}
 		<div class="card p-8 text-center">
 			<p class="text-base font-semibold">Certificate for "{domain}" was not found.</p>
-			<a href="/certs" class="btn btn-secondary mt-4">Back to Certificates</a>
+			<a href="/certs" class="btn btn-secondary mt-4">Back to TLS Certificates</a>
 		</div>
 	{:else}
 		<div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
 			<div class="card">
 				<div class="card-header">
-					<h2 class="text-sm font-semibold">X.509 Metadata</h2>
+					<h2 class="text-sm font-semibold">Certificate Metadata</h2>
 				</div>
 				<div class="card-body space-y-3 text-sm">
 					<div class="flex justify-between gap-4 border-b pb-2" style="border-color: var(--border);">
@@ -189,11 +191,11 @@
 						<span class="font-medium">{cert.issuer || '—'}</span>
 					</div>
 					<div class="flex justify-between gap-4 border-b pb-2" style="border-color: var(--border);">
-						<span style="color: var(--text-muted);">Not Before</span>
+						<span style="color: var(--text-muted);">Valid From</span>
 						<span>{formatDateTime(cert.not_before)}</span>
 					</div>
 					<div class="flex justify-between gap-4 border-b pb-2" style="border-color: var(--border);">
-						<span style="color: var(--text-muted);">Not After</span>
+						<span style="color: var(--text-muted);">Expires</span>
 						<span class="font-medium">{formatDateTime(cert.not_after)}</span>
 					</div>
 					<div>
@@ -229,7 +231,7 @@
 						{:else}
 							<div class="flex flex-wrap gap-2">
 								{#each cert.sans as san (san)}
-									<Badge variant="primary" mono>{san}</Badge>
+									<Badge variant="neutral" mono>{san}</Badge>
 								{/each}
 							</div>
 						{/if}

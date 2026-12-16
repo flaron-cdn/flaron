@@ -19,6 +19,7 @@
 	import type { Snippet } from 'svelte';
 	import { Search, ChevronUp, ChevronDown, ChevronLeft, ChevronRight, X } from 'lucide-svelte';
 	import EmptyState from './EmptyState.svelte';
+	import FilterableSelect, { type SelectOption } from './FilterableSelect.svelte';
 
 	interface Props {
 		rows: T[];
@@ -35,6 +36,7 @@
 		loading?: boolean;
 		emptyTitle?: string;
 		emptyDescription?: string;
+		emptyAction?: Snippet;
 		rowSnippet: Snippet<[T]>;
 		toolbarExtra?: Snippet;
 		bulkActions?: Snippet<[string[], () => void]>;
@@ -55,6 +57,7 @@
 		loading = false,
 		emptyTitle = 'No items found',
 		emptyDescription = '',
+		emptyAction,
 		rowSnippet,
 		toolbarExtra,
 		bulkActions
@@ -70,6 +73,13 @@
 	let sortCol = $derived(userSortCol ?? defaultSort);
 	let sortDir = $derived(userSortDir ?? defaultDir);
 	let perPage = $derived(userPerPage ?? pageSize);
+
+	const perPageOptions: SelectOption[] = [
+		{ value: '10', label: '10' },
+		{ value: '25', label: '25' },
+		{ value: '50', label: '50' },
+		{ value: '100', label: '100' }
+	];
 
 	let filteredRows = $derived.by(() => {
 		const q = query.trim().toLowerCase();
@@ -138,7 +148,6 @@
 	}
 
 	$effect(() => {
-		// Reset to page 1 when search or facet changes
 		query;
 		activeFacet;
 		currentPage = 1;
@@ -288,7 +297,10 @@
 					{#each Array.from({ length: 5 }) as _}
 						<tr>
 							<td colspan={columns.length + (selectable ? 1 : 0)} class="px-4 py-3">
-								<div class="h-5 w-full animate-pulse rounded" style="background: var(--bg-raised);"></div>
+								<div
+									class="h-5 w-full animate-pulse rounded"
+									style="background: var(--bg-raised);"
+								></div>
 							</td>
 						</tr>
 					{/each}
@@ -300,6 +312,7 @@
 								description={query || activeFacet
 									? 'Try adjusting your search or clearing active filters.'
 									: emptyDescription}
+								action={query || activeFacet ? undefined : emptyAction}
 							/>
 						</td>
 					</tr>
@@ -328,28 +341,26 @@
 		</table>
 	</div>
 
-	<!-- Pagination -->
-	{#if !loading && filteredRows.length > 0}
+	<!-- Pagination (hidden when all filtered rows fit on 1 page) -->
+	{#if !loading && (totalPages > 1 || safePage > 1)}
 		<div
 			class="flex flex-wrap items-center justify-between gap-3 border-t px-4 py-2.5 text-xs"
 			style="border-color: var(--border); background: var(--bg-raised); color: var(--text-muted);"
 		>
 			<div class="flex items-center gap-2">
 				<span>Rows per page</span>
-				<select
-					class="select !w-auto !py-1 !text-xs"
-					aria-label="Rows per page"
-					value={perPage}
-					onchange={(e) => {
-						userPerPage = Number((e.currentTarget as HTMLSelectElement).value);
-						currentPage = 1;
-					}}
-				>
-					<option value={10}>10</option>
-					<option value={25}>25</option>
-					<option value={50}>50</option>
-					<option value={100}>100</option>
-				</select>
+				<div class="w-20">
+					<FilterableSelect
+						size="sm"
+						value={String(perPage)}
+						options={perPageOptions}
+						ariaLabel="Rows per page"
+						onchange={(val) => {
+							userPerPage = Number(val) || 25;
+							currentPage = 1;
+						}}
+					/>
+				</div>
 			</div>
 
 			<div class="flex items-center gap-2">

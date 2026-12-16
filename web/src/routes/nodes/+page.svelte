@@ -14,7 +14,9 @@
 		ChevronDown,
 		ChevronUp,
 		Pencil,
-		RefreshCw
+		RefreshCw,
+		CheckCircle2,
+		Clock
 	} from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
@@ -23,7 +25,13 @@
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { formatDateTime } from '$lib/format';
-	import { Badge, Modal, StatCard } from '$lib/components';
+	import {
+		Badge,
+		CollapsibleSection,
+		Modal,
+		PageHeader,
+		StatCard
+	} from '$lib/components';
 	import type {
 		AllowedPeer,
 		AllowedPeersListResponse,
@@ -56,9 +64,11 @@
 	let busyNode = $state<string | null>(null);
 	let transferring = $state(false);
 
-	// Allowlist form
+	// Guided 3-step onboarding state
+	let onboardOpen = $state(false);
 	let newPeerIp = $state('');
 	let newPeerLabel = $state('');
+	let lastAddedPeer = $state<{ ip: string; label: string } | null>(null);
 	let addingPeer = $state(false);
 	let peerError = $state('');
 	let showEffectiveIps = $state(false);
@@ -95,7 +105,6 @@
 		loadAll();
 	});
 
-	// Merge live SSE nodes with REST edges so cards update continuously via SSE
 	let mergedNodes = $derived.by((): MergedNode[] => {
 		const map = new Map<string, MergedNode>();
 		for (const e of edges) {
@@ -136,13 +145,37 @@
 		});
 	});
 
+	let healthyCount = $derived(mergedNodes.filter((n) => n.healthy && !n.draining).length);
+	let voterCount = $derived(sseStore.data?.voter_count ?? clusterStatus?.voters ?? mergedNodes.length);
+
 	let leaderAddr = $derived(
 		allowlist.leader_raft_address || clusterStatus?.leader_addr || '<leader-raft-ip>:4647'
 	);
 
-	let joinSnippet = $derived(
-		`flaron join \\\n  --node-id edge-new-1 \\\n  --join ${leaderAddr} \\\n  --public-ip <NODE_PUBLIC_IPV4>`
+	let snippetNodeId = $derived(
+		lastAddedPeer?.label || newPeerLabel.trim() || 'edge-new-1'
 	);
+	let snippetPublicIp = $derived(
+		(lastAddedPeer?.ip || newPeerIp.trim() || '<NODE_PUBLIC_IPV4>').split('/')[0]
+	);
+
+	let joinSnippet = $derived(
+		`flaron join \\\n  --node-id ${snippetNodeId} \\\n  --join ${leaderAddr} \\\n  --public-ip ${snippetPublicIp}`
+	);
+
+	// Step 3 live verification: check if lastAddedPeer appears in live SSE node list
+	let joinedPendingNode = $derived.by(() => {
+		if (!lastAddedPeer) return null;
+		const cleanIp = lastAddedPeer.ip.split('/')[0];
+		return (
+			mergedNodes.find(
+				(n) =>
+					(lastAddedPeer?.label && n.id === lastAddedPeer.label) ||
+					n.public_ip === cleanIp ||
+					n.public_ipv6 === cleanIp
+			) ?? null
+		);
+	});
 
 	async function copyJoinSnippet() {
 		await navigator.clipboard.writeText(joinSnippet);
@@ -153,11 +186,11 @@
 	async function handleToggleDrain(node: MergedNode) {
 		const next = !node.draining;
 		const ok = await confirmStore.ask({
-			title: `${next ? 'Drain' : 'Undrain'} node "${node.id}"?`,
+			title: `${next ? 'Drain' : 'Resume'} edge node "${node.id}"?`,
 			message: next
-				? `Node "${node.id}" will return 503 on health checks so traffic drains gracefully.`
-				: `Node "${node.id}" will return 200 OK on health checks and resume serving edge traffic.`,
-			confirmLabel: next ? 'Drain Node' : 'Undrain Node',
+				? `Node "${node.id}" will return 503 on health probes so edge traffic drains gracefully.`
+				: `Node "${node.id}" will return 200 OK on health probes and resume serving live traffic.`,
+			confirmLabel: next ? 'Drain Node' : 'Resume Node',
 			danger: next
 		});
 		if (!ok) return;
@@ -178,7 +211,7 @@
 		const ok = await confirmStore.ask({
 			title: 'Transfer Raft Leadership?',
 			message:
-				'The current Raft leader will step down and transfer leadership to another healthy voter.',
+				'The current Raft leader will step down cleanly and hand off leadership to another healthy voting node.',
 			confirmLabel: 'Transfer Leadership',
 			danger: true
 		});
@@ -197,10 +230,17 @@
 	}
 
 	async function handleRemoveVoter(node: MergedNode) {
+		const remaining = Math.max(0, voterCount - 1);
+		const quorumNote =
+			remaining <= 1
+				? ` Warning: cluster will drop to ${remaining} voter (no fault tolerance).`
+				: remaining % 2 === 0
+					? ` Note: cluster will drop from ${voterCount} to ${remaining} voters (odd voter counts like 3 or 5 are recommended for quorum fault tolerance).`
+					: '';
+
 		const ok = await confirmStore.ask({
 			title: `Remove Raft voter "${node.id}"?`,
-			message:
-				'This removes the node from the Raft voting quorum and proposes NODE_LEAVE to remove it from the cluster registry and peer filter.',
+			message: `Removes "${node.id}" from the Raft voting quorum and emits NODE_LEAVE to clean up its cluster registry entry and peer allowlist.${quorumNote}`,
 			confirmLabel: 'Remove Voter',
 			danger: true,
 			requireText: node.id
@@ -223,16 +263,15 @@
 		e.preventDefault();
 		peerError = '';
 		const ip = newPeerIp.trim();
+		const label = newPeerLabel.trim();
 		if (!ip) {
 			peerError = 'IPv4, IPv6, or CIDR range is required.';
 			return;
 		}
 		addingPeer = true;
 		try {
-			await api.post('/api/v1/cluster/allowed-peers', {
-				ip,
-				label: newPeerLabel.trim()
-			});
+			await api.post('/api/v1/cluster/allowed-peers', { ip, label });
+			lastAddedPeer = { ip, label };
 			toastStore.success(`Authorized peer ${ip} across the cluster.`);
 			newPeerIp = '';
 			newPeerLabel = '';
@@ -265,9 +304,9 @@
 
 	async function handleRevokePeer(peer: AllowedPeer) {
 		const ok = await confirmStore.ask({
-			title: `Revoke peer authorization for "${peer.ip}"?`,
+			title: `Revoke authorization for "${peer.ip}"?`,
 			message:
-				'Cluster ports (:4647/:4648/:4649) will immediately silent-drop traffic from this IP unless it belongs to a registered cluster node.',
+				'Cluster ports (:4647/:4648/:4649) will immediately silent-drop traffic from this IP unless it belongs to a registered edge node.',
 			confirmLabel: 'Revoke Peer',
 			danger: true
 		});
@@ -284,24 +323,20 @@
 </script>
 
 <svelte:head>
-	<title>Edge Nodes &amp; Peers · Flaron Admin</title>
+	<title>Edge Nodes & Peers · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div>
-			<div class="flex flex-wrap items-center gap-2">
-				<h1 class="text-2xl font-bold tracking-tight">Edge Nodes &amp; Peer Allowlist</h1>
-				<Badge variant={sseStore.connected ? 'success' : 'warning'} dot>
-					{sseStore.freshnessLabel}
-				</Badge>
-			</div>
-			<p class="mt-1 text-sm" style="color: var(--text-muted);">
-				Monitor live Raft cluster membership, drain/undrain edge nodes, transfer leadership, and authorize new peer IPs.
-			</p>
-		</div>
-
-		<div class="flex flex-wrap items-center gap-2">
+	<PageHeader
+		title="Edge Nodes & Peers"
+		subtitle="Live edge fleet health, graceful node draining, Raft leadership, and cluster peer IP authorization."
+	>
+		{#snippet badges()}
+			<Badge variant={sseStore.connected ? 'success' : 'warning'} dot>
+				{sseStore.freshnessLabel}
+			</Badge>
+		{/snippet}
+		{#snippet actions()}
 			<button type="button" class="btn btn-secondary" onclick={loadAll}>
 				<RefreshCw class="h-4 w-4" />
 				Refresh
@@ -316,34 +351,40 @@
 					<ArrowRightLeft class="h-4 w-4" />
 					{transferring ? 'Transferring…' : 'Transfer Leadership'}
 				</button>
+				<button
+					type="button"
+					class="btn btn-primary"
+					onclick={() => (onboardOpen = !onboardOpen)}
+				>
+					<ShieldPlus class="h-4 w-4" />
+					Add Edge Node
+				</button>
 			{/if}
-		</div>
-	</div>
+		{/snippet}
+	</PageHeader>
 
 	<div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+		<StatCard
+			label="Fleet Quorum"
+			value="{healthyCount} / {mergedNodes.length}"
+			sub="{voterCount} Raft voters"
+			tone={healthyCount === mergedNodes.length && mergedNodes.length > 0 ? 'success' : 'warning'}
+		>
+			{#snippet icon()}<Server class="h-4 w-4" />{/snippet}
+		</StatCard>
 		<StatCard
 			label="Raft Leader"
 			value={sseStore.data?.leader_id || clusterStatus?.leader || '—'}
 			sub="Term #{sseStore.data?.raft_term ?? clusterStatus?.term ?? 0}"
 			mono
-			tone="primary"
 		>
 			{#snippet icon()}<Crown class="h-4 w-4" />{/snippet}
 		</StatCard>
 		<StatCard
-			label="Edge Nodes"
-			value={mergedNodes.length}
-			sub="{sseStore.data?.voter_count ?? clusterStatus?.voters ?? 0} Raft voters"
-		>
-			{#snippet icon()}<Server class="h-4 w-4" />{/snippet}
-		</StatCard>
-		<StatCard
-			label="Cluster Certs"
-			value={sseStore.data?.cert_count ?? 0}
-			sub={sseStore.data?.expiring_cert_count
-				? `${sseStore.data.expiring_cert_count} expiring soon`
-				: 'All healthy'}
-			tone={(sseStore.data?.expiring_cert_count ?? 0) > 0 ? 'warning' : 'success'}
+			label="Cluster Health"
+			value={sseStore.data?.health_status || 'Healthy'}
+			sub="Raft index {sseStore.data?.raft_index ?? '—'}"
+			tone={sseStore.data?.health_status === 'degraded' ? 'danger' : 'success'}
 		/>
 		<StatCard
 			label="Effective Peer IPs"
@@ -354,10 +395,229 @@
 		</StatCard>
 	</div>
 
+	<!-- Guided 3-Step Node Onboarding & Allowlist Panel -->
+	{#if authStore.isAdmin}
+		<CollapsibleSection
+			title="Add / Authorize New Edge Node (3-Step Guide)"
+			subtitle="Authorize a new server's IP on cluster ports (:4647, :4648, :4649), copy its tailored join command, and watch it connect live."
+			summary="{allowlist.allowed_peers.length} authorized · {allowlist.effective_ips.length} effective IPs"
+			bind:open={onboardOpen}
+		>
+			<div class="space-y-5">
+				<!-- Step 1 -->
+				<div class="space-y-2.5">
+					<div class="flex items-center gap-2">
+						<span
+							class="inline-flex h-5 w-5 items-center justify-center rounded-full text-xs font-bold"
+							style="background: var(--accent); color: var(--on-accent);"
+						>
+							1
+						</span>
+						<h3 class="text-sm font-semibold">Authorize the New Node's IPv4 / IPv6</h3>
+					</div>
+
+					<form class="grid grid-cols-1 items-end gap-3 sm:grid-cols-12" onsubmit={handleAddAllowedPeer}>
+						<div class="sm:col-span-5">
+							<label class="label" for="peer-ip">Peer IPv4, IPv6, or CIDR</label>
+							<input
+								id="peer-ip"
+								class="input font-mono text-xs"
+								placeholder="198.51.100.42 or 2001:db8::42/128"
+								required
+								bind:value={newPeerIp}
+							/>
+						</div>
+						<div class="sm:col-span-5">
+							<label class="label" for="peer-label">Node ID / Label</label>
+							<input
+								id="peer-label"
+								class="input font-mono text-xs"
+								placeholder="edge-ap-south-1"
+								bind:value={newPeerLabel}
+							/>
+						</div>
+						<div class="sm:col-span-2">
+							<button type="submit" class="btn btn-primary w-full" disabled={addingPeer}>
+								{addingPeer ? 'Adding…' : 'Authorize IP'}
+							</button>
+						</div>
+					</form>
+
+					{#if peerError}
+						<div
+							class="rounded-lg border px-3 py-2 text-xs"
+							style="background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);"
+							role="alert"
+						>
+							{peerError}
+						</div>
+					{/if}
+				</div>
+
+				<!-- Step 2 -->
+				<div class="space-y-2.5 border-t pt-4" style="border-color: var(--border);">
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<div class="flex items-center gap-2">
+							<span
+								class="inline-flex h-5 w-5 items-center justify-center rounded-full text-xs font-bold"
+								style="background: var(--accent); color: var(--on-accent);"
+							>
+								2
+							</span>
+							<h3 class="text-sm font-semibold">Run the Join Command on the New Server</h3>
+						</div>
+						<button type="button" class="btn btn-sm btn-secondary" onclick={copyJoinSnippet}>
+							{#if copiedJoin}<Check class="h-3.5 w-3.5" />{:else}<Copy class="h-3.5 w-3.5" />{/if}
+							{copiedJoin ? 'Copied' : 'Copy Command'}
+						</button>
+					</div>
+					<p class="text-xs" style="color: var(--text-muted);">
+						Ensure cluster ports <code class="font-mono">4647/tcp</code> (Raft),
+						<code class="font-mono">4648/tcp</code> (mTLS internal), and
+						<code class="font-mono">4649/tcp+udp</code> (Plasma gossip) are reachable on the new host.
+					</p>
+					<pre
+						class="overflow-x-auto rounded-lg border p-3 font-mono text-xs"
+						style="background: var(--bg-inset); border-color: var(--border);"
+					>{joinSnippet}</pre>
+				</div>
+
+				<!-- Step 3 -->
+				{#if lastAddedPeer}
+					<div
+						class="flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3"
+						style={joinedPendingNode
+							? 'border-color: var(--success-text); background: var(--success-bg);'
+							: 'border-color: var(--border); background: var(--bg-raised);'}
+					>
+						<div class="flex items-center gap-2.5 text-xs">
+							<span
+								class="inline-flex h-5 w-5 items-center justify-center rounded-full text-xs font-bold"
+								style="background: var(--accent); color: var(--on-accent);"
+							>
+								3
+							</span>
+							{#if joinedPendingNode}
+								<CheckCircle2 class="h-4 w-4" style="color: var(--success-text);" />
+								<span class="font-semibold" style="color: var(--success-text);">
+									Connected &amp; Voting! Node <code class="font-mono">{joinedPendingNode.id}</code> appeared live in the fleet.
+								</span>
+							{:else}
+								<Clock class="h-4 w-4" style="color: var(--text-muted);" />
+								<span>
+									Waiting for <code class="font-mono font-semibold">{lastAddedPeer.label || lastAddedPeer.ip}</code> to join the cluster (updates automatically via SSE)…
+								</span>
+							{/if}
+						</div>
+						<button
+							type="button"
+							class="btn btn-sm btn-ghost"
+							onclick={() => (lastAddedPeer = null)}
+						>
+							Dismiss
+						</button>
+					</div>
+				{/if}
+
+				<!-- Explicit Allowed Peers Table -->
+				<div class="space-y-2 border-t pt-4" style="border-color: var(--border);">
+					<h3 class="text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
+						Explicitly Authorized Peer IPs ({allowlist.allowed_peers.length})
+					</h3>
+					<div class="overflow-x-auto rounded-lg border" style="border-color: var(--border);">
+						<table class="w-full border-collapse text-left text-xs">
+							<thead>
+								<tr
+									class="border-b uppercase tracking-wider"
+									style="background: var(--bg-raised); border-color: var(--border); color: var(--text-muted);"
+								>
+									<th class="px-3.5 py-2">IP / CIDR</th>
+									<th class="px-3.5 py-2">Label</th>
+									<th class="hidden px-3.5 py-2 sm:table-cell">Added By</th>
+									<th class="hidden px-3.5 py-2 md:table-cell">Added At</th>
+									<th class="px-3.5 py-2 text-right">Actions</th>
+								</tr>
+							</thead>
+							<tbody class="divide-y" style="border-color: var(--border);">
+								{#if allowlist.allowed_peers.length === 0}
+									<tr>
+										<td colspan="5" class="px-3.5 py-4 text-center" style="color: var(--text-muted);">
+											No explicit allowlist entries. Registered edge node IPs are allowed automatically.
+										</td>
+									</tr>
+								{:else}
+									{#each allowlist.allowed_peers as peer (peer.ip)}
+										<tr>
+											<td class="px-3.5 py-2.5 font-mono font-semibold">{peer.ip}</td>
+											<td class="px-3.5 py-2.5">{peer.label || '—'}</td>
+											<td class="hidden px-3.5 py-2.5 font-mono sm:table-cell" style="color: var(--text-muted);">
+												{peer.added_by || '—'}
+											</td>
+											<td class="hidden px-3.5 py-2.5 md:table-cell" style="color: var(--text-muted);">
+												{formatDateTime(peer.added_at)}
+											</td>
+											<td class="px-3.5 py-2.5 text-right">
+												<div class="inline-flex items-center gap-1">
+													<button
+														type="button"
+														class="btn btn-sm btn-ghost"
+														onclick={() => {
+															editPeer = peer;
+															editPeerLabel = peer.label ?? '';
+														}}
+													>
+														<Pencil class="h-3.5 w-3.5" />
+														Label
+													</button>
+													<button
+														type="button"
+														class="btn btn-sm btn-danger-ghost"
+														onclick={() => handleRevokePeer(peer)}
+													>
+														<Trash2 class="h-3.5 w-3.5" />
+														Revoke
+													</button>
+												</div>
+											</td>
+										</tr>
+									{/each}
+								{/if}
+							</tbody>
+						</table>
+					</div>
+
+					<!-- Expandable Effective Cluster IPs -->
+					<div class="rounded-lg border" style="border-color: var(--border); background: var(--bg-raised);">
+						<button
+							type="button"
+							class="flex w-full items-center justify-between px-4 py-2.5 text-left text-xs font-semibold"
+							aria-expanded={showEffectiveIps}
+							onclick={() => (showEffectiveIps = !showEffectiveIps)}
+						>
+							<span>Effective Cluster IPs ({allowlist.effective_ips.length})</span>
+							{#if showEffectiveIps}
+								<ChevronUp class="h-4 w-4" />
+							{:else}
+								<ChevronDown class="h-4 w-4" />
+							{/if}
+						</button>
+						{#if showEffectiveIps}
+							<div class="flex flex-wrap gap-1.5 border-t px-4 py-3" style="border-color: var(--border);">
+								{#each allowlist.effective_ips as ip (ip)}
+									<Badge variant="neutral" mono>{ip}</Badge>
+								{/each}
+							</div>
+						{/if}
+					</div>
+				</div>
+			</div>
+		</CollapsibleSection>
+	{/if}
+
 	<!-- Live Node Cards -->
 	<div>
-		<h2 class="mb-3 text-sm font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
-			Cluster Nodes ({mergedNodes.length})
+		<h2 class="mb-3 text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
+			Cluster Fleet ({mergedNodes.length})
 		</h2>
 
 		{#if loading && mergedNodes.length === 0}
@@ -376,7 +636,7 @@
 					{@const accent = nodeColor(node.id)}
 					<div class="card overflow-hidden">
 						<div class="h-1.5 w-full" style="background: {accent};"></div>
-						<div class="p-4 space-y-3">
+						<div class="space-y-3 p-4">
 							<div class="flex items-start justify-between gap-2">
 								<div>
 									<div class="flex items-center gap-2">
@@ -441,7 +701,7 @@
 									>
 										{#if node.draining}
 											<PlayCircle class="h-3.5 w-3.5" />
-											Undrain
+											Resume
 										{:else}
 											<PauseCircle class="h-3.5 w-3.5" />
 											Drain
@@ -467,164 +727,6 @@
 			</div>
 		{/if}
 	</div>
-
-	<!-- Add / Authorize New Node Allowlist Card -->
-	{#if authStore.isAdmin}
-		<div class="card">
-			<div class="card-header">
-				<div>
-					<h2 class="flex items-center gap-2 text-base font-semibold">
-						<ShieldPlus class="h-4 w-4" style="color: var(--accent-text);" />
-						Add / Authorize New Node (Cluster Peer IP Allowlist)
-					</h2>
-					<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
-						Cluster ports (:4647 Raft, :4648 Internal mTLS, :4649 Plasma gossip) silently drop unauthorized IPs. Authorize a new node's IPv4/IPv6 before running <code>flaron join</code>.
-					</p>
-				</div>
-			</div>
-
-			<div class="card-body space-y-5">
-				<form class="grid grid-cols-1 items-end gap-3 sm:grid-cols-12" onsubmit={handleAddAllowedPeer}>
-					<div class="sm:col-span-5">
-						<label class="label" for="peer-ip">Peer IPv4, IPv6, or CIDR</label>
-						<input
-							id="peer-ip"
-							class="input font-mono text-xs"
-							placeholder="198.51.100.42 or 2001:db8::42/128"
-							required
-							bind:value={newPeerIp}
-						/>
-					</div>
-					<div class="sm:col-span-5">
-						<label class="label" for="peer-label">Operator Label (optional)</label>
-						<input
-							id="peer-label"
-							class="input text-xs"
-							placeholder="edge-ap-south-1"
-							bind:value={newPeerLabel}
-						/>
-					</div>
-					<div class="sm:col-span-2">
-						<button type="submit" class="btn btn-primary w-full" disabled={addingPeer}>
-							{addingPeer ? 'Adding…' : 'Authorize IP'}
-						</button>
-					</div>
-				</form>
-
-				{#if peerError}
-					<div
-						class="rounded-lg border px-3 py-2 text-xs"
-						style="background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);"
-						role="alert"
-					>
-						{peerError}
-					</div>
-				{/if}
-
-				<!-- Explicit Allowed Peers Table -->
-				<div class="overflow-x-auto rounded-lg border" style="border-color: var(--border);">
-					<table class="w-full border-collapse text-left text-xs">
-						<thead>
-							<tr
-								class="border-b uppercase tracking-wider"
-								style="background: var(--bg-raised); border-color: var(--border); color: var(--text-muted);"
-							>
-								<th class="px-3.5 py-2">IP / CIDR</th>
-								<th class="px-3.5 py-2">Label</th>
-								<th class="hidden px-3.5 py-2 sm:table-cell">Added By</th>
-								<th class="hidden px-3.5 py-2 md:table-cell">Added At</th>
-								<th class="px-3.5 py-2 text-right">Actions</th>
-							</tr>
-						</thead>
-						<tbody class="divide-y" style="border-color: var(--border);">
-							{#if allowlist.allowed_peers.length === 0}
-								<tr>
-									<td colspan="5" class="px-3.5 py-4 text-center" style="color: var(--text-muted);">
-										No explicit peer allowlist entries. Registered edge node IPs remain allowed automatically.
-									</td>
-								</tr>
-							{:else}
-								{#each allowlist.allowed_peers as peer (peer.ip)}
-									<tr>
-										<td class="px-3.5 py-2.5 font-mono font-semibold">{peer.ip}</td>
-										<td class="px-3.5 py-2.5">{peer.label || '—'}</td>
-										<td class="hidden px-3.5 py-2.5 font-mono sm:table-cell" style="color: var(--text-muted);">
-											{peer.added_by || '—'}
-										</td>
-										<td class="hidden px-3.5 py-2.5 md:table-cell" style="color: var(--text-muted);">
-											{formatDateTime(peer.added_at)}
-										</td>
-										<td class="px-3.5 py-2.5 text-right">
-											<div class="inline-flex items-center gap-1">
-												<button
-													type="button"
-													class="btn btn-sm btn-ghost"
-													onclick={() => {
-														editPeer = peer;
-														editPeerLabel = peer.label ?? '';
-													}}
-												>
-													<Pencil class="h-3.5 w-3.5" />
-													Label
-												</button>
-												<button
-													type="button"
-													class="btn btn-sm btn-danger-ghost"
-													onclick={() => handleRevokePeer(peer)}
-												>
-													<Trash2 class="h-3.5 w-3.5" />
-													Revoke
-												</button>
-											</div>
-										</td>
-									</tr>
-								{/each}
-							{/if}
-						</tbody>
-					</table>
-				</div>
-
-				<!-- Expandable Effective Cluster IPs -->
-				<div class="rounded-lg border" style="border-color: var(--border); background: var(--bg-raised);">
-					<button
-						type="button"
-						class="flex w-full items-center justify-between px-4 py-2.5 text-left text-xs font-semibold"
-						aria-expanded={showEffectiveIps}
-						onclick={() => (showEffectiveIps = !showEffectiveIps)}
-					>
-						<span>Effective Cluster IPs ({allowlist.effective_ips.length})</span>
-						{#if showEffectiveIps}
-							<ChevronUp class="h-4 w-4" />
-						{:else}
-							<ChevronDown class="h-4 w-4" />
-						{/if}
-					</button>
-					{#if showEffectiveIps}
-						<div class="flex flex-wrap gap-1.5 border-t px-4 py-3" style="border-color: var(--border);">
-							{#each allowlist.effective_ips as ip (ip)}
-								<Badge variant="neutral" mono>{ip}</Badge>
-							{/each}
-						</div>
-					{/if}
-				</div>
-
-				<!-- Copyable flaron join snippet -->
-				<div>
-					<div class="mb-1.5 flex items-center justify-between">
-						<span class="label !mb-0">Join Command Snippet</span>
-						<button type="button" class="btn btn-sm btn-secondary" onclick={copyJoinSnippet}>
-							{#if copiedJoin}<Check class="h-3.5 w-3.5" />{:else}<Copy class="h-3.5 w-3.5" />{/if}
-							{copiedJoin ? 'Copied' : 'Copy Snippet'}
-						</button>
-					</div>
-					<pre
-						class="overflow-x-auto rounded-lg border p-3 font-mono text-xs"
-						style="background: var(--bg-inset); border-color: var(--border);"
-					>{joinSnippet}</pre>
-				</div>
-			</div>
-		</div>
-	{/if}
 </div>
 
 <Modal

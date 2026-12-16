@@ -1,10 +1,17 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
-	import { Save, ExternalLink, ShieldCheck } from 'lucide-svelte';
+	import { Save, ExternalLink, ShieldCheck, Plus } from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
-	import { Badge, DirtyGuard } from '$lib/components';
+	import { splitLinesOrCommas } from '$lib/format';
+	import {
+		Badge,
+		DirtyGuard,
+		FilterableSelect,
+		ToggleSwitch,
+		type SelectOption
+	} from '$lib/components';
 	import type { DomainConfig, WAFConfig } from '$lib/types';
 
 	interface Props {
@@ -16,11 +23,40 @@
 	let { domain, onSaved, onDirtyChange }: Props = $props();
 
 	let wafEnabled = $state(false);
-	let wafParanoia = $state(1);
+	let wafParanoia = $state('1');
 	let wafDetectOnly = $state(false);
 	let saving = $state(false);
 	let globalWaf = $state<WAFConfig | null>(null);
 	let initialSnap = $state('');
+
+	// Inline quick exclusion creator for admins
+	let showAddExcl = $state(false);
+	let exclRuleIds = $state('');
+	let exclReason = $state('');
+	let addingExcl = $state(false);
+
+	const SENSITIVITY_OPTIONS: SelectOption[] = [
+		{
+			value: '1',
+			label: 'Level 1 — Standard (Recommended)',
+			description: 'Blocks common SQLi, XSS, and RCE payloads with minimal false positives'
+		},
+		{
+			value: '2',
+			label: 'Level 2 — Strict',
+			description: 'Adds stricter protocol and header inspection'
+		},
+		{
+			value: '3',
+			label: 'Level 3 — High Sensitivity',
+			description: 'May require rule exclusions for rich-text editors or webhooks'
+		},
+		{
+			value: '4',
+			label: 'Level 4 — Maximum',
+			description: 'Tightest OWASP CRS ruleset — test in Log-Only mode first'
+		}
+	];
 
 	function snap(): string {
 		return JSON.stringify({ wafEnabled, wafParanoia: Number(wafParanoia), wafDetectOnly });
@@ -28,7 +64,7 @@
 
 	function hydrate(d: DomainConfig) {
 		wafEnabled = Boolean(d.waf_enabled);
-		wafParanoia = d.waf_paranoia_level || 1;
+		wafParanoia = String(d.waf_paranoia_level || 1);
 		wafDetectOnly = Boolean(d.waf_detection_only);
 		initialSnap = snap();
 	}
@@ -43,13 +79,17 @@
 		onDirtyChange?.(dirty);
 	});
 
-	onMount(async () => {
+	async function loadGlobalWaf() {
 		if (!authStore.isAdmin) return;
 		try {
 			globalWaf = await api.get<WAFConfig>('/api/v1/waf');
 		} catch {
 			// non-fatal
 		}
+	}
+
+	onMount(() => {
+		loadGlobalWaf();
 	});
 
 	let matchingExclusions = $derived(
@@ -67,13 +107,48 @@
 				waf_paranoia_level: Number(wafParanoia) || 1,
 				waf_detection_only: wafDetectOnly
 			});
-			toastStore.success('Domain WAF settings saved.');
+			toastStore.success('Firewall (WAF) settings saved.');
 			onSaved(updated);
 			initialSnap = snap();
 		} catch (err) {
-			toastStore.error(err instanceof ApiError ? err.message : 'Failed to save WAF settings.');
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to save Firewall settings.');
 		} finally {
 			saving = false;
+		}
+	}
+
+	async function addExclusion(e: SubmitEvent) {
+		e.preventDefault();
+		if (!globalWaf) return;
+		const ids = splitLinesOrCommas(exclRuleIds)
+			.map((s) => Number(s))
+			.filter((n) => Number.isInteger(n) && n > 0);
+		if (ids.length === 0) {
+			toastStore.error('Enter at least one numeric OWASP rule ID (e.g. 942100).');
+			return;
+		}
+		addingExcl = true;
+		try {
+			const nextExclusions = [
+				...(globalWaf.exclusions ?? []),
+				{
+					domain: domain.domain,
+					rule_ids: ids,
+					reason: exclReason.trim() || `Exclusion for ${domain.domain}`
+				}
+			];
+			globalWaf = await api.put<WAFConfig>('/api/v1/waf', {
+				...globalWaf,
+				exclusions: nextExclusions
+			});
+			exclRuleIds = '';
+			exclReason = '';
+			showAddExcl = false;
+			toastStore.success(`Added Firewall exclusion for ${domain.domain}.`);
+		} catch (err) {
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to add rule exclusion.');
+		} finally {
+			addingExcl = false;
 		}
 	}
 </script>
@@ -84,73 +159,128 @@
 			<div>
 				<h2 class="flex items-center gap-2 text-sm font-semibold" style="color: var(--text-primary);">
 					<ShieldCheck class="h-4 w-4" style="color: var(--accent-text);" />
-					<span>Per-Domain Coraza WAF Controls</span>
+					<span>Firewall (WAF) Protection</span>
 				</h2>
 				<p class="text-xs" style="color: var(--text-muted);">
-					OWASP CRS inspection toggles and paranoia level for <span class="font-mono">{domain.domain}</span>.
+					Blocks SQL injection, XSS, and common exploit payloads using OWASP Core Rule Set for
+					<span class="font-mono">{domain.domain}</span>.
 				</p>
 			</div>
 			<button type="button" class="btn btn-sm btn-primary" disabled={saving || !dirty} onclick={save}>
 				<Save class="h-3.5 w-3.5" />
-				<span>{saving ? 'Saving…' : 'Save WAF'}</span>
+				<span>{saving ? 'Saving…' : 'Save Firewall'}</span>
 			</button>
 		</div>
 
 		<div class="card-body space-y-4">
 			<div
-				class="grid grid-cols-1 gap-3 rounded-lg border p-4 sm:grid-cols-2"
+				class="grid grid-cols-1 gap-4 rounded-xl border p-4 sm:grid-cols-2"
 				style="background: var(--bg-raised); border-color: var(--border);"
 			>
-				<label class="flex items-center gap-2 text-sm font-medium" style="color: var(--text-primary);">
-					<input type="checkbox" bind:checked={wafEnabled} />
-					<span>Enable Coraza WAF</span>
-				</label>
-				<label class="flex items-center gap-2 text-sm font-medium" style="color: var(--text-primary);">
-					<input type="checkbox" bind:checked={wafDetectOnly} disabled={!wafEnabled} />
-					<span>Detection Only (log matches without blocking)</span>
-				</label>
+				<ToggleSwitch
+					bind:checked={wafEnabled}
+					tone="success"
+					label="Enable Firewall (WAF)"
+					description="Inspect incoming HTTP requests for malicious payloads."
+				/>
+				<ToggleSwitch
+					bind:checked={wafDetectOnly}
+					disabled={!wafEnabled}
+					label="Log-Only Mode (Detection Only)"
+					description="Record rule matches in Security Events without blocking visitors."
+				/>
 			</div>
 
-			<div class="max-w-xs">
-				<label class="label" for="dwaf-paranoia">Paranoia Level</label>
-				<select id="dwaf-paranoia" class="select" disabled={!wafEnabled} bind:value={wafParanoia}>
-					<option value={1}>Level 1 — Standard (recommended)</option>
-					<option value={2}>Level 2 — Strict</option>
-					<option value={3}>Level 3 — High sensitivity</option>
-					<option value={4}>Level 4 — Maximum paranoia</option>
-				</select>
+			<div class="max-w-md {!wafEnabled ? 'opacity-55' : ''}">
+				<label class="label" for="dwaf-paranoia">Sensitivity Level</label>
+				<FilterableSelect
+					id="dwaf-paranoia"
+					disabled={!wafEnabled}
+					bind:value={wafParanoia}
+					options={SENSITIVITY_OPTIONS}
+				/>
 			</div>
 		</div>
 	</div>
 
-	<!-- Global WAF Policy & Matching Exclusions -->
+	<!-- Global Firewall Policy & Matching Exclusions -->
 	<div class="card">
 		<div class="card-header">
 			<div>
 				<h2 class="text-sm font-semibold" style="color: var(--text-primary);">
-					Global WAF Policy &amp; Exclusions
+					Global Firewall Policy &amp; Rule Exclusions
 				</h2>
 				<p class="text-xs" style="color: var(--text-muted);">
-					Cluster-wide Coraza rules and rule ID exclusions applying to this domain.
+					Cluster-wide OWASP rule exclusions applying to this site.
 				</p>
 			</div>
 			{#if authStore.isAdmin}
-				<a href="/waf" class="btn btn-sm btn-secondary">
-					<span>Manage Global WAF</span>
-					<ExternalLink class="h-3.5 w-3.5" />
-				</a>
+				<div class="flex items-center gap-2">
+					<button
+						type="button"
+						class="btn btn-sm btn-secondary"
+						onclick={() => (showAddExcl = !showAddExcl)}
+					>
+						<Plus class="h-3.5 w-3.5" />
+						<span>Add Exclusion</span>
+					</button>
+					<a href="/waf" class="btn btn-sm btn-secondary">
+						<span>Global Firewall</span>
+						<ExternalLink class="h-3.5 w-3.5" />
+					</a>
+				</div>
 			{/if}
 		</div>
 		<div class="card-body space-y-3 text-xs">
+			{#if showAddExcl && authStore.isAdmin}
+				<form
+					class="grid grid-cols-1 items-end gap-3 rounded-xl border p-3.5 sm:grid-cols-3"
+					style="background: var(--bg-raised); border-color: var(--border-strong);"
+					onsubmit={addExclusion}
+				>
+					<div>
+						<label class="label text-xs" for="ex-ids">Rule IDs (comma-separated)</label>
+						<input
+							id="ex-ids"
+							type="text"
+							class="input font-mono"
+							placeholder="942100, 941100"
+							bind:value={exclRuleIds}
+							required
+						/>
+					</div>
+					<div>
+						<label class="label text-xs" for="ex-reason">Reason</label>
+						<input
+							id="ex-reason"
+							type="text"
+							class="input"
+							placeholder="Allow markdown HTML payloads"
+							bind:value={exclReason}
+						/>
+					</div>
+					<div class="flex items-center gap-2">
+						<button type="submit" class="btn btn-sm btn-primary flex-1" disabled={addingExcl}>
+							{addingExcl ? 'Saving…' : 'Save Exclusion'}
+						</button>
+						<button type="button" class="btn btn-sm btn-secondary" onclick={() => (showAddExcl = false)}>
+							Cancel
+						</button>
+					</div>
+				</form>
+			{/if}
+
 			{#if globalWaf}
 				<div class="flex flex-wrap items-center gap-2">
 					<Badge variant={globalWaf.global_enabled ? 'success' : 'warning'}>
-						Global WAF: {globalWaf.global_enabled ? 'Enabled' : 'Disabled'}
+						Global Firewall: {globalWaf.global_enabled ? 'Enabled' : 'Disabled'}
 					</Badge>
-					<Badge variant="neutral">Default Paranoia: L{globalWaf.default_paranoia_level || 1}</Badge>
+					<Badge variant="neutral">Default Sensitivity: Level {globalWaf.default_paranoia_level || 1}</Badge>
 				</div>
 				{#if matchingExclusions.length === 0}
-					<p style="color: var(--text-muted);">No global WAF rule exclusions specifically target this domain.</p>
+					<p style="color: var(--text-muted);">
+						No rule exclusions currently target this site.
+					</p>
 				{:else}
 					<div class="space-y-2">
 						{#each matchingExclusions as ex}
@@ -162,7 +292,9 @@
 									<span class="font-mono font-semibold" style="color: var(--text-primary);">
 										{ex.domain}
 									</span>
-									<span class="ml-2" style="color: var(--text-muted);">{ex.reason || 'No reason provided'}</span>
+									<span class="ml-2" style="color: var(--text-muted);">
+										{ex.reason || 'No reason provided'}
+									</span>
 								</div>
 								<div class="flex flex-wrap gap-1">
 									{#each ex.rule_ids ?? [] as rid}
@@ -174,10 +306,16 @@
 					</div>
 				{/if}
 			{:else}
-				<p style="color: var(--text-muted);">Global WAF details are visible to cluster admins.</p>
+				<p style="color: var(--text-muted);">Global Firewall policy details are visible to cluster admins.</p>
 			{/if}
 		</div>
 	</div>
 
-	<DirtyGuard {dirty} {saving} message="Unsaved WAF changes." onSave={save} onReset={() => hydrate(domain)} />
+	<DirtyGuard
+		{dirty}
+		{saving}
+		message="Unsaved Firewall (WAF) changes."
+		onSave={save}
+		onReset={() => hydrate(domain)}
+	/>
 </div>

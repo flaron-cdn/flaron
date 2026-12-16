@@ -5,15 +5,23 @@
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { joinLines, splitLinesOrCommas } from '$lib/format';
-	import { Badge, DirtyGuard, EmptyState, Modal } from '$lib/components';
+	import {
+		Badge,
+		CollapsibleSection,
+		DirtyGuard,
+		EmptyState,
+		Modal,
+		ToggleSwitch
+	} from '$lib/components';
 	import type { HaloConfig } from '$lib/types';
 
 	interface Props {
 		domainName: string;
 		onDirtyChange?: (dirty: boolean) => void;
+		onStatusChange?: (enabled: boolean) => void;
 	}
 
-	let { domainName, onDirtyChange }: Props = $props();
+	let { domainName, onDirtyChange, onStatusChange }: Props = $props();
 
 	let loading = $state(true);
 	let saving = $state(false);
@@ -23,6 +31,7 @@
 	let cookieName = $state('');
 	let sessionTTLDays = $state(7);
 	let initialSnap = $state('');
+	let advancedOpen = $state(false);
 
 	// Add user inline form
 	let newUsername = $state('');
@@ -50,6 +59,7 @@
 		cookieName = cfg?.cookie_name ?? '';
 		sessionTTLDays = cfg?.session_ttl_days ?? 7;
 		initialSnap = snap();
+		onStatusChange?.(enabled);
 	}
 
 	async function load() {
@@ -61,7 +71,7 @@
 			if (err instanceof ApiError && err.status === 404) {
 				apply(null);
 			} else {
-				toastStore.error(err instanceof ApiError ? err.message : 'Failed to load Halo config.');
+				toastStore.error(err instanceof ApiError ? err.message : 'Failed to load Login Gate config.');
 			}
 		} finally {
 			loading = false;
@@ -77,9 +87,14 @@
 		onDirtyChange?.(dirty);
 	});
 
+	let sessionSummary = $derived.by(() => {
+		const ex = splitLinesOrCommas(excludePrefixesText).length;
+		return `Session ${sessionTTLDays}d · ${ex} excluded path${ex === 1 ? '' : 's'}${cookieName.trim() ? ` · ${cookieName.trim()}` : ''}`;
+	});
+
 	async function saveConfig() {
 		if (enabled && users.length === 0) {
-			toastStore.error('Add at least one Halo user below before enabling the authentication gate.');
+			toastStore.error('Add at least one authorized user above before enabling the login gate.');
 			return;
 		}
 		saving = true;
@@ -91,9 +106,9 @@
 				session_ttl_days: Number(sessionTTLDays) || 7
 			});
 			apply(updated);
-			toastStore.success('Halo gateway auth configuration saved.');
+			toastStore.success('Site Login Gate (Halo) settings saved.');
 		} catch (err) {
-			toastStore.error(err instanceof ApiError ? err.message : 'Failed to save Halo config.');
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to save Login Gate settings.');
 		} finally {
 			saving = false;
 		}
@@ -111,10 +126,10 @@
 			});
 			newUsername = '';
 			newPassword = '';
-			toastStore.success(`Added Halo user ${u}.`);
+			toastStore.success(`Added authorized user ${u}.`);
 			await load();
 		} catch (err) {
-			toastStore.error(err instanceof ApiError ? err.message : 'Failed to add Halo user.');
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to add user.');
 		} finally {
 			addingUser = false;
 		}
@@ -122,15 +137,15 @@
 
 	async function removeUser(username: string) {
 		const ok = await confirmStore.ask({
-			title: 'Remove Halo User',
-			message: `Revoke gateway access for "${username}" on ${domainName}?`,
+			title: 'Remove Authorized User',
+			message: `Revoke site login access for "${username}" on ${domainName}?`,
 			confirmLabel: 'Remove User',
 			danger: true
 		});
 		if (!ok) return;
 		try {
 			await api.del(`/api/v1/domains/${enc(domainName)}/halo/users/${enc(username)}`);
-			toastStore.success(`Removed Halo user ${username}.`);
+			toastStore.success(`Removed user ${username}.`);
 			await load();
 		} catch (err) {
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to remove user.');
@@ -157,16 +172,16 @@
 </script>
 
 <div class="space-y-5">
-	<!-- Halo Users Card FIRST (solves chicken-and-egg: add users before enabling!) -->
+	<!-- Authorized Users First -->
 	<div class="card">
 		<div class="card-header">
 			<div>
 				<h2 class="flex items-center gap-2 text-sm font-semibold" style="color: var(--text-primary);">
 					<Lock class="h-4 w-4" style="color: var(--accent-text);" />
-					<span>Gateway Users ({users.length})</span>
+					<span>Authorized Site Users ({users.length})</span>
 				</h2>
 				<p class="text-xs" style="color: var(--text-muted);">
-					Add users at any time — including before enabling the Halo login gate below.
+					Password-protect this entire site or staging environment at the edge. Add at least one user before turning the gate on.
 				</p>
 			</div>
 		</div>
@@ -204,8 +219,8 @@
 
 			{#if users.length === 0}
 				<EmptyState
-					title="No Halo users configured"
-					description="Create at least one user above before turning on Halo gateway authentication."
+					title="No authorized users yet"
+					description="Create at least one username & password above before turning on the Site Login Gate."
 				/>
 			{:else}
 				<div class="divide-y rounded-lg border" style="border-color: var(--border);">
@@ -221,7 +236,7 @@
 										pwValue = '';
 									}}
 								>
-									<Key class="h-3.5 w-3.5" /> Password
+									<Key class="h-3.5 w-3.5" /> Change Password
 								</button>
 								<button
 									type="button"
@@ -239,30 +254,45 @@
 		</div>
 	</div>
 
-	<!-- Halo Gate Settings -->
+	<!-- Login Gate Toggle -->
 	<div class="card">
 		<div class="card-header">
 			<div class="flex items-center gap-2">
 				<h2 class="text-sm font-semibold" style="color: var(--text-primary);">
-					Gateway Authentication Gate
+					Site Login Gate (Halo)
 				</h2>
 				<Badge variant={enabled ? 'success' : 'neutral'}>{enabled ? 'Enabled' : 'Disabled'}</Badge>
 			</div>
 			<button type="button" class="btn btn-sm btn-primary" disabled={saving || !dirty} onclick={saveConfig}>
 				<Save class="h-3.5 w-3.5" />
-				<span>{saving ? 'Saving…' : 'Save Halo'}</span>
+				<span>{saving ? 'Saving…' : 'Save Login Gate'}</span>
 			</button>
 		</div>
 
-		<div class="card-body space-y-4">
-			<label
-				class="flex items-center gap-2.5 rounded-lg border p-3.5 text-sm font-medium"
-				style="background: var(--bg-raised); border-color: var(--border); color: var(--text-primary);"
+		<div class="card-body">
+			<div
+				class="rounded-xl border p-4"
+				style="background: var(--bg-raised); border-color: var(--border);"
 			>
-				<input type="checkbox" bind:checked={enabled} />
-				<span>Require Halo session login to access {domainName}</span>
-			</label>
+				<ToggleSwitch
+					bind:checked={enabled}
+					tone="success"
+					label="Require Halo login to access {domainName}"
+					description="Visitors must sign in with an authorized account above before any request reaches your backend."
+				/>
+			</div>
+		</div>
+	</div>
 
+	<!-- Collapsible Session & Excluded Paths -->
+	<CollapsibleSection
+		title="Session Cookie & Excluded Paths"
+		subtitle="Customize session duration, cookie name, and public paths that bypass the login screen."
+		summary={sessionSummary}
+		disabled={!enabled}
+		bind:open={advancedOpen}
+	>
+		<div class="space-y-4">
 			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 				<div>
 					<label class="label" for="halo-cookie">Session Cookie Name</label>
@@ -276,7 +306,7 @@
 					<p class="field-hint">Must start with <code class="font-mono">__Host-</code> when set.</p>
 				</div>
 				<div>
-					<label class="label" for="halo-ttl">Session TTL (days)</label>
+					<label class="label" for="halo-ttl">Session Duration (days)</label>
 					<input
 						id="halo-ttl"
 						type="number"
@@ -289,7 +319,7 @@
 			</div>
 
 			<div>
-				<label class="label" for="halo-excludes">Excluded Path Prefixes (one per line)</label>
+				<label class="label" for="halo-excludes">Public Excluded Path Prefixes (one per line)</label>
 				<textarea
 					id="halo-excludes"
 					rows="3"
@@ -299,14 +329,20 @@
 				></textarea>
 			</div>
 		</div>
-	</div>
+	</CollapsibleSection>
 
-	<DirtyGuard {dirty} {saving} message="Unsaved Halo settings." onSave={saveConfig} onReset={load} />
+	<DirtyGuard
+		{dirty}
+		{saving}
+		message="Unsaved Login Gate settings."
+		onSave={saveConfig}
+		onReset={load}
+	/>
 </div>
 
 <Modal
 	open={pwTarget !== ''}
-	title="Update Halo Password"
+	title="Update User Password"
 	subtitle="Set a new password for {pwTarget}"
 	size="sm"
 	onClose={() => (pwTarget = '')}

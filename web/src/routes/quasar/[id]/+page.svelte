@@ -2,13 +2,31 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { ArrowLeft, Save, Trash2, Search, Eye, RefreshCw, ShieldAlert } from 'lucide-svelte';
+	import { Save, Trash2, Search, Eye, RefreshCw, ShieldAlert } from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
-	import { formatBytes, formatDateTime, joinLines, splitLinesOrCommas } from '$lib/format';
-	import { Badge, DirtyGuard, SlideOver } from '$lib/components';
+	import { formatBytes, formatDateTime } from '$lib/format';
+	import {
+		Badge,
+		ByteInput,
+		DirtyGuard,
+		FilterableMultiSelect,
+		FilterableSelect,
+		PageHeader,
+		SectionTabs,
+		SlideOver,
+		ToggleSwitch
+	} from '$lib/components';
+	import type { SectionTabItem, SelectOption } from '$lib/components';
+	import type { EdgeNode } from '$lib/types';
+
+	const REPL_OPTIONS: SelectOption[] = [
+		{ value: 'all', label: 'All Nodes (all)', description: 'Replicate objects across every selected node' },
+		{ value: 'two', label: 'Two Copies (two)', description: 'Maintain at least 2 durable copies' },
+		{ value: 'one', label: 'Single Copy (one)', description: 'Store 1 copy with no replication' }
+	];
 
 	interface BucketDetail {
 		id: string;
@@ -43,6 +61,7 @@
 
 	let bucketId = $derived(decodeURIComponent(page.params.id ?? ''));
 	let bucket = $state<BucketDetail | null>(null);
+	let edges = $state<EdgeNode[]>([]);
 	let loading = $state(true);
 	let notFound = $state(false);
 	let saving = $state(false);
@@ -50,7 +69,7 @@
 
 	// Config form state
 	let bName = $state('');
-	let bNodeIdsText = $state('');
+	let bNodeIds = $state<string[]>([]);
 	let bReplLevel = $state('two');
 	let bMinCopies = $state(2);
 	let bMaxObjectBytes = $state(0);
@@ -72,6 +91,22 @@
 	let inspected = $state<ObjectItem | null>(null);
 	let inspectingLoading = $state(false);
 
+	let nodeOptions = $derived<SelectOption[]>(
+		Array.from(new Set([...edges.map((e) => e.id), ...bNodeIds])).map((id) => {
+			const edge = edges.find((e) => e.id === id);
+			return {
+				value: id,
+				label: id,
+				description: edge ? [edge.location, edge.country].filter(Boolean).join(' · ') : undefined
+			};
+		})
+	);
+
+	let detailTabs = $derived<SectionTabItem[]>([
+		{ id: 'objects', label: 'Object Inspector (Read & Delete)', badge: objects.length || undefined },
+		{ id: 'config', label: 'Bucket Settings' }
+	]);
+
 	function buildUpdatePayload() {
 		const payload: Record<string, unknown> = {
 			name: bName.trim(),
@@ -82,7 +117,7 @@
 			}
 		};
 		if (bucket?.backend_type === 'internal') {
-			payload.node_ids = splitLinesOrCommas(bNodeIdsText);
+			payload.node_ids = bNodeIds;
 		} else if (bucket?.backend_type === 'webdav') {
 			payload.url = bUrl.trim();
 			payload.access_key_id = bAccessKeyId.trim();
@@ -107,7 +142,7 @@
 	function applyBucket(b: BucketDetail) {
 		bucket = b;
 		bName = b.name ?? '';
-		bNodeIdsText = joinLines(b.node_ids);
+		bNodeIds = [...(b.node_ids ?? [])];
 		bReplLevel = b.replication?.level || 'two';
 		bMinCopies = b.replication?.min_copies ?? 1;
 		bMaxObjectBytes = b.max_object_bytes ?? 0;
@@ -126,7 +161,11 @@
 		loading = true;
 		notFound = false;
 		try {
-			const b = await api.get<BucketDetail>(`/api/v1/quasar/buckets/${enc(bucketId)}`);
+			const [b, edgeList] = await Promise.all([
+				api.get<BucketDetail>(`/api/v1/quasar/buckets/${enc(bucketId)}`),
+				api.get<EdgeNode[]>('/api/v1/edges').catch(() => [] as EdgeNode[])
+			]);
+			edges = edgeList ?? [];
 			applyBucket(b);
 			await loadObjects(true);
 		} catch (err) {
@@ -167,7 +206,6 @@
 		inspected = obj;
 		inspectingLoading = true;
 		try {
-			// Encode each path segment so slashes in object keys stay valid for {key...}
 			const encodedKey = obj.key
 				.split('/')
 				.map((s) => encodeURIComponent(s))
@@ -186,7 +224,7 @@
 		const ok = await confirmStore.ask({
 			title: `Delete object "${obj.key}"?`,
 			message: `Permanently delete ${obj.key} (${formatBytes(obj.size)}) from bucket "${bucketId}"?`,
-			confirmLabel: 'Delete object',
+			confirmLabel: 'Delete Object',
 			danger: true
 		});
 		if (!ok) return;
@@ -213,7 +251,7 @@
 				buildUpdatePayload()
 			);
 			applyBucket(updated);
-			toastStore.success(`Bucket "${bucketId}" updated.`);
+			toastStore.success(`Storage bucket "${bucketId}" updated.`);
 		} catch (err) {
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to update bucket');
 		} finally {
@@ -224,8 +262,8 @@
 	async function handleDeleteBucket() {
 		const ok = await confirmStore.ask({
 			title: `Delete bucket "${bucketId}"?`,
-			message: 'This removes the bucket configuration from Raft across the cluster.',
-			confirmLabel: 'Delete bucket',
+			message: 'This removes the bucket configuration from the cluster.',
+			confirmLabel: 'Delete Bucket',
 			danger: true,
 			requireText: bucketId
 		});
@@ -243,37 +281,33 @@
 </script>
 
 <svelte:head>
-	<title>{bucketId} · Quasar · Flaron Admin</title>
+	<title>{bucketId} · Object Storage · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div class="flex items-center gap-3">
-			<a href="/quasar" class="btn btn-sm btn-secondary" aria-label="Back to Quasar buckets">
-				<ArrowLeft class="h-4 w-4" />
-			</a>
-			<div>
-				<div class="flex flex-wrap items-center gap-2">
-					<h1 class="font-mono text-2xl font-bold tracking-tight">{bucketId}</h1>
-					{#if bucket}
-						<Badge variant="primary" mono>{bucket.backend_type}</Badge>
-					{/if}
-				</div>
-				<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
-					{bucket?.name || 'Quasar Bucket'} · Created {formatDateTime(bucket?.created_at)}
-				</p>
-			</div>
-		</div>
-
-		{#if authStore.isAdmin && bucket}
-			<div class="flex items-center gap-2">
+	<PageHeader
+		title={bucketId}
+		monoTitle
+		subtitle="{bucket?.name || 'Object Storage Bucket'} · Created {formatDateTime(bucket?.created_at)}"
+		breadcrumbs={[
+			{ label: 'Object Storage', href: '/quasar' },
+			{ label: bucketId }
+		]}
+	>
+		{#snippet badges()}
+			{#if bucket}
+				<Badge variant="neutral" mono>{bucket.backend_type}</Badge>
+			{/if}
+		{/snippet}
+		{#snippet actions()}
+			{#if authStore.isAdmin && bucket}
 				<button type="button" class="btn btn-danger-ghost" onclick={handleDeleteBucket}>
 					<Trash2 class="h-4 w-4" />
 					Delete Bucket
 				</button>
-			</div>
-		{/if}
-	</div>
+			{/if}
+		{/snippet}
+	</PageHeader>
 
 	{#if loading}
 		<div class="card p-6">
@@ -282,35 +316,15 @@
 	{:else if notFound || !bucket}
 		<div class="card p-8 text-center">
 			<p class="text-base font-semibold">Bucket "{bucketId}" was not found.</p>
-			<a href="/quasar" class="btn btn-secondary mt-4">Back to Quasar Buckets</a>
+			<a href="/quasar" class="btn btn-secondary mt-4">Back to Object Storage</a>
 		</div>
 	{:else}
-		<div class="flex gap-1 border-b" style="border-color: var(--border);" role="tablist">
-			<button
-				type="button"
-				role="tab"
-				aria-selected={activeTab === 'objects'}
-				class="border-b-2 px-4 py-2.5 text-sm font-medium"
-				style={activeTab === 'objects'
-					? 'border-color: var(--accent); color: var(--accent-text);'
-					: 'border-color: transparent; color: var(--text-muted);'}
-				onclick={() => (activeTab = 'objects')}
-			>
-				Object Inspector (Read &amp; Delete)
-			</button>
-			<button
-				type="button"
-				role="tab"
-				aria-selected={activeTab === 'config'}
-				class="border-b-2 px-4 py-2.5 text-sm font-medium"
-				style={activeTab === 'config'
-					? 'border-color: var(--accent); color: var(--accent-text);'
-					: 'border-color: transparent; color: var(--text-muted);'}
-				onclick={() => (activeTab = 'config')}
-			>
-				Bucket Configuration
-			</button>
-		</div>
+		<SectionTabs
+			tabs={detailTabs}
+			activeId={activeTab}
+			ariaLabel="Bucket workspace tabs"
+			onSelect={(id) => (activeTab = id as typeof activeTab)}
+		/>
 
 		{#if activeTab === 'objects'}
 			<div
@@ -319,8 +333,7 @@
 			>
 				<ShieldAlert class="h-4 w-4 shrink-0" style="color: var(--accent-text);" />
 				<span>
-					Data-plane safety mode: Objects can be inspected and deleted from the Admin UI, but cannot be
-					created or uploaded here.
+					Data-plane safety mode: Objects can be inspected and deleted here, but cannot be uploaded or created from the Admin UI.
 				</span>
 			</div>
 
@@ -449,7 +462,7 @@
 		{:else}
 			<div class="card">
 				<div class="card-header">
-					<h2 class="text-sm font-semibold">Bucket Settings</h2>
+					<h2 class="text-sm font-semibold">Bucket Configuration</h2>
 					{#if authStore.isAdmin}
 						<button
 							type="button"
@@ -468,27 +481,25 @@
 							<label class="label" for="bd-name">Display Name</label>
 							<input id="bd-name" class="input" disabled={!authStore.isAdmin} bind:value={bName} />
 						</div>
-						<div>
-							<label class="label" for="bd-maxobj">Max Object Size (bytes)</label>
-							<input
-								id="bd-maxobj"
-								type="number"
-								class="input font-mono"
-								disabled={!authStore.isAdmin}
-								bind:value={bMaxObjectBytes}
-							/>
-							<p class="field-hint">{formatBytes(bMaxObjectBytes)}</p>
-						</div>
+						<ByteInput
+							id="bd-maxobj"
+							label="Max Object Size"
+							defaultUnit="MiB"
+							allowZeroDefault
+							disabled={!authStore.isAdmin}
+							bind:value={bMaxObjectBytes}
+						/>
 					</div>
 
 					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 						<div>
 							<label class="label" for="bd-repl">Replication Level</label>
-							<select id="bd-repl" class="select text-xs" disabled={!authStore.isAdmin} bind:value={bReplLevel}>
-								<option value="all">all — Replicate to all selected nodes</option>
-								<option value="two">two — Maintain at least 2 copies</option>
-								<option value="one">one — Single copy (no replication)</option>
-							</select>
+							<FilterableSelect
+								id="bd-repl"
+								options={REPL_OPTIONS}
+								disabled={!authStore.isAdmin}
+								bind:value={bReplLevel}
+							/>
 						</div>
 						<div>
 							<label class="label" for="bd-minc">Minimum Copies</label>
@@ -505,69 +516,126 @@
 
 					{#if bucket.backend_type === 'internal'}
 						<div>
-							<label class="label" for="bd-nodes">Assigned Node IDs (one per line)</label>
-							<textarea
+							<label class="label" for="bd-nodes">Assigned Edge Nodes</label>
+							<FilterableMultiSelect
 								id="bd-nodes"
-								rows="3"
-								class="textarea font-mono text-xs"
+								mono
+								allowCustom
+								placeholder="Select edge nodes (leave empty to use all nodes)…"
+								options={nodeOptions}
 								disabled={!authStore.isAdmin}
-								bind:value={bNodeIdsText}
-							></textarea>
+								bind:selected={bNodeIds}
+							/>
 						</div>
 					{:else if bucket.backend_type === 'webdav'}
 						<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 							<div class="sm:col-span-2">
 								<label class="label" for="bd-url">WebDAV URL</label>
-								<input id="bd-url" class="input font-mono text-xs" disabled={!authStore.isAdmin} bind:value={bUrl} />
+								<input
+									id="bd-url"
+									class="input font-mono text-xs"
+									disabled={!authStore.isAdmin}
+									bind:value={bUrl}
+								/>
 							</div>
 							<div>
 								<label class="label" for="bd-ak">Access Key / Username</label>
-								<input id="bd-ak" class="input font-mono text-xs" disabled={!authStore.isAdmin} bind:value={bAccessKeyId} />
+								<input
+									id="bd-ak"
+									class="input font-mono text-xs"
+									disabled={!authStore.isAdmin}
+									bind:value={bAccessKeyId}
+								/>
 							</div>
 							<div>
 								<label class="label" for="bd-sec">
 									Rotate Secret {bucket.has_secret ? '(leave blank to keep current)' : ''}
 								</label>
-								<input id="bd-sec" type="password" class="input font-mono text-xs" disabled={!authStore.isAdmin} bind:value={bNewSecret} />
+								<input
+									id="bd-sec"
+									type="password"
+									class="input font-mono text-xs"
+									disabled={!authStore.isAdmin}
+									bind:value={bNewSecret}
+								/>
 							</div>
 							<div>
-								<label class="label" for="bd-kek">KEK Hint</label>
-								<input id="bd-kek" class="input font-mono text-xs" disabled={!authStore.isAdmin} bind:value={bKekHint} />
+								<label class="label" for="bd-kek">Key-Encryption-Key Hint</label>
+								<input
+									id="bd-kek"
+									class="input font-mono text-xs"
+									disabled={!authStore.isAdmin}
+									bind:value={bKekHint}
+								/>
 							</div>
 						</div>
 					{:else}
 						<div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
 							<div>
 								<label class="label" for="bd-ep">S3 Endpoint</label>
-								<input id="bd-ep" class="input font-mono text-xs" disabled={!authStore.isAdmin} bind:value={bEndpoint} />
+								<input
+									id="bd-ep"
+									class="input font-mono text-xs"
+									disabled={!authStore.isAdmin}
+									bind:value={bEndpoint}
+								/>
 							</div>
 							<div>
 								<label class="label" for="bd-rb">Remote Bucket</label>
-								<input id="bd-rb" class="input font-mono text-xs" disabled={!authStore.isAdmin} bind:value={bRemoteBucket} />
+								<input
+									id="bd-rb"
+									class="input font-mono text-xs"
+									disabled={!authStore.isAdmin}
+									bind:value={bRemoteBucket}
+								/>
 							</div>
 							<div>
 								<label class="label" for="bd-reg">Region</label>
-								<input id="bd-reg" class="input font-mono text-xs" disabled={!authStore.isAdmin} bind:value={bRegion} />
+								<input
+									id="bd-reg"
+									class="input font-mono text-xs"
+									disabled={!authStore.isAdmin}
+									bind:value={bRegion}
+								/>
 							</div>
 							<div>
 								<label class="label" for="bd-s3-ak">Access Key ID</label>
-								<input id="bd-s3-ak" class="input font-mono text-xs" disabled={!authStore.isAdmin} bind:value={bAccessKeyId} />
+								<input
+									id="bd-s3-ak"
+									class="input font-mono text-xs"
+									disabled={!authStore.isAdmin}
+									bind:value={bAccessKeyId}
+								/>
 							</div>
 							<div>
 								<label class="label" for="bd-s3-sec">
-									Rotate Secret {bucket.has_secret ? '(keep blank to preserve)' : ''}
+									Rotate Secret {bucket.has_secret ? '(leave blank to keep current)' : ''}
 								</label>
-								<input id="bd-s3-sec" type="password" class="input font-mono text-xs" disabled={!authStore.isAdmin} bind:value={bNewSecret} />
+								<input
+									id="bd-s3-sec"
+									type="password"
+									class="input font-mono text-xs"
+									disabled={!authStore.isAdmin}
+									bind:value={bNewSecret}
+								/>
 							</div>
 							<div>
-								<label class="label" for="bd-s3-kek">KEK Hint</label>
-								<input id="bd-s3-kek" class="input font-mono text-xs" disabled={!authStore.isAdmin} bind:value={bKekHint} />
+								<label class="label" for="bd-s3-kek">Key-Encryption-Key Hint</label>
+								<input
+									id="bd-s3-kek"
+									class="input font-mono text-xs"
+									disabled={!authStore.isAdmin}
+									bind:value={bKekHint}
+								/>
 							</div>
 						</div>
-						<label class="inline-flex cursor-pointer items-center gap-2 text-xs font-medium">
-							<input type="checkbox" disabled={!authStore.isAdmin} bind:checked={bPathStyle} />
-							Path-Style S3 Requests
-						</label>
+						<ToggleSwitch
+							label="Use Path-Style S3 URLs"
+							description="Send bucket names in the URL path instead of the subdomain."
+							disabled={!authStore.isAdmin}
+							compact
+							bind:checked={bPathStyle}
+						/>
 					{/if}
 				</div>
 			</div>

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { page } from '$app/state';
 	import {
 		Sparkles,
 		Plus,
@@ -9,108 +10,129 @@
 		Table2,
 		Layers,
 		CheckCircle2,
-		XCircle
+		XCircle,
+		Wand2
 	} from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { splitLinesOrCommas } from '$lib/format';
-	import { Badge, DataTable, Modal } from '$lib/components';
-	import type { ColumnDef } from '$lib/components';
+	import {
+		Badge,
+		CollapsibleSection,
+		DataTable,
+		FilterableSelect,
+		Modal,
+		PageHeader,
+		SectionTabs,
+		ToggleSwitch
+	} from '$lib/components';
+	import type { ColumnDef, SectionTabItem, SelectOption } from '$lib/components';
 	import type { AuroraMap, DomainConfig } from '$lib/types';
 
-	const STATIC_FIELDS = [
-		'path',
-		'method',
-		'host',
-		'scheme',
-		'query',
-		'uri',
-		'ip',
-		'country',
-		'continent',
-		'tls_version',
-		'time.hour',
-		'time.weekday'
-	] as const;
+	const EDGE_COMPUTE_TABS: SectionTabItem[] = [
+		{ id: 'auroras', label: 'Edge Rules (Aurora)', href: '/auroras' },
+		{ id: 'flares', label: 'Edge Functions (Flares)', href: '/flares' }
+	];
 
-	// All 10 dynamic condition prefixes from internal/aurora/types.go
 	const DYNAMIC_PREFIXES = [
-		{ prefix: 'header.', placeholder: 'User-Agent', label: 'header.*' },
-		{ prefix: 'query.', placeholder: 'token', label: 'query.*' },
-		{ prefix: 'cookie.', placeholder: 'session_id', label: 'cookie.*' },
-		{ prefix: 'map.', placeholder: 'blocked_ips', label: 'map.*' },
-		{ prefix: 'jwt.', placeholder: 'sub', label: 'jwt.*' },
-		{ prefix: 'session.', placeholder: 'user_id', label: 'session.*' },
-		{ prefix: 'ctx.', placeholder: 'computed_sig', label: 'ctx.*' },
-		{ prefix: 'kv.', placeholder: 'feature_flag', label: 'kv.*' },
-		{ prefix: 'secret.', placeholder: 'api_key', label: 'secret.*' },
-		{ prefix: 'body.json.', placeholder: 'user.role', label: 'body.json.*' }
+		{ prefix: 'header.', label: 'Request Header', placeholder: 'User-Agent', description: 'Match a specific HTTP request header' },
+		{ prefix: 'query.', label: 'Query Parameter', placeholder: 'token', description: 'Match a URL query string parameter' },
+		{ prefix: 'cookie.', label: 'Cookie Value', placeholder: 'session_id', description: 'Match a named browser cookie' },
+		{ prefix: 'map.', label: 'Lookup Table Value', placeholder: 'redirects_map', description: 'Read from an Aurora lookup table' },
+		{ prefix: 'jwt.', label: 'JWT Claim', placeholder: 'sub', description: 'Read a verified JWT claim' },
+		{ prefix: 'session.', label: 'Session Field', placeholder: 'user_id', description: 'Read a Halo/edge session attribute' },
+		{ prefix: 'ctx.', label: 'Context Variable', placeholder: 'computed_sig', description: 'Read a value stored by a previous action' },
+		{ prefix: 'kv.', label: 'Edge KV Key', placeholder: 'feature_flag', description: 'Look up a key in domain Edge KV' },
+		{ prefix: 'secret.', label: 'Domain Secret', placeholder: 'api_key', description: 'Compare against an encrypted domain secret' },
+		{ prefix: 'body.json.', label: 'JSON Body Field', placeholder: 'user.role', description: 'Extract a dot-path field from JSON request body' }
 	] as const;
 
-	// All 16 operators from internal/aurora/types.go
-	const OPERATORS = [
-		'eq',
-		'ne',
-		'contains',
-		'starts_with',
-		'ends_with',
-		'regex',
-		'in',
-		'not_in',
-		'gt',
-		'gte',
-		'lt',
-		'lte',
-		'cidr',
-		'exists',
-		'not_exists',
-		'map_lookup'
-	] as const;
+	const FIELD_OPTIONS: SelectOption[] = [
+		{ value: 'path', label: 'Request Path', badge: 'path', group: 'Request & Visitor' },
+		{ value: 'method', label: 'HTTP Method', badge: 'method', group: 'Request & Visitor' },
+		{ value: 'host', label: 'Host Header', badge: 'host', group: 'Request & Visitor' },
+		{ value: 'scheme', label: 'URL Scheme (http/https)', badge: 'scheme', group: 'Request & Visitor' },
+		{ value: 'query', label: 'Full Query String', badge: 'query', group: 'Request & Visitor' },
+		{ value: 'uri', label: 'Full Request URI', badge: 'uri', group: 'Request & Visitor' },
+		{ value: 'ip', label: 'Visitor IP Address', badge: 'ip', group: 'Request & Visitor' },
+		{ value: 'country', label: 'Visitor Country (ISO-2)', badge: 'country', group: 'Request & Visitor' },
+		{ value: 'continent', label: 'Visitor Continent', badge: 'continent', group: 'Request & Visitor' },
+		{ value: 'tls_version', label: 'TLS Version', badge: 'tls_version', group: 'Request & Visitor' },
+		{ value: 'time.hour', label: 'UTC Hour (0–23)', badge: 'time.hour', group: 'Time' },
+		{ value: 'time.weekday', label: 'UTC Weekday (0–6)', badge: 'time.weekday', group: 'Time' },
+		...DYNAMIC_PREFIXES.map((p) => ({
+			value: p.prefix,
+			label: `${p.label} (${p.prefix}*)`,
+			description: p.description,
+			badge: `${p.prefix}*`,
+			group: 'Dynamic Key / Path'
+		}))
+	];
 
-	// All 34 actions from internal/aurora/types.go
-	const ACTION_GROUPS = [
-		{
-			group: 'Traffic & Response',
-			actions: [
-				'redirect',
-				'rewrite',
-				'route',
-				'block',
-				'respond',
-				'set_header',
-				'set_request_header',
-				'remove_header',
-				'set_cookie'
-			]
-		},
-		{
-			group: 'Crypto & Auth',
-			actions: ['sign_jwt', 'compute_hmac', 'hash', 'encrypt_aes', 'decrypt_aes', 'random_bytes']
-		},
-		{
-			group: 'Encoding & Parsing',
-			actions: [
-				'decode_json',
-				'base64_encode',
-				'base64_decode',
-				'base32_encode',
-				'base32_decode',
-				'base36_encode',
-				'base36_decode',
-				'base62_encode',
-				'base62_decode',
-				'hex_encode',
-				'hex_decode',
-				'url_encode',
-				'url_decode'
-			]
-		},
-		{
-			group: 'Identifiers & Time',
-			actions: ['uuid', 'ulid', 'snowflake', 'nanoid', 'ksuid', 'timestamp']
-		}
-	] as const;
+	const OPERATOR_OPTIONS: SelectOption[] = [
+		{ value: 'eq', label: 'equals', badge: 'eq' },
+		{ value: 'ne', label: 'does not equal', badge: 'ne' },
+		{ value: 'contains', label: 'contains', badge: 'contains' },
+		{ value: 'starts_with', label: 'starts with', badge: 'starts_with' },
+		{ value: 'ends_with', label: 'ends with', badge: 'ends_with' },
+		{ value: 'regex', label: 'matches regex', badge: 'regex' },
+		{ value: 'in', label: 'is in list (comma-separated)', badge: 'in' },
+		{ value: 'not_in', label: 'is not in list', badge: 'not_in' },
+		{ value: 'cidr', label: 'is in IP range (CIDR)', badge: 'cidr' },
+		{ value: 'gt', label: 'greater than (>)', badge: 'gt' },
+		{ value: 'gte', label: 'greater or equal (>=)', badge: 'gte' },
+		{ value: 'lt', label: 'less than (<)', badge: 'lt' },
+		{ value: 'lte', label: 'less or equal (<=)', badge: 'lte' },
+		{ value: 'exists', label: 'exists (is present)', badge: 'exists' },
+		{ value: 'not_exists', label: 'does not exist', badge: 'not_exists' },
+		{ value: 'map_lookup', label: 'exists in lookup table', badge: 'map_lookup' }
+	];
+
+	const ACTION_OPTIONS: SelectOption[] = [
+		// Traffic & Response
+		{ value: 'redirect', label: 'Redirect Visitor', badge: 'redirect', group: 'Traffic & Response' },
+		{ value: 'rewrite', label: 'Rewrite Request Path', badge: 'rewrite', group: 'Traffic & Response' },
+		{ value: 'route', label: 'Route to Target (Origin / Static / Function)', badge: 'route', group: 'Traffic & Response' },
+		{ value: 'block', label: 'Block Request', badge: 'block', group: 'Traffic & Response' },
+		{ value: 'respond', label: 'Return Custom Response', badge: 'respond', group: 'Traffic & Response' },
+		{ value: 'set_header', label: 'Set Response Header', badge: 'set_header', group: 'Traffic & Response' },
+		{ value: 'set_request_header', label: 'Set Upstream Request Header', badge: 'set_request_header', group: 'Traffic & Response' },
+		{ value: 'remove_header', label: 'Remove Header', badge: 'remove_header', group: 'Traffic & Response' },
+		{ value: 'set_cookie', label: 'Set Browser Cookie', badge: 'set_cookie', group: 'Traffic & Response' },
+		// Crypto & Auth
+		{ value: 'sign_jwt', label: 'Sign JWT Token', badge: 'sign_jwt', group: 'Crypto & Auth' },
+		{ value: 'compute_hmac', label: 'Compute HMAC Signature', badge: 'compute_hmac', group: 'Crypto & Auth' },
+		{ value: 'hash', label: 'Compute Cryptographic Hash', badge: 'hash', group: 'Crypto & Auth' },
+		{ value: 'encrypt_aes', label: 'Encrypt (AES-GCM)', badge: 'encrypt_aes', group: 'Crypto & Auth' },
+		{ value: 'decrypt_aes', label: 'Decrypt (AES-GCM)', badge: 'decrypt_aes', group: 'Crypto & Auth' },
+		{ value: 'random_bytes', label: 'Generate Random Bytes', badge: 'random_bytes', group: 'Crypto & Auth' },
+		// Encoding & Parsing
+		{ value: 'decode_json', label: 'Parse JSON Field', badge: 'decode_json', group: 'Encoding & Parsing' },
+		{ value: 'base64_encode', label: 'Base64 Encode', badge: 'base64_encode', group: 'Encoding & Parsing' },
+		{ value: 'base64_decode', label: 'Base64 Decode', badge: 'base64_decode', group: 'Encoding & Parsing' },
+		{ value: 'base32_encode', label: 'Base32 Encode', badge: 'base32_encode', group: 'Encoding & Parsing' },
+		{ value: 'base32_decode', label: 'Base32 Decode', badge: 'base32_decode', group: 'Encoding & Parsing' },
+		{ value: 'base36_encode', label: 'Base36 Encode', badge: 'base36_encode', group: 'Encoding & Parsing' },
+		{ value: 'base36_decode', label: 'Base36 Decode', badge: 'base36_decode', group: 'Encoding & Parsing' },
+		{ value: 'base62_encode', label: 'Base62 Encode', badge: 'base62_encode', group: 'Encoding & Parsing' },
+		{ value: 'base62_decode', label: 'Base62 Decode', badge: 'base62_decode', group: 'Encoding & Parsing' },
+		{ value: 'hex_encode', label: 'Hex Encode', badge: 'hex_encode', group: 'Encoding & Parsing' },
+		{ value: 'hex_decode', label: 'Hex Decode', badge: 'hex_decode', group: 'Encoding & Parsing' },
+		{ value: 'url_encode', label: 'URL Encode', badge: 'url_encode', group: 'Encoding & Parsing' },
+		{ value: 'url_decode', label: 'URL Decode', badge: 'url_decode', group: 'Encoding & Parsing' },
+		// Identifiers & Time
+		{ value: 'uuid', label: 'Generate UUID', badge: 'uuid', group: 'Identifiers & Time' },
+		{ value: 'ulid', label: 'Generate ULID', badge: 'ulid', group: 'Identifiers & Time' },
+		{ value: 'snowflake', label: 'Generate Snowflake ID', badge: 'snowflake', group: 'Identifiers & Time' },
+		{ value: 'nanoid', label: 'Generate NanoID', badge: 'nanoid', group: 'Identifiers & Time' },
+		{ value: 'ksuid', label: 'Generate KSUID', badge: 'ksuid', group: 'Identifiers & Time' },
+		{ value: 'timestamp', label: 'Current Timestamp', badge: 'timestamp', group: 'Identifiers & Time' }
+	];
+
+	const SIM_METHODS: SelectOption[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].map(
+		(m) => ({ value: m, label: m })
+	);
 
 	interface WireCondition {
 		field: string;
@@ -148,7 +170,7 @@
 	}
 
 	interface EditableCondition {
-		fieldMode: string; // static field name OR dynamic prefix like 'header.'
+		fieldMode: string;
 		fieldSuffix: string;
 		operator: string;
 		value: string;
@@ -197,6 +219,7 @@
 
 	// Rule Modal
 	let ruleModalOpen = $state(false);
+	let ruleAdvancedOpen = $state(false);
 	let editingRule = $state<WireRule | null>(null);
 	let savingRule = $state(false);
 	let ruleError = $state('');
@@ -225,6 +248,14 @@
 	let simHeadersText = $state('User-Agent: Mozilla/5.0');
 	let simRunning = $state(false);
 	let simResult = $state<SimulateResponse | null>(null);
+
+	let domainOptions = $derived<SelectOption[]>(
+		domains.map((d) => ({
+			value: d.domain,
+			label: d.domain,
+			description: d.origin || (d.redirect_to ? `Redirect → ${d.redirect_to}` : 'Site')
+		}))
+	);
 
 	function parseKVLines(raw: string): Record<string, string> {
 		const out: Record<string, string> = {};
@@ -264,7 +295,7 @@
 		return {
 			type,
 			url: '',
-			status: type === 'redirect' ? 302 : type === 'block' ? 403 : 200,
+			status: type === 'redirect' ? 301 : type === 'block' ? 403 : 200,
 			path: '',
 			headersText: '',
 			headerNamesText: '',
@@ -326,12 +357,37 @@
 		return out;
 	}
 
+	let humanPreview = $derived.by(() => {
+		const condParts = ruleConditions.map((c) => {
+			const fieldLabel = isDynamicPrefix(c.fieldMode)
+				? `${c.fieldMode}${c.fieldSuffix || '<key>'}`
+				: (FIELD_OPTIONS.find((f) => f.value === c.fieldMode)?.label ?? c.fieldMode);
+			const opLabel = OPERATOR_OPTIONS.find((o) => o.value === c.operator)?.label ?? c.operator;
+			const neg = c.negate ? 'NOT ' : '';
+			const val =
+				c.operator === 'exists' || c.operator === 'not_exists' ? '' : ` "${c.value || '…'}"`;
+			return `${neg}${fieldLabel} ${opLabel}${val}`;
+		});
+		const actParts = ruleActions.map((a) => {
+			const label = ACTION_OPTIONS.find((o) => o.value === a.type)?.label ?? a.type;
+			if (a.type === 'redirect') return `${label} (${a.status || 302}) to ${a.url || '…'}`;
+			if (a.type === 'rewrite') return `${label} to ${a.path || '…'}`;
+			if (a.type === 'route') return `Route to ${a.target || '…'}`;
+			if (a.type === 'block') return `Block with HTTP ${a.status || 403}`;
+			return label;
+		});
+		return `WHEN ${condParts.join(' AND ') || '(always)'} → THEN ${actParts.join(', ') || '(no action)'}`;
+	});
+
 	async function loadDomains() {
 		loading = true;
 		try {
 			const list = await api.get<DomainConfig[]>('/api/v1/domains');
 			domains = list ?? [];
-			if (!selectedDomain && domains.length > 0) {
+			const urlDomain = page.url.searchParams.get('domain');
+			if (urlDomain && domains.some((d) => d.domain === urlDomain)) {
+				selectedDomain = urlDomain;
+			} else if (!selectedDomain && domains.length > 0) {
 				selectedDomain = domains[0].domain;
 			}
 			if (selectedDomain) {
@@ -349,17 +405,19 @@
 		loading = true;
 		try {
 			const [ruleResp, mapResp] = await Promise.all([
-				api.get<WireRule[] | { rules?: WireRule[] }>(`/api/v1/domains/${enc(domain)}/auroras`).catch(
-					() => [] as WireRule[]
-				),
-				api.get<AuroraMap[]>(`/api/v1/domains/${enc(domain)}/aurora-maps`).catch(() => [] as AuroraMap[])
+				api
+					.get<WireRule[] | { rules?: WireRule[] }>(`/api/v1/domains/${enc(domain)}/auroras`)
+					.catch(() => [] as WireRule[]),
+				api
+					.get<AuroraMap[]>(`/api/v1/domains/${enc(domain)}/aurora-maps`)
+					.catch(() => [] as AuroraMap[])
 			]);
 			const rawRules = Array.isArray(ruleResp) ? ruleResp : (ruleResp?.rules ?? []);
 			rules = [...rawRules].sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
 			maps = (mapResp ?? []).map((m) => ({ ...m }));
 			simResult = null;
 		} catch (err) {
-			toastStore.error(err instanceof ApiError ? err.message : 'Failed to load Aurora data');
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to load edge rules');
 		} finally {
 			loading = false;
 		}
@@ -369,17 +427,52 @@
 		loadDomains();
 	});
 
-	function openCreateRule() {
+	function openCreateRule(recipe?: 'redirect' | 'headers' | 'block-geo' | 'route') {
 		editingRule = null;
 		ruleError = '';
 		ruleId = '';
-		ruleName = '';
+		ruleAdvancedOpen = false;
 		rulePosition = rules.length > 0 ? Math.max(...rules.map((r) => r.position ?? 0)) + 10 : 10;
 		ruleEnabled = true;
-		ruleConditions = [
-			{ fieldMode: 'path', fieldSuffix: '', operator: 'starts_with', value: '/', negate: false }
-		];
-		ruleActions = [emptyAction('set_header')];
+
+		if (recipe === 'redirect') {
+			ruleName = 'Redirect legacy path';
+			ruleConditions = [
+				{ fieldMode: 'path', fieldSuffix: '', operator: 'starts_with', value: '/old', negate: false }
+			];
+			ruleActions = [{ ...emptyAction('redirect'), status: 301, url: `https://${selectedDomain || 'example.com'}/new` }];
+		} else if (recipe === 'headers') {
+			ruleName = 'Add security headers';
+			ruleConditions = [
+				{ fieldMode: 'path', fieldSuffix: '', operator: 'starts_with', value: '/', negate: false }
+			];
+			ruleActions = [
+				{
+					...emptyAction('set_header'),
+					headersText:
+						'X-Frame-Options: DENY\nReferrer-Policy: strict-origin-when-cross-origin\nX-Content-Type-Options: nosniff'
+				}
+			];
+		} else if (recipe === 'block-geo') {
+			ruleName = 'Block traffic by country';
+			ruleConditions = [
+				{ fieldMode: 'country', fieldSuffix: '', operator: 'in', value: 'XX, YY', negate: false }
+			];
+			ruleActions = [{ ...emptyAction('block'), status: 403, body: 'Access denied from your region.' }];
+		} else if (recipe === 'route') {
+			ruleName = 'Route path to backend';
+			ruleConditions = [
+				{ fieldMode: 'path', fieldSuffix: '', operator: 'starts_with', value: '/api/', negate: false }
+			];
+			ruleActions = [{ ...emptyAction('route'), target: 'origin://api-backend' }];
+		} else {
+			ruleName = '';
+			ruleConditions = [
+				{ fieldMode: 'path', fieldSuffix: '', operator: 'starts_with', value: '/', negate: false }
+			];
+			ruleActions = [emptyAction('set_header')];
+		}
+
 		ruleModalOpen = true;
 	}
 
@@ -390,6 +483,7 @@
 		ruleName = r.name;
 		rulePosition = r.position ?? 0;
 		ruleEnabled = Boolean(r.enabled);
+		ruleAdvancedOpen = false;
 		ruleConditions = (r.conditions ?? []).map((c) => {
 			const { mode, suffix } = splitField(c.field);
 			return {
@@ -436,10 +530,10 @@
 					`/api/v1/domains/${enc(selectedDomain)}/auroras/${enc(editingRule.id)}`,
 					payload
 				);
-				toastStore.success(`Updated rule "${ruleName}".`);
+				toastStore.success(`Updated edge rule "${ruleName}".`);
 			} else {
 				await api.post(`/api/v1/domains/${enc(selectedDomain)}/auroras`, payload);
-				toastStore.success(`Created rule "${ruleName}".`);
+				toastStore.success(`Created edge rule "${ruleName}".`);
 			}
 			ruleModalOpen = false;
 			await loadDomainData(selectedDomain);
@@ -452,23 +546,23 @@
 
 	async function handleDeleteRule(r: WireRule) {
 		const ok = await confirmStore.ask({
-			title: `Delete Aurora rule "${r.name}"?`,
+			title: `Delete edge rule "${r.name}"?`,
 			message: `Remove rule "${r.name}" from ${selectedDomain}?`,
-			confirmLabel: 'Delete rule',
+			confirmLabel: 'Delete Rule',
 			danger: true
 		});
 		if (!ok) return;
 
 		try {
 			await api.del(`/api/v1/domains/${enc(selectedDomain)}/auroras/${enc(r.id)}`);
-			toastStore.success(`Deleted rule "${r.name}".`);
+			toastStore.success(`Deleted edge rule "${r.name}".`);
 			await loadDomainData(selectedDomain);
 		} catch (err) {
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to delete rule');
 		}
 	}
 
-	// Aurora Maps CRUD
+	// Lookup Tables (Aurora Maps) CRUD
 	function openCreateMap() {
 		editingMap = null;
 		mapError = '';
@@ -491,7 +585,7 @@
 		mapError = '';
 		const name = mapName.trim();
 		if (!name) {
-			mapError = 'Map name is required.';
+			mapError = 'Table name is required.';
 			return;
 		}
 		const entries: Record<string, string> = {};
@@ -506,18 +600,18 @@
 					name: editingMap.name,
 					entries
 				});
-				toastStore.success(`Updated Aurora map "${editingMap.name}".`);
+				toastStore.success(`Updated lookup table "${editingMap.name}".`);
 			} else {
 				await api.post(`/api/v1/domains/${enc(selectedDomain)}/aurora-maps`, {
 					name,
 					entries
 				});
-				toastStore.success(`Created Aurora map "${name}".`);
+				toastStore.success(`Created lookup table "${name}".`);
 			}
 			mapModalOpen = false;
 			await loadDomainData(selectedDomain);
 		} catch (err) {
-			mapError = err instanceof ApiError ? err.message : 'Failed to save Aurora map';
+			mapError = err instanceof ApiError ? err.message : 'Failed to save lookup table';
 		} finally {
 			savingMap = false;
 		}
@@ -525,19 +619,19 @@
 
 	async function handleDeleteMap(m: MapRow) {
 		const ok = await confirmStore.ask({
-			title: `Delete Aurora map "${m.name}"?`,
-			message: `Rules referencing map.${m.name} or map_lookup "${m.name}" will no longer match entries.`,
-			confirmLabel: 'Delete map',
+			title: `Delete lookup table "${m.name}"?`,
+			message: `Rules referencing map.${m.name} or map_lookup "${m.name}" will stop matching entries.`,
+			confirmLabel: 'Delete Table',
 			danger: true
 		});
 		if (!ok) return;
 
 		try {
 			await api.del(`/api/v1/domains/${enc(selectedDomain)}/aurora-maps/${enc(m.name)}`);
-			toastStore.success(`Deleted Aurora map "${m.name}".`);
+			toastStore.success(`Deleted lookup table "${m.name}".`);
 			await loadDomainData(selectedDomain);
 		} catch (err) {
-			toastStore.error(err instanceof ApiError ? err.message : 'Failed to delete map');
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to delete lookup table');
 		}
 	}
 
@@ -586,7 +680,6 @@
 			timestamp: ['algorithm', 'output']
 		};
 		if (type in map) return map[type].includes(field);
-		// Encoding & ID actions (base64/32/36/62/hex/url encode/decode, uuid, ulid, snowflake, ksuid)
 		if (type.endsWith('_encode') || type.endsWith('_decode')) {
 			return field === 'input' || field === 'output' || field === 'config';
 		}
@@ -594,16 +687,16 @@
 	}
 
 	const ruleColumns: ColumnDef<WireRule>[] = [
-		{ key: 'position', label: 'Pos', sortable: true },
+		{ key: 'position', label: 'Order', sortable: true },
 		{ key: 'name', label: 'Rule', sortable: true },
 		{ key: 'enabled', label: 'State', sortable: true, sortValue: (r) => (r.enabled ? 1 : 0) },
-		{ key: 'conditions', label: 'Conditions', hideOnMobile: true },
-		{ key: 'actions', label: 'Actions' },
+		{ key: 'conditions', label: 'When (Conditions)', hideOnMobile: true },
+		{ key: 'actions', label: 'Then (Actions)' },
 		{ key: 'ops', label: 'Manage', align: 'right' }
 	];
 
 	const mapColumns: ColumnDef<MapRow>[] = [
-		{ key: 'name', label: 'Map Name', sortable: true },
+		{ key: 'name', label: 'Lookup Table', sortable: true },
 		{
 			key: 'entries',
 			label: 'Entries',
@@ -616,90 +709,116 @@
 </script>
 
 <svelte:head>
-	<title>Aurora Rules &amp; Maps · Flaron Admin</title>
+	<title>Edge Rules (Aurora) · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div>
-			<h1 class="text-2xl font-bold tracking-tight">Aurora Rules &amp; Maps</h1>
-			<p class="mt-1 text-sm" style="color: var(--text-muted);">
-				Programmable edge request/response rules, Raft-replicated lookup maps, and live rule simulator.
-			</p>
-		</div>
-
-		<div class="flex flex-wrap items-center gap-2">
-			<label class="sr-only" for="aurora-domain-select">Select domain</label>
-			<select
-				id="aurora-domain-select"
-				class="select !w-56 font-mono text-xs"
-				bind:value={selectedDomain}
-				onchange={() => loadDomainData(selectedDomain)}
-			>
-				{#if domains.length === 0}
-					<option value="">No domains configured</option>
-				{:else}
-					{#each domains as d (d.domain)}
-						<option value={d.domain}>{d.domain}</option>
-					{/each}
-				{/if}
-			</select>
+	<PageHeader
+		title="Edge Rules & Functions"
+		subtitle="Modify requests, redirect paths, set security headers, or run lookup tables at every edge node."
+	>
+		{#snippet actions()}
+			<div class="w-56">
+				<FilterableSelect
+					id="aurora-domain-select"
+					ariaLabel="Select site"
+					size="sm"
+					mono
+					placeholder="Select a site…"
+					options={domainOptions}
+					bind:value={selectedDomain}
+					onchange={(v) => loadDomainData(v)}
+				/>
+			</div>
 
 			{#if activeTab === 'rules' && selectedDomain}
-				<button type="button" class="btn btn-primary" onclick={openCreateRule}>
+				<button type="button" class="btn btn-primary" onclick={() => openCreateRule()}>
 					<Plus class="h-4 w-4" />
 					New Rule
 				</button>
 			{:else if activeTab === 'maps' && selectedDomain}
 				<button type="button" class="btn btn-primary" onclick={openCreateMap}>
 					<Plus class="h-4 w-4" />
-					New Aurora Map
+					New Lookup Table
 				</button>
 			{/if}
-		</div>
-	</div>
+		{/snippet}
+	</PageHeader>
 
-	<!-- Tabs -->
-	<div class="flex flex-wrap gap-1 border-b" style="border-color: var(--border);" role="tablist">
-		<button
-			type="button"
-			role="tab"
-			aria-selected={activeTab === 'rules'}
-			class="inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors"
-			style={activeTab === 'rules'
-				? 'border-color: var(--accent); color: var(--accent-text);'
-				: 'border-color: transparent; color: var(--text-muted);'}
-			onclick={() => (activeTab = 'rules')}
+	<SectionTabs
+		tabs={EDGE_COMPUTE_TABS}
+		activeId="auroras"
+		ariaLabel="Edge Rules and Functions"
+	/>
+
+	<!-- Sub-mode pills -->
+	<div class="flex flex-wrap items-center justify-between gap-3">
+		<div
+			class="inline-flex rounded-lg border p-1"
+			style="border-color: var(--border); background: var(--bg-raised);"
+			role="tablist"
 		>
-			<Layers class="h-4 w-4" />
-			Rules ({rules.length})
-		</button>
-		<button
-			type="button"
-			role="tab"
-			aria-selected={activeTab === 'maps'}
-			class="inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors"
-			style={activeTab === 'maps'
-				? 'border-color: var(--accent); color: var(--accent-text);'
-				: 'border-color: transparent; color: var(--text-muted);'}
-			onclick={() => (activeTab = 'maps')}
-		>
-			<Table2 class="h-4 w-4" />
-			Aurora Maps ({maps.length})
-		</button>
-		<button
-			type="button"
-			role="tab"
-			aria-selected={activeTab === 'simulator'}
-			class="inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors"
-			style={activeTab === 'simulator'
-				? 'border-color: var(--accent); color: var(--accent-text);'
-				: 'border-color: transparent; color: var(--text-muted);'}
-			onclick={() => (activeTab = 'simulator')}
-		>
-			<Play class="h-4 w-4" />
-			Simulator
-		</button>
+			<button
+				type="button"
+				role="tab"
+				aria-selected={activeTab === 'rules'}
+				class="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+				style={activeTab === 'rules'
+					? 'background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--shadow-sm);'
+					: 'color: var(--text-muted);'}
+				onclick={() => (activeTab = 'rules')}
+			>
+				<Layers class="h-3.5 w-3.5" />
+				Rules ({rules.length})
+			</button>
+			<button
+				type="button"
+				role="tab"
+				aria-selected={activeTab === 'maps'}
+				class="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+				style={activeTab === 'maps'
+					? 'background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--shadow-sm);'
+					: 'color: var(--text-muted);'}
+				onclick={() => (activeTab = 'maps')}
+			>
+				<Table2 class="h-3.5 w-3.5" />
+				Lookup Tables ({maps.length})
+			</button>
+			<button
+				type="button"
+				role="tab"
+				aria-selected={activeTab === 'simulator'}
+				class="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+				style={activeTab === 'simulator'
+					? 'background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--shadow-sm);'
+					: 'color: var(--text-muted);'}
+				onclick={() => (activeTab = 'simulator')}
+			>
+				<Play class="h-3.5 w-3.5" />
+				Test Simulator
+			</button>
+		</div>
+
+		{#if activeTab === 'rules' && selectedDomain}
+			<div class="flex flex-wrap items-center gap-1.5">
+				<span class="inline-flex items-center gap-1 text-xs" style="color: var(--text-muted);">
+					<Wand2 class="h-3.5 w-3.5" />
+					Starter recipes:
+				</span>
+				<button type="button" class="btn btn-sm btn-secondary" onclick={() => openCreateRule('redirect')}>
+					Redirect Path
+				</button>
+				<button type="button" class="btn btn-sm btn-secondary" onclick={() => openCreateRule('headers')}>
+					Security Headers
+				</button>
+				<button type="button" class="btn btn-sm btn-secondary" onclick={() => openCreateRule('block-geo')}>
+					Geo Block
+				</button>
+				<button type="button" class="btn btn-sm btn-secondary" onclick={() => openCreateRule('route')}>
+					Route Path
+				</button>
+			</div>
+		{/if}
 	</div>
 
 	{#if activeTab === 'rules'}
@@ -708,12 +827,29 @@
 			columns={ruleColumns}
 			rowKey={(r) => r.id || r.name}
 			defaultSort="position"
-			searchPlaceholder="Search rules by name, field, operator, or action…"
+			searchPlaceholder="Filter rules by name, condition, or action…"
 			searchText={(r) => JSON.stringify(r)}
 			{loading}
-			emptyTitle="No Aurora rules for {selectedDomain || 'this domain'}"
-			emptyDescription="Create an Aurora rule to rewrite, route, transform headers, verify JWTs, or perform O(1) map lookups at the edge."
+			emptyTitle="No edge rules for {selectedDomain || 'this site'}"
+			emptyDescription="Create an if-this-then-that rule to redirect paths, add headers, block regions, or route traffic."
 		>
+			{#snippet emptyAction()}
+				{#if selectedDomain}
+					<div class="flex flex-wrap justify-center gap-2">
+						<button type="button" class="btn btn-primary" onclick={() => openCreateRule('redirect')}>
+							<Wand2 class="h-4 w-4" />
+							Redirect Recipe
+						</button>
+						<button type="button" class="btn btn-secondary" onclick={() => openCreateRule('headers')}>
+							Security Headers
+						</button>
+						<button type="button" class="btn btn-secondary" onclick={() => openCreateRule()}>
+							Blank Rule
+						</button>
+					</div>
+				{/if}
+			{/snippet}
+
 			{#snippet rowSnippet(row)}
 				<td class="px-4 py-3 font-mono text-xs" style="color: var(--text-muted);">
 					#{row.position}
@@ -724,7 +860,7 @@
 				</td>
 				<td class="px-4 py-3">
 					<Badge variant={row.enabled ? 'success' : 'neutral'} dot>
-						{row.enabled ? 'Enabled' : 'Disabled'}
+						{row.enabled ? 'Active' : 'Paused'}
 					</Badge>
 				</td>
 				<td class="hidden max-w-xs px-4 py-3 md:table-cell">
@@ -739,7 +875,7 @@
 				<td class="px-4 py-3">
 					<div class="flex flex-wrap gap-1">
 						{#each row.actions ?? [] as a, idx (idx)}
-							<Badge variant="primary" mono>{a.type}</Badge>
+							<Badge variant="neutral" mono>{a.type}</Badge>
 						{/each}
 					</div>
 				</td>
@@ -767,17 +903,27 @@
 			columns={mapColumns}
 			rowKey={(r) => r.name}
 			defaultSort="name"
-			searchPlaceholder="Search Aurora maps by name or entry key…"
-			searchText={(r) => [r.name, ...Object.keys(r.entries ?? {}), ...Object.values(r.entries ?? {})].join(' ')}
+			searchPlaceholder="Filter lookup tables by name or key…"
+			searchText={(r) =>
+				[r.name, ...Object.keys(r.entries ?? {}), ...Object.values(r.entries ?? {})].join(' ')}
 			{loading}
-			emptyTitle="No Aurora maps for {selectedDomain || 'this domain'}"
-			emptyDescription="Create an O(1) lookup map referenced by map.* conditions or the map_lookup operator."
+			emptyTitle="No lookup tables for {selectedDomain || 'this site'}"
+			emptyDescription="Store key-value pairs (such as bulk redirect maps or allowlists) that Edge Rules can look up instantly."
 		>
+			{#snippet emptyAction()}
+				{#if selectedDomain}
+					<button type="button" class="btn btn-primary" onclick={openCreateMap}>
+						<Plus class="h-4 w-4" />
+						Create Lookup Table
+					</button>
+				{/if}
+			{/snippet}
+
 			{#snippet rowSnippet(row)}
 				{@const keys = Object.keys(row.entries ?? {})}
 				<td class="px-4 py-3 font-mono text-sm font-semibold">{row.name}</td>
 				<td class="px-4 py-3">
-					<Badge variant="primary" mono>{keys.length} entries</Badge>
+					<Badge variant="neutral" mono>{keys.length} entries</Badge>
 				</td>
 				<td class="hidden px-4 py-3 font-mono text-xs md:table-cell" style="color: var(--text-muted);">
 					{keys.slice(0, 4).join(', ')}{keys.length > 4 ? ` (+${keys.length - 4})` : ''}
@@ -806,22 +952,19 @@
 				<div class="card-header">
 					<h2 class="flex items-center gap-2 text-sm font-semibold">
 						<Sparkles class="h-4 w-4" />
-						Synthetic Request
+						Simulate a Visitor Request
 					</h2>
 				</div>
 				<form class="card-body space-y-4" onsubmit={runSimulation}>
 					<div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
 						<div>
 							<label class="label" for="sim-method">Method</label>
-							<select id="sim-method" class="select font-mono" bind:value={simMethod}>
-								<option>GET</option>
-								<option>POST</option>
-								<option>PUT</option>
-								<option>PATCH</option>
-								<option>DELETE</option>
-								<option>HEAD</option>
-								<option>OPTIONS</option>
-							</select>
+							<FilterableSelect
+								id="sim-method"
+								mono
+								options={SIM_METHODS}
+								bind:value={simMethod}
+							/>
 						</div>
 						<div class="sm:col-span-2">
 							<label class="label" for="sim-path">Path &amp; Query</label>
@@ -837,7 +980,7 @@
 
 					<div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
 						<div>
-							<label class="label" for="sim-ip">Client IP</label>
+							<label class="label" for="sim-ip">Visitor IP</label>
 							<input id="sim-ip" class="input font-mono text-xs" bind:value={simIp} />
 						</div>
 						<div>
@@ -866,20 +1009,20 @@
 						disabled={simRunning || !selectedDomain}
 					>
 						<Play class="h-4 w-4" />
-						{simRunning ? 'Evaluating…' : 'Run Simulation'}
+						{simRunning ? 'Evaluating…' : 'Run Test'}
 					</button>
 				</form>
 			</div>
 
 			<div class="card">
 				<div class="card-header">
-					<h2 class="text-sm font-semibold">Evaluation Result</h2>
+					<h2 class="text-sm font-semibold">Simulation Outcome</h2>
 				</div>
 				<div class="card-body">
 					{#if !simResult}
 						<p class="text-sm" style="color: var(--text-muted);">
-							Submit a synthetic request to test how Aurora rules and maps evaluate for
-							<code class="font-mono">{selectedDomain || 'your domain'}</code>.
+							Run a test request to see which Edge Rule matches for
+							<code class="font-mono">{selectedDomain || 'your site'}</code> and what actions run.
 						</p>
 					{:else}
 						<div class="space-y-4">
@@ -932,8 +1075,8 @@
 <!-- Rule Editor Modal -->
 <Modal
 	open={ruleModalOpen}
-	title={editingRule ? `Edit Aurora Rule` : 'Create Aurora Rule'}
-	subtitle="Supports all 12 built-in fields, 10 dynamic field prefixes, 16 operators, and 34 actions."
+	title={editingRule ? 'Edit Edge Rule' : 'Create Edge Rule'}
+	subtitle="Define conditions to match incoming requests and actions to execute at the edge."
 	size="xl"
 	onClose={() => (ruleModalOpen = false)}
 >
@@ -948,37 +1091,34 @@
 			</div>
 		{/if}
 
-		<div class="grid grid-cols-1 gap-4 sm:grid-cols-12">
-			<div class="sm:col-span-5">
+		<!-- Live plain-English rule preview -->
+		<div
+			class="rounded-lg border px-3.5 py-2.5 text-xs font-medium"
+			style="border-color: var(--border); background: var(--bg-raised); color: var(--text-secondary);"
+		>
+			{humanPreview}
+		</div>
+
+		<div class="grid grid-cols-1 items-center gap-4 sm:grid-cols-12">
+			<div class="sm:col-span-8">
 				<label class="label" for="ar-name">Rule Name</label>
-				<input id="ar-name" class="input" placeholder="Route API traffic" required bind:value={ruleName} />
-			</div>
-			<div class="sm:col-span-3">
-				<label class="label" for="ar-id">Rule ID (optional)</label>
 				<input
-					id="ar-id"
-					class="input font-mono text-xs"
-					placeholder="auto-generated"
-					disabled={Boolean(editingRule)}
-					bind:value={ruleId}
+					id="ar-name"
+					class="input"
+					placeholder="e.g. Redirect legacy docs"
+					required
+					bind:value={ruleName}
 				/>
 			</div>
-			<div class="sm:col-span-2">
-				<label class="label" for="ar-pos">Position</label>
-				<input id="ar-pos" type="number" class="input font-mono" bind:value={rulePosition} />
-			</div>
-			<div class="flex items-end pb-2 sm:col-span-2">
-				<label class="inline-flex cursor-pointer items-center gap-2 text-sm font-medium">
-					<input id="ar-enabled" type="checkbox" bind:checked={ruleEnabled} />
-					Enabled
-				</label>
+			<div class="pt-4 sm:col-span-4">
+				<ToggleSwitch id="ar-enabled" label="Rule Active" compact bind:checked={ruleEnabled} />
 			</div>
 		</div>
 
 		<!-- Conditions -->
 		<div class="space-y-2.5">
 			<div class="flex items-center justify-between">
-				<h3 class="text-sm font-semibold">Conditions (all must match)</h3>
+				<h3 class="text-sm font-semibold">When (all conditions must match)</h3>
 				<button
 					type="button"
 					class="btn btn-sm btn-secondary"
@@ -1001,18 +1141,12 @@
 				>
 					<div class="md:col-span-3">
 						<label class="label" for="cond-field-{i}">Field</label>
-						<select id="cond-field-{i}" class="select font-mono text-xs" bind:value={cond.fieldMode}>
-							<optgroup label="Request & Context Fields">
-								{#each STATIC_FIELDS as f (f)}
-									<option value={f}>{f}</option>
-								{/each}
-							</optgroup>
-							<optgroup label="Dynamic Prefixes (10)">
-								{#each DYNAMIC_PREFIXES as p (p.prefix)}
-									<option value={p.prefix}>{p.label}</option>
-								{/each}
-							</optgroup>
-						</select>
+						<FilterableSelect
+							id="cond-field-{i}"
+							size="sm"
+							options={FIELD_OPTIONS}
+							bind:value={cond.fieldMode}
+						/>
 					</div>
 
 					{#if dyn}
@@ -1029,11 +1163,12 @@
 
 					<div class={dyn ? 'md:col-span-2' : 'md:col-span-3'}>
 						<label class="label" for="cond-op-{i}">Operator</label>
-						<select id="cond-op-{i}" class="select font-mono text-xs" bind:value={cond.operator}>
-							{#each OPERATORS as op (op)}
-								<option value={op}>{op}</option>
-							{/each}
-						</select>
+						<FilterableSelect
+							id="cond-op-{i}"
+							size="sm"
+							options={OPERATOR_OPTIONS}
+							bind:value={cond.operator}
+						/>
 					</div>
 
 					<div class={dyn ? 'md:col-span-3' : 'md:col-span-4'}>
@@ -1042,7 +1177,7 @@
 							id="cond-val-{i}"
 							class="input font-mono text-xs"
 							placeholder={cond.operator === 'map_lookup'
-								? 'map_name'
+								? 'lookup_table_name'
 								: cond.operator === 'cidr'
 									? '192.0.2.0/24'
 									: 'value'}
@@ -1054,7 +1189,7 @@
 					<div class="flex items-center justify-between gap-2 pb-1 md:col-span-2">
 						<label class="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium">
 							<input type="checkbox" bind:checked={cond.negate} />
-							NOT
+							Invert
 						</label>
 						<button
 							type="button"
@@ -1072,7 +1207,7 @@
 		<!-- Actions -->
 		<div class="space-y-2.5">
 			<div class="flex items-center justify-between">
-				<h3 class="text-sm font-semibold">Actions (executed in order)</h3>
+				<h3 class="text-sm font-semibold">Then (actions run in order)</h3>
 				<button
 					type="button"
 					class="btn btn-sm btn-secondary"
@@ -1089,21 +1224,16 @@
 					style="border-color: var(--border); background: var(--bg-raised);"
 				>
 					<div class="flex flex-wrap items-center justify-between gap-2">
-						<div class="flex items-center gap-2">
-							<label class="label !mb-0" for="act-type-{i}">Action #{i + 1}</label>
-							<select
-								id="act-type-{i}"
-								class="select !w-56 font-mono text-xs"
-								bind:value={act.type}
-							>
-								{#each ACTION_GROUPS as grp (grp.group)}
-									<optgroup label={grp.group}>
-										{#each grp.actions as a (a)}
-											<option value={a}>{a}</option>
-										{/each}
-									</optgroup>
-								{/each}
-							</select>
+						<div class="flex min-w-0 flex-1 items-center gap-2">
+							<label class="label !mb-0 shrink-0" for="act-type-{i}">Action #{i + 1}</label>
+							<div class="w-full max-w-sm">
+								<FilterableSelect
+									id="act-type-{i}"
+									size="sm"
+									options={ACTION_OPTIONS}
+									bind:value={act.type}
+								/>
+							</div>
 						</div>
 						<button
 							type="button"
@@ -1120,19 +1250,34 @@
 						{#if actionNeeds(act.type, 'url')}
 							<div>
 								<label class="label" for="act-url-{i}">Redirect URL</label>
-								<input id="act-url-{i}" class="input font-mono text-xs" placeholder="https://example.com/new" bind:value={act.url} />
+								<input
+									id="act-url-{i}"
+									class="input font-mono text-xs"
+									placeholder="https://example.com/new"
+									bind:value={act.url}
+								/>
 							</div>
 						{/if}
 						{#if actionNeeds(act.type, 'status')}
 							<div>
-								<label class="label" for="act-status-{i}">HTTP Status</label>
-								<input id="act-status-{i}" type="number" class="input font-mono text-xs" bind:value={act.status} />
+								<label class="label" for="act-status-{i}">HTTP Status Code</label>
+								<input
+									id="act-status-{i}"
+									type="number"
+									class="input font-mono text-xs"
+									bind:value={act.status}
+								/>
 							</div>
 						{/if}
 						{#if actionNeeds(act.type, 'path')}
 							<div>
 								<label class="label" for="act-path-{i}">Rewrite Path</label>
-								<input id="act-path-{i}" class="input font-mono text-xs" placeholder="/v2/api" bind:value={act.path} />
+								<input
+									id="act-path-{i}"
+									class="input font-mono text-xs"
+									placeholder="/v2/api"
+									bind:value={act.path}
+								/>
 							</div>
 						{/if}
 						{#if actionNeeds(act.type, 'target')}
@@ -1149,13 +1294,23 @@
 						{#if actionNeeds(act.type, 'content_type')}
 							<div>
 								<label class="label" for="act-ct-{i}">Content-Type</label>
-								<input id="act-ct-{i}" class="input font-mono text-xs" placeholder="application/json" bind:value={act.content_type} />
+								<input
+									id="act-ct-{i}"
+									class="input font-mono text-xs"
+									placeholder="application/json"
+									bind:value={act.content_type}
+								/>
 							</div>
 						{/if}
 						{#if actionNeeds(act.type, 'body')}
 							<div class="sm:col-span-2">
 								<label class="label" for="act-body-{i}">Response Body</label>
-								<textarea id="act-body-{i}" rows="2" class="textarea font-mono text-xs" bind:value={act.body}></textarea>
+								<textarea
+									id="act-body-{i}"
+									rows="2"
+									class="textarea font-mono text-xs"
+									bind:value={act.body}
+								></textarea>
 							</div>
 						{/if}
 						{#if actionNeeds(act.type, 'headers')}
@@ -1173,55 +1328,123 @@
 						{#if actionNeeds(act.type, 'header_names')}
 							<div class="sm:col-span-2">
 								<label class="label" for="act-hnames-{i}">Header Names (comma-separated)</label>
-								<input id="act-hnames-{i}" class="input font-mono text-xs" placeholder="X-Powered-By, Server" bind:value={act.headerNamesText} />
+								<input
+									id="act-hnames-{i}"
+									class="input font-mono text-xs"
+									placeholder="X-Powered-By, Server"
+									bind:value={act.headerNamesText}
+								/>
 							</div>
 						{/if}
 						{#if actionNeeds(act.type, 'input')}
 							<div>
 								<label class="label" for="act-input-{i}">Input (value or {'{{field}}'})</label>
-								<input id="act-input-{i}" class="input font-mono text-xs" placeholder={'{{header.Authorization}}'} bind:value={act.input} />
+								<input
+									id="act-input-{i}"
+									class="input font-mono text-xs"
+									placeholder={'{{header.Authorization}}'}
+									bind:value={act.input}
+								/>
 							</div>
 						{/if}
 						{#if actionNeeds(act.type, 'output')}
 							<div>
-								<label class="label" for="act-output-{i}">Output ctx Key / Cookie Name</label>
-								<input id="act-output-{i}" class="input font-mono text-xs" placeholder="result_var" bind:value={act.output} />
+								<label class="label" for="act-output-{i}">Output Variable (ctx.*) / Cookie Name</label>
+								<input
+									id="act-output-{i}"
+									class="input font-mono text-xs"
+									placeholder="result_var"
+									bind:value={act.output}
+								/>
 							</div>
 						{/if}
 						{#if actionNeeds(act.type, 'secret_key')}
 							<div>
 								<label class="label" for="act-secret-{i}">Domain Secret Key Name</label>
-								<input id="act-secret-{i}" class="input font-mono text-xs" placeholder="jwt_signing_key" bind:value={act.secret_key} />
+								<input
+									id="act-secret-{i}"
+									class="input font-mono text-xs"
+									placeholder="jwt_signing_key"
+									bind:value={act.secret_key}
+								/>
 							</div>
 						{/if}
 						{#if actionNeeds(act.type, 'algorithm')}
 							<div>
 								<label class="label" for="act-algo-{i}">Algorithm / Format</label>
-								<input id="act-algo-{i}" class="input font-mono text-xs" placeholder="sha256 / HS256 / unix" bind:value={act.algorithm} />
+								<input
+									id="act-algo-{i}"
+									class="input font-mono text-xs"
+									placeholder="sha256 / HS256 / unix"
+									bind:value={act.algorithm}
+								/>
 							</div>
 						{/if}
 						{#if actionNeeds(act.type, 'length')}
 							<div>
 								<label class="label" for="act-len-{i}">Length / Byte Count</label>
-								<input id="act-len-{i}" type="number" min="1" class="input font-mono text-xs" bind:value={act.length} />
+								<input
+									id="act-len-{i}"
+									type="number"
+									min="1"
+									class="input font-mono text-xs"
+									bind:value={act.length}
+								/>
 							</div>
 						{/if}
 						{#if actionNeeds(act.type, 'claims')}
 							<div class="sm:col-span-2">
 								<label class="label" for="act-claims-{i}">JWT Claims (Key: Value per line)</label>
-								<textarea id="act-claims-{i}" rows="2" class="textarea font-mono text-xs" placeholder="sub: user-123&#10;iss: edge" bind:value={act.claimsText}></textarea>
+								<textarea
+									id="act-claims-{i}"
+									rows="2"
+									class="textarea font-mono text-xs"
+									placeholder="sub: user-123&#10;iss: edge"
+									bind:value={act.claimsText}
+								></textarea>
 							</div>
 						{/if}
 						{#if actionNeeds(act.type, 'config')}
 							<div class="sm:col-span-2">
-								<label class="label" for="act-cfg-{i}">Config Options (Key: Value per line)</label>
-								<textarea id="act-cfg-{i}" rows="2" class="textarea font-mono text-xs" placeholder="http_only: true&#10;same_site: Lax" bind:value={act.configText}></textarea>
+								<label class="label" for="act-cfg-{i}">Options (Key: Value per line)</label>
+								<textarea
+									id="act-cfg-{i}"
+									rows="2"
+									class="textarea font-mono text-xs"
+									placeholder="http_only: true&#10;same_site: Lax"
+									bind:value={act.configText}
+								></textarea>
 							</div>
 						{/if}
 					</div>
 				</div>
 			{/each}
 		</div>
+
+		<CollapsibleSection
+			title="Rule ID & Evaluation Order"
+			subtitle="Customize evaluation priority or set an explicit rule slug."
+			summary="Order #{rulePosition}{ruleId ? ` · ${ruleId}` : ''}"
+			bind:open={ruleAdvancedOpen}
+		>
+			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+				<div>
+					<label class="label" for="ar-id">Rule ID (optional)</label>
+					<input
+						id="ar-id"
+						class="input font-mono text-xs"
+						placeholder="auto-generated"
+						disabled={Boolean(editingRule)}
+						bind:value={ruleId}
+					/>
+				</div>
+				<div>
+					<label class="label" for="ar-pos">Evaluation Position</label>
+					<input id="ar-pos" type="number" class="input font-mono" bind:value={rulePosition} />
+					<p class="field-hint">Lower numbers evaluate first.</p>
+				</div>
+			</div>
+		</CollapsibleSection>
 	</form>
 
 	{#snippet footer()}
@@ -1234,11 +1457,11 @@
 	{/snippet}
 </Modal>
 
-<!-- Aurora Map Modal -->
+<!-- Lookup Table Modal -->
 <Modal
 	open={mapModalOpen}
-	title={editingMap ? `Edit Aurora Map "${editingMap.name}"` : 'Create Aurora Map'}
-	subtitle="O(1) Raft-replicated lookup table for {selectedDomain}."
+	title={editingMap ? `Edit Lookup Table "${editingMap.name}"` : 'Create Lookup Table'}
+	subtitle="Fast key-value lookup table replicated across all edge nodes for {selectedDomain}."
 	size="lg"
 	onClose={() => (mapModalOpen = false)}
 >
@@ -1254,7 +1477,7 @@
 		{/if}
 
 		<div>
-			<label class="label" for="am-name">Map Name</label>
+			<label class="label" for="am-name">Table Name</label>
 			<input
 				id="am-name"
 				class="input font-mono"
@@ -1263,7 +1486,9 @@
 				required
 				bind:value={mapName}
 			/>
-			<p class="field-hint">Allowed characters: letters, digits, <code>.</code>, <code>_</code>, <code>-</code>.</p>
+			<p class="field-hint">
+				Allowed characters: letters, digits, <code>.</code>, <code>_</code>, <code>-</code>.
+			</p>
 		</div>
 
 		<div class="space-y-2">
@@ -1303,7 +1528,7 @@
 						<button
 							type="button"
 							class="btn btn-sm btn-danger-ghost !px-1.5"
-							aria-label="Remove map entry {i + 1}"
+							aria-label="Remove entry {i + 1}"
 							onclick={() => (mapPairs = mapPairs.filter((_, idx) => idx !== i))}
 						>
 							<Trash2 class="h-3.5 w-3.5" />
@@ -1319,7 +1544,7 @@
 			Cancel
 		</button>
 		<button type="submit" form="aurora-map-form" class="btn btn-primary" disabled={savingMap}>
-			{savingMap ? 'Saving…' : editingMap ? 'Save Map' : 'Create Map'}
+			{savingMap ? 'Saving…' : editingMap ? 'Save Table' : 'Create Table'}
 		</button>
 	{/snippet}
 </Modal>

@@ -4,7 +4,17 @@
 	import { api, ApiError, enc } from '$lib/api';
 	import { toastStore } from '$lib/toast.svelte';
 	import { formatBytes, formatDateTime, joinLines, splitLinesOrCommas } from '$lib/format';
-	import { Badge, DirtyGuard } from '$lib/components';
+	import {
+		Badge,
+		ByteInput,
+		CollapsibleSection,
+		DirtyGuard,
+		DurationInput,
+		FilterableMultiSelect,
+		FilterableSelect,
+		ToggleSwitch,
+		type SelectOption
+	} from '$lib/components';
 	import type { DomainConfig, EdgeNode, ExtraPort, OriginServer } from '$lib/types';
 
 	interface Props {
@@ -19,11 +29,12 @@
 
 	let saving = $state(false);
 	let error = $state('');
+	let advancedOpen = $state(false);
 
 	let isRedirect = $state(false);
 	let origin = $state('');
 	let redirectTo = $state('');
-	let redirectStatus = $state(301);
+	let redirectStatus = $state('301');
 	let websocket = $state(false);
 	let ipv6Preferred = $state(false);
 	let cacheEnabled = $state(false);
@@ -38,6 +49,34 @@
 	let hcFailures = $state(3);
 
 	let initialSnapshot = $state('');
+
+	const REDIRECT_STATUS_OPTIONS: SelectOption[] = [
+		{ value: '301', label: '301 Moved Permanently' },
+		{ value: '302', label: '302 Found (Temporary)' },
+		{ value: '307', label: '307 Temporary Redirect (Preserve Method)' },
+		{ value: '308', label: '308 Permanent Redirect (Preserve Method)' }
+	];
+
+	const PROTOCOL_OPTIONS: SelectOption[] = [
+		{ value: 'https', label: 'HTTPS' },
+		{ value: 'http', label: 'HTTP' }
+	];
+
+	let originOptions = $derived<SelectOption[]>(
+		origins.map((o) => ({
+			value: o.name,
+			label: o.name,
+			description: `${o.tls ? 'HTTPS' : 'HTTP'} · ${o.address}:${o.port || (o.tls ? 443 : 80)}`
+		}))
+	);
+
+	let edgeOptions = $derived<SelectOption[]>(
+		edges.map((e) => ({
+			value: e.id,
+			label: e.id,
+			description: e.location || [e.continent, e.country].filter(Boolean).join(' / ') || undefined
+		}))
+	);
 
 	function serializeForm(): string {
 		return JSON.stringify({
@@ -68,7 +107,7 @@
 		isRedirect = Boolean(d.redirect_to);
 		origin = d.origin ?? '';
 		redirectTo = d.redirect_to ?? '';
-		redirectStatus = d.redirect_status || 301;
+		redirectStatus = String(d.redirect_status || 301);
 		websocket = Boolean(d.websocket);
 		ipv6Preferred = Boolean(d.ipv6_preferred);
 		cacheEnabled = Boolean(d.cache_enabled);
@@ -100,22 +139,21 @@
 		onDirtyChange?.(dirty);
 	});
 
-	function toggleEdge(id: string) {
-		if (allowedEdges.includes(id)) {
-			allowedEdges = allowedEdges.filter((x) => x !== id);
-		} else {
-			allowedEdges = [...allowedEdges, id];
-		}
-	}
+	let advancedSummary = $derived.by(() => {
+		const parts: string[] = [];
+		parts.push(maxBodyBytes > 0 ? `Max body ${formatBytes(maxBodyBytes)}` : 'Default body limit');
+		if (ipv6Preferred) parts.push('IPv6 preferred');
+		if (probeInject) parts.push('RUM probe ON');
+		if (allowedEdges.length > 0) parts.push(`${allowedEdges.length} pinned edge(s)`);
+		if (extraPorts.length > 0) parts.push(`${extraPorts.length} extra port(s)`);
+		if (hcPath.trim()) parts.push(`Health check ${hcPath.trim()}`);
+		return parts.join(' · ');
+	});
 
 	async function save() {
 		error = '';
 		if (isRedirect && !redirectTo.trim()) {
-			error = 'Redirect target is required.';
-			return;
-		}
-		if (!isRedirect && !origin.trim()) {
-			error = 'Origin server is required.';
+			error = 'Redirect destination URL is required.';
 			return;
 		}
 		saving = true;
@@ -154,7 +192,7 @@
 			}
 
 			const updated = await api.put<DomainConfig>(`/api/v1/domains/${enc(domain.domain)}`, payload);
-			toastStore.success('Routing & proxy configuration saved.');
+			toastStore.success('Routing & origin configuration saved.');
 			onSaved(updated);
 			initialSnapshot = serializeForm();
 		} catch (err) {
@@ -181,15 +219,15 @@
 		<div class="card-header">
 			<div>
 				<h2 class="text-sm font-semibold" style="color: var(--text-primary);">
-					Routing &amp; Origin Configuration
+					Routing &amp; Destination
 				</h2>
 				<p class="text-xs" style="color: var(--text-muted);">
 					Created {formatDateTime(domain.created_at)} · Updated {formatDateTime(domain.updated_at)}
 				</p>
 			</div>
 			<div class="flex items-center gap-2">
-				{#if domain.wildcard || domain.domain.startsWith('*.')}
-					<Badge variant="primary">Wildcard</Badge>
+				{#if dirty}
+					<Badge variant="warning">Unsaved changes</Badge>
 				{/if}
 				<button type="button" class="btn btn-sm btn-primary" disabled={saving || !dirty} onclick={save}>
 					<Save class="h-3.5 w-3.5" />
@@ -199,14 +237,13 @@
 		</div>
 
 		<div class="card-body space-y-5">
-			<!-- Mode selector -->
 			<div class="flex items-center gap-2">
 				<button
 					type="button"
 					class="btn btn-sm {!isRedirect ? 'btn-primary' : 'btn-secondary'}"
 					onclick={() => (isRedirect = false)}
 				>
-					Reverse Proxy
+					Reverse Proxy / Static
 				</button>
 				<button
 					type="button"
@@ -220,7 +257,7 @@
 			{#if isRedirect}
 				<div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
 					<div class="sm:col-span-2">
-						<label class="label" for="rt-redirect-to">Redirect Target</label>
+						<label class="label" for="rt-redirect-to">Redirect Target URL</label>
 						<input
 							id="rt-redirect-to"
 							type="text"
@@ -231,75 +268,89 @@
 					</div>
 					<div>
 						<label class="label" for="rt-redirect-status">HTTP Status</label>
-						<select id="rt-redirect-status" class="select" bind:value={redirectStatus}>
-							<option value={301}>301 Moved Permanently</option>
-							<option value={302}>302 Found</option>
-							<option value={307}>307 Temporary Redirect</option>
-							<option value={308}>308 Permanent Redirect</option>
-						</select>
+						<FilterableSelect
+							id="rt-redirect-status"
+							bind:value={redirectStatus}
+							options={REDIRECT_STATUS_OPTIONS}
+						/>
 					</div>
 				</div>
 			{:else}
 				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 					<div>
-						<label class="label" for="rt-origin">Origin Server</label>
-						<input
+						<label class="label" for="rt-origin">Backend Server (Origin)</label>
+						<FilterableSelect
 							id="rt-origin"
-							type="text"
-							list="origin-list"
-							class="input font-mono"
-							placeholder="origin-name or host:port"
+							mono
+							clearable
+							allowCustom
+							customLabel={(q) => `Use direct host "${q}"`}
+							placeholder="None (Static Hosting / Nebula only)"
 							bind:value={origin}
-						/>
-						<datalist id="origin-list">
-							{#each origins as o (o.name)}
-								<option value={o.name}>{o.name} ({o.address}:{o.port || 443})</option>
-							{/each}
-						</datalist>
-						<p class="field-hint">Select a named Origin Server or enter a direct host/IP.</p>
-					</div>
-
-					<div>
-						<label class="label" for="rt-max-body">Max Request Body Size (bytes, 0 = default)</label>
-						<input
-							id="rt-max-body"
-							type="number"
-							min="0"
-							class="input font-mono"
-							bind:value={maxBodyBytes}
+							options={originOptions}
 						/>
 						<p class="field-hint">
-							{maxBodyBytes > 0 ? formatBytes(maxBodyBytes) : 'Uses global default_max_body_bytes'}
+							Pick a named Backend Origin or enter a direct host/IP. Leave empty for Nebula-only static sites.
 						</p>
 					</div>
-				</div>
 
-				<!-- Toggles -->
-				<div
-					class="grid grid-cols-1 gap-3 rounded-lg border p-4 sm:grid-cols-2 lg:grid-cols-4"
-					style="background: var(--bg-raised); border-color: var(--border);"
-				>
-					<label class="flex items-center gap-2 text-xs font-medium" style="color: var(--text-primary);">
-						<input type="checkbox" bind:checked={cacheEnabled} />
-						<span>Edge Cache Enabled</span>
-					</label>
-					<label class="flex items-center gap-2 text-xs font-medium" style="color: var(--text-primary);">
-						<input type="checkbox" bind:checked={websocket} />
-						<span>WebSocket Passthrough</span>
-					</label>
-					<label class="flex items-center gap-2 text-xs font-medium" style="color: var(--text-primary);">
-						<input type="checkbox" bind:checked={ipv6Preferred} />
-						<span>Prefer IPv6 Origin</span>
-					</label>
-					<label class="flex items-center gap-2 text-xs font-medium" style="color: var(--text-primary);">
-						<input type="checkbox" bind:checked={probeInject} />
-						<span>RUM Probe Inject</span>
-					</label>
+					<div class="flex flex-col justify-center gap-3 rounded-xl border p-3.5" style="background: var(--bg-raised); border-color: var(--border);">
+						<ToggleSwitch
+							compact
+							bind:checked={websocket}
+							label="WebSocket Passthrough"
+							description="Allow HTTP/1.1 Upgrade connections to your backend."
+						/>
+						<ToggleSwitch
+							compact
+							bind:checked={cacheEnabled}
+							label="Edge Cache Enabled"
+							description="Configure TTLs and rules in the Edge Cache tab."
+						/>
+					</div>
+				</div>
+			{/if}
+		</div>
+	</div>
+
+	{#if !isRedirect}
+		<CollapsibleSection
+			title="Advanced Networking, Limits & Health Checks"
+			subtitle="Body size limits, IPv6 preference, RUM probe injection, edge node pinning, extra ports, and active origin health checks."
+			summary={advancedSummary}
+			bind:open={advancedOpen}
+		>
+			<div class="space-y-5">
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+					<ByteInput
+						id="rt-max-body"
+						label="Max Request Body Size"
+						bind:value={maxBodyBytes}
+						defaultUnit="MiB"
+						hint="0 uses cluster default"
+					/>
+
+					<div class="space-y-3 rounded-xl border p-3.5" style="background: var(--bg-raised); border-color: var(--border);">
+						<ToggleSwitch
+							compact
+							bind:checked={ipv6Preferred}
+							label="Prefer IPv6 Origin Connections"
+							description="Dial the origin over IPv6 first when dual-stack addresses exist."
+						/>
+						<ToggleSwitch
+							compact
+							bind:checked={probeInject}
+							label="Inject Real-User Latency Probe (RUM)"
+							description="Measures visitor-to-edge latency for automatic Geo-Routing."
+						/>
+					</div>
 				</div>
 
 				{#if probeInject}
 					<div>
-						<label class="label" for="rt-probe-excludes">Probe Inject Exclude Path Prefixes (one per line)</label>
+						<label class="label" for="rt-probe-excludes">
+							RUM Probe Exclude Path Prefixes (one per line)
+						</label>
 						<textarea
 							id="rt-probe-excludes"
 							rows="2"
@@ -310,43 +361,34 @@
 					</div>
 				{/if}
 
-				<!-- Allowed Edges -->
+				<!-- Allowed Edge Nodes -->
 				<div>
-					<span class="label">Allowed Edge Nodes (empty = advertise &amp; serve on all edges)</span>
-					{#if edges.length === 0}
-						<p class="field-hint">No edge nodes currently registered.</p>
-					{:else}
-						<div class="flex flex-wrap gap-2">
-							{#each edges as edge (edge.id)}
-								{@const active = allowedEdges.includes(edge.id)}
-								<button
-									type="button"
-									class="rounded-full border px-3 py-1 font-mono text-xs transition-colors"
-									style={active
-										? 'background: var(--accent-muted); color: var(--accent-text); border-color: var(--accent);'
-										: 'background: var(--bg-raised); color: var(--text-secondary); border-color: var(--border);'}
-									onclick={() => toggleEdge(edge.id)}
-								>
-									{edge.id}{edge.location ? ` · ${edge.location}` : ''}
-								</button>
-							{/each}
-						</div>
-					{/if}
+					<label class="label" for="rt-edges">
+						Restrict to Specific Edge Nodes (leave empty to serve from all nodes)
+					</label>
+					<FilterableMultiSelect
+						id="rt-edges"
+						mono
+						placeholder="All edge nodes (default)"
+						bind:selected={allowedEdges}
+						options={edgeOptions}
+					/>
 				</div>
 
-				<!-- Extra Ports (with origin_port!) -->
+				<!-- Extra Ports -->
 				<div>
-					<div class="mb-2 flex items-center justify-between">
+					<div class="mb-2 flex items-center justify-between gap-2">
 						<div>
 							<span class="label !mb-0">Extra Listener Ports</span>
 							<p class="field-hint !mt-0">
-								Map extra TLS/HTTP listener ports (e.g. 8448) to an optional distinct origin port (e.g. 443).
+								Listen on additional ports (e.g. 8448) and optionally forward to a different origin port.
 							</p>
 						</div>
 						<button
 							type="button"
 							class="btn btn-sm btn-secondary"
-							onclick={() => (extraPorts = [...extraPorts, { port: 8448, origin_port: 443, protocol: 'https' }])}
+							onclick={() =>
+								(extraPorts = [...extraPorts, { port: 8448, origin_port: 443, protocol: 'https' }])}
 						>
 							<Plus class="h-3.5 w-3.5" /> Add Port
 						</button>
@@ -361,18 +403,34 @@
 								>
 									<div>
 										<label class="label text-xs" for="ep-port-{idx}">Listener Port</label>
-										<input id="ep-port-{idx}" type="number" min="1" max="65535" class="input font-mono" bind:value={ep.port} />
+										<input
+											id="ep-port-{idx}"
+											type="number"
+											min="1"
+											max="65535"
+											class="input font-mono"
+											bind:value={ep.port}
+										/>
 									</div>
 									<div>
 										<label class="label text-xs" for="ep-origin-{idx}">Origin Port (0 = same)</label>
-										<input id="ep-origin-{idx}" type="number" min="0" max="65535" class="input font-mono" bind:value={ep.origin_port} />
+										<input
+											id="ep-origin-{idx}"
+											type="number"
+											min="0"
+											max="65535"
+											class="input font-mono"
+											bind:value={ep.origin_port}
+										/>
 									</div>
 									<div>
 										<label class="label text-xs" for="ep-proto-{idx}">Protocol</label>
-										<select id="ep-proto-{idx}" class="select" bind:value={ep.protocol}>
-											<option value="https">HTTPS</option>
-											<option value="http">HTTP</option>
-										</select>
+										<FilterableSelect
+											id="ep-proto-{idx}"
+											value={ep.protocol || 'https'}
+											options={PROTOCOL_OPTIONS}
+											onchange={(v) => (ep.protocol = v || 'https')}
+										/>
 									</div>
 									<div class="flex items-end">
 										<button
@@ -389,33 +447,39 @@
 					{/if}
 				</div>
 
-				<!-- Health Check -->
-				<div class="rounded-lg border p-4" style="border-color: var(--border);">
-					<h3 class="mb-3 text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
+				<!-- Active Health Check -->
+				<div class="space-y-3 rounded-xl border p-4" style="border-color: var(--border);">
+					<h3 class="text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
 						Active Origin Health Check
 					</h3>
-					<div class="grid grid-cols-1 gap-3 sm:grid-cols-4">
+					<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
 						<div>
 							<label class="label" for="rt-hc-path">Probe Path</label>
-							<input id="rt-hc-path" type="text" class="input font-mono" placeholder="/healthz" bind:value={hcPath} />
-						</div>
-						<div>
-							<label class="label" for="rt-hc-interval">Interval (sec)</label>
-							<input id="rt-hc-interval" type="number" min="1" class="input font-mono" bind:value={hcInterval} />
-						</div>
-						<div>
-							<label class="label" for="rt-hc-timeout">Timeout (sec)</label>
-							<input id="rt-hc-timeout" type="number" min="1" class="input font-mono" bind:value={hcTimeout} />
+							<input
+								id="rt-hc-path"
+								type="text"
+								class="input font-mono"
+								placeholder="/healthz (leave empty to disable)"
+								bind:value={hcPath}
+							/>
 						</div>
 						<div>
 							<label class="label" for="rt-hc-fail">Failure Threshold</label>
-							<input id="rt-hc-fail" type="number" min="1" class="input font-mono" bind:value={hcFailures} />
+							<input
+								id="rt-hc-fail"
+								type="number"
+								min="1"
+								class="input font-mono"
+								bind:value={hcFailures}
+							/>
 						</div>
+						<DurationInput id="rt-hc-interval" label="Probe Interval" bind:value={hcInterval} min={1} />
+						<DurationInput id="rt-hc-timeout" label="Probe Timeout" bind:value={hcTimeout} min={1} />
 					</div>
 				</div>
-			{/if}
-		</div>
-	</div>
+			</div>
+		</CollapsibleSection>
+	{/if}
 
 	<DirtyGuard
 		{dirty}

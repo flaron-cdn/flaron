@@ -1,9 +1,26 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { RefreshCw, BarChart3, ShieldAlert, Globe2, ArrowRight, Route } from 'lucide-svelte';
+	import { page } from '$app/stores';
+	import {
+		RefreshCw,
+		BarChart3,
+		ShieldAlert,
+		ArrowRight,
+		AlertTriangle
+	} from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { formatBytes, formatNumber } from '$lib/format';
-	import { Badge, StatCard, SvgChart, EmptyState } from '$lib/components';
+	import {
+		Badge,
+		EmptyState,
+		FilterableSelect,
+		PageHeader,
+		SectionTabs,
+		StatCard,
+		SvgChart,
+		type SelectOption,
+		type SectionTabItem
+	} from '$lib/components';
 	import { toastStore } from '$lib/toast.svelte';
 	import type {
 		AnalyticsBucket,
@@ -36,6 +53,9 @@
 	let domains = $state<DomainConfig[]>([]);
 	let loading = $state(true);
 	let data = $state<AnalyticsResponse | null>(null);
+
+	let securityChartMode = $state<'threats' | 'verified'>('threats');
+	let breakdownTab = $state<'paths' | 'domains' | 'countries' | 'protocols'>('paths');
 
 	function formatBucketLabel(ts: number | string, rangeId: string): string {
 		const d = typeof ts === 'number' ? new Date(ts > 1e12 ? ts : ts * 1000) : new Date(ts);
@@ -84,19 +104,43 @@
 	}
 
 	onMount(async () => {
+		const qNode = $page.url.searchParams.get('node');
+		const qDomain = $page.url.searchParams.get('domain');
+		if (qNode) selectedNode = qNode;
+		if (qDomain) selectedDomain = qDomain;
+
 		const [edgeRes, domRes] = await Promise.allSettled([
 			api.get<EdgeNode[]>('/api/v1/edges'),
 			api.get<DomainConfig[]>('/api/v1/domains')
 		]);
 		if (edgeRes.status === 'fulfilled') edges = Array.isArray(edgeRes.value) ? edgeRes.value : [];
 		if (domRes.status === 'fulfilled') domains = Array.isArray(domRes.value) ? domRes.value : [];
-		await loadAnalytics();
+		await loadAnalytics(selectedRange, selectedNode, selectedDomain);
 	});
+
+	let nodeOptions = $derived<SelectOption[]>([
+		{ value: 'all', label: 'All Edge Nodes (Fleet)' },
+		...edges.map((e) => ({
+			value: e.id,
+			label: e.id,
+			description: e.location || undefined
+		}))
+	]);
+
+	let domainOptions = $derived<SelectOption[]>([
+		{ value: '', label: 'All Sites & Domains' },
+		...domains.map((d) => ({
+			value: d.domain,
+			label: d.domain,
+			description: d.origin || d.redirect_to || undefined
+		}))
+	]);
 
 	let buckets = $derived(data?.buckets ?? []);
 
 	let agg = $derived.by(() => {
 		let totalReq = 0;
+		let req5xx = 0;
 		let bytesIn = 0;
 		let bytesOut = 0;
 		let cacheHits = 0;
@@ -126,6 +170,7 @@
 
 		for (const b of buckets) {
 			for (const c of b.requests ?? []) totalReq += c;
+			req5xx += b.requests?.[3] ?? 0;
 			bytesIn += b.bytes_in ?? 0;
 			bytesOut += b.bytes_out ?? 0;
 			cacheHits += b.cache_hits ?? 0;
@@ -186,22 +231,29 @@
 		const hitRate = cacheEvaluated > 0 ? Math.round((cacheHits / cacheEvaluated) * 100) : 0;
 		const originSavedPct =
 			totalReq > 0
-				? Math.min(100, Math.round(((cacheHits + wafBlocks + shieldDrops + shieldRateLimits) / totalReq) * 100))
+				? Math.min(
+						100,
+						Math.round(((cacheHits + wafBlocks + shieldDrops + shieldRateLimits) / totalReq) * 100)
+					)
 				: 0;
 		const totalMitigated = wafBlocks + shieldDrops + shieldRateLimits + shieldChallenges;
+		const totalVerified = shieldAuthBypasses + shieldPowPassed;
+		const error5xxPct = totalReq > 0 ? (req5xx / totalReq) * 100 : 0;
 
 		const topDomains = Object.entries(domainsMap)
 			.sort((a, b) => b[1] - a[1])
-			.slice(0, 12);
+			.slice(0, 15);
 		const topCountries = Object.entries(countriesMap)
 			.sort((a, b) => b[1] - a[1])
-			.slice(0, 12);
+			.slice(0, 15);
 		const topPaths = Array.from(pathsMap.values())
 			.sort((a, b) => b.requests - a.requests)
 			.slice(0, 20);
 
 		return {
 			totalReq,
+			req5xx,
+			error5xxPct,
 			bytesIn,
 			bytesOut,
 			cacheHits,
@@ -217,6 +269,7 @@
 			shieldPowFailed,
 			shieldAuthBypasses,
 			totalMitigated,
+			totalVerified,
 			protocolsMap,
 			topDomains,
 			topCountries,
@@ -227,25 +280,30 @@
 	let chartLabels = $derived(buckets.map((b) => formatBucketLabel(b.timestamp, selectedRange)));
 
 	let statusSeries = $derived([
-		{ name: '2xx', color: '#22c55e', values: buckets.map((b) => b.requests?.[0] ?? 0) },
-		{ name: '3xx', color: '#3b82f6', values: buckets.map((b) => b.requests?.[1] ?? 0) },
-		{ name: '4xx', color: '#f59e0b', values: buckets.map((b) => b.requests?.[2] ?? 0) },
-		{ name: '5xx', color: '#ef4444', values: buckets.map((b) => b.requests?.[3] ?? 0) }
+		{ name: '2xx OK', color: '#22c55e', values: buckets.map((b) => b.requests?.[0] ?? 0) },
+		{ name: '3xx Redirect', color: '#3b82f6', values: buckets.map((b) => b.requests?.[1] ?? 0) },
+		{ name: '4xx Client', color: '#f59e0b', values: buckets.map((b) => b.requests?.[2] ?? 0) },
+		{ name: '5xx Server', color: '#ef4444', values: buckets.map((b) => b.requests?.[3] ?? 0) }
 	]);
 
-	let securitySeries = $derived([
-		{ name: 'WAF Blocks', color: '#ef4444', values: buckets.map((b) => b.waf_blocks ?? 0) },
+	// Separated: Security Threats & Blocks ONLY (never mixed with allowed auth bypasses!)
+	let threatSeries = $derived([
+		{ name: 'Firewall (WAF) Blocks', color: '#ef4444', values: buckets.map((b) => b.waf_blocks ?? 0) },
 		{ name: 'Shield Drops', color: '#f97316', values: buckets.map((b) => b.shield_drops ?? 0) },
 		{ name: '429 Rate Limits', color: '#f59e0b', values: buckets.map((b) => b.shield_ratelimits ?? 0) },
-		{ name: 'PoW Challenges', color: '#a855f7', values: buckets.map((b) => b.shield_challenges ?? 0) },
-		{ name: 'PoW Passed', color: '#38bdf8', values: buckets.map((b) => b.shield_pow_passed ?? 0) },
-		{ name: 'PoW Failed', color: '#f43f5e', values: buckets.map((b) => b.shield_pow_failed ?? 0) },
-		{ name: 'Auth Bypasses', color: '#22c55e', values: buckets.map((b) => b.shield_auth_bypasses ?? 0) }
+		{ name: 'Browser Checks', color: '#a855f7', values: buckets.map((b) => b.shield_challenges ?? 0) },
+		{ name: 'Checks Failed', color: '#f43f5e', values: buckets.map((b) => b.shield_pow_failed ?? 0) }
+	]);
+
+	// Separated: Allowed / Verified Traffic
+	let verifiedSeries = $derived([
+		{ name: 'Logged-In Bypasses', color: '#22c55e', values: buckets.map((b) => b.shield_auth_bypasses ?? 0) },
+		{ name: 'Browser Checks Passed', color: '#38bdf8', values: buckets.map((b) => b.shield_pow_passed ?? 0) }
 	]);
 
 	let bandwidthSeries = $derived([
-		{ name: 'Bytes Out', color: '#38bdf8', values: buckets.map((b) => b.bytes_out ?? 0) },
-		{ name: 'Bytes In', color: '#a78bfa', values: buckets.map((b) => b.bytes_in ?? 0) }
+		{ name: 'Egress (Out)', color: '#38bdf8', values: buckets.map((b) => b.bytes_out ?? 0) },
+		{ name: 'Ingress (In)', color: '#a78bfa', values: buckets.map((b) => b.bytes_in ?? 0) }
 	]);
 
 	let cacheSlices = $derived([
@@ -268,47 +326,46 @@
 		const qs = p.toString();
 		return qs ? `/security?${qs}` : '/security';
 	});
+
+	let breakdownTabs = $derived<SectionTabItem[]>([
+		{ id: 'paths', label: 'Top Paths', badge: agg.topPaths.length },
+		{ id: 'domains', label: 'Top Sites', badge: agg.topDomains.length },
+		{ id: 'countries', label: 'Top Countries', badge: agg.topCountries.length },
+		{ id: 'protocols', label: 'HTTP Protocols' }
+	]);
 </script>
 
 <svelte:head>
-	<title>Analytics | Flaron</title>
+	<title>Traffic &amp; Analytics · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-3">
-		<div>
-			<h1 class="text-xl font-bold tracking-tight" style="color: var(--text-primary);">
-				Fleet Traffic Analytics
-			</h1>
-			<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
-				Fleet-wide HTTP status codes, security mitigations, cache efficiency, protocol mix, and hot paths.
-			</p>
-		</div>
+	<PageHeader
+		title="Traffic & Analytics"
+		subtitle="HTTP status codes, edge cache savings, bandwidth, and security actions across your fleet."
+	>
+		{#snippet actions()}
+			<div class="w-48">
+				<FilterableSelect
+					size="sm"
+					mono
+					value={selectedNode}
+					options={nodeOptions}
+					ariaLabel="Filter by edge node"
+					onchange={(val) => loadAnalytics(selectedRange, val || 'all', selectedDomain)}
+				/>
+			</div>
 
-		<div class="flex flex-wrap items-center gap-2">
-			<select
-				class="select !w-auto !py-1.5 !text-xs font-mono"
-				aria-label="Filter by edge node"
-				value={selectedNode}
-				onchange={(e) => loadAnalytics(selectedRange, (e.currentTarget as HTMLSelectElement).value, selectedDomain)}
-			>
-				<option value="all">All Nodes (Fleet)</option>
-				{#each edges as edge (edge.id)}
-					<option value={edge.id}>{edge.id}{edge.location ? ` (${edge.location})` : ''}</option>
-				{/each}
-			</select>
-
-			<select
-				class="select !w-auto !py-1.5 !text-xs font-mono"
-				aria-label="Filter by domain"
-				value={selectedDomain}
-				onchange={(e) => loadAnalytics(selectedRange, selectedNode, (e.currentTarget as HTMLSelectElement).value)}
-			>
-				<option value="">All Domains</option>
-				{#each domains as d (d.domain)}
-					<option value={d.domain}>{d.domain}</option>
-				{/each}
-			</select>
+			<div class="w-52">
+				<FilterableSelect
+					size="sm"
+					mono
+					value={selectedDomain}
+					options={domainOptions}
+					ariaLabel="Filter by site"
+					onchange={(val) => loadAnalytics(selectedRange, selectedNode, val)}
+				/>
+			</div>
 
 			<div
 				class="inline-flex rounded-lg border p-0.5"
@@ -333,6 +390,7 @@
 			<button
 				type="button"
 				class="btn btn-sm btn-secondary"
+				aria-label="Refresh analytics"
 				disabled={loading}
 				onclick={() => loadAnalytics(selectedRange, selectedNode, selectedDomain)}
 			>
@@ -341,39 +399,59 @@
 
 			<a href={securityLink} class="btn btn-sm btn-primary">
 				<ShieldAlert class="h-3.5 w-3.5" />
-				<span>Security &amp; Bots</span>
+				<span>Security Center</span>
 				<ArrowRight class="h-3.5 w-3.5" />
 			</a>
-		</div>
-	</div>
+		{/snippet}
+	</PageHeader>
 
-	<!-- KPI Strip -->
-	<div class="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-6">
-		<StatCard label="Total Requests" value={formatNumber(agg.totalReq)} />
-		<StatCard label="Bandwidth Out" value={formatBytes(agg.bytesOut)} sub="In: {formatBytes(agg.bytesIn)}" />
+	<!-- Diagnostic 5xx Spike Callout -->
+	{#if agg.totalReq >= 20 && agg.error5xxPct >= 1}
+		<div
+			class="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs"
+			style="background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);"
+			role="alert"
+		>
+			<div class="flex items-center gap-2.5">
+				<AlertTriangle class="h-4 w-4 shrink-0" />
+				<span>
+					<strong>Elevated 5xx error rate ({agg.error5xxPct.toFixed(1)}% · {formatNumber(agg.req5xx)} responses).</strong>
+					Seeing 502 or 504 errors? Check Backend Origin reachability, TLS/SNI settings, and proxy timeout.
+				</span>
+			</div>
+			<div class="flex items-center gap-2">
+				<a href="/origins" class="btn btn-sm btn-secondary">Backend Origins</a>
+				<a href="/settings" class="btn btn-sm btn-secondary">Proxy Timeout</a>
+			</div>
+		</div>
+	{/if}
+
+	<!-- 4 Primary Hero KPIs -->
+	<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+		<StatCard
+			label="Total Requests"
+			value={formatNumber(agg.totalReq)}
+			sub="Out: {formatBytes(agg.bytesOut)} · In: {formatBytes(agg.bytesIn)}"
+		/>
 		<StatCard
 			label="Cache Hit Rate"
 			value="{agg.hitRate}%"
-			sub="Bypass: {formatNumber(agg.cacheBypasses)}"
+			sub="Origin load saved: {agg.originSavedPct}% · Bypass: {formatNumber(agg.cacheBypasses)}"
 			tone={agg.hitRate >= 50 ? 'success' : 'default'}
 		/>
 		<StatCard
-			label="Origin Load Saved"
-			value="{agg.originSavedPct}%"
-			sub="Cached + edge-blocked"
-			tone={agg.originSavedPct >= 50 ? 'success' : 'primary'}
-		/>
-		<StatCard
-			label="Edge Mitigated"
+			label="Threats & Challenges"
 			value={formatNumber(agg.totalMitigated)}
-			sub="WAF {formatNumber(agg.wafBlocks)} · Drop {formatNumber(agg.shieldDrops)} · 429 {formatNumber(agg.shieldRateLimits)}"
+			sub="WAF {formatNumber(agg.wafBlocks)} · Drop {formatNumber(agg.shieldDrops)} · 429 {formatNumber(agg.shieldRateLimits)} · Check {formatNumber(agg.shieldChallenges)}"
 			tone={agg.totalMitigated > 0 ? 'warning' : 'default'}
+			href={securityLink}
 		/>
 		<StatCard
-			label="Auth Bypasses"
-			value={formatNumber(agg.shieldAuthBypasses)}
-			sub="PoW pass {formatNumber(agg.shieldPowPassed)} / fail {formatNumber(agg.shieldPowFailed)}"
+			label="Verified Access"
+			value={formatNumber(agg.totalVerified)}
+			sub="Logged-in bypass {formatNumber(agg.shieldAuthBypasses)} · Checks passed {formatNumber(agg.shieldPowPassed)}"
 			tone="success"
+			href={securityLink}
 		/>
 	</div>
 
@@ -399,16 +477,52 @@
 		<div class="card">
 			<div class="card-header">
 				<h2 class="flex items-center gap-2 text-sm font-semibold" style="color: var(--text-primary);">
-					<ShieldAlert class="h-4 w-4" style="color: var(--danger-text);" />
-					<span>Security &amp; Shield Action Breakdown</span>
+					<ShieldAlert
+						class="h-4 w-4"
+						style="color: {securityChartMode === 'threats'
+							? 'var(--danger-text)'
+							: 'var(--success-text)'};"
+					/>
+					<span>
+						{securityChartMode === 'threats'
+							? 'Security Threats & Blocks'
+							: 'Verified & Allowed Access'}
+					</span>
 				</h2>
+				<div
+					class="inline-flex rounded-lg border p-0.5 text-xs"
+					style="background: var(--bg-raised); border-color: var(--border);"
+				>
+					<button
+						type="button"
+						class="rounded-md px-2.5 py-1 font-medium transition-colors"
+						style={securityChartMode === 'threats'
+							? 'background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--shadow-sm);'
+							: 'color: var(--text-muted);'}
+						onclick={() => (securityChartMode = 'threats')}
+					>
+						Threats ({formatNumber(agg.totalMitigated)})
+					</button>
+					<button
+						type="button"
+						class="rounded-md px-2.5 py-1 font-medium transition-colors"
+						style={securityChartMode === 'verified'
+							? 'background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--shadow-sm);'
+							: 'color: var(--text-muted);'}
+						onclick={() => (securityChartMode = 'verified')}
+					>
+						Verified ({formatNumber(agg.totalVerified)})
+					</button>
+				</div>
 			</div>
 			<div class="card-body">
 				<SvgChart
 					type="stacked-bar"
-					title="Security breakdown: WAF blocks, Shield drops, 429s, PoW, and Auth bypasses"
+					title={securityChartMode === 'threats'
+						? 'Blocked and challenged threats over time'
+						: 'Logged-in session bypasses and passed browser checks over time'}
 					labels={chartLabels}
-					series={securitySeries}
+					series={securityChartMode === 'threats' ? threatSeries : verifiedSeries}
 				/>
 			</div>
 		</div>
@@ -416,7 +530,7 @@
 		<div class="card">
 			<div class="card-header">
 				<h2 class="text-sm font-semibold" style="color: var(--text-primary);">
-					Bandwidth (Ingress vs Egress)
+					Bandwidth (Egress vs Ingress)
 				</h2>
 			</div>
 			<div class="card-body">
@@ -430,98 +544,126 @@
 			</div>
 		</div>
 
-		<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-			<div class="card">
-				<div class="card-header">
-					<h2 class="text-sm font-semibold" style="color: var(--text-primary);">
-						Edge Cache Mix
-					</h2>
-				</div>
-				<div class="card-body">
-					<SvgChart type="donut" title="Edge cache hit, miss, and bypass ratio" slices={cacheSlices} />
-				</div>
-			</div>
-
-			<div class="card">
-				<div class="card-header">
-					<h2 class="text-sm font-semibold" style="color: var(--text-primary);">
-						HTTP Protocol Split
-					</h2>
-				</div>
-				<div class="card-body">
-					<SvgChart type="donut" title="HTTP/2 vs HTTP/1.1 vs HTTP/1.0 split" slices={protocolSlices} />
-				</div>
-			</div>
-		</div>
-	</div>
-
-	<!-- Top Paths -->
-	<div class="card overflow-hidden">
-		<div class="card-header">
-			<h2 class="flex items-center gap-2 text-sm font-semibold" style="color: var(--text-primary);">
-				<Route class="h-4 w-4" style="color: var(--accent-text);" />
-				<span>Top Request Paths</span>
-			</h2>
-			<span class="text-xs" style="color: var(--text-muted);">{agg.topPaths.length} paths</span>
-		</div>
-		{#if agg.topPaths.length === 0}
-			<EmptyState title="No path telemetry yet" description="Normalized top paths will appear here as traffic is served." />
-		{:else}
-			<div class="overflow-x-auto">
-				<table class="w-full border-collapse text-left text-xs">
-					<thead>
-						<tr class="border-b uppercase" style="background: var(--bg-raised); border-color: var(--border); color: var(--text-muted);">
-							<th class="px-4 py-2">Path</th>
-							<th class="px-4 py-2 text-right">Requests</th>
-							<th class="px-4 py-2 text-right">Blocked</th>
-							<th class="px-4 py-2 text-right">Challenged</th>
-						</tr>
-					</thead>
-					<tbody class="divide-y" style="border-color: var(--border);">
-						{#each agg.topPaths as p (p.path)}
-							<tr class="hover:bg-[var(--bg-hover)]">
-								<td class="px-4 py-2 font-mono" style="color: var(--text-primary);">{p.path}</td>
-								<td class="px-4 py-2 text-right font-mono font-medium">{formatNumber(p.requests)}</td>
-								<td class="px-4 py-2 text-right font-mono">
-									{#if p.blocked}
-										<Badge variant="danger" mono>{formatNumber(p.blocked)}</Badge>
-									{:else}
-										<span style="color: var(--text-muted);">0</span>
-									{/if}
-								</td>
-								<td class="px-4 py-2 text-right font-mono">
-									{#if p.challenged}
-										<Badge variant="warning" mono>{formatNumber(p.challenged)}</Badge>
-									{:else}
-										<span style="color: var(--text-muted);">0</span>
-									{/if}
-								</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-			</div>
-		{/if}
-	</div>
-
-	<!-- Top Domains & Top Countries -->
-	<div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
 		<div class="card">
 			<div class="card-header">
-				<h2 class="text-sm font-semibold" style="color: var(--text-primary);">Top Domains</h2>
+				<h2 class="text-sm font-semibold" style="color: var(--text-primary);">
+					Edge Cache Mix
+				</h2>
+				<span class="text-xs" style="color: var(--text-muted);">
+					{agg.hitRate}% hit rate
+				</span>
 			</div>
 			<div class="card-body">
+				<SvgChart
+					type="donut"
+					title="Edge cache hit, miss, and bypass ratio"
+					slices={cacheSlices}
+				/>
+			</div>
+		</div>
+	</div>
+
+	<!-- Tabbed Traffic Breakdown -->
+	<div class="card overflow-hidden">
+		<div class="px-4 pt-2">
+			<SectionTabs
+				tabs={breakdownTabs}
+				activeId={breakdownTab}
+				ariaLabel="Traffic breakdown tabs"
+				onSelect={(id) => (breakdownTab = id as typeof breakdownTab)}
+			/>
+		</div>
+
+		{#if breakdownTab === 'paths'}
+			{#if agg.topPaths.length === 0}
+				<EmptyState
+					title="No path telemetry yet"
+					description="Normalized top request paths will appear here as HTTP traffic arrives."
+				/>
+			{:else}
+				<div class="overflow-x-auto">
+					<table class="w-full border-collapse text-left text-xs">
+						<thead>
+							<tr
+								class="border-b uppercase"
+								style="background: var(--bg-raised); border-color: var(--border); color: var(--text-muted);"
+							>
+								<th class="px-4 py-2">Path</th>
+								<th class="px-4 py-2 text-right">Requests</th>
+								<th class="px-4 py-2 text-right">Blocked</th>
+								<th class="px-4 py-2 text-right">Challenged</th>
+								<th class="px-4 py-2 text-right">Security</th>
+							</tr>
+						</thead>
+						<tbody class="divide-y" style="border-color: var(--border);">
+							{#each agg.topPaths as p (p.path)}
+								<tr class="hover:bg-[var(--bg-hover)]">
+									<td class="px-4 py-2 font-mono" style="color: var(--text-primary);">{p.path}</td>
+									<td class="px-4 py-2 text-right font-mono font-medium">
+										{formatNumber(p.requests)}
+									</td>
+									<td class="px-4 py-2 text-right font-mono">
+										{#if p.blocked}
+											<Badge variant="danger" mono>{formatNumber(p.blocked)}</Badge>
+										{:else}
+											<span style="color: var(--text-muted);">0</span>
+										{/if}
+									</td>
+									<td class="px-4 py-2 text-right font-mono">
+										{#if p.challenged}
+											<Badge variant="warning" mono>{formatNumber(p.challenged)}</Badge>
+										{:else}
+											<span style="color: var(--text-muted);">0</span>
+										{/if}
+									</td>
+									<td class="px-4 py-2 text-right">
+										<a
+											href="/security?{new URLSearchParams({
+												...(selectedDomain ? { domain: selectedDomain } : {}),
+												q: p.path
+											}).toString()}"
+											class="inline-flex items-center gap-1 font-medium hover:underline"
+											style="color: var(--accent-text);"
+										>
+											<span>Inspect</span>
+											<ArrowRight class="h-3 w-3" />
+										</a>
+									</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{/if}
+		{:else if breakdownTab === 'domains'}
+			<div class="card-body">
 				{#if agg.topDomains.length === 0}
-					<EmptyState title="No domain breakdown yet" description="Requests by domain will populate as traffic flows through the edge." />
+					<EmptyState
+						title="No site breakdown yet"
+						description="Requests by website will populate as traffic flows through the edge."
+					/>
 				{:else}
 					{@const maxDom = agg.topDomains[0][1] || 1}
-					<div class="space-y-2.5">
+					<div class="space-y-3">
 						{#each agg.topDomains as [domain, count]}
 							<div>
-								<div class="mb-1 flex items-center justify-between text-xs">
-									<a href="/domains/{enc(domain)}" class="font-mono hover:underline" style="color: var(--accent-text);">
-										{domain}
-									</a>
+								<div class="mb-1 flex items-center justify-between gap-3 text-xs">
+									<div class="flex items-center gap-3">
+										<a
+											href="/domains/{enc(domain)}"
+											class="font-mono font-medium hover:underline"
+											style="color: var(--accent-text);"
+										>
+											{domain}
+										</a>
+										<a
+											href="/security?domain={enc(domain)}"
+											class="text-[11px] hover:underline"
+											style="color: var(--text-muted);"
+										>
+											Inspect in Security →
+										</a>
+									</div>
 									<span class="font-mono font-medium" style="color: var(--text-primary);">
 										{formatNumber(count)}
 									</span>
@@ -537,21 +679,16 @@
 					</div>
 				{/if}
 			</div>
-		</div>
-
-		<div class="card">
-			<div class="card-header">
-				<h2 class="flex items-center gap-2 text-sm font-semibold" style="color: var(--text-primary);">
-					<Globe2 class="h-4 w-4" style="color: var(--accent-text);" />
-					<span>Top Countries</span>
-				</h2>
-			</div>
+		{:else if breakdownTab === 'countries'}
 			<div class="card-body">
 				{#if agg.topCountries.length === 0}
-					<EmptyState title="No country breakdown yet" description="GeoIP traffic counts will appear here once requests arrive." />
+					<EmptyState
+						title="No country breakdown yet"
+						description="GeoIP traffic counts will appear here once requests arrive."
+					/>
 				{:else}
 					{@const maxCountry = agg.topCountries[0][1] || 1}
-					<div class="space-y-2.5">
+					<div class="space-y-3">
 						{#each agg.topCountries as [country, count]}
 							<div>
 								<div class="mb-1 flex items-center justify-between text-xs">
@@ -573,6 +710,14 @@
 					</div>
 				{/if}
 			</div>
-		</div>
+		{:else}
+			<div class="card-body">
+				<SvgChart
+					type="donut"
+					title="HTTP/2 vs HTTP/1.1 vs HTTP/1.0 vs HTTP/3 protocol split"
+					slices={protocolSlices}
+				/>
+			</div>
+		{/if}
 	</div>
 </div>

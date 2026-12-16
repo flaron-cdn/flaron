@@ -1,13 +1,25 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { KeyRound, Plus, Trash2, Copy, Check, ArrowLeft } from 'lucide-svelte';
+	import { KeyRound, Plus, Trash2, Copy, Check } from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { formatDateTime, formatRelativeTime } from '$lib/format';
-	import { Badge, DataTable, Modal } from '$lib/components';
-	import type { ColumnDef } from '$lib/components';
+	import {
+		Badge,
+		DataTable,
+		FilterableMultiSelect,
+		Modal,
+		PageHeader,
+		SectionTabs
+	} from '$lib/components';
+	import type { ColumnDef, SectionTabItem, SelectOption } from '$lib/components';
 	import type { APIKey, DomainConfig } from '$lib/types';
+
+	const NEBULA_SECTION_TABS: SectionTabItem[] = [
+		{ id: 'sites', label: 'Sites & Deployments', href: '/nebula' },
+		{ id: 'keys', label: 'Deploy Keys', href: '/nebula/keys' }
+	];
 
 	type KeyRow = APIKey & Record<string, unknown>;
 
@@ -21,9 +33,12 @@
 	let description = $state('');
 	let selectedSites = $state<string[]>([]);
 
-	// One-time secret reveal modal
 	let revealedKey = $state<APIKey | null>(null);
 	let copied = $state(false);
+
+	let siteOptions = $derived<SelectOption[]>(
+		domains.map((d) => ({ value: d.domain, label: d.domain }))
+	);
 
 	async function loadAll() {
 		loading = true;
@@ -47,12 +62,11 @@
 		loadAll();
 	});
 
-	function toggleSite(domain: string) {
-		if (selectedSites.includes(domain)) {
-			selectedSites = selectedSites.filter((s) => s !== domain);
-		} else {
-			selectedSites = [...selectedSites, domain];
-		}
+	function openCreateModal() {
+		formError = '';
+		description = '';
+		selectedSites = [];
+		createOpen = true;
 	}
 
 	async function handleCreate(e: SubmitEvent) {
@@ -73,7 +87,7 @@
 			description = '';
 			selectedSites = [];
 			revealedKey = created;
-			toastStore.success('Nebula deploy key created.');
+			toastStore.success('Deploy key created.');
 			await loadAll();
 		} catch (err) {
 			formError = err instanceof ApiError ? err.message : 'Failed to create deploy key';
@@ -86,7 +100,7 @@
 		const ok = await confirmStore.ask({
 			title: `Revoke deploy key "${k.description || k.key_id}"?`,
 			message: 'CI/CD pipelines using this bearer token will immediately receive 401 Unauthorized.',
-			confirmLabel: 'Revoke key',
+			confirmLabel: 'Revoke Key',
 			danger: true
 		});
 		if (!ok) return;
@@ -117,37 +131,23 @@
 </script>
 
 <svelte:head>
-	<title>Nebula Deploy Keys · Flaron Admin</title>
+	<title>Deploy Keys · Static Hosting · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div class="flex items-center gap-3">
-			<a href="/nebula" class="btn btn-sm btn-secondary" aria-label="Back to Nebula sites">
-				<ArrowLeft class="h-4 w-4" />
-			</a>
-			<div>
-				<h1 class="text-2xl font-bold tracking-tight">Nebula Deploy Keys</h1>
-				<p class="mt-1 text-sm" style="color: var(--text-muted);">
-					Scoped CI/CD API tokens with <code>deploy_sites</code> permission restricted to specific static sites.
-				</p>
-			</div>
-		</div>
+	<PageHeader
+		title="Static Hosting (Nebula)"
+		subtitle="Scoped CI/CD bearer tokens restricted to uploading static site bundles."
+	>
+		{#snippet actions()}
+			<button type="button" class="btn btn-primary" onclick={openCreateModal}>
+				<Plus class="h-4 w-4" />
+				Create Deploy Key
+			</button>
+		{/snippet}
+	</PageHeader>
 
-		<button
-			type="button"
-			class="btn btn-primary"
-			onclick={() => {
-				formError = '';
-				description = '';
-				selectedSites = [];
-				createOpen = true;
-			}}
-		>
-			<Plus class="h-4 w-4" />
-			Create Deploy Key
-		</button>
-	</div>
+	<SectionTabs tabs={NEBULA_SECTION_TABS} activeId="keys" ariaLabel="Static Hosting sections" />
 
 	<DataTable
 		rows={keys}
@@ -155,13 +155,20 @@
 		rowKey={(r) => r.key_id}
 		defaultSort="created_at"
 		defaultDir="desc"
-		searchPlaceholder="Search deploy keys by description, id, owner, or site…"
+		searchPlaceholder="Filter deploy keys by description, ID, owner, or site…"
 		searchText={(r) =>
 			[r.key_id, r.description ?? '', r.owner ?? '', ...(r.allowed_sites ?? [])].join(' ')}
 		{loading}
-		emptyTitle="No Nebula deploy keys"
-		emptyDescription="Create a scoped deploy_sites key to automate tarball deployments from CI/CD."
+		emptyTitle="No static deploy keys yet"
+		emptyDescription="Create a scoped deploy_sites key to automate static bundle uploads from GitHub Actions or CI."
 	>
+		{#snippet emptyAction()}
+			<button type="button" class="btn btn-primary" onclick={openCreateModal}>
+				<Plus class="h-4 w-4" />
+				Create Your First Deploy Key
+			</button>
+		{/snippet}
+
 		{#snippet rowSnippet(row)}
 			<td class="px-4 py-3">
 				<div class="font-medium">{row.description || 'Unnamed deploy key'}</div>
@@ -173,7 +180,7 @@
 				{:else}
 					<div class="flex flex-wrap gap-1">
 						{#each row.allowed_sites as s (s)}
-							<Badge variant="primary" mono>{s}</Badge>
+							<Badge variant="neutral" mono>{s}</Badge>
 						{/each}
 					</div>
 				{/if}
@@ -202,8 +209,8 @@
 
 <Modal
 	open={createOpen}
-	title="Create Nebula Deploy Key"
-	subtitle="Grants the deploy_sites scope for uploading static tarballs."
+	title="Create Static Deploy Key"
+	subtitle="Generates a bearer token limited to uploading Nebula static site tarballs."
 	size="md"
 	onClose={() => (createOpen = false)}
 >
@@ -230,26 +237,16 @@
 		</div>
 
 		<div>
-			<span class="label">Allowed Sites (multi-select — leave all unchecked for all sites)</span>
-			{#if domains.length === 0}
-				<p class="field-hint">No proxy domains available yet.</p>
-			{:else}
-				<div
-					class="max-h-48 space-y-1.5 overflow-y-auto rounded-lg border p-2.5"
-					style="border-color: var(--border); background: var(--bg-inset);"
-				>
-					{#each domains as d (d.domain)}
-						<label class="flex cursor-pointer items-center gap-2 rounded px-2 py-1 text-xs hover:bg-[var(--bg-hover)]">
-							<input
-								type="checkbox"
-								checked={selectedSites.includes(d.domain)}
-								onchange={() => toggleSite(d.domain)}
-							/>
-							<span class="font-mono">{d.domain}</span>
-						</label>
-					{/each}
-				</div>
-			{/if}
+			<label class="label" for="dk-sites">Allowed Sites (optional)</label>
+			<FilterableMultiSelect
+				id="dk-sites"
+				mono
+				allowCustom
+				placeholder="Select sites (leave empty for all accessible sites)…"
+				options={siteOptions}
+				bind:selected={selectedSites}
+			/>
+			<p class="field-hint">Restrict this key to specific domains for least-privilege CI deploys.</p>
 		</div>
 	</form>
 
@@ -266,7 +263,7 @@
 <Modal
 	open={Boolean(revealedKey)}
 	title="Copy Your Deploy Key"
-	subtitle="This plaintext secret is shown only once and cannot be retrieved again."
+	subtitle="This plaintext secret is shown only once and cannot be retrieved later."
 	size="lg"
 	onClose={() => (revealedKey = null)}
 >

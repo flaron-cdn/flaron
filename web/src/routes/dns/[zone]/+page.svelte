@@ -2,25 +2,37 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import {
-		ArrowLeft,
-		Plus,
-		Save,
-		Trash2,
-		Pencil,
-		Settings2,
-		Sparkles
-	} from 'lucide-svelte';
+	import { Plus, Save, Trash2, Pencil, Sparkles } from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { joinLines, splitLinesOrCommas } from '$lib/format';
-	import { Badge, DataTable, DirtyGuard, Modal } from '$lib/components';
-	import type { ColumnDef, FacetChip } from '$lib/components';
+	import {
+		Badge,
+		CollapsibleSection,
+		DataTable,
+		DirtyGuard,
+		DurationInput,
+		FilterableSelect,
+		Modal,
+		PageHeader
+	} from '$lib/components';
+	import type { ColumnDef, FacetChip, SelectOption } from '$lib/components';
 	import type { DNSRecord, DNSZone, GeoTarget, NameserverGroup } from '$lib/types';
 
 	type RecordRow = DNSRecord & Record<string, unknown>;
+
+	const RECORD_TYPE_OPTIONS: SelectOption[] = [
+		{ value: 'A', label: 'A — IPv4 Address', description: 'Points hostname to an IPv4 address (e.g. 192.0.2.10)' },
+		{ value: 'AAAA', label: 'AAAA — IPv6 Address', description: 'Points hostname to an IPv6 address (e.g. 2001:db8::10)' },
+		{ value: 'CNAME', label: 'CNAME — Alias', description: 'Aliases this hostname to another canonical hostname' },
+		{ value: 'DYNA', label: 'DYNA — Geo-Routed Record', description: 'Smart record answering with the nearest healthy edge node' },
+		{ value: 'MX', label: 'MX — Mail Server', description: 'Routes incoming email with priority and exchange host' },
+		{ value: 'TXT', label: 'TXT — Text / SPF / Verification', description: 'Arbitrary text for SPF, DKIM, DMARC, or domain verification' },
+		{ value: 'SRV', label: 'SRV — Service Locator', description: 'Specifies host, port, priority, and weight for a service' },
+		{ value: 'NS', label: 'NS — Subzone Nameserver', description: 'Delegates a subdomain to external authoritative nameservers' }
+	];
 
 	const RECORD_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'SRV', 'NS', 'DYNA'] as const;
 
@@ -39,7 +51,7 @@
 	let loading = $state(true);
 	let notFound = $state(false);
 	let savingZone = $state(false);
-	let showZoneSettings = $state(false);
+	let zoneSettingsOpen = $state(false);
 
 	// Zone edit state
 	let primaryNs = $state('');
@@ -51,6 +63,16 @@
 	let nsGroup = $state('');
 	let nameserversText = $state('');
 	let zoneInitialSnapshot = $state('');
+
+	let nsGroupOptions = $derived<SelectOption[]>([
+		{ value: '', label: 'None (use custom nameservers)' },
+		...nsGroups.map((g) => ({
+			value: g.name,
+			label: g.name,
+			description: g.nameservers.join(', '),
+			badge: `${g.nameservers.length} NS`
+		}))
+	]);
 
 	function zoneSnapshot() {
 		return JSON.stringify({
@@ -95,6 +117,7 @@
 	let recWeight = $state(0);
 	let recPort = $state(443);
 	let recTarget = $state('');
+	let recDynaMode = $state<'auto' | 'custom'>('auto');
 	let recDynaTargets = $state<EditableGeoTarget[]>([]);
 	let recDynaFallback = $state('');
 
@@ -154,7 +177,7 @@
 		const ok = await confirmStore.ask({
 			title: `Delete zone "${zoneName}"?`,
 			message: 'This deletes the zone and every DNS record inside it.',
-			confirmLabel: 'Delete zone',
+			confirmLabel: 'Delete Zone',
 			danger: true,
 			requireText: zoneName
 		});
@@ -182,6 +205,7 @@
 		recWeight = 10;
 		recPort = 443;
 		recTarget = '';
+		recDynaMode = 'auto';
 		recDynaTargets = [
 			{ datacenter: 'us-east', ipsText: '', continentsText: 'NA', countriesText: '' }
 		];
@@ -201,6 +225,7 @@
 		recWeight = r.weight ?? 0;
 		recPort = r.port ?? 443;
 		recTarget = r.target ?? '';
+		recDynaMode = isAutoManagedDyna(r) ? 'auto' : 'custom';
 		recDynaTargets = (r.dyna?.targets ?? []).map((t: GeoTarget) => ({
 			datacenter: t.datacenter ?? '',
 			ipsText: (t.ips ?? []).join(', '),
@@ -240,17 +265,21 @@
 			base.port = Number(recPort) || 0;
 			base.target = recTarget.trim();
 		} else if (recType === 'DYNA') {
-			base.dyna = {
-				targets: recDynaTargets
-					.filter((t) => t.datacenter.trim() !== '' || splitLinesOrCommas(t.ipsText).length > 0)
-					.map((t) => ({
-						datacenter: t.datacenter.trim(),
-						ips: splitLinesOrCommas(t.ipsText),
-						continents: splitLinesOrCommas(t.continentsText).map((s) => s.toUpperCase()),
-						countries: splitLinesOrCommas(t.countriesText).map((s) => s.toUpperCase())
-					})),
-				fallback_ips: splitLinesOrCommas(recDynaFallback)
-			};
+			if (recDynaMode === 'auto') {
+				base.dyna = { targets: [], fallback_ips: [] };
+			} else {
+				base.dyna = {
+					targets: recDynaTargets
+						.filter((t) => t.datacenter.trim() !== '' || splitLinesOrCommas(t.ipsText).length > 0)
+						.map((t) => ({
+							datacenter: t.datacenter.trim(),
+							ips: splitLinesOrCommas(t.ipsText),
+							continents: splitLinesOrCommas(t.continentsText).map((s) => s.toUpperCase()),
+							countries: splitLinesOrCommas(t.countriesText).map((s) => s.toUpperCase())
+						})),
+					fallback_ips: splitLinesOrCommas(recDynaFallback)
+				};
+			}
 		} else {
 			base.value = recValue.trim();
 		}
@@ -292,12 +321,7 @@
 			recError = 'SRV target hostname is required.';
 			return;
 		}
-		if (
-			recType !== 'MX' &&
-			recType !== 'SRV' &&
-			recType !== 'DYNA' &&
-			!recValue.trim()
-		) {
+		if (recType !== 'MX' && recType !== 'SRV' && recType !== 'DYNA' && !recValue.trim()) {
 			recError = `Record value is required for ${recType}.`;
 			return;
 		}
@@ -332,7 +356,7 @@
 		const ok = await confirmStore.ask({
 			title: `Delete ${r.type} record "${r.name}"?`,
 			message: `Only this specific record (${summary}) will be deleted; sibling records with the same name and type are preserved.`,
-			confirmLabel: 'Delete record',
+			confirmLabel: 'Delete Record',
 			danger: true
 		});
 		if (!ok) return;
@@ -354,6 +378,7 @@
 		if (r.type === 'SRV')
 			return `${r.priority ?? 0} ${r.weight ?? 0} ${r.port ?? 0} ${r.target ?? ''}`;
 		if (r.type === 'DYNA') {
+			if (isAutoManagedDyna(r)) return 'Automatic nearest healthy edge node';
 			const tCount = r.dyna?.targets?.length ?? 0;
 			const fCount = r.dyna?.fallback_ips?.length ?? 0;
 			const dcs = (r.dyna?.targets ?? []).map((t) => t.datacenter).filter(Boolean).join(', ');
@@ -371,7 +396,7 @@
 	const columns: ColumnDef<RecordRow>[] = [
 		{ key: 'name', label: 'Name', sortable: true },
 		{ key: 'type', label: 'Type', sortable: true },
-		{ key: 'value', label: 'RDATA / Value', sortValue: (r) => formatRdata(r) },
+		{ key: 'value', label: 'Value / Target', sortValue: (r) => formatRdata(r) },
 		{ key: 'ttl', label: 'TTL', sortable: true, hideOnMobile: true },
 		{ key: 'actions', label: 'Actions', align: 'right' }
 	];
@@ -384,41 +409,29 @@
 </script>
 
 <svelte:head>
-	<title>{zoneName} · DNS · Flaron Admin</title>
+	<title>{zoneName} · DNS & Routing · Flaron</title>
 </svelte:head>
 
 <div class="space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div class="flex items-center gap-3">
-			<a href="/dns" class="btn btn-sm btn-secondary" aria-label="Back to DNS zones">
-				<ArrowLeft class="h-4 w-4" />
-			</a>
-			<div>
-				<div class="flex flex-wrap items-center gap-2">
-					<h1 class="font-mono text-2xl font-bold tracking-tight">{zoneName}</h1>
-					{#if zone?.serial}
-						<Badge variant="neutral" mono>SOA #{zone.serial}</Badge>
-					{/if}
-					{#if zone?.nameserver_group}
-						<Badge variant="primary" mono>NS Group: {zone.nameserver_group}</Badge>
-					{/if}
-				</div>
-				<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
-					Authoritative DNS zone &amp; resource records
-				</p>
-			</div>
-		</div>
-
-		{#if !loading && !notFound}
-			<div class="flex flex-wrap items-center gap-2">
-				<button
-					type="button"
-					class="btn btn-secondary"
-					onclick={() => (showZoneSettings = !showZoneSettings)}
-				>
-					<Settings2 class="h-4 w-4" />
-					{showZoneSettings ? 'Hide Zone SOA Settings' : 'Edit Zone / SOA'}
-				</button>
+	<PageHeader
+		title={zoneName}
+		monoTitle
+		subtitle="Authoritative DNS resource records and zone SOA configuration."
+		breadcrumbs={[
+			{ label: 'DNS & Routing', href: '/dns' },
+			{ label: zoneName }
+		]}
+	>
+		{#snippet badges()}
+			{#if zone?.serial}
+				<Badge variant="neutral" mono>SOA #{zone.serial}</Badge>
+			{/if}
+			{#if zone?.nameserver_group}
+				<Badge variant="neutral" mono>NS Group: {zone.nameserver_group}</Badge>
+			{/if}
+		{/snippet}
+		{#snippet actions()}
+			{#if !loading && !notFound}
 				<button type="button" class="btn btn-primary" onclick={openCreateRecord}>
 					<Plus class="h-4 w-4" />
 					Add Record
@@ -429,9 +442,9 @@
 						Delete Zone
 					</button>
 				{/if}
-			</div>
-		{/if}
-	</div>
+			{/if}
+		{/snippet}
+	</PageHeader>
 
 	{#if loading}
 		<div class="card p-6">
@@ -443,15 +456,14 @@
 			<a href="/dns" class="btn btn-secondary mt-4">Back to DNS Zones</a>
 		</div>
 	{:else}
-		{#if showZoneSettings}
-			<div class="card">
-				<div class="card-header">
-					<div>
-						<h2 class="text-sm font-semibold">Zone SOA &amp; Nameserver Configuration</h2>
-						<p class="text-xs" style="color: var(--text-muted);">
-							Edit authoritative SOA timers and nameserver delegation.
-						</p>
-					</div>
+		<CollapsibleSection
+			title="Zone SOA & Nameserver Settings"
+			subtitle="Configure authoritative nameservers, primary NS, hostmaster email, and SOA timers."
+			summary={nsGroup ? `NS Group: ${nsGroup}` : `${splitLinesOrCommas(nameserversText).length} custom NS`}
+			bind:open={zoneSettingsOpen}
+		>
+			{#snippet actions()}
+				{#if zoneSettingsOpen}
 					<button
 						type="button"
 						class="btn btn-sm btn-primary"
@@ -459,64 +471,52 @@
 						onclick={handleSaveZone}
 					>
 						<Save class="h-3.5 w-3.5" />
-						{savingZone ? 'Saving…' : 'Save Zone Settings'}
+						{savingZone ? 'Saving…' : 'Save Zone'}
 					</button>
-				</div>
-				<div class="card-body space-y-4">
-					<div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
-						<div>
-							<label class="label" for="edit-primary-ns">Primary NS (MNAME)</label>
-							<input id="edit-primary-ns" class="input font-mono" bind:value={primaryNs} />
-						</div>
-						<div>
-							<label class="label" for="edit-admin-email">Admin Email (RNAME)</label>
-							<input id="edit-admin-email" class="input font-mono" bind:value={adminEmail} />
-						</div>
-						<div>
-							<label class="label" for="edit-ns-group">Nameserver Group</label>
-							<select id="edit-ns-group" class="select" bind:value={nsGroup}>
-								<option value="">None (use custom NS list)</option>
-								{#each nsGroups as g (g.name)}
-									<option value={g.name}>{g.name}</option>
-								{/each}
-							</select>
-						</div>
-					</div>
+				{/if}
+			{/snippet}
 
-					<div class="grid grid-cols-2 gap-4 sm:grid-cols-4">
-						<div>
-							<label class="label" for="edit-refresh">Refresh (s)</label>
-							<input id="edit-refresh" type="number" class="input font-mono" bind:value={refresh} />
-						</div>
-						<div>
-							<label class="label" for="edit-retry">Retry (s)</label>
-							<input id="edit-retry" type="number" class="input font-mono" bind:value={retry} />
-						</div>
-						<div>
-							<label class="label" for="edit-expire">Expire (s)</label>
-							<input id="edit-expire" type="number" class="input font-mono" bind:value={expire} />
-						</div>
-						<div>
-							<label class="label" for="edit-minttl">Min TTL (s)</label>
-							<input id="edit-minttl" type="number" class="input font-mono" bind:value={minTtl} />
-						</div>
+			<div class="space-y-4">
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+					<div>
+						<label class="label" for="edit-primary-ns">Primary NS (SOA)</label>
+						<input id="edit-primary-ns" class="input font-mono" bind:value={primaryNs} />
 					</div>
-
-					{#if !nsGroup}
-						<div>
-							<label class="label" for="edit-nameservers">Custom Nameservers</label>
-							<textarea
-								id="edit-nameservers"
-								rows="2"
-								class="textarea font-mono text-xs"
-								placeholder="ns1.example.com&#10;ns2.example.com"
-								bind:value={nameserversText}
-							></textarea>
-						</div>
-					{/if}
+					<div>
+						<label class="label" for="edit-admin-email">Hostmaster Email (SOA)</label>
+						<input id="edit-admin-email" class="input font-mono" bind:value={adminEmail} />
+					</div>
+					<div>
+						<label class="label" for="edit-ns-group">Nameserver Group</label>
+						<FilterableSelect
+							id="edit-ns-group"
+							options={nsGroupOptions}
+							bind:value={nsGroup}
+						/>
+					</div>
 				</div>
+
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+					<DurationInput id="edit-refresh" label="Refresh" defaultUnit="h" bind:value={refresh} />
+					<DurationInput id="edit-retry" label="Retry" defaultUnit="m" bind:value={retry} />
+					<DurationInput id="edit-expire" label="Expire" defaultUnit="d" bind:value={expire} />
+					<DurationInput id="edit-minttl" label="Min TTL" defaultUnit="m" bind:value={minTtl} />
+				</div>
+
+				{#if !nsGroup}
+					<div>
+						<label class="label" for="edit-nameservers">Custom Nameservers</label>
+						<textarea
+							id="edit-nameservers"
+							rows="2"
+							class="textarea font-mono text-xs"
+							placeholder="ns1.example.com&#10;ns2.example.com"
+							bind:value={nameserversText}
+						></textarea>
+					</div>
+				{/if}
 			</div>
-		{/if}
+		</CollapsibleSection>
 
 		<DataTable
 			rows={records}
@@ -524,24 +524,31 @@
 			{facets}
 			rowKey={(r) => r.id ?? `${r.name}:${r.type}:${formatRdata(r)}`}
 			defaultSort="name"
-			searchPlaceholder="Search records by name, type, IP, exchange, or target…"
+			searchPlaceholder="Filter records by name, type, IP, exchange, or target…"
 			searchText={(r) => [r.name, r.type, formatRdata(r)].join(' ')}
 			emptyTitle="No DNS records in this zone"
-			emptyDescription="Add A, AAAA, CNAME, MX, TXT, SRV, NS, or GeoDNS DYNA records."
+			emptyDescription="Add standard A, AAAA, CNAME, MX, TXT, SRV, NS, or smart geo-routed DYNA records."
 		>
+			{#snippet emptyAction()}
+				<button type="button" class="btn btn-primary" onclick={openCreateRecord}>
+					<Plus class="h-4 w-4" />
+					Add Your First Record
+				</button>
+			{/snippet}
+
 			{#snippet rowSnippet(row)}
 				<td class="px-4 py-3 font-mono text-xs font-semibold">{row.name}</td>
 				<td class="px-4 py-3">
 					<div class="flex items-center gap-1.5">
-						<Badge variant={row.type === 'DYNA' ? 'primary' : 'neutral'} mono>{row.type}</Badge>
+						<Badge variant="neutral" mono>{row.type}</Badge>
 						{#if row.type === 'DYNA'}
 							{#if isAutoManagedDyna(row)}
 								<Badge variant="success">
 									<Sparkles class="h-3 w-3" />
-									Auto-managed
+									Auto Geo-Routed
 								</Badge>
 							{:else}
-								<Badge variant="warning">Custom</Badge>
+								<Badge variant="warning">Custom Geo</Badge>
 							{/if}
 						{/if}
 					</div>
@@ -590,8 +597,8 @@
 	open={recModalOpen}
 	title={editingRecord ? `Edit ${editingRecord.type} Record` : 'Add DNS Record'}
 	subtitle={editingRecord
-		? 'Multi-record safe edit: only this specific RDATA entry will be updated.'
-		: `Add a resource record to ${zoneName}.`}
+		? 'Sibling records with the same name and type are preserved safely.'
+		: `Add a DNS record to ${zoneName}.`}
 	size={recType === 'DYNA' ? 'xl' : 'lg'}
 	onClose={() => (recModalOpen = false)}
 >
@@ -606,9 +613,9 @@
 			</div>
 		{/if}
 
-		<div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
-			<div>
-				<label class="label" for="rec-name">Record Name</label>
+		<div class="grid grid-cols-1 gap-4 sm:grid-cols-12">
+			<div class="sm:col-span-4">
+				<label class="label" for="rec-name">Host / Name</label>
 				<input
 					id="rec-name"
 					class="input font-mono"
@@ -617,24 +624,19 @@
 					required
 					bind:value={recName}
 				/>
-				<p class="field-hint">Use <code>@</code> for zone apex.</p>
+				<p class="field-hint">Use <code>@</code> for the root domain.</p>
 			</div>
-			<div>
-				<label class="label" for="rec-type">Type</label>
-				<select
+			<div class="sm:col-span-5">
+				<label class="label" for="rec-type">Record Type</label>
+				<FilterableSelect
 					id="rec-type"
-					class="select font-mono"
+					options={RECORD_TYPE_OPTIONS}
 					disabled={Boolean(editingRecord)}
 					bind:value={recType}
-				>
-					{#each RECORD_TYPES as t (t)}
-						<option value={t}>{t}</option>
-					{/each}
-				</select>
+				/>
 			</div>
-			<div>
-				<label class="label" for="rec-ttl">TTL (seconds)</label>
-				<input id="rec-ttl" type="number" min="1" class="input font-mono" bind:value={recTtl} />
+			<div class="sm:col-span-3">
+				<DurationInput id="rec-ttl" label="TTL" defaultUnit="s" min={1} bind:value={recTtl} />
 			</div>
 		</div>
 
@@ -652,7 +654,7 @@
 					/>
 				</div>
 				<div class="sm:col-span-2">
-					<label class="label" for="rec-mx-exch">Mail Exchange</label>
+					<label class="label" for="rec-mx-exch">Mail Exchange Hostname</label>
 					<input
 						id="rec-mx-exch"
 						class="input font-mono"
@@ -710,89 +712,135 @@
 			</div>
 		{:else if recType === 'DYNA'}
 			<div class="space-y-4">
-				<div
-					class="flex items-center justify-between rounded-lg border px-3 py-2 text-xs"
-					style="border-color: var(--border); background: var(--bg-raised);"
-				>
-					<span style="color: var(--text-secondary);">
-						Configure custom GeoDNS targets per datacenter, or leave targets &amp; fallback empty for
-						cluster auto-managed routing.
-					</span>
-					<button type="button" class="btn btn-sm btn-secondary" onclick={addDynaTarget}>
-						<Plus class="h-3.5 w-3.5" />
-						Add Target
-					</button>
+				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2" role="radiogroup" aria-label="Geo-routing mode">
+					<label
+						class="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 transition-colors"
+						style={recDynaMode === 'auto'
+							? 'border-color: var(--accent); background: var(--accent-muted);'
+							: 'border-color: var(--border); background: var(--bg-raised);'}
+					>
+						<input
+							type="radio"
+							name="dyna-mode"
+							value="auto"
+							class="mt-0.5"
+							checked={recDynaMode === 'auto'}
+							onchange={() => (recDynaMode = 'auto')}
+						/>
+						<span>
+							<span class="block text-sm font-semibold">Automatic Edge Routing (Recommended)</span>
+							<span class="mt-0.5 block text-xs" style="color: var(--text-muted);">
+								Automatically answers with the closest healthy Flaron edge node using your cluster Geo-Routing policy.
+							</span>
+						</span>
+					</label>
+
+					<label
+						class="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 transition-colors"
+						style={recDynaMode === 'custom'
+							? 'border-color: var(--accent); background: var(--accent-muted);'
+							: 'border-color: var(--border); background: var(--bg-raised);'}
+					>
+						<input
+							type="radio"
+							name="dyna-mode"
+							value="custom"
+							class="mt-0.5"
+							checked={recDynaMode === 'custom'}
+							onchange={() => (recDynaMode = 'custom')}
+						/>
+						<span>
+							<span class="block text-sm font-semibold">Custom Geo-Targets</span>
+							<span class="mt-0.5 block text-xs" style="color: var(--text-muted);">
+								Specify custom datacenter IP pools per continent/country plus fallback IPs.
+							</span>
+						</span>
+					</label>
 				</div>
 
-				{#each recDynaTargets as target, i (i)}
-					<div
-						class="space-y-3 rounded-lg border p-3"
-						style="border-color: var(--border); background: var(--bg-raised);"
-					>
+				{#if recDynaMode === 'custom'}
+					<div class="space-y-3">
 						<div class="flex items-center justify-between">
 							<span class="text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
-								Geo Target #{i + 1}
+								Custom Geo Targets ({recDynaTargets.length})
 							</span>
-							<button
-								type="button"
-								class="btn btn-sm btn-danger-ghost"
-								aria-label="Remove geo target {i + 1}"
-								onclick={() => removeDynaTarget(i)}
-							>
-								<Trash2 class="h-3.5 w-3.5" />
+							<button type="button" class="btn btn-sm btn-secondary" onclick={addDynaTarget}>
+								<Plus class="h-3.5 w-3.5" />
+								Add Target
 							</button>
 						</div>
-						<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-							<div>
-								<label class="label" for="dyna-dc-{i}">Datacenter</label>
-								<input
-									id="dyna-dc-{i}"
-									class="input font-mono text-xs"
-									placeholder="us-east"
-									bind:value={target.datacenter}
-								/>
+
+						{#each recDynaTargets as target, i (i)}
+							<div
+								class="space-y-3 rounded-lg border p-3"
+								style="border-color: var(--border); background: var(--bg-raised);"
+							>
+								<div class="flex items-center justify-between">
+									<span class="text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
+										Target #{i + 1}
+									</span>
+									<button
+										type="button"
+										class="btn btn-sm btn-danger-ghost"
+										aria-label="Remove geo target {i + 1}"
+										onclick={() => removeDynaTarget(i)}
+									>
+										<Trash2 class="h-3.5 w-3.5" />
+									</button>
+								</div>
+								<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+									<div>
+										<label class="label" for="dyna-dc-{i}">Datacenter</label>
+										<input
+											id="dyna-dc-{i}"
+											class="input font-mono text-xs"
+											placeholder="us-east"
+											bind:value={target.datacenter}
+										/>
+									</div>
+									<div>
+										<label class="label" for="dyna-ips-{i}">IPs (comma-separated IPv4/IPv6)</label>
+										<input
+											id="dyna-ips-{i}"
+											class="input font-mono text-xs"
+											placeholder="192.0.2.10, 2001:db8::10"
+											bind:value={target.ipsText}
+										/>
+									</div>
+									<div>
+										<label class="label" for="dyna-cont-{i}">Continents (ISO codes)</label>
+										<input
+											id="dyna-cont-{i}"
+											class="input font-mono text-xs"
+											placeholder="NA, EU, OC"
+											bind:value={target.continentsText}
+										/>
+									</div>
+									<div>
+										<label class="label" for="dyna-ctry-{i}">Countries (ISO-2)</label>
+										<input
+											id="dyna-ctry-{i}"
+											class="input font-mono text-xs"
+											placeholder="US, CA, AU"
+											bind:value={target.countriesText}
+										/>
+									</div>
+								</div>
 							</div>
-							<div>
-								<label class="label" for="dyna-ips-{i}">IPs (comma-separated IPv4/IPv6)</label>
-								<input
-									id="dyna-ips-{i}"
-									class="input font-mono text-xs"
-									placeholder="192.0.2.10, 2001:db8::10"
-									bind:value={target.ipsText}
-								/>
-							</div>
-							<div>
-								<label class="label" for="dyna-cont-{i}">Continents (ISO codes)</label>
-								<input
-									id="dyna-cont-{i}"
-									class="input font-mono text-xs"
-									placeholder="NA, EU, OC"
-									bind:value={target.continentsText}
-								/>
-							</div>
-							<div>
-								<label class="label" for="dyna-ctry-{i}">Countries (ISO-3166 alpha-2)</label>
-								<input
-									id="dyna-ctry-{i}"
-									class="input font-mono text-xs"
-									placeholder="US, CA, AU"
-									bind:value={target.countriesText}
-								/>
-							</div>
+						{/each}
+
+						<div>
+							<label class="label" for="dyna-fallback">Fallback IPs (one per line or comma-separated)</label>
+							<textarea
+								id="dyna-fallback"
+								rows="2"
+								class="textarea font-mono text-xs"
+								placeholder="198.51.100.1&#10;2001:db8::1"
+								bind:value={recDynaFallback}
+							></textarea>
 						</div>
 					</div>
-				{/each}
-
-				<div>
-					<label class="label" for="dyna-fallback">Fallback IPs (one per line or comma-separated)</label>
-					<textarea
-						id="dyna-fallback"
-						rows="2"
-						class="textarea font-mono text-xs"
-						placeholder="198.51.100.1&#10;2001:db8::1"
-						bind:value={recDynaFallback}
-					></textarea>
-				</div>
+				{/if}
 			</div>
 		{:else}
 			<div>

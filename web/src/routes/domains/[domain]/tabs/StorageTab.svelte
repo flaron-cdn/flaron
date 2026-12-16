@@ -1,10 +1,15 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
-	import { Plus, Trash2, Save, Database } from 'lucide-svelte';
+	import { Plus, Trash2, Save, Database, ExternalLink } from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { toastStore } from '$lib/toast.svelte';
-	import { formatBytes } from '$lib/format';
-	import { DirtyGuard, EmptyState } from '$lib/components';
+	import {
+		ByteInput,
+		DirtyGuard,
+		EmptyState,
+		FilterableSelect,
+		type SelectOption
+	} from '$lib/components';
 	import type { BucketBinding, DomainConfig, QuasarBucket } from '$lib/types';
 
 	interface Props {
@@ -52,12 +57,22 @@
 
 	onMount(async () => {
 		try {
-			const res = await api.get<QuasarBucket[] | { buckets?: QuasarBucket[] }>('/api/v1/quasar/buckets');
+			const res = await api.get<QuasarBucket[] | { buckets?: QuasarBucket[] }>(
+				'/api/v1/quasar/buckets'
+			);
 			buckets = Array.isArray(res) ? res : (res?.buckets ?? []);
 		} catch {
 			buckets = [];
 		}
 	});
+
+	let bucketOptions = $derived<SelectOption[]>(
+		buckets.map((bk) => ({
+			value: bk.bucket_id,
+			label: bk.name ? `${bk.name} (${bk.bucket_id})` : bk.bucket_id,
+			description: bk.backend_type ? `Backend: ${bk.backend_type}` : undefined
+		}))
+	);
 
 	function addBinding() {
 		bindings = [
@@ -76,7 +91,7 @@
 		const cleaned = normalize(bindings).filter((b) => b.logical_name || b.bucket_id);
 		for (const b of cleaned) {
 			if (!b.logical_name || !b.bucket_id) {
-				toastStore.error('Every bucket binding requires both a logical name and a bucket ID.');
+				toastStore.error('Every bucket binding requires both a logical name and a Quasar bucket.');
 				return;
 			}
 		}
@@ -103,13 +118,17 @@
 			<div>
 				<h2 class="flex items-center gap-2 text-sm font-semibold" style="color: var(--text-primary);">
 					<Database class="h-4 w-4" style="color: var(--accent-text);" />
-					<span>Quasar Storage Bucket Bindings ({bindings.length})</span>
+					<span>Object Storage Bindings (Quasar) ({bindings.length})</span>
 				</h2>
 				<p class="text-xs" style="color: var(--text-muted);">
-					Bind logical storage names (for <code class="font-mono">storage://&lt;name&gt;/...</code> Aurora routes &amp; Flares) to Quasar buckets with scoped capabilities and quotas.
+					Expose Quasar buckets to this site's Edge Rules (<code class="font-mono">storage://&lt;name&gt;/...</code>) and Edge Functions with scoped permissions and size limits.
 				</p>
 			</div>
 			<div class="flex items-center gap-2">
+				<a href="/quasar" class="btn btn-sm btn-secondary">
+					<span>Manage Buckets</span>
+					<ExternalLink class="h-3.5 w-3.5" />
+				</a>
 				<button type="button" class="btn btn-sm btn-secondary" onclick={addBinding}>
 					<Plus class="h-3.5 w-3.5" /> Add Binding
 				</button>
@@ -124,24 +143,32 @@
 			{#if bindings.length === 0}
 				<EmptyState
 					title="No storage buckets bound"
-					description="Add a bucket binding to expose a Quasar bucket to this domain's Aurora rules or Flare workers."
+					description={buckets.length === 0
+						? 'Create an Object Storage (Quasar) bucket first, then bind it to this site.'
+						: "Bind a Quasar bucket to serve or store files from this site's Edge Rules and Edge Functions."}
 				>
 					{#snippet icon()}<Database class="h-5 w-5" />{/snippet}
 					{#snippet action()}
-						<button type="button" class="btn btn-sm btn-primary" onclick={addBinding}>
-							<Plus class="h-3.5 w-3.5" /> Add Binding
-						</button>
+						<div class="flex flex-wrap items-center justify-center gap-2">
+							{#if buckets.length === 0}
+								<a href="/quasar" class="btn btn-sm btn-primary">Create a Quasar Bucket</a>
+							{:else}
+								<button type="button" class="btn btn-sm btn-primary" onclick={addBinding}>
+									<Plus class="h-3.5 w-3.5" /> Add Binding
+								</button>
+							{/if}
+						</div>
 					{/snippet}
 				</EmptyState>
 			{:else}
 				{#each bindings as b, idx}
 					<div
-						class="space-y-3 rounded-xl border p-4"
+						class="space-y-4 rounded-xl border p-4"
 						style="background: var(--bg-raised); border-color: var(--border);"
 					>
-						<div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+						<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 							<div>
-								<label class="label text-xs" for="bb-name-{idx}">Logical Name</label>
+								<label class="label text-xs" for="bb-name-{idx}">Logical Binding Name</label>
 								<input
 									id="bb-name-{idx}"
 									type="text"
@@ -149,49 +176,42 @@
 									placeholder="media"
 									bind:value={b.logical_name}
 								/>
+								<p class="field-hint">
+									Referenced as <code class="font-mono">storage://{b.logical_name || 'name'}/…</code>
+								</p>
 							</div>
 							<div>
-								<label class="label text-xs" for="bb-bucket-{idx}">Quasar Bucket ID</label>
-								<input
+								<label class="label text-xs" for="bb-bucket-{idx}">Quasar Bucket</label>
+								<FilterableSelect
 									id="bb-bucket-{idx}"
-									type="text"
-									list="quasar-buckets-list"
-									class="input font-mono"
-									placeholder="bucket-id"
+									mono
+									allowCustom
+									customLabel={(q) => `Use bucket ID "${q}"`}
+									placeholder="Select a Quasar bucket…"
 									bind:value={b.bucket_id}
+									options={bucketOptions}
 								/>
 							</div>
-							<div>
-								<label class="label text-xs" for="bb-quota-{idx}">Quota (bytes, 0 = unlimited)</label>
-								<input
-									id="bb-quota-{idx}"
-									type="number"
-									min="0"
-									class="input font-mono"
-									bind:value={b.quota_bytes}
-								/>
-								{#if (b.quota_bytes ?? 0) > 0}
-									<p class="field-hint">{formatBytes(b.quota_bytes)}</p>
-								{/if}
-							</div>
-							<div>
-								<label class="label text-xs" for="bb-maxobj-{idx}">Max Object Size (bytes)</label>
-								<input
-									id="bb-maxobj-{idx}"
-									type="number"
-									min="0"
-									class="input font-mono"
-									bind:value={b.max_object_size_bytes}
-								/>
-								{#if (b.max_object_size_bytes ?? 0) > 0}
-									<p class="field-hint">{formatBytes(b.max_object_size_bytes)}</p>
-								{/if}
-							</div>
+							<ByteInput
+								id="bb-quota-{idx}"
+								label="Storage Quota"
+								bind:value={b.quota_bytes}
+								defaultUnit="GiB"
+								hint="0 = unlimited"
+							/>
+							<ByteInput
+								id="bb-maxobj-{idx}"
+								label="Max Object Size"
+								bind:value={b.max_object_size_bytes}
+								defaultUnit="MiB"
+								hint="0 = bucket default"
+							/>
 						</div>
 
-						<div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+						<div class="flex flex-wrap items-center justify-between gap-3 border-t pt-3" style="border-color: var(--border);">
 							{#if b.capabilities}
 								<div class="flex flex-wrap items-center gap-4 text-xs" style="color: var(--text-primary);">
+									<span class="font-medium" style="color: var(--text-muted);">Permissions:</span>
 									<label class="flex items-center gap-1.5">
 										<input type="checkbox" bind:checked={b.capabilities.can_read} />
 										<span>Read</span>
@@ -220,14 +240,15 @@
 						</div>
 					</div>
 				{/each}
-				<datalist id="quasar-buckets-list">
-					{#each buckets as bk (bk.bucket_id)}
-						<option value={bk.bucket_id}>{bk.name || bk.bucket_id}</option>
-					{/each}
-				</datalist>
 			{/if}
 		</div>
 	</div>
 
-	<DirtyGuard {dirty} {saving} message="Unsaved storage bucket bindings." onSave={save} onReset={() => hydrate(domain)} />
+	<DirtyGuard
+		{dirty}
+		{saving}
+		message="Unsaved storage bucket bindings."
+		onSave={save}
+		onReset={() => hydrate(domain)}
+	/>
 </div>
