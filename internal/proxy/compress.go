@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -40,6 +41,61 @@ func isCompressibleMediaType(ct string) bool {
 	return compressibleTypes[strings.ToLower(mediaType)]
 }
 
+// acceptsGzip reports whether Accept-Encoding allows gzip per RFC 9110 §12.5.3,
+// honoring explicit quality values such as "gzip;q=0".
+func acceptsGzip(headerVal string) bool {
+	if headerVal == "" {
+		return false
+	}
+	for _, part := range strings.Split(headerVal, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		coding := part
+		q := 1.0
+		if semi := strings.IndexByte(part, ';'); semi >= 0 {
+			coding = strings.TrimSpace(part[:semi])
+			params := part[semi+1:]
+			for _, p := range strings.Split(params, ";") {
+				p = strings.TrimSpace(p)
+				if len(p) >= 2 && (p[0] == 'q' || p[0] == 'Q') && p[1] == '=' {
+					parsed, err := strconv.ParseFloat(strings.TrimSpace(p[2:]), 64)
+					if err != nil || parsed < 0 {
+						q = 0
+					} else {
+						q = parsed
+					}
+				}
+			}
+		}
+		if strings.EqualFold(coding, "gzip") {
+			return q > 0
+		}
+	}
+	return false
+}
+
+// appendVary adds token to the Vary header if not already present (case-insensitive)
+// without clobbering existing tokens such as "Origin".
+func appendVary(h http.Header, token string) {
+	var existing []string
+	for _, v := range h.Values("Vary") {
+		for _, part := range strings.Split(v, ",") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			if strings.EqualFold(p, token) || p == "*" {
+				return
+			}
+			existing = append(existing, p)
+		}
+	}
+	existing = append(existing, token)
+	h.Set("Vary", strings.Join(existing, ", "))
+}
+
 type compressResponseWriter struct {
 	http.ResponseWriter
 	request      *http.Request
@@ -47,10 +103,10 @@ type compressResponseWriter struct {
 	gzWriter     *gzip.Writer
 	buf          []byte
 	wroteHeader  bool
+	committed    bool
 	bypass       bool
 	isSSERequest bool
 	statusCode   int
-	encoding     string
 }
 
 func newCompressWriter(w http.ResponseWriter, r *http.Request, minSize int) *compressResponseWriter {
@@ -69,7 +125,13 @@ func (c *compressResponseWriter) Unwrap() http.ResponseWriter {
 	return c.ResponseWriter
 }
 
-func (c *compressResponseWriter) shouldBypassAtHeader() bool {
+func (c *compressResponseWriter) shouldBypassAtHeader(code int) bool {
+	if c.request != nil && c.request.Method == http.MethodHead {
+		return true
+	}
+	if code < 200 || code == http.StatusNoContent || code == http.StatusNotModified {
+		return true
+	}
 	if c.isSSERequest {
 		return true
 	}
@@ -80,13 +142,37 @@ func (c *compressResponseWriter) shouldBypassAtHeader() bool {
 	if c.Header().Get("Content-Encoding") != "" {
 		return true
 	}
-	if !strings.Contains(c.request.Header.Get("Accept-Encoding"), "gzip") {
+	if c.request == nil || !acceptsGzip(c.request.Header.Get("Accept-Encoding")) {
 		return true
 	}
 	if ct != "" && !isCompressibleMediaType(ct) {
 		return true
 	}
 	return false
+}
+
+func (c *compressResponseWriter) commitBypass() {
+	if c.committed {
+		return
+	}
+	c.bypass = true
+	c.committed = true
+	c.ResponseWriter.WriteHeader(c.statusCode)
+}
+
+func (c *compressResponseWriter) commitGzip() {
+	if c.committed {
+		return
+	}
+	c.Header().Set("Content-Encoding", "gzip")
+	appendVary(c.Header(), "Accept-Encoding")
+	c.Header().Del("Content-Length")
+	c.committed = true
+	c.ResponseWriter.WriteHeader(c.statusCode)
+
+	gz := gzipPool.Get().(*gzip.Writer)
+	gz.Reset(c.ResponseWriter)
+	c.gzWriter = gz
 }
 
 func (c *compressResponseWriter) WriteHeader(code int) {
@@ -96,9 +182,25 @@ func (c *compressResponseWriter) WriteHeader(code int) {
 	c.statusCode = code
 	c.wroteHeader = true
 
-	if c.shouldBypassAtHeader() {
-		c.bypass = true
-		c.ResponseWriter.WriteHeader(code)
+	if c.shouldBypassAtHeader(code) {
+		c.commitBypass()
+		return
+	}
+
+	// Fast-path when Content-Length is known upfront: decide immediately so
+	// subsequent Flush() calls (e.g. ReverseProxy FlushInterval: -1) stream
+	// cleanly with the right headers already committed.
+	if clStr := strings.TrimSpace(c.Header().Get("Content-Length")); clStr != "" {
+		if cl, err := strconv.ParseInt(clStr, 10, 64); err == nil && cl >= 0 {
+			if cl < int64(c.minSize) {
+				c.commitBypass()
+				return
+			}
+			if ct := c.Header().Get("Content-Type"); ct != "" && isCompressibleMediaType(ct) {
+				c.commitGzip()
+				return
+			}
+		}
 	}
 }
 
@@ -118,85 +220,86 @@ func (c *compressResponseWriter) Write(b []byte) (int, error) {
 	c.buf = append(c.buf, b...)
 
 	if len(c.buf) >= c.minSize {
-		c.chooseEncoding()
-		return len(b), c.flushBuffer()
+		return len(b), c.commitBuffered()
 	}
 
 	return len(b), nil
 }
 
-func (c *compressResponseWriter) chooseEncoding() {
+func (c *compressResponseWriter) commitBuffered() error {
 	ct := c.Header().Get("Content-Type")
 	if ct == "" {
 		ct = http.DetectContentType(c.buf)
 	}
 
-	if myhttp.IsSSEContentType(ct) || !isCompressibleMediaType(ct) {
-		return
-	}
+	canGzip := !c.committed &&
+		!myhttp.IsSSEContentType(ct) &&
+		isCompressibleMediaType(ct) &&
+		c.Header().Get("Content-Encoding") == "" &&
+		c.request != nil &&
+		acceptsGzip(c.request.Header.Get("Accept-Encoding"))
 
-	if c.Header().Get("Content-Encoding") != "" {
-		return
-	}
-
-	accept := c.request.Header.Get("Accept-Encoding")
-	if strings.Contains(accept, "gzip") {
-		c.encoding = "gzip"
-	}
-}
-
-func (c *compressResponseWriter) flushBuffer() error {
-	if c.encoding == "gzip" {
-		c.Header().Set("Content-Encoding", "gzip")
-		c.Header().Set("Vary", "Accept-Encoding")
-		c.Header().Del("Content-Length")
-		c.ResponseWriter.WriteHeader(c.statusCode)
-
-		gz := gzipPool.Get().(*gzip.Writer)
-		gz.Reset(c.ResponseWriter)
-		c.gzWriter = gz
-
+	if canGzip {
+		c.commitGzip()
 		_, err := c.gzWriter.Write(c.buf)
 		c.buf = nil
 		return err
 	}
 
-	c.bypass = true
-	c.ResponseWriter.WriteHeader(c.statusCode)
+	c.commitBypass()
 	_, err := c.ResponseWriter.Write(c.buf)
 	c.buf = nil
 	return err
 }
 
 func (c *compressResponseWriter) Close() {
-	if c.bypass {
-		return
-	}
-
 	if c.gzWriter != nil {
-		c.gzWriter.Close()
+		_ = c.gzWriter.Close()
 		gzipPool.Put(c.gzWriter)
 		c.gzWriter = nil
 		return
 	}
 
+	if c.committed {
+		return
+	}
+
 	if len(c.buf) > 0 {
-		c.ResponseWriter.WriteHeader(c.statusCode)
+		c.commitBypass()
 		_, _ = c.ResponseWriter.Write(c.buf)
 		c.buf = nil
 		return
 	}
 
 	if c.wroteHeader {
-		c.ResponseWriter.WriteHeader(c.statusCode)
+		c.commitBypass()
 	}
 }
 
 func (c *compressResponseWriter) Flush() {
-	if f, ok := c.ResponseWriter.(http.Flusher); ok {
-		if c.gzWriter != nil {
-			c.gzWriter.Flush()
+	// Never flush the underlying ResponseWriter while headers are uncommitted;
+	// doing so would flush uncompressed headers early and corrupt later gzip
+	// writes. If no body bytes have arrived yet (e.g. ReverseProxy flushing
+	// right after WriteHeader), defer commitment until the first Write or Close.
+	// Once small body bytes (< minSize) are buffered and Flush is called, commit
+	// cleanly as uncompressed bypass so streaming responses flush immediately.
+	if !c.committed {
+		if len(c.buf) == 0 {
+			return
 		}
+		if !c.wroteHeader {
+			c.statusCode = http.StatusOK
+			c.wroteHeader = true
+		}
+		c.commitBypass()
+		_, _ = c.ResponseWriter.Write(c.buf)
+		c.buf = nil
+	}
+
+	if c.gzWriter != nil {
+		_ = c.gzWriter.Flush()
+	}
+	if f, ok := c.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
 }

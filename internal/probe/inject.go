@@ -4,11 +4,44 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 
 	myhttp "github.com/flaron-cdn/flaron/internal/httputil"
 )
+
+// nonHTMLAssetExtensions are request path extensions that never carry HTML
+// documents and must skip Accept-Encoding stripping and body buffering so
+// edge/origin compression stays active.
+var nonHTMLAssetExtensions = map[string]bool{
+	".js": true, ".mjs": true, ".cjs": true, ".css": true, ".map": true,
+	".json": true, ".svg": true, ".xml": true, ".rss": true, ".atom": true,
+	".wasm": true, ".txt": true,
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true,
+	".avif": true, ".ico": true, ".bmp": true,
+	".mp4": true, ".webm": true, ".mp3": true, ".ogg": true, ".wav": true, ".flac": true,
+	".woff": true, ".woff2": true, ".ttf": true, ".otf": true, ".eot": true,
+	".pdf": true, ".zip": true, ".gz": true, ".br": true, ".tar": true,
+}
+
+func mightReturnHTML(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	if ext := strings.ToLower(path.Ext(r.URL.Path)); ext != "" && nonHTMLAssetExtensions[ext] {
+		return false
+	}
+	accept := strings.ToLower(strings.TrimSpace(r.Header.Get("Accept")))
+	if accept != "" &&
+		!strings.Contains(accept, "text/html") &&
+		!strings.Contains(accept, "application/xhtml") &&
+		!strings.Contains(accept, "*/*") &&
+		!strings.Contains(accept, "text/*") {
+		return false
+	}
+	return true
+}
 
 const maxInjectBytes = 1 << 20 // 1MB
 
@@ -39,7 +72,7 @@ func (inj *Injector) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := myhttp.StripPort(r.Host)
 
-		if !inj.shouldInject(host, r.URL.Path) || myhttp.IsWebSocketUpgrade(r) {
+		if !inj.shouldInject(host, r.URL.Path) || myhttp.IsWebSocketUpgrade(r) || !mightReturnHTML(r) {
 			next.ServeHTTP(w, r)
 			return
 		}

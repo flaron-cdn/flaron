@@ -154,3 +154,24 @@ func TestWAFBlockedMarksAnalyticsSignal(t *testing.T) {
 		t.Fatalf("expected non-empty WAF rule ID on security event, got %+v", events[0])
 	}
 }
+
+func TestWAF_NilGlobalConfigDefaultsEnabled(t *testing.T) {
+	domains := mapDomainProvider{
+		"protected.example.com": {Enabled: true, ParanoiaLevel: 1},
+	}
+	mw, err := NewMiddleware(Config{DomainConfig: domains, GlobalConfig: nil})
+	if err != nil {
+		t.Fatalf("NewMiddleware: %v", err)
+	}
+	handler := mw.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "https://protected.example.com/?q=1+UNION+SELECT+password", nil)
+	req.Host = "protected.example.com"
+	req.RemoteAddr = "203.0.113.12:12345"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when GlobalConfig is nil (default enabled), got %d", rec.Code)
+	}
+}

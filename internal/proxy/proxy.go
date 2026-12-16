@@ -23,7 +23,7 @@ import (
 
 const (
 	defaultProxyTimeout    = 30 * time.Second
-	defaultMaxBodyBytes    = 10 << 20 // 10MB
+	defaultMaxBodyBytes    = 0 // unlimited unless Domain.MaxBodyBytes or GlobalSettings sets a cap
 	compressMinSize        = 256
 	healthEdgeInternalHost = "health.edge.internal"
 	deadlineExtendInterval = 5 * time.Second
@@ -155,6 +155,10 @@ func New(cfg Config) (*Server, error) {
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
+				s.logger.Debug("proxy request canceled by client", "host", r.Host, "path", r.URL.Path, "err", err)
+				return
+			}
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
 				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
@@ -410,6 +414,14 @@ func (s *Server) director(req *http.Request) {
 
 	if host := req.Header.Get("Host"); host != "" {
 		req.Host = host
+	}
+	if req.TLS != nil {
+		req.Header.Set("X-Forwarded-Proto", "https")
+	} else {
+		req.Header.Set("X-Forwarded-Proto", "http")
+	}
+	if req.Host != "" {
+		req.Header.Set("X-Forwarded-Host", req.Host)
 	}
 }
 
