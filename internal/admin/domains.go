@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type ExtraPortResponse struct {
@@ -19,6 +22,21 @@ type HealthCheckResponse struct {
 	IntervalSeconds  int32  `json:"interval_seconds,omitempty"`
 	TimeoutSeconds   int32  `json:"timeout_seconds,omitempty"`
 	FailureThreshold int32  `json:"failure_threshold,omitempty"`
+}
+
+type BucketCapabilityDTO struct {
+	CanRead   bool `json:"can_read"`
+	CanWrite  bool `json:"can_write"`
+	CanList   bool `json:"can_list"`
+	CanDelete bool `json:"can_delete"`
+}
+
+type BucketBindingDTO struct {
+	LogicalName        string               `json:"logical_name"`
+	BucketID           string               `json:"bucket_id"`
+	Capabilities       *BucketCapabilityDTO `json:"capabilities,omitempty"`
+	QuotaBytes         int64                `json:"quota_bytes,omitempty"`
+	MaxObjectSizeBytes int32                `json:"max_object_size_bytes,omitempty"`
 }
 
 type DomainResponse struct {
@@ -39,6 +57,14 @@ type DomainResponse struct {
 	ExtraPorts                 []ExtraPortResponse  `json:"extra_ports,omitempty"`
 	HealthCheck                *HealthCheckResponse `json:"health_check,omitempty"`
 	AllowedEdges               []string             `json:"allowed_edges,omitempty"`
+	BucketBindings             []BucketBindingDTO   `json:"bucket_bindings,omitempty"`
+	ShieldEnabled              bool                 `json:"shield_enabled,omitempty"`
+	ShieldMode                 string               `json:"shield_mode,omitempty"`
+	HaloEnabled                bool                 `json:"halo_enabled,omitempty"`
+	NebulaEnabled              bool                 `json:"nebula_enabled,omitempty"`
+	HasCert                    bool                 `json:"has_cert,omitempty"`
+	CreatedAt                  string               `json:"created_at,omitempty"`
+	UpdatedAt                  string               `json:"updated_at,omitempty"`
 }
 
 type ExtraPortRequest struct {
@@ -71,9 +97,24 @@ type DomainRequest struct {
 	ExtraPorts                 []ExtraPortRequest  `json:"extra_ports"`
 	HealthCheck                *HealthCheckRequest `json:"health_check"`
 	AllowedEdges               []string            `json:"allowed_edges"`
+	BucketBindings             []BucketBindingDTO  `json:"bucket_bindings,omitempty"`
 }
 
-func domainToResponse(d *pb.DomainConfig) DomainResponse {
+type BulkDomainUpdateRequest struct {
+	Domains       []string `json:"domains"`
+	WafEnabled    *bool    `json:"waf_enabled,omitempty"`
+	CacheEnabled  *bool    `json:"cache_enabled,omitempty"`
+	ProbeInject   *bool    `json:"probe_inject,omitempty"`
+	ShieldEnabled *bool    `json:"shield_enabled,omitempty"`
+	ShieldMode    *string  `json:"shield_mode,omitempty"`
+}
+
+type BulkDomainUpdateResponse struct {
+	Updated []string          `json:"updated"`
+	Errors  map[string]string `json:"errors,omitempty"`
+}
+
+func (h *Handler) domainToResponse(d *pb.DomainConfig) DomainResponse {
 	resp := DomainResponse{
 		Domain:                     d.Domain,
 		Origin:                     d.Origin,
@@ -90,6 +131,19 @@ func domainToResponse(d *pb.DomainConfig) DomainResponse {
 		RedirectStatus:             d.RedirectStatus,
 		Wildcard:                   d.Wildcard,
 		AllowedEdges:               d.AllowedEdges,
+		ShieldEnabled:              d.GetShield().GetEnabled(),
+		ShieldMode:                 d.GetShield().GetMode(),
+		HaloEnabled:                d.GetHalo().GetEnabled(),
+		NebulaEnabled:              d.GetNebula().GetEnabled(),
+	}
+	if h != nil && h.store != nil {
+		_, resp.HasCert = h.store.GetCertMeta(d.Domain)
+	}
+	if d.CreatedAt != nil {
+		resp.CreatedAt = d.CreatedAt.AsTime().UTC().Format(time.RFC3339)
+	}
+	if d.UpdatedAt != nil {
+		resp.UpdatedAt = d.UpdatedAt.AsTime().UTC().Format(time.RFC3339)
 	}
 
 	if len(d.ExtraPorts) > 0 {
@@ -112,7 +166,50 @@ func domainToResponse(d *pb.DomainConfig) DomainResponse {
 		}
 	}
 
+	if len(d.BucketBindings) > 0 {
+		resp.BucketBindings = make([]BucketBindingDTO, len(d.BucketBindings))
+		for i, b := range d.BucketBindings {
+			dto := BucketBindingDTO{
+				LogicalName:        b.LogicalName,
+				BucketID:           b.BucketId,
+				QuotaBytes:         b.QuotaBytes,
+				MaxObjectSizeBytes: b.MaxObjectSizeBytes,
+			}
+			if b.Capabilities != nil {
+				dto.Capabilities = &BucketCapabilityDTO{
+					CanRead:   b.Capabilities.CanRead,
+					CanWrite:  b.Capabilities.CanWrite,
+					CanList:   b.Capabilities.CanList,
+					CanDelete: b.Capabilities.CanDelete,
+				}
+			}
+			resp.BucketBindings[i] = dto
+		}
+	}
+
 	return resp
+}
+
+func bucketBindingsFromDTO(in []BucketBindingDTO) []*pb.BucketBinding {
+	out := make([]*pb.BucketBinding, 0, len(in))
+	for _, b := range in {
+		pbBind := &pb.BucketBinding{
+			LogicalName:        strings.TrimSpace(b.LogicalName),
+			BucketId:           strings.TrimSpace(b.BucketID),
+			QuotaBytes:         b.QuotaBytes,
+			MaxObjectSizeBytes: b.MaxObjectSizeBytes,
+		}
+		if b.Capabilities != nil {
+			pbBind.Capabilities = &pb.BucketCapability{
+				CanRead:   b.Capabilities.CanRead,
+				CanWrite:  b.Capabilities.CanWrite,
+				CanList:   b.Capabilities.CanList,
+				CanDelete: b.Capabilities.CanDelete,
+			}
+		}
+		out = append(out, pbBind)
+	}
+	return out
 }
 
 func domainFromRequest(req *DomainRequest) *pb.DomainConfig {
@@ -154,6 +251,10 @@ func domainFromRequest(req *DomainRequest) *pb.DomainConfig {
 		}
 	}
 
+	if req.BucketBindings != nil {
+		d.BucketBindings = bucketBindingsFromDTO(req.BucketBindings)
+	}
+
 	return d
 }
 
@@ -164,7 +265,7 @@ func (h *Handler) handleListDomains(w http.ResponseWriter, r *http.Request) {
 	result := make([]DomainResponse, 0, len(domains))
 	for _, d := range domains {
 		if info.CanAccessDomain(d.Domain) {
-			result = append(result, domainToResponse(d))
+			result = append(result, h.domainToResponse(d))
 		}
 	}
 	writeJSON(w, http.StatusOK, result)
@@ -185,7 +286,7 @@ func (h *Handler) handleGetDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, domainToResponse(d))
+	writeJSON(w, http.StatusOK, h.domainToResponse(d))
 }
 
 func (h *Handler) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
@@ -210,7 +311,10 @@ func (h *Handler) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := timestamppb.Now()
 	domain := domainFromRequest(&req)
+	domain.CreatedAt = now
+	domain.UpdatedAt = now
 
 	if err := h.propose(pb.EntryType_CONFIG_UPDATE, domain); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -223,7 +327,7 @@ func (h *Handler) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 		h.certCheckTrigger()
 	}
 
-	writeJSON(w, http.StatusCreated, domainToResponse(domain))
+	writeJSON(w, http.StatusCreated, h.domainToResponse(domain))
 }
 
 func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
@@ -258,17 +362,97 @@ func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	// Preserve sub-configs managed by dedicated endpoints
 	domain.Halo = existing.Halo
 	domain.Nebula = existing.Nebula
-	domain.BucketBindings = existing.BucketBindings
+	if req.BucketBindings == nil {
+		domain.BucketBindings = existing.BucketBindings
+	}
 	domain.Shield = existing.Shield
 	domain.CachePolicy = existing.CachePolicy
 	domain.CreatedAt = existing.CreatedAt
+	if domain.CreatedAt == nil {
+		domain.CreatedAt = timestamppb.Now()
+	}
+	domain.UpdatedAt = timestamppb.Now()
 
 	if err := h.propose(pb.EntryType_CONFIG_UPDATE, domain); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	writeJSON(w, http.StatusOK, domainToResponse(domain))
+	writeJSON(w, http.StatusOK, h.domainToResponse(domain))
+}
+
+func (h *Handler) handleBulkUpdateDomains(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+
+	var req BulkDomainUpdateRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if len(req.Domains) == 0 {
+		writeError(w, http.StatusBadRequest, "domains list is required")
+		return
+	}
+	if req.ShieldMode != nil && *req.ShieldMode != "enforce" && *req.ShieldMode != "monitor" {
+		writeError(w, http.StatusBadRequest, "shield_mode must be 'enforce' or 'monitor'")
+		return
+	}
+
+	info, _ := GetAuthInfoFromRequest(r)
+	updated := make([]string, 0, len(req.Domains))
+	errs := make(map[string]string)
+
+	for _, name := range req.Domains {
+		if !info.CanAccessDomain(name) {
+			errs[name] = "access denied"
+			continue
+		}
+		existing, ok := h.store.GetDomain(name)
+		if !ok {
+			errs[name] = "not found"
+			continue
+		}
+		dc := proto.Clone(existing).(*pb.DomainConfig)
+		if req.WafEnabled != nil {
+			dc.WafEnabled = *req.WafEnabled
+		}
+		if req.CacheEnabled != nil {
+			dc.CacheEnabled = *req.CacheEnabled
+		}
+		if req.ProbeInject != nil {
+			dc.ProbeInject = *req.ProbeInject
+		}
+		if req.ShieldEnabled != nil || req.ShieldMode != nil {
+			if !info.IsAdmin() {
+				errs[name] = "admin role required to modify shield"
+				continue
+			}
+			if dc.Shield == nil {
+				dc.Shield = &pb.ShieldConfig{Mode: "enforce"}
+			}
+			if req.ShieldEnabled != nil {
+				dc.Shield.Enabled = *req.ShieldEnabled
+			}
+			if req.ShieldMode != nil {
+				dc.Shield.Mode = *req.ShieldMode
+			}
+		}
+		dc.UpdatedAt = timestamppb.Now()
+		if err := h.propose(pb.EntryType_CONFIG_UPDATE, dc); err != nil {
+			errs[name] = err.Error()
+			continue
+		}
+		updated = append(updated, name)
+	}
+
+	resp := BulkDomainUpdateResponse{Updated: updated}
+	if len(errs) > 0 {
+		resp.Errors = errs
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {

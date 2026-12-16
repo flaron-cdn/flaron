@@ -1,0 +1,326 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import { Plus, Trash2, Key, Save, Lock } from 'lucide-svelte';
+	import { api, ApiError, enc } from '$lib/api';
+	import { toastStore } from '$lib/toast.svelte';
+	import { confirmStore } from '$lib/confirm.svelte';
+	import { joinLines, splitLinesOrCommas } from '$lib/format';
+	import { Badge, DirtyGuard, EmptyState, Modal } from '$lib/components';
+	import type { HaloConfig } from '$lib/types';
+
+	interface Props {
+		domainName: string;
+		onDirtyChange?: (dirty: boolean) => void;
+	}
+
+	let { domainName, onDirtyChange }: Props = $props();
+
+	let loading = $state(true);
+	let saving = $state(false);
+	let enabled = $state(false);
+	let users = $state<string[]>([]);
+	let excludePrefixesText = $state('');
+	let cookieName = $state('');
+	let sessionTTLDays = $state(7);
+	let initialSnap = $state('');
+
+	// Add user inline form
+	let newUsername = $state('');
+	let newPassword = $state('');
+	let addingUser = $state(false);
+
+	// Change password modal
+	let pwTarget = $state('');
+	let pwValue = $state('');
+	let pwSaving = $state(false);
+
+	function snap(): string {
+		return JSON.stringify({
+			enabled,
+			exclude: splitLinesOrCommas(excludePrefixesText),
+			cookieName: cookieName.trim(),
+			sessionTTLDays: Number(sessionTTLDays) || 7
+		});
+	}
+
+	function apply(cfg: HaloConfig | null) {
+		enabled = Boolean(cfg?.enabled);
+		users = cfg?.users ?? [];
+		excludePrefixesText = joinLines(cfg?.exclude_path_prefixes);
+		cookieName = cfg?.cookie_name ?? '';
+		sessionTTLDays = cfg?.session_ttl_days ?? 7;
+		initialSnap = snap();
+	}
+
+	async function load() {
+		loading = true;
+		try {
+			const data = await api.get<HaloConfig>(`/api/v1/domains/${enc(domainName)}/halo`);
+			apply(data);
+		} catch (err) {
+			if (err instanceof ApiError && err.status === 404) {
+				apply(null);
+			} else {
+				toastStore.error(err instanceof ApiError ? err.message : 'Failed to load Halo config.');
+			}
+		} finally {
+			loading = false;
+		}
+	}
+
+	onMount(() => {
+		load();
+	});
+
+	let dirty = $derived(!loading && initialSnap !== '' && snap() !== initialSnap);
+	$effect(() => {
+		onDirtyChange?.(dirty);
+	});
+
+	async function saveConfig() {
+		if (enabled && users.length === 0) {
+			toastStore.error('Add at least one Halo user below before enabling the authentication gate.');
+			return;
+		}
+		saving = true;
+		try {
+			const updated = await api.put<HaloConfig>(`/api/v1/domains/${enc(domainName)}/halo`, {
+				enabled,
+				exclude_path_prefixes: splitLinesOrCommas(excludePrefixesText),
+				cookie_name: cookieName.trim(),
+				session_ttl_days: Number(sessionTTLDays) || 7
+			});
+			apply(updated);
+			toastStore.success('Halo gateway auth configuration saved.');
+		} catch (err) {
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to save Halo config.');
+		} finally {
+			saving = false;
+		}
+	}
+
+	async function addUser(e: SubmitEvent) {
+		e.preventDefault();
+		const u = newUsername.trim();
+		if (!u || !newPassword) return;
+		addingUser = true;
+		try {
+			await api.post(`/api/v1/domains/${enc(domainName)}/halo/users`, {
+				username: u,
+				password: newPassword
+			});
+			newUsername = '';
+			newPassword = '';
+			toastStore.success(`Added Halo user ${u}.`);
+			await load();
+		} catch (err) {
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to add Halo user.');
+		} finally {
+			addingUser = false;
+		}
+	}
+
+	async function removeUser(username: string) {
+		const ok = await confirmStore.ask({
+			title: 'Remove Halo User',
+			message: `Revoke gateway access for "${username}" on ${domainName}?`,
+			confirmLabel: 'Remove User',
+			danger: true
+		});
+		if (!ok) return;
+		try {
+			await api.del(`/api/v1/domains/${enc(domainName)}/halo/users/${enc(username)}`);
+			toastStore.success(`Removed Halo user ${username}.`);
+			await load();
+		} catch (err) {
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to remove user.');
+		}
+	}
+
+	async function updateUserPassword(e: SubmitEvent) {
+		e.preventDefault();
+		if (!pwTarget || !pwValue) return;
+		pwSaving = true;
+		try {
+			await api.put(`/api/v1/domains/${enc(domainName)}/halo/users/${enc(pwTarget)}/password`, {
+				password: pwValue
+			});
+			toastStore.success(`Updated password for ${pwTarget}.`);
+			pwTarget = '';
+			pwValue = '';
+		} catch (err) {
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to update password.');
+		} finally {
+			pwSaving = false;
+		}
+	}
+</script>
+
+<div class="space-y-5">
+	<!-- Halo Users Card FIRST (solves chicken-and-egg: add users before enabling!) -->
+	<div class="card">
+		<div class="card-header">
+			<div>
+				<h2 class="flex items-center gap-2 text-sm font-semibold" style="color: var(--text-primary);">
+					<Lock class="h-4 w-4" style="color: var(--accent-text);" />
+					<span>Gateway Users ({users.length})</span>
+				</h2>
+				<p class="text-xs" style="color: var(--text-muted);">
+					Add users at any time — including before enabling the Halo login gate below.
+				</p>
+			</div>
+		</div>
+		<div class="card-body space-y-4">
+			<form class="grid grid-cols-1 items-end gap-3 sm:grid-cols-3" onsubmit={addUser}>
+				<div>
+					<label class="label" for="halo-new-user">Username</label>
+					<input
+						id="halo-new-user"
+						type="text"
+						class="input"
+						placeholder="alice"
+						bind:value={newUsername}
+						required
+					/>
+				</div>
+				<div>
+					<label class="label" for="halo-new-pass">Password</label>
+					<input
+						id="halo-new-pass"
+						type="password"
+						class="input"
+						placeholder="Strong password…"
+						bind:value={newPassword}
+						required
+					/>
+				</div>
+				<div>
+					<button type="submit" class="btn btn-primary w-full" disabled={addingUser}>
+						<Plus class="h-4 w-4" />
+						<span>{addingUser ? 'Adding…' : 'Add User'}</span>
+					</button>
+				</div>
+			</form>
+
+			{#if users.length === 0}
+				<EmptyState
+					title="No Halo users configured"
+					description="Create at least one user above before turning on Halo gateway authentication."
+				/>
+			{:else}
+				<div class="divide-y rounded-lg border" style="border-color: var(--border);">
+					{#each users as u (u)}
+						<div class="flex items-center justify-between gap-2 px-4 py-2.5">
+							<span class="font-mono text-sm font-medium" style="color: var(--text-primary);">{u}</span>
+							<div class="flex items-center gap-1.5">
+								<button
+									type="button"
+									class="btn btn-sm btn-secondary"
+									onclick={() => {
+										pwTarget = u;
+										pwValue = '';
+									}}
+								>
+									<Key class="h-3.5 w-3.5" /> Password
+								</button>
+								<button
+									type="button"
+									class="btn btn-sm btn-danger-ghost"
+									aria-label="Delete user {u}"
+									onclick={() => removeUser(u)}
+								>
+									<Trash2 class="h-3.5 w-3.5" />
+								</button>
+							</div>
+						</div>
+					{/each}
+				</div>
+			{/if}
+		</div>
+	</div>
+
+	<!-- Halo Gate Settings -->
+	<div class="card">
+		<div class="card-header">
+			<div class="flex items-center gap-2">
+				<h2 class="text-sm font-semibold" style="color: var(--text-primary);">
+					Gateway Authentication Gate
+				</h2>
+				<Badge variant={enabled ? 'success' : 'neutral'}>{enabled ? 'Enabled' : 'Disabled'}</Badge>
+			</div>
+			<button type="button" class="btn btn-sm btn-primary" disabled={saving || !dirty} onclick={saveConfig}>
+				<Save class="h-3.5 w-3.5" />
+				<span>{saving ? 'Saving…' : 'Save Halo'}</span>
+			</button>
+		</div>
+
+		<div class="card-body space-y-4">
+			<label
+				class="flex items-center gap-2.5 rounded-lg border p-3.5 text-sm font-medium"
+				style="background: var(--bg-raised); border-color: var(--border); color: var(--text-primary);"
+			>
+				<input type="checkbox" bind:checked={enabled} />
+				<span>Require Halo session login to access {domainName}</span>
+			</label>
+
+			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+				<div>
+					<label class="label" for="halo-cookie">Session Cookie Name</label>
+					<input
+						id="halo-cookie"
+						type="text"
+						class="input font-mono"
+						placeholder="__Host-flaron-halo"
+						bind:value={cookieName}
+					/>
+					<p class="field-hint">Must start with <code class="font-mono">__Host-</code> when set.</p>
+				</div>
+				<div>
+					<label class="label" for="halo-ttl">Session TTL (days)</label>
+					<input
+						id="halo-ttl"
+						type="number"
+						min="1"
+						max="365"
+						class="input font-mono"
+						bind:value={sessionTTLDays}
+					/>
+				</div>
+			</div>
+
+			<div>
+				<label class="label" for="halo-excludes">Excluded Path Prefixes (one per line)</label>
+				<textarea
+					id="halo-excludes"
+					rows="3"
+					class="textarea font-mono"
+					placeholder="/healthz&#10;/.well-known/"
+					bind:value={excludePrefixesText}
+				></textarea>
+			</div>
+		</div>
+	</div>
+
+	<DirtyGuard {dirty} {saving} message="Unsaved Halo settings." onSave={saveConfig} onReset={load} />
+</div>
+
+<Modal
+	open={pwTarget !== ''}
+	title="Update Halo Password"
+	subtitle="Set a new password for {pwTarget}"
+	size="sm"
+	onClose={() => (pwTarget = '')}
+>
+	<form id="halo-pw-form" class="space-y-3" onsubmit={updateUserPassword}>
+		<div>
+			<label class="label" for="halo-pw-new">New Password</label>
+			<input id="halo-pw-new" type="password" class="input" bind:value={pwValue} required />
+		</div>
+	</form>
+	{#snippet footer()}
+		<button type="button" class="btn btn-secondary" onclick={() => (pwTarget = '')}>Cancel</button>
+		<button type="submit" form="halo-pw-form" class="btn btn-primary" disabled={pwSaving}>
+			{pwSaving ? 'Updating…' : 'Update Password'}
+		</button>
+	{/snippet}
+</Modal>

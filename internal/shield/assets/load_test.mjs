@@ -8,6 +8,7 @@ import {
     tryVerifySession,
     workerMain,
     solveChallenge,
+    collectHeadlessSignals,
     runChallengeFlow,
     runRateLimitUpgrade,
 } from "./load.mjs";
@@ -415,4 +416,85 @@ test("solveChallenge updates progress UI via main-thread fallback", async () => 
     assert.ok(solved.result.startsWith(challengeHex));
     assert.equal(doc.elements["pow-bar"].style.width, "100%");
     assert.match(doc.elements["pow-stats"].textContent, /checked/);
+});
+
+test("collectHeadlessSignals extracts browser signals and submits them with PoW verify + handles 409 retry_challenge", async () => {
+    const sigs = collectHeadlessSignals({
+        windowObj: { chrome: {}, outerWidth: 800, outerHeight: 600, screen: { width: 800, height: 600 } },
+        navigatorObj: { webdriver: true, languages: [], plugins: { length: 0 }, hardwareConcurrency: 2 },
+        doc: {
+            createElement: () => ({
+                getContext: () => ({
+                    getExtension: () => ({ UNMASKED_RENDERER_WEBGL: 0x9246 }),
+                    getParameter: () => "Google SwiftShader",
+                }),
+            }),
+        },
+        solveMs: 85,
+        hashRate: 120000,
+    });
+    assert.equal(sigs.webdriver, true);
+    assert.equal(sigs.webglRenderer, "Google SwiftShader");
+    assert.equal(sigs.hasChrome, true);
+    assert.equal(sigs.langCount, 0);
+    assert.equal(sigs.pluginCount, 0);
+    assert.equal(sigs.outerWidth, 800);
+    assert.equal(sigs.screenMatch, true);
+    assert.equal(sigs.cores, 2);
+    assert.equal(sigs.solveMs, 85);
+    assert.equal(sigs.hashRate, 120000);
+
+    // Test runChallengeFlow submits signals and retries once on 409 retry_challenge.
+    const doc = makeFakeDocument("challenge");
+    const c1 = crypto.randomBytes(32).toString("hex");
+    const c2 = crypto.randomBytes(32).toString("hex");
+    let verifyAttempts = 0;
+    let reloaded = false;
+
+    const fetchImpl = async (url, init) => {
+        if (url === "/_edge/shield/make-challenge") {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({ challenge: c1, difficulty: 8, challenge_token: "tok-1" }),
+            };
+        }
+        if (url === "/_edge/shield/verify") {
+            verifyAttempts++;
+            const body = JSON.parse(init.body);
+            assert.ok(body.signals && typeof body.signals.webdriver === "boolean");
+            assert.ok(body.signals.solveMs >= 1);
+            if (verifyAttempts === 1) {
+                return {
+                    ok: false,
+                    status: 409,
+                    json: async () => ({
+                        error: "higher_difficulty_required",
+                        retry_challenge: { challenge: c2, difficulty: 8, challenge_token: "tok-2" },
+                    }),
+                };
+            }
+            assert.equal(body.challenge_token, "tok-2");
+            return { ok: true, status: 200, json: async () => ({ verified: true }) };
+        }
+        throw new Error("unexpected url: " + url);
+    };
+
+    const res = await runChallengeFlow({
+        doc,
+        storage: makeFakeStorage(),
+        config: {
+            verifyEndpoint: "/_edge/verify-session",
+            makeChallengeEndpoint: "/_edge/shield/make-challenge",
+            verifyChallengeEndpoint: "/_edge/shield/verify",
+        },
+        fetchImpl,
+        WorkerCtor: undefined,
+        reload: () => {
+            reloaded = true;
+        },
+    });
+    assert.equal(res.method, "pow");
+    assert.equal(verifyAttempts, 2);
+    assert.equal(reloaded, true);
 });

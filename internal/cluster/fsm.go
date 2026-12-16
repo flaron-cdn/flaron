@@ -59,21 +59,47 @@ type QuasarChangeFunc func(entryType pb.EntryType, bc *pb.BucketConfig)
 // or snapshot restore).
 type PeerAllowlistChangeFunc func()
 
+// AuroraMapChangeFunc is called by the FSM after an Aurora map is created/updated or deleted.
+type AuroraMapChangeFunc func(entryType pb.EntryType, m *pb.AuroraMapEntry)
+
+// WAFConfigChangeFunc is called by the FSM after the global WAFConfig changes or is restored.
+type WAFConfigChangeFunc func(cfg *pb.WAFConfig)
+
+// GlobalSettingsChangeFunc is called by the FSM after GlobalSettings changes or is restored.
+type GlobalSettingsChangeFunc func(cfg *pb.GlobalSettings)
+
+// DomainConfigChangeFunc is called by the FSM after any DomainConfig is created, updated,
+// deleted (cfg == nil), or restored from a snapshot.
+type DomainConfigChangeFunc func(domain string, cfg *pb.DomainConfig)
+
+// QuasarClusterConfigChangeFunc is called by the FSM after QuasarClusterConfig changes or is restored.
+type QuasarClusterConfigChangeFunc func(cfg *pb.QuasarClusterConfig)
+
+// MitigationsChangeFunc is called by the FSM whenever dynamic security mitigation
+// rules are added, updated, deleted, or restored from a snapshot.
+type MitigationsChangeFunc func()
+
 // FSM implements raft.FSM backed by a config.Store.
 type FSM struct {
-	store                 *config.Store
-	logger                *slog.Logger
-	onAuroraChange        AuroraChangeFunc
-	onFlareChange         FlareChangeFunc
-	onSecretChange        SecretChangeFunc
-	onHaloChange          HaloChangeFunc
-	onShieldChange        ShieldChangeFunc
-	onCachePolicyChange   CachePolicyChangeFunc
-	onDomainDelete        DomainDeleteFunc
-	onNebulaChange        NebulaChangeFunc
-	onNebulaGC            NebulaGCFunc
-	onQuasarChange        QuasarChangeFunc
-	onPeerAllowlistChange PeerAllowlistChangeFunc
+	store                       *config.Store
+	logger                      *slog.Logger
+	onAuroraChange              AuroraChangeFunc
+	onAuroraMapChange           AuroraMapChangeFunc
+	onFlareChange               FlareChangeFunc
+	onSecretChange              SecretChangeFunc
+	onHaloChange                HaloChangeFunc
+	onShieldChange              ShieldChangeFunc
+	onCachePolicyChange         CachePolicyChangeFunc
+	onDomainConfigChange        DomainConfigChangeFunc
+	onDomainDelete              DomainDeleteFunc
+	onNebulaChange              NebulaChangeFunc
+	onNebulaGC                  NebulaGCFunc
+	onQuasarChange              QuasarChangeFunc
+	onQuasarClusterConfigChange QuasarClusterConfigChangeFunc
+	onPeerAllowlistChange       PeerAllowlistChangeFunc
+	onWAFConfigChange           WAFConfigChangeFunc
+	onGlobalSettingsChange      GlobalSettingsChangeFunc
+	onMitigationsChange         MitigationsChangeFunc
 }
 
 func NewFSM(store *config.Store, logger *slog.Logger) *FSM {
@@ -140,6 +166,36 @@ func (f *FSM) SetQuasarChangeFunc(fn QuasarChangeFunc) {
 // EdgeNodes change in the FSM (including snapshot restore).
 func (f *FSM) SetPeerAllowlistChangeFunc(fn PeerAllowlistChangeFunc) {
 	f.onPeerAllowlistChange = fn
+}
+
+// SetAuroraMapChangeFunc sets a callback invoked after Aurora map changes or restore.
+func (f *FSM) SetAuroraMapChangeFunc(fn AuroraMapChangeFunc) {
+	f.onAuroraMapChange = fn
+}
+
+// SetWAFConfigChangeFunc sets a callback invoked after Global WAFConfig changes or restore.
+func (f *FSM) SetWAFConfigChangeFunc(fn WAFConfigChangeFunc) {
+	f.onWAFConfigChange = fn
+}
+
+// SetGlobalSettingsChangeFunc sets a callback invoked after GlobalSettings changes or restore.
+func (f *FSM) SetGlobalSettingsChangeFunc(fn GlobalSettingsChangeFunc) {
+	f.onGlobalSettingsChange = fn
+}
+
+// SetDomainConfigChangeFunc sets a callback invoked after any domain config create/update/delete/restore.
+func (f *FSM) SetDomainConfigChangeFunc(fn DomainConfigChangeFunc) {
+	f.onDomainConfigChange = fn
+}
+
+// SetQuasarClusterConfigChangeFunc sets a callback invoked after QuasarClusterConfig changes or restore.
+func (f *FSM) SetQuasarClusterConfigChangeFunc(fn QuasarClusterConfigChangeFunc) {
+	f.onQuasarClusterConfigChange = fn
+}
+
+// SetMitigationsChangeFunc sets a callback invoked whenever MitigationRules change or restore.
+func (f *FSM) SetMitigationsChangeFunc(fn MitigationsChangeFunc) {
+	f.onMitigationsChange = fn
 }
 
 func (f *FSM) Store() *config.Store {
@@ -215,6 +271,20 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 		err = f.applyAllowedPeerAdd(entry.Payload)
 	case pb.EntryType_ALLOWED_PEER_REMOVE:
 		err = f.applyAllowedPeerRemove(entry.Payload)
+	case pb.EntryType_AURORA_MAP_SET:
+		err = f.applyAuroraMapSet(entry.Payload)
+	case pb.EntryType_AURORA_MAP_DELETE:
+		err = f.applyAuroraMapDelete(entry.Payload)
+	case pb.EntryType_QUASAR_CLUSTER_CONFIG_SET:
+		err = f.applyQuasarClusterConfigSet(entry.Payload)
+	case pb.EntryType_DNS_RECORD_DELETE_EXACT:
+		err = f.applyDNSRecordDeleteExact(entry.Payload)
+	case pb.EntryType_DNS_RECORD_UPDATE_EXACT:
+		err = f.applyDNSRecordUpdateExact(entry.Payload)
+	case pb.EntryType_MITIGATION_SET:
+		err = f.applyMitigationSet(entry.Payload)
+	case pb.EntryType_MITIGATION_DELETE:
+		err = f.applyMitigationDelete(entry.Payload)
 	default:
 		// Rolling upgrade safety: an old binary must skip entry types introduced
 		// in a newer binary rather than wedge the FSM.
@@ -267,9 +337,19 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 			f.onAuroraChange(pb.EntryType_AURORA_DEPLOY, rs)
 		}
 	}
+	if f.onAuroraMapChange != nil {
+		for _, am := range snap.AuroraMaps {
+			f.onAuroraMapChange(pb.EntryType_AURORA_MAP_SET, am)
+		}
+	}
 	if f.onFlareChange != nil {
 		for _, fc := range snap.Flares {
 			f.onFlareChange(pb.EntryType_FLARE_DEPLOY, fc)
+		}
+	}
+	if f.onDomainConfigChange != nil {
+		for _, dc := range snap.Domains {
+			f.onDomainConfigChange(dc.Domain, dc)
 		}
 	}
 	if f.onHaloChange != nil {
@@ -303,8 +383,20 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 			f.onQuasarChange(pb.EntryType_QUASAR_BUCKET_CREATE, bc)
 		}
 	}
+	if f.onQuasarClusterConfigChange != nil && f.store.GetQuasarClusterConfig() != nil {
+		f.onQuasarClusterConfigChange(f.store.GetQuasarClusterConfig())
+	}
 	if f.onPeerAllowlistChange != nil {
 		f.onPeerAllowlistChange()
+	}
+	if f.onWAFConfigChange != nil && snap.WafConfig != nil {
+		f.onWAFConfigChange(snap.WafConfig)
+	}
+	if f.onGlobalSettingsChange != nil && snap.GlobalSettings != nil {
+		f.onGlobalSettingsChange(snap.GlobalSettings)
+	}
+	if f.onMitigationsChange != nil {
+		f.onMitigationsChange()
 	}
 	f.logger.Info("restored snapshot", "raft_index", snap.RaftIndex, "domains", len(snap.Domains), "quasar_buckets", len(f.store.ListBuckets()))
 	return nil
@@ -317,13 +409,26 @@ func (f *FSM) applyConfigUpdate(payload []byte) error {
 	if err := proto.Unmarshal(payload, &d); err != nil {
 		return fmt.Errorf("unmarshal domain config: %w", err)
 	}
+	now := timestamppb.Now()
 	var oldHadHalo, oldHadShield, oldHadCachePolicy bool
 	if old, ok := f.store.GetDomain(d.Domain); ok {
 		oldHadHalo = old.Halo != nil
 		oldHadShield = old.Shield != nil
 		oldHadCachePolicy = old.CachePolicy != nil
+		if d.CreatedAt == nil && old.CreatedAt != nil {
+			d.CreatedAt = old.CreatedAt
+		}
+	}
+	if d.CreatedAt == nil {
+		d.CreatedAt = now
+	}
+	if d.UpdatedAt == nil {
+		d.UpdatedAt = now
 	}
 	f.store.SetDomain(&d)
+	if f.onDomainConfigChange != nil {
+		f.onDomainConfigChange(d.Domain, &d)
+	}
 	if f.onHaloChange != nil {
 		if d.Halo != nil {
 			f.onHaloChange(d.Domain, d.Halo)
@@ -440,6 +545,9 @@ func (f *FSM) applyDomainDelete(payload []byte) error {
 	}
 	f.store.DeleteDomain(d.Domain)
 	f.nebulaCleanupForSite(d.Domain)
+	if f.onDomainConfigChange != nil {
+		f.onDomainConfigChange(d.Domain, nil)
+	}
 	if f.onDomainDelete != nil {
 		f.onDomainDelete(d.Domain)
 	}
@@ -538,6 +646,9 @@ func (f *FSM) applyWAFRuleUpdate(payload []byte) error {
 		return fmt.Errorf("unmarshal waf config: %w", err)
 	}
 	f.store.SetWAFConfig(&w)
+	if f.onWAFConfigChange != nil {
+		f.onWAFConfigChange(&w)
+	}
 	f.logger.Info("waf config updated")
 	return nil
 }
@@ -583,6 +694,9 @@ func (f *FSM) applyGlobalSettingsUpdate(payload []byte) error {
 		return fmt.Errorf("unmarshal global settings: %w", err)
 	}
 	f.store.SetGlobalSettings(&g)
+	if f.onGlobalSettingsChange != nil {
+		f.onGlobalSettingsChange(&g)
+	}
 	f.logger.Info("global settings updated")
 	return nil
 }
@@ -919,6 +1033,13 @@ func (f *FSM) applyQuasarBucketCreate(payload []byte) error {
 	if bc.Id == "" {
 		return fmt.Errorf("quasar bucket create: missing id")
 	}
+	now := timestamppb.Now()
+	if bc.CreatedAt == nil {
+		bc.CreatedAt = now
+	}
+	if bc.UpdatedAt == nil {
+		bc.UpdatedAt = bc.CreatedAt
+	}
 	f.store.SetBucket(bc)
 	if f.onQuasarChange != nil {
 		f.onQuasarChange(pb.EntryType_QUASAR_BUCKET_CREATE, bc)
@@ -934,6 +1055,12 @@ func (f *FSM) applyQuasarBucketUpdate(payload []byte) error {
 	}
 	if bc.Id == "" {
 		return fmt.Errorf("quasar bucket update: missing id")
+	}
+	if existing, ok := f.store.GetBucket(bc.Id); ok && bc.CreatedAt == nil && existing.CreatedAt != nil {
+		bc.CreatedAt = existing.CreatedAt
+	}
+	if bc.UpdatedAt == nil {
+		bc.UpdatedAt = timestamppb.Now()
 	}
 	f.store.SetBucket(bc)
 	if f.onQuasarChange != nil {
@@ -969,6 +1096,14 @@ func (f *FSM) applyAllowedPeerAdd(payload []byte) error {
 		return fmt.Errorf("invalid allowed peer ip: %w", err)
 	}
 	p.Ip = canonical
+	if existing, ok := f.store.GetAllowedPeer(canonical); ok {
+		if p.AddedAt == 0 && existing.AddedAt > 0 {
+			p.AddedAt = existing.AddedAt
+		}
+		if p.AddedBy == "" && existing.AddedBy != "" {
+			p.AddedBy = existing.AddedBy
+		}
+	}
 	f.store.SetAllowedPeer(&p)
 	if f.onPeerAllowlistChange != nil {
 		f.onPeerAllowlistChange()
@@ -991,6 +1126,117 @@ func (f *FSM) applyAllowedPeerRemove(payload []byte) error {
 		f.onPeerAllowlistChange()
 	}
 	f.logger.Info("allowed peer removed", "ip", canonical)
+	return nil
+}
+
+func (f *FSM) applyAuroraMapSet(payload []byte) error {
+	var m pb.AuroraMapEntry
+	if err := proto.Unmarshal(payload, &m); err != nil {
+		return fmt.Errorf("unmarshal aurora map: %w", err)
+	}
+	if m.Domain == "" || m.Name == "" {
+		return fmt.Errorf("aurora map missing domain or name")
+	}
+	f.store.SetAuroraMap(&m)
+	if f.onAuroraMapChange != nil {
+		f.onAuroraMapChange(pb.EntryType_AURORA_MAP_SET, &m)
+	}
+	f.logger.Info("aurora map updated", "domain", m.Domain, "name", m.Name, "entries", len(m.Entries))
+	return nil
+}
+
+func (f *FSM) applyAuroraMapDelete(payload []byte) error {
+	var m pb.AuroraMapEntry
+	if err := proto.Unmarshal(payload, &m); err != nil {
+		return fmt.Errorf("unmarshal aurora map delete: %w", err)
+	}
+	if m.Domain == "" || m.Name == "" {
+		return fmt.Errorf("aurora map delete missing domain or name")
+	}
+	f.store.DeleteAuroraMap(m.Domain, m.Name)
+	if f.onAuroraMapChange != nil {
+		f.onAuroraMapChange(pb.EntryType_AURORA_MAP_DELETE, &m)
+	}
+	f.logger.Info("aurora map deleted", "domain", m.Domain, "name", m.Name)
+	return nil
+}
+
+func (f *FSM) applyQuasarClusterConfigSet(payload []byte) error {
+	var cfg pb.QuasarClusterConfig
+	if err := proto.Unmarshal(payload, &cfg); err != nil {
+		return fmt.Errorf("unmarshal quasar cluster config: %w", err)
+	}
+	f.store.SetQuasarClusterConfig(&cfg)
+	if f.onQuasarClusterConfigChange != nil {
+		f.onQuasarClusterConfigChange(&cfg)
+	}
+	f.logger.Info("quasar cluster config updated", "level", cfg.DefaultReplicationLevel.String(), "max_upload_bytes", cfg.MaxUploadBytes)
+	return nil
+}
+
+func (f *FSM) applyDNSRecordDeleteExact(payload []byte) error {
+	var r pb.DNSRecord
+	if err := proto.Unmarshal(payload, &r); err != nil {
+		return fmt.Errorf("unmarshal dns record exact delete: %w", err)
+	}
+	f.store.DeleteDNSRecordExact(&r)
+	f.logger.Info("dns record deleted (exact)", "zone", r.Zone, "name", r.Name, "type", r.Type)
+	return nil
+}
+
+func (f *FSM) applyDNSRecordUpdateExact(payload []byte) error {
+	var u pb.DNSRecordUpdate
+	if err := proto.Unmarshal(payload, &u); err != nil {
+		return fmt.Errorf("unmarshal dns record exact update: %w", err)
+	}
+	if u.NewRecord == nil {
+		return fmt.Errorf("dns record exact update missing new_record")
+	}
+	f.store.UpdateDNSRecordExact(u.OldRecord, u.NewRecord)
+	f.logger.Info("dns record updated (exact)", "zone", u.NewRecord.Zone, "name", u.NewRecord.Name, "type", u.NewRecord.Type)
+	return nil
+}
+
+func (f *FSM) applyMitigationSet(payload []byte) error {
+	var m pb.MitigationRule
+	if err := proto.Unmarshal(payload, &m); err != nil {
+		return fmt.Errorf("unmarshal mitigation rule: %w", err)
+	}
+	if m.Id == "" {
+		return fmt.Errorf("mitigation rule missing id")
+	}
+	if existing, ok := f.store.GetMitigation(m.Id); ok {
+		if m.CreatedAt == 0 && existing.CreatedAt > 0 {
+			m.CreatedAt = existing.CreatedAt
+		}
+		if m.CreatedBy == "" && existing.CreatedBy != "" {
+			m.CreatedBy = existing.CreatedBy
+		}
+	}
+	if m.CreatedAt == 0 {
+		m.CreatedAt = timestamppb.Now().AsTime().Unix()
+	}
+	f.store.SetMitigation(&m)
+	if f.onMitigationsChange != nil {
+		f.onMitigationsChange()
+	}
+	f.logger.Info("mitigation rule applied", "id", m.Id, "domain", m.Domain, "match_type", m.MatchType, "action", m.Action)
+	return nil
+}
+
+func (f *FSM) applyMitigationDelete(payload []byte) error {
+	var m pb.MitigationRule
+	if err := proto.Unmarshal(payload, &m); err != nil {
+		return fmt.Errorf("unmarshal mitigation rule delete: %w", err)
+	}
+	if m.Id == "" {
+		return fmt.Errorf("mitigation rule delete missing id")
+	}
+	f.store.DeleteMitigation(m.Id)
+	if f.onMitigationsChange != nil {
+		f.onMitigationsChange()
+	}
+	f.logger.Info("mitigation rule deleted", "id", m.Id)
 	return nil
 }
 

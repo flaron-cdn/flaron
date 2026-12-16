@@ -99,6 +99,60 @@ func (h *Handler) handleCreateSecret(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, SecretKeyResponse{Key: req.Key})
 }
 
+func (h *Handler) handleUpdateSecret(w http.ResponseWriter, r *http.Request) {
+	if h.secretStore == nil {
+		writeError(w, http.StatusServiceUnavailable, "secrets not configured")
+		return
+	}
+	if !h.requireLeader(w, r) {
+		return
+	}
+	domain := r.PathValue("domain")
+	key := r.PathValue("key")
+	if domain == "" || key == "" {
+		writeError(w, http.StatusBadRequest, "domain and key required")
+		return
+	}
+
+	var req SecretCreateRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.Value == "" {
+		writeError(w, http.StatusBadRequest, "value is required")
+		return
+	}
+
+	encrypted, err := h.secretStore.Encrypt([]byte(req.Value))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "encryption failed")
+		return
+	}
+
+	payload, err := proto.Marshal(&pb.DomainSecret{
+		Domain:         domain,
+		Key:            key,
+		EncryptedValue: encrypted,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "marshal failed")
+		return
+	}
+
+	if err := h.proposer.Apply(&pb.RaftLogEntry{
+		Type:    pb.EntryType_DOMAIN_SECRET_CHANGE,
+		Payload: payload,
+	}, raftTimeout); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	h.secretStore.Set(domain, key, req.Value)
+	writeJSON(w, http.StatusOK, SecretKeyResponse{Key: key})
+}
+
 func (h *Handler) handleDeleteSecret(w http.ResponseWriter, r *http.Request) {
 	if h.secretStore == nil {
 		writeError(w, http.StatusServiceUnavailable, "secrets not configured")

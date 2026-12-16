@@ -183,6 +183,55 @@ func (h *Handler) handleAddAllowedPeer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, allowedPeerToResponse(peer))
 }
 
+func (h *Handler) handleUpdateAllowedPeer(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+
+	var req AllowedPeerRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	canonical, err := validateAllowedPeerIP(req.IP)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	existing, ok := h.store.GetAllowedPeer(canonical)
+	if !ok {
+		writeError(w, http.StatusNotFound, "allowed peer not found")
+		return
+	}
+
+	label := strings.TrimSpace(req.Label)
+	if len(label) > maxAllowedPeerLabelLen {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("label exceeds maximum length (%d)", maxAllowedPeerLabelLen))
+		return
+	}
+
+	// Pass AddedAt: 0, AddedBy: "" so the Raft FSM preserves the original
+	// audit timestamps while updating the label.
+	peer := &pb.AllowedPeer{
+		Ip:    canonical,
+		Label: label,
+	}
+	if err := h.propose(pb.EntryType_ALLOWED_PEER_ADD, peer); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	respPeer := &pb.AllowedPeer{
+		Ip:      canonical,
+		Label:   label,
+		AddedAt: existing.AddedAt,
+		AddedBy: existing.AddedBy,
+	}
+	writeJSON(w, http.StatusOK, allowedPeerToResponse(respPeer))
+}
+
 func (h *Handler) handleDeleteAllowedPeer(w http.ResponseWriter, r *http.Request) {
 	if !h.requireLeader(w, r) {
 		return

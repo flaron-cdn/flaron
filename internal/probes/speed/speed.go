@@ -334,14 +334,40 @@ func AggregateBestEdge(edgeResults map[string][]ProbeResult) map[string]string {
 
 // Runner manages periodic speed probes.
 type Runner struct {
-	cfg     Config
-	mu      sync.RWMutex
-	results []ProbeResult
+	cfg        Config
+	mu         sync.RWMutex
+	results    []ProbeResult
+	intervalCh chan time.Duration
 }
 
 func NewRunner(cfg Config) *Runner {
 	cfg = cfg.WithDefaults()
-	return &Runner{cfg: cfg}
+	return &Runner{
+		cfg:        cfg,
+		intervalCh: make(chan time.Duration, 1),
+	}
+}
+
+// SetInterval updates the probe interval live while Start is running.
+func (r *Runner) SetInterval(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	r.mu.Lock()
+	r.cfg.Interval = d
+	r.mu.Unlock()
+	select {
+	case r.intervalCh <- d:
+	default:
+		select {
+		case <-r.intervalCh:
+		default:
+		}
+		select {
+		case r.intervalCh <- d:
+		default:
+		}
+	}
 }
 
 // SetResults stores probe results (used by tests and the probe loop).
@@ -378,13 +404,20 @@ func (r *Runner) ResultsHandler() http.Handler {
 func (r *Runner) Start(ctx context.Context) {
 	r.runOnce(ctx)
 
-	ticker := time.NewTicker(r.cfg.Interval)
+	r.mu.RLock()
+	iv := r.cfg.Interval
+	r.mu.RUnlock()
+	ticker := time.NewTicker(iv)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case newIv := <-r.intervalCh:
+			if newIv > 0 {
+				ticker.Reset(newIv)
+			}
 		case <-ticker.C:
 			r.runOnce(ctx)
 		}

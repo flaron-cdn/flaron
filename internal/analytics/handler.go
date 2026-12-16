@@ -3,42 +3,16 @@ package analytics
 import (
 	"encoding/json"
 	"net/http"
-	"strconv"
-	"time"
 )
 
 func (h *QueryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	fromStr := r.URL.Query().Get("from")
-	toStr := r.URL.Query().Get("to")
-	tierStr := r.URL.Query().Get("tier")
-
-	if fromStr == "" || toStr == "" {
-		http.Error(w, "from and to are required", http.StatusBadRequest)
-		return
-	}
-
-	from, err := time.Parse(time.RFC3339, fromStr)
+	from, to, tier, domain, err := parseAnalyticsQueryParams(r)
 	if err != nil {
-		http.Error(w, "invalid from: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	to, err := time.Parse(time.RFC3339, toStr)
-	if err != nil {
-		http.Error(w, "invalid to: "+err.Error(), http.StatusBadRequest)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	tier := Tier1Min
-	if tierStr != "" {
-		v, err := strconv.Atoi(tierStr)
-		if err != nil || v < 0 || Tier(v) > Tier4Day {
-			http.Error(w, "invalid tier (0-3)", http.StatusBadRequest)
-			return
-		}
-		tier = Tier(v)
-	}
-
-	buckets := h.engine.Query(from, to, tier)
+	buckets := h.engine.QueryFiltered(from, to, tier, domain)
 	if buckets == nil {
 		buckets = make([]Bucket, 0)
 	}

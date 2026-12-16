@@ -179,15 +179,18 @@ func (a *AuthConfig) LocalStorageExtractors() []LocalStorageExtractor {
 	return out
 }
 
-// RateLimitConfig configures global, tiered, and per-IP unauthenticated rate limiting.
+// RateLimitConfig configures global, tiered, and per-entity unauthenticated rate limiting.
 type RateLimitConfig struct {
-	Enabled     bool
-	GlobalRPS   float64
-	GlobalBurst int
-	PerIPRPS    float64
-	PerIPBurst  int
-	Tiers       []RateLimitTierConfig
-	RetryAfter  time.Duration
+	Enabled      bool
+	GlobalRPS    float64
+	GlobalBurst  int
+	PerIPRPS     float64
+	PerIPBurst   int
+	Tiers        []RateLimitTierConfig
+	RetryAfter   time.Duration
+	Scope        string  // "node" (default) | "cluster"
+	KeyBy        string  // "ip" (default) | "subnet" | "asn" | "ja4" | "global"
+	StrictFactor float64 // multiplier applied to flagged headless clients (default 0.25)
 }
 
 // RateLimitTierConfig defines a tighter rate-limit bucket for specific path/query patterns.
@@ -199,6 +202,8 @@ type RateLimitTierConfig struct {
 	GlobalBurst int
 	PerIPRPS    float64
 	PerIPBurst  int
+	Scope       string // optional override: "node" | "cluster"
+	KeyBy       string // optional override: "ip" | "subnet" | "asn" | "ja4" | "global"
 }
 
 // DomainPoWConfig configures the JavaScript Proof-of-Work challenge for a domain.
@@ -210,6 +215,10 @@ type DomainPoWConfig struct {
 	ChallengeHTTPCode    int
 	ChallengeBeforeCache bool
 	BindIPPrefix         bool
+	CookieBinding        string // "none" | "ip" | "subnet" | "asn" (empty honors BindIPPrefix)
+	HeadlessThreshold    int    // 0-100 score threshold (default 60)
+	HeadlessAction       string // "log" | "bump_pow" | "strict_ratelimit" | "drop"
+	HeadlessPoWBonus     uint8  // difficulty bump on bump_pow (default 4)
 }
 
 // DomainShieldConfig is the runtime configuration for a single domain's Shield
@@ -218,6 +227,9 @@ type DomainShieldConfig struct {
 	Domain                string
 	Enabled               bool
 	Mode                  string // "enforce" (default) | "monitor"
+	UnderAttack           bool
+	UnderAttackPoWBonus   uint8   // extra PoW bits in under_attack mode (default 4)
+	UnderAttackRPSFactor  float64 // RPS multiplier in under_attack mode (default 0.25)
 	Theme                 *ThemeConfig
 	DropAIScrapers        bool
 	ExtraDropUserAgents   []string
@@ -233,6 +245,17 @@ type DomainShieldConfig struct {
 	RateLimit             RateLimitConfig
 	PoW                   DomainPoWConfig
 }
+
+// RequestMeta supplies optional geo/ASN/JA4 request signals to Shield.
+type RequestMeta struct {
+	Country string
+	ASN     string
+	ASNOrg  string
+	JA4     string
+}
+
+// RequestMetaProvider extracts RequestMeta for an incoming request.
+type RequestMetaProvider func(*http.Request) RequestMeta
 
 // EffectiveMode returns "monitor" if configured as monitor, otherwise "enforce".
 func (c *DomainShieldConfig) EffectiveMode() string {

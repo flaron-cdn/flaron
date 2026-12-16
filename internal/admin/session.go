@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
@@ -18,6 +19,7 @@ const SessionCookieName = "__Host-session"
 
 // SessionManager handles HMAC-SHA256 signed session cookies.
 type SessionManager struct {
+	mu         sync.RWMutex
 	signingKey []byte
 	ttl        time.Duration
 }
@@ -31,21 +33,50 @@ type sessionPayload struct {
 }
 
 func NewSessionManager(signingKey []byte, ttl time.Duration) *SessionManager {
+	keyCopy := append([]byte(nil), signingKey...)
 	return &SessionManager{
-		signingKey: signingKey,
+		signingKey: keyCopy,
 		ttl:        ttl,
 	}
 }
 
+// UpdateKeyAndTTL hot-reloads the session signing key (if non-empty) and/or
+// session TTL (if > 0) without restarting the server.
+func (sm *SessionManager) UpdateKeyAndTTL(signingKey []byte, ttl time.Duration) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if len(signingKey) > 0 {
+		sm.signingKey = append([]byte(nil), signingKey...)
+	}
+	if ttl > 0 {
+		sm.ttl = ttl
+	}
+}
+
+// SetTTL hot-reloads the session cookie TTL.
+func (sm *SessionManager) SetTTL(ttl time.Duration) {
+	sm.UpdateKeyAndTTL(nil, ttl)
+}
+
+// SetSigningKey hot-reloads the session HMAC signing key.
+func (sm *SessionManager) SetSigningKey(key []byte) {
+	sm.UpdateKeyAndTTL(key, 0)
+}
+
 // Create generates a signed session cookie for the given auth info.
 func (sm *SessionManager) Create(info AuthInfo) (*http.Cookie, error) {
+	sm.mu.RLock()
+	ttl := sm.ttl
+	key := sm.signingKey
+	sm.mu.RUnlock()
+
 	now := time.Now()
 	payload := sessionPayload{
 		Username:       info.Username,
 		Role:           info.Role,
 		AllowedDomains: info.AllowedDomains,
 		IssuedAt:       now.UnixMilli(),
-		ExpiresAt:      now.Add(sm.ttl).UnixMilli(),
+		ExpiresAt:      now.Add(ttl).UnixMilli(),
 	}
 
 	data, err := json.Marshal(payload)
@@ -54,7 +85,7 @@ func (sm *SessionManager) Create(info AuthInfo) (*http.Cookie, error) {
 	}
 
 	encoded := base64.RawURLEncoding.EncodeToString(data)
-	sig := sm.sign([]byte(encoded))
+	sig := signHMAC(key, []byte(encoded))
 	sigEncoded := base64.RawURLEncoding.EncodeToString(sig)
 
 	return &http.Cookie{
@@ -64,7 +95,7 @@ func (sm *SessionManager) Create(info AuthInfo) (*http.Cookie, error) {
 		Secure:   true,
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		MaxAge:   int(sm.ttl.Seconds()),
+		MaxAge:   int(ttl.Seconds()),
 	}, nil
 }
 
@@ -83,7 +114,11 @@ func (sm *SessionManager) Verify(value string) (AuthInfo, error) {
 		return AuthInfo{}, fmt.Errorf("decode signature: %w", err)
 	}
 
-	expected := sm.sign([]byte(payloadEncoded))
+	sm.mu.RLock()
+	key := sm.signingKey
+	sm.mu.RUnlock()
+
+	expected := signHMAC(key, []byte(payloadEncoded))
 	if !hmac.Equal(sig, expected) {
 		return AuthInfo{}, fmt.Errorf("invalid signature")
 	}
@@ -109,8 +144,8 @@ func (sm *SessionManager) Verify(value string) (AuthInfo, error) {
 	}, nil
 }
 
-func (sm *SessionManager) sign(data []byte) []byte {
-	mac := hmac.New(sha256.New, sm.signingKey)
+func signHMAC(key, data []byte) []byte {
+	mac := hmac.New(sha256.New, key)
 	mac.Write(data)
 	return mac.Sum(nil)
 }

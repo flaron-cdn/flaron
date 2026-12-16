@@ -1,5 +1,6 @@
 # Build artifacts
-dist/
+/dist/
+web/dist/
 bin/
 build/
 *.exe
@@ -52,3 +53,7 @@ __pycache__/
 
 # Private working notes (separate private repo flaron-cdn/working)
 /working/
+
+# Frontend build caches
+web/node_modules/
+web/.svelte-kit/

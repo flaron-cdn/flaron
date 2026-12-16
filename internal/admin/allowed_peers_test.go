@@ -3,7 +3,6 @@ package admin_test
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
@@ -299,39 +298,48 @@ func TestDeleteAllowedPeer_Errors(t *testing.T) {
 	}
 }
 
-func TestNodesPage_RendersAllowedPeersCardForAdminOnly(t *testing.T) {
-	srv := newTestUIServer(t)
+func TestUpdateAllowedPeer_SuccessAndValidation(t *testing.T) {
+	h, store, proposer := newTestAPIHandler(true)
+	store.SetAllowedPeer(&pb.AllowedPeer{
+		Ip:      "203.0.113.10",
+		Label:   "old-label",
+		AddedAt: 1700000000,
+		AddedBy: "admin",
+	})
 
-	// Admin session sees the Add / Authorize New Node card.
-	adminCookie := loginCookie(t, srv, "admin", "admin-password-12")
-	reqAdmin := httptest.NewRequest(http.MethodGet, "/nodes", nil)
-	reqAdmin.AddCookie(adminCookie)
-	wAdmin := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(wAdmin, reqAdmin)
-	if wAdmin.Code != http.StatusOK {
-		t.Fatalf("admin GET /nodes: expected 200, got %d", wAdmin.Code)
+	// Update label
+	w := doRequest(t, h.Routes(), "PUT", "/api/v1/cluster/allowed-peers",
+		`{"ip":"203.0.113.10","label":"edge-syd-updated"}`, adminAuth())
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT allowed-peers: expected 200, got %d: %s", w.Code, w.Body.String())
 	}
-	bodyAdmin := wAdmin.Body.String()
-	for _, want := range []string{"Add / Authorize New Node", "/api/v1/cluster/allowed-peers", "allowedPeersManager", "Edge Network"} {
-		if !strings.Contains(bodyAdmin, want) {
-			t.Errorf("admin /nodes HTML missing %q", want)
-		}
+	var resp admin.AllowedPeerResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.Label != "edge-syd-updated" {
+		t.Errorf("label = %q, want edge-syd-updated", resp.Label)
+	}
+	if resp.AddedAt != "2023-11-14T22:13:20Z" {
+		t.Errorf("added_at should be preserved: got %q, want 2023-11-14T22:13:20Z", resp.AddedAt)
 	}
 
-	// Operator session does NOT see the admin peer authorization card.
-	opCookie := loginCookie(t, srv, "operator", "operator-pass-12")
-	reqOp := httptest.NewRequest(http.MethodGet, "/nodes", nil)
-	reqOp.AddCookie(opCookie)
-	wOp := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(wOp, reqOp)
-	if wOp.Code != http.StatusOK {
-		t.Fatalf("operator GET /nodes: expected 200, got %d", wOp.Code)
+	entries := proposer.appliedEntries()
+	if len(entries) != 1 || entries[0].Type != pb.EntryType_ALLOWED_PEER_ADD {
+		t.Fatalf("expected 1 ALLOWED_PEER_ADD entry, got %d", len(entries))
 	}
-	bodyOp := wOp.Body.String()
-	if strings.Contains(bodyOp, "Add / Authorize New Node") {
-		t.Errorf("operator /nodes HTML should not render admin peer allowlist card")
+
+	// Non-existent peer returns 404
+	wNotFound := doRequest(t, h.Routes(), "PUT", "/api/v1/cluster/allowed-peers",
+		`{"ip":"203.0.113.99","label":"missing"}`, adminAuth())
+	if wNotFound.Code != http.StatusNotFound {
+		t.Errorf("missing peer: expected 404, got %d", wNotFound.Code)
 	}
-	if !strings.Contains(bodyOp, "Edge Network") {
-		t.Errorf("operator /nodes HTML missing Edge Network card")
+
+	// Operator forbidden
+	wOp := doRequest(t, h.Routes(), "PUT", "/api/v1/cluster/allowed-peers",
+		`{"ip":"203.0.113.10","label":"hacked"}`, operatorAuth("example.com"))
+	if wOp.Code != http.StatusForbidden {
+		t.Errorf("operator PUT: expected 403, got %d", wOp.Code)
 	}
 }

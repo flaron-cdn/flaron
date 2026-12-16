@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -51,7 +52,7 @@ type Config struct {
 type Handler struct {
 	validator        KeyValidator
 	allowedHosts     map[string]struct{}
-	maxResponseBytes int64
+	maxResponseBytes atomic.Int64
 	client           *http.Client
 	logger           *slog.Logger
 }
@@ -84,13 +85,22 @@ func NewHandler(cfg Config) *Handler {
 		},
 	}
 
-	return &Handler{
-		validator:        cfg.Validator,
-		allowedHosts:     cfg.AllowedHosts,
-		maxResponseBytes: cfg.MaxResponseBytes,
-		client:           client,
-		logger:           cfg.Logger,
+	h := &Handler{
+		validator:    cfg.Validator,
+		allowedHosts: cfg.AllowedHosts,
+		client:       client,
+		logger:       cfg.Logger,
 	}
+	h.maxResponseBytes.Store(cfg.MaxResponseBytes)
+	return h
+}
+
+// SetMaxResponseBytes updates the maximum fetch proxy response size live.
+func (h *Handler) SetMaxResponseBytes(n int64) {
+	if n <= 0 {
+		n = 50 << 20
+	}
+	h.maxResponseBytes.Store(n)
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -168,21 +178,22 @@ func (h *Handler) doFetch(w http.ResponseWriter, ctx context.Context, fetchURL s
 	defer resp.Body.Close()
 
 	// Check Content-Length before reading body
+	maxBytes := h.maxResponseBytes.Load()
 	if cl := resp.Header.Get("Content-Length"); cl != "" {
-		if size, err := strconv.ParseInt(cl, 10, 64); err == nil && size > h.maxResponseBytes {
+		if size, err := strconv.ParseInt(cl, 10, 64); err == nil && size > maxBytes {
 			writeJSON(w, http.StatusRequestEntityTooLarge, errorResponse{Error: "response too large"})
 			return
 		}
 	}
 
 	// Read body with limit; read one extra byte to detect overflow
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, h.maxResponseBytes+1))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, errorResponse{Error: "failed to read upstream response"})
 		return
 	}
 
-	if int64(len(respBody)) > h.maxResponseBytes {
+	if int64(len(respBody)) > maxBytes {
 		writeJSON(w, http.StatusRequestEntityTooLarge, errorResponse{Error: "response too large"})
 		return
 	}

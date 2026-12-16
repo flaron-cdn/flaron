@@ -163,6 +163,9 @@ func ConfigFromProto(domain string, sc *pb.ShieldConfig) *DomainShieldConfig {
 		ExemptMachineMetadata: sc.ExemptMachineMetadata,
 		ExemptNonGetFromPoW:   sc.ExemptNonGetFromPow,
 		ExemptAcceptHeaders:   append([]string(nil), sc.ExemptAcceptHeaders...),
+		UnderAttack:           sc.UnderAttack,
+		UnderAttackPoWBonus:   uint8(max(0, sc.UnderAttackPowBonus)),
+		UnderAttackRPSFactor:  sc.UnderAttackRpsFactor,
 	}
 
 	if sc.Theme != nil {
@@ -289,16 +292,21 @@ func ConfigFromProto(domain string, sc *pb.ShieldConfig) *DomainShieldConfig {
 				GlobalBurst: int(t.GlobalBurst),
 				PerIPRPS:    t.PerIpRps,
 				PerIPBurst:  int(t.PerIpBurst),
+				Scope:       strings.ToLower(strings.TrimSpace(t.Scope)),
+				KeyBy:       strings.ToLower(strings.TrimSpace(t.KeyBy)),
 			})
 		}
 		cfg.RateLimit = RateLimitConfig{
-			Enabled:     sc.RateLimit.Enabled,
-			GlobalRPS:   sc.RateLimit.GlobalRps,
-			GlobalBurst: int(sc.RateLimit.GlobalBurst),
-			PerIPRPS:    sc.RateLimit.PerIpRps,
-			PerIPBurst:  int(sc.RateLimit.PerIpBurst),
-			Tiers:       tiers,
-			RetryAfter:  retryAfter,
+			Enabled:      sc.RateLimit.Enabled,
+			GlobalRPS:    sc.RateLimit.GlobalRps,
+			GlobalBurst:  int(sc.RateLimit.GlobalBurst),
+			PerIPRPS:     sc.RateLimit.PerIpRps,
+			PerIPBurst:   int(sc.RateLimit.PerIpBurst),
+			Tiers:        tiers,
+			RetryAfter:   retryAfter,
+			Scope:        strings.ToLower(strings.TrimSpace(sc.RateLimit.Scope)),
+			KeyBy:        strings.ToLower(strings.TrimSpace(sc.RateLimit.KeyBy)),
+			StrictFactor: sc.RateLimit.StrictFactor,
 		}
 	}
 
@@ -327,6 +335,10 @@ func ConfigFromProto(domain string, sc *pb.ShieldConfig) *DomainShieldConfig {
 			ChallengeHTTPCode:    httpCode,
 			ChallengeBeforeCache: sc.Pow.ChallengeBeforeCache,
 			BindIPPrefix:         sc.Pow.BindIpPrefix,
+			CookieBinding:        strings.ToLower(strings.TrimSpace(sc.Pow.CookieBinding)),
+			HeadlessThreshold:    int(sc.Pow.HeadlessThreshold),
+			HeadlessAction:       strings.ToLower(strings.TrimSpace(sc.Pow.HeadlessAction)),
+			HeadlessPoWBonus:     uint8(max(0, sc.Pow.HeadlessPowBonus)),
 		}
 	}
 

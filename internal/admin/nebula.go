@@ -62,13 +62,30 @@ type deployResponse struct {
 }
 
 type nebulaStatusResponse struct {
-	Enabled         bool               `json:"enabled"`
-	OverlayMode     bool               `json:"overlay_mode,omitempty"`
-	SpaFallbackPath string             `json:"spa_fallback_path,omitempty"`
-	CurrentManifest string             `json:"current_manifest,omitempty"`
-	Deployment      *deploymentSummary `json:"deployment,omitempty"`
-	Retention       *retentionSummary  `json:"retention,omitempty"`
-	ErrorPages      map[int32]string   `json:"error_pages,omitempty"`
+	SiteID             string             `json:"site_id,omitempty"`
+	Enabled            bool               `json:"enabled"`
+	OverlayMode        bool               `json:"overlay_mode,omitempty"`
+	SpaFallbackPath    string             `json:"spa_fallback_path,omitempty"`
+	BypassPathPrefixes []string           `json:"bypass_path_prefixes,omitempty"`
+	CurrentManifest    string             `json:"current_manifest,omitempty"`
+	Deployment         *deploymentSummary `json:"deployment,omitempty"`
+	Retention          *retentionSummary  `json:"retention,omitempty"`
+	ErrorPages         map[int32]string   `json:"error_pages,omitempty"`
+}
+
+type retentionEntryItem struct {
+	ContentHash  string `json:"content_hash"`
+	Size         int64  `json:"size"`
+	State        string `json:"state"`
+	FirstSeenAt  string `json:"first_seen_at,omitempty"`
+	DeprecatedAt string `json:"deprecated_at,omitempty"`
+}
+
+type nebulaRetentionResponse struct {
+	SiteID               string               `json:"site_id"`
+	TotalActiveBytes     int64                `json:"total_active_bytes"`
+	TotalDeprecatedBytes int64                `json:"total_deprecated_bytes"`
+	Entries              []retentionEntryItem `json:"entries"`
 }
 
 type deploymentSummary struct {
@@ -102,6 +119,7 @@ type fileDetailItem struct {
 	Size            int64  `json:"size"`
 	ContentType     string `json:"content_type,omitempty"`
 	ContentEncoding string `json:"content_encoding,omitempty"`
+	ETag            string `json:"etag,omitempty"`
 }
 
 type hitStatsResponse struct {
@@ -176,12 +194,19 @@ func (h *Handler) handleCreateDeployment(w http.ResponseWriter, r *http.Request)
 
 	pbFiles := make([]*pb.NebulaFile, 0, len(files))
 	for _, f := range files {
+		etag := ""
+		if len(f.ContentHash) >= 16 {
+			etag = `"` + f.ContentHash[:16] + `"`
+		} else if f.ContentHash != "" {
+			etag = `"` + f.ContentHash + `"`
+		}
 		pbFiles = append(pbFiles, &pb.NebulaFile{
 			RequestPath:     f.RequestPath,
 			ContentHash:     f.ContentHash,
 			Size:            f.Size,
 			ContentType:     f.ContentType,
 			ContentEncoding: f.ContentEncoding,
+			Etag:            etag,
 		})
 	}
 
@@ -269,11 +294,12 @@ func (h *Handler) handleGetNebulaStatus(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	resp := nebulaStatusResponse{}
+	resp := nebulaStatusResponse{SiteID: siteID}
 	if dom.Nebula != nil {
 		resp.Enabled = dom.Nebula.Enabled
 		resp.OverlayMode = dom.Nebula.OverlayMode
 		resp.SpaFallbackPath = dom.Nebula.SpaFallbackPath
+		resp.BypassPathPrefixes = nonNilStrings(dom.Nebula.BypassPathPrefixes)
 		resp.CurrentManifest = dom.Nebula.CurrentManifest
 		resp.ErrorPages = dom.Nebula.ErrorPages
 	}
@@ -328,6 +354,7 @@ func (h *Handler) handleGetDeployment(w http.ResponseWriter, r *http.Request) {
 			Size:            f.Size,
 			ContentType:     f.ContentType,
 			ContentEncoding: f.ContentEncoding,
+			ETag:            f.Etag,
 		})
 	}
 
@@ -393,10 +420,168 @@ func (h *Handler) handleGetNebulaHitStats(w http.ResponseWriter, r *http.Request
 }
 
 type nebulaConfigUpdateRequest struct {
+	Enabled            *bool            `json:"enabled,omitempty"`
 	OverlayMode        bool             `json:"overlay_mode"`
 	SpaFallbackPath    string           `json:"spa_fallback_path"`
 	BypassPathPrefixes []string         `json:"bypass_path_prefixes"`
 	ErrorPages         map[int32]string `json:"error_pages"`
+}
+
+func (h *Handler) handleListNebulaSites(w http.ResponseWriter, r *http.Request) {
+	info, _ := GetAuthInfoFromRequest(r)
+	domains := h.store.ListDomains()
+	result := make([]nebulaStatusResponse, 0, len(domains))
+	for _, dom := range domains {
+		if !info.CanAccessDomain(dom.Domain) {
+			continue
+		}
+		item := nebulaStatusResponse{SiteID: dom.Domain}
+		if dom.Nebula != nil {
+			item.Enabled = dom.Nebula.Enabled
+			item.OverlayMode = dom.Nebula.OverlayMode
+			item.SpaFallbackPath = dom.Nebula.SpaFallbackPath
+			item.BypassPathPrefixes = nonNilStrings(dom.Nebula.BypassPathPrefixes)
+			item.CurrentManifest = dom.Nebula.CurrentManifest
+			item.ErrorPages = dom.Nebula.ErrorPages
+		}
+		if dep, ok := h.store.GetNebulaDeployment(dom.Domain); ok {
+			summary := &deploymentSummary{
+				ManifestHash: dep.ManifestHash,
+				FileCount:    dep.FileCount,
+				TotalBytes:   dep.TotalBytes,
+				DeployedBy:   dep.DeployedBy,
+			}
+			if dep.DeployedAt != nil {
+				summary.DeployedAt = dep.DeployedAt.AsTime().UTC().Format(time.RFC3339)
+			}
+			item.Deployment = summary
+		}
+		if ret, ok := h.store.GetNebulaSiteRetention(dom.Domain); ok {
+			item.Retention = &retentionSummary{
+				ActiveBytes:     ret.TotalActiveBytes,
+				DeprecatedBytes: ret.TotalDeprecatedBytes,
+			}
+		}
+		result = append(result, item)
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) handleDeleteNebulaDeployment(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	siteID := r.PathValue("site_id")
+	dom, ok := h.store.GetDomain(siteID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "site not found")
+		return
+	}
+
+	updated := proto.Clone(dom).(*pb.DomainConfig)
+	if updated.Nebula != nil {
+		updated.Nebula.Enabled = false
+		updated.Nebula.CurrentManifest = ""
+	}
+	if err := h.propose(pb.EntryType_CONFIG_UPDATE, updated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	// Propose an empty deployment to deprecate previously active blobs so GC can reclaim them.
+	if _, hasDep := h.store.GetNebulaDeployment(siteID); hasDep {
+		_ = h.propose(pb.EntryType_NEBULA_DEPLOY, &pb.NebulaDeployment{
+			SiteId:       siteID,
+			ManifestHash: "cleared-" + fmt.Sprintf("%d", time.Now().UnixNano()),
+			DeployedAt:   timestamppb.Now(),
+			Files:        []*pb.NebulaFile{},
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "cleared", "site_id": siteID})
+}
+
+func (h *Handler) handleGetNebulaRetention(w http.ResponseWriter, r *http.Request) {
+	siteID := r.PathValue("site_id")
+	if _, ok := h.store.GetDomain(siteID); !ok {
+		writeError(w, http.StatusNotFound, "site not found")
+		return
+	}
+	ret, ok := h.store.GetNebulaSiteRetention(siteID)
+	if !ok || ret == nil {
+		writeJSON(w, http.StatusOK, nebulaRetentionResponse{
+			SiteID:  siteID,
+			Entries: []retentionEntryItem{},
+		})
+		return
+	}
+
+	entries := make([]retentionEntryItem, 0, len(ret.Entries))
+	for _, e := range ret.Entries {
+		item := retentionEntryItem{
+			ContentHash: e.ContentHash,
+			Size:        e.Size,
+			State:       e.State.String(),
+		}
+		if e.FirstSeenAt != nil {
+			item.FirstSeenAt = e.FirstSeenAt.AsTime().UTC().Format(time.RFC3339)
+		}
+		if e.DeprecatedAt != nil {
+			item.DeprecatedAt = e.DeprecatedAt.AsTime().UTC().Format(time.RFC3339)
+		}
+		entries = append(entries, item)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].ContentHash < entries[j].ContentHash
+	})
+
+	writeJSON(w, http.StatusOK, nebulaRetentionResponse{
+		SiteID:               siteID,
+		TotalActiveBytes:     ret.TotalActiveBytes,
+		TotalDeprecatedBytes: ret.TotalDeprecatedBytes,
+		Entries:              entries,
+	})
+}
+
+func (h *Handler) handleTriggerNebulaRetentionGC(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	siteID := r.PathValue("site_id")
+	if _, ok := h.store.GetDomain(siteID); !ok {
+		writeError(w, http.StatusNotFound, "site not found")
+		return
+	}
+	ret, ok := h.store.GetNebulaSiteRetention(siteID)
+	if !ok || ret == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "noop", "expired_count": 0})
+		return
+	}
+
+	expired := make(map[string]*pb.NebulaRetentionEntry)
+	for hash, e := range ret.Entries {
+		if e.State == pb.RetentionState_DEPRECATED || e.State == pb.RetentionState_EXPIRED {
+			expired[hash] = &pb.NebulaRetentionEntry{
+				ContentHash: hash,
+				Size:        e.Size,
+				State:       pb.RetentionState_EXPIRED,
+			}
+		}
+	}
+	if len(expired) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "noop", "expired_count": 0})
+		return
+	}
+
+	if err := h.propose(pb.EntryType_NEBULA_RETENTION_GC, &pb.NebulaSiteRetention{
+		SiteId:  siteID,
+		Entries: expired,
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"status": "gc_triggered", "expired_count": len(expired)})
 }
 
 func (h *Handler) handleUpdateNebulaConfig(w http.ResponseWriter, r *http.Request) {
@@ -426,6 +611,9 @@ func (h *Handler) handleUpdateNebulaConfig(w http.ResponseWriter, r *http.Reques
 	updated := proto.Clone(dom).(*pb.DomainConfig)
 	if updated.Nebula == nil {
 		updated.Nebula = &pb.NebulaConfig{}
+	}
+	if req.Enabled != nil {
+		updated.Nebula.Enabled = *req.Enabled
 	}
 	updated.Nebula.OverlayMode = req.OverlayMode
 	updated.Nebula.SpaFallbackPath = req.SpaFallbackPath
@@ -484,12 +672,11 @@ func (h *Handler) handleNebulaPurge(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) requireDeployScope(r *http.Request, siteID string) error {
 	info, _ := GetAuthInfoFromRequest(r)
 
-	if info.IsAdmin() {
-		return nil
-	}
-
 	if info.KeyID == "" {
-		return fmt.Errorf("deploy requires an API key with SCOPE_DEPLOY_SITES")
+		if info.Role == pb.UserRole_ADMIN || info.CanAccessDomain(siteID) {
+			return nil
+		}
+		return fmt.Errorf("access denied for site %q", siteID)
 	}
 
 	apiKey, ok := h.store.GetAPIKey(info.KeyID)
@@ -499,7 +686,7 @@ func (h *Handler) requireDeployScope(r *http.Request, siteID string) error {
 
 	hasScope := false
 	for _, s := range apiKey.Scopes {
-		if s == pb.APIKeyScope_SCOPE_DEPLOY_SITES {
+		if s == pb.APIKeyScope_SCOPE_DEPLOY_SITES || s == pb.APIKeyScope_SCOPE_ADMIN {
 			hasScope = true
 			break
 		}

@@ -110,9 +110,6 @@ func (h *Handler) handleDeleteSparkKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "spark not configured")
 		return
 	}
-	if !h.requireLeader(w, r) {
-		return
-	}
 	domain := r.PathValue("domain")
 	key := r.PathValue("key")
 	if domain == "" || key == "" {

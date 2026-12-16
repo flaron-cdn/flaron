@@ -112,6 +112,8 @@ type Server struct {
 	logger                      *slog.Logger
 	originTLSInsecureSkipVerify bool
 	draining                    atomic.Bool
+	defaultMaxBodyBytes         atomic.Int64
+	proxyTimeoutNanos           atomic.Int64
 	dialer                      *net.Dialer
 	transports                  sync.Map // map[transportKey]*http.Transport
 	proxy                       *httputil.ReverseProxy
@@ -139,6 +141,7 @@ func New(cfg Config) (*Server, error) {
 		},
 	}
 
+	s.proxyTimeoutNanos.Store(int64(defaultProxyTimeout))
 	s.proxy = &httputil.ReverseProxy{
 		Director:      s.director,
 		Transport:     roundTripperFunc(s.roundTrip),
@@ -196,6 +199,35 @@ func (s *Server) ServeHTTPS(w http.ResponseWriter, r *http.Request) {
 	s.HTTPSHandler().ServeHTTP(w, r)
 }
 
+// SetDefaultMaxBodyBytes updates the fallback request body size limit used
+// when a domain does not specify its own MaxBodyBytes. Zero disables the default limit.
+func (s *Server) SetDefaultMaxBodyBytes(n int64) {
+	if n < 0 {
+		n = 0
+	}
+	s.defaultMaxBodyBytes.Store(n)
+}
+
+// SetProxyTimeout updates the upstream dial timeout applied to new origin connections.
+func (s *Server) SetProxyTimeout(d time.Duration) {
+	if d <= 0 {
+		d = defaultProxyTimeout
+	}
+	s.proxyTimeoutNanos.Store(int64(d))
+}
+
+func (s *Server) dialOriginContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	timeout := time.Duration(s.proxyTimeoutNanos.Load())
+	if timeout <= 0 {
+		timeout = defaultProxyTimeout
+	}
+	d := &net.Dialer{
+		Timeout:   timeout,
+		KeepAlive: 30 * time.Second,
+	}
+	return d.DialContext(ctx, network, addr)
+}
+
 func (s *Server) HTTPSHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if state := pipeline.FromContext(r.Context()); state != nil {
@@ -223,13 +255,17 @@ func (s *Server) HTTPSHandler() http.Handler {
 			return
 		}
 
-		if domain.MaxBodyBytes > 0 {
-			if r.ContentLength > domain.MaxBodyBytes {
+		maxBody := domain.MaxBodyBytes
+		if maxBody <= 0 {
+			maxBody = s.defaultMaxBodyBytes.Load()
+		}
+		if maxBody > 0 {
+			if r.ContentLength > maxBody {
 				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
 				return
 			}
 			if r.Body != nil && r.Body != http.NoBody {
-				r.Body = http.MaxBytesReader(w, r.Body, domain.MaxBodyBytes)
+				r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 			}
 		}
 
@@ -409,7 +445,7 @@ func (s *Server) transportForOrigin(target *url.URL, serverName string, insecure
 
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           s.dialer.DialContext,
+		DialContext:           s.dialOriginContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          128,
 		MaxIdleConnsPerHost:   16,

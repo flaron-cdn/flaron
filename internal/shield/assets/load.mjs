@@ -659,10 +659,14 @@ export function solveChallenge(payload, opts = {}) {
             cleanup();
             updateUI(true);
             if (hintEl) hintEl.hidden = true;
+            const elapsedMs = Math.max(1, Math.round(perf.now() - startTime));
+            const hashRate = Math.round(totalHashes / (elapsedMs / 1000));
             const threadLabel = workerCount === 1 ? "1 thread" : `${workerCount} threads`;
             resolve({
                 result,
                 hashes: totalHashes,
+                solveMs: elapsedMs,
+                hashRate,
                 info: `${formatCount(totalHashes)} hashes (${threadLabel})`,
             });
         };
@@ -759,6 +763,100 @@ export function solveChallenge(payload, opts = {}) {
     });
 }
 
+/**
+ * Collects lightweight browser-environment and PoW timing signals for server-side
+ * headless scoring. Never throws and degrades gracefully when globals are absent.
+ */
+export function collectHeadlessSignals(opts = {}) {
+    const win = opts.windowObj !== undefined ? opts.windowObj : typeof window !== "undefined" ? window : null;
+    const nav = opts.navigatorObj !== undefined ? opts.navigatorObj : typeof navigator !== "undefined" ? navigator : null;
+    const doc = opts.doc !== undefined ? opts.doc : typeof document !== "undefined" ? document : null;
+
+    let webglRenderer = "";
+    try {
+        if (doc && typeof doc.createElement === "function") {
+            const canvas = doc.createElement("canvas");
+            const gl =
+                canvas && typeof canvas.getContext === "function"
+                    ? canvas.getContext("webgl") || canvas.getContext("experimental-webgl")
+                    : null;
+            if (gl && typeof gl.getExtension === "function" && typeof gl.getParameter === "function") {
+                const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+                if (dbg && dbg.UNMASKED_RENDERER_WEBGL !== undefined) {
+                    const raw = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+                    if (typeof raw === "string") {
+                        webglRenderer = raw.slice(0, 96);
+                    }
+                }
+            }
+        }
+    } catch (_) {
+        // ignore WebGL probing errors
+    }
+
+    let webdriver = false;
+    let langCount = 0;
+    let pluginCount = 0;
+    let cores = 0;
+    if (nav) {
+        try {
+            webdriver = Boolean(nav.webdriver);
+        } catch (_) {}
+        try {
+            langCount = Array.isArray(nav.languages) ? nav.languages.length : nav.language ? 1 : 0;
+        } catch (_) {}
+        try {
+            pluginCount = nav.plugins && typeof nav.plugins.length === "number" ? nav.plugins.length : 0;
+        } catch (_) {}
+        try {
+            cores = typeof nav.hardwareConcurrency === "number" ? nav.hardwareConcurrency : 0;
+        } catch (_) {}
+    }
+
+    let hasChrome = false;
+    let outerWidth = -1;
+    let screenMatch = false;
+    if (win) {
+        try {
+            hasChrome = Boolean(win.chrome);
+        } catch (_) {}
+        try {
+            if (typeof win.outerWidth === "number") {
+                outerWidth = win.outerWidth;
+            }
+        } catch (_) {}
+        try {
+            if (
+                win.screen &&
+                typeof win.outerWidth === "number" &&
+                typeof win.outerHeight === "number" &&
+                win.outerWidth > 0 &&
+                win.outerHeight > 0 &&
+                win.outerWidth === win.screen.width &&
+                win.outerHeight === win.screen.height
+            ) {
+                screenMatch = true;
+            }
+        } catch (_) {}
+    }
+
+    const solveMs = typeof opts.solveMs === "number" && opts.solveMs > 0 ? Math.round(opts.solveMs) : 0;
+    const hashRate = typeof opts.hashRate === "number" && opts.hashRate > 0 ? Math.round(opts.hashRate) : 0;
+
+    return {
+        webdriver,
+        webglRenderer,
+        hasChrome,
+        langCount,
+        pluginCount,
+        outerWidth,
+        screenMatch,
+        cores,
+        solveMs,
+        hashRate,
+    };
+}
+
 export async function runChallengeFlow(opts = {}) {
     const cfg = getClientConfig(opts);
     const doc = opts.doc !== undefined ? opts.doc : typeof document !== "undefined" ? document : null;
@@ -829,29 +927,50 @@ export async function runChallengeFlow(opts = {}) {
         }
         const challengeData = await makeRes.json();
 
-        // Step 3: Solve PoW challenge
-        setStatus("Verifying your browser...");
-        const solved = await solveChallenge(challengeData, {
-            doc,
-            navigatorObj: opts.navigatorObj,
-            WorkerCtor: opts.WorkerCtor,
-            URLObj: opts.URLObj,
-            BlobCtor: opts.BlobCtor,
-            performanceObj: opts.performanceObj,
-        });
+        // Step 3 & 4: Solve PoW challenge and submit solution (+ headless signals).
+        // Supports one automatic retry if server responds 409 with a bumped retry_challenge.
+        let currentChallenge = challengeData;
+        let solved = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            setStatus(attempt === 0 ? "Verifying your browser..." : "Additional verification required...");
+            solved = await solveChallenge(currentChallenge, {
+                doc,
+                navigatorObj: opts.navigatorObj,
+                WorkerCtor: opts.WorkerCtor,
+                URLObj: opts.URLObj,
+                BlobCtor: opts.BlobCtor,
+                performanceObj: opts.performanceObj,
+            });
 
-        // Step 4: Submit solution
-        setStatus("Checking solution...");
-        const verifyRes = await fetchImpl(verifyChallengeURL, {
-            method: "POST",
-            credentials: "same-origin",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                token: solved.result,
-                challenge_token: challengeData.challenge_token,
-            }),
-        });
-        if (!verifyRes.ok) {
+            const signals = collectHeadlessSignals({
+                windowObj: opts.windowObj,
+                navigatorObj: opts.navigatorObj,
+                doc,
+                solveMs: solved.solveMs,
+                hashRate: solved.hashRate,
+            });
+
+            setStatus("Checking solution...");
+            const verifyRes = await fetchImpl(verifyChallengeURL, {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    token: solved.result,
+                    challenge_token: currentChallenge.challenge_token,
+                    signals,
+                }),
+            });
+            if (verifyRes.ok) {
+                break;
+            }
+            if (verifyRes.status === 409 && attempt === 0 && typeof verifyRes.json === "function") {
+                const retryBody = await verifyRes.json().catch(() => null);
+                if (retryBody && retryBody.retry_challenge) {
+                    currentChallenge = retryBody.retry_challenge;
+                    continue;
+                }
+            }
             throw new Error("Verification rejected (" + verifyRes.status + ")");
         }
 

@@ -2,14 +2,19 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 BINARY  := dist/flaron-linux-amd64
 PACKAGE := dist/flaron_$(VERSION)_amd64.deb
 
-.PHONY: all test build package clean
+.PHONY: all ui test build package clean
 
-all: test build package
+all: ui test build package
 
-test:
+ui:
+	@if [ ! -d web/node_modules ]; then cd web && npm ci --no-audit --no-fund; fi
+	cd web && npm run build
+
+test: ui
+	cd web && npm run check
 	go test -race ./...
 
-build: $(BINARY)
+build: ui $(BINARY)
 
 $(BINARY):
 	@mkdir -p dist
@@ -21,4 +26,4 @@ package: $(BINARY)
 	VERSION=$(VERSION) nfpm package --packager deb --target dist/
 
 clean:
-	rm -rf dist/
+	rm -rf dist/ internal/admin/dist/ web/.svelte-kit/

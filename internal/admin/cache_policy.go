@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,11 @@ import (
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"google.golang.org/protobuf/proto"
 )
+
+// CachePurgeFanout fans out a domain cache purge to all alive cluster edges.
+type CachePurgeFanout interface {
+	PurgeDomainCluster(ctx context.Context, domain string) (map[string]string, error)
+}
 
 type CachePathRuleDTO struct {
 	PathPrefix string `json:"path_prefix"`
@@ -179,6 +185,20 @@ func (h *Handler) handlePurgeDomainCache(w http.ResponseWriter, r *http.Request)
 
 	if _, ok := h.store.GetDomain(domain); !ok {
 		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+
+	if h.cachePurgeFanout != nil {
+		edges, err := h.cachePurgeFanout.PurgeDomainCluster(r.Context(), domain)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, fmt.Sprintf("cluster cache purge failed: %v", err))
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "purged",
+			"domain": domain,
+			"edges":  edges,
+		})
 		return
 	}
 

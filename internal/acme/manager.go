@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/flaron-cdn/flaron/internal/certstore"
@@ -41,6 +42,7 @@ type Manager struct {
 	certMeta          CertMetaReader
 	renewalLocks      RenewalLockReader
 	certStore         *certstore.Store
+	issuerMu          sync.RWMutex
 	issuer            Issuer
 	fallback          Issuer
 	domains           DomainLister
@@ -83,6 +85,23 @@ func NeedsRenewal(expiry time.Time) bool {
 	return time.Until(expiry) <= RenewalThreshold
 }
 
+// SetIssuer swaps the active ACME issuer atomically (e.g. when acme_staging
+// toggles in GlobalSettings).
+func (m *Manager) SetIssuer(iss Issuer) {
+	if iss == nil {
+		return
+	}
+	m.issuerMu.Lock()
+	m.issuer = iss
+	m.issuerMu.Unlock()
+}
+
+func (m *Manager) currentIssuer() Issuer {
+	m.issuerMu.RLock()
+	defer m.issuerMu.RUnlock()
+	return m.issuer
+}
+
 // RenewDomain acquires a Raft lock, issues a cert, stores it,
 // publishes metadata, distributes to peers, and releases the lock.
 func (m *Manager) RenewDomain(ctx context.Context, domain string, sans []string) error {
@@ -109,7 +128,7 @@ func (m *Manager) RenewDomain(ctx context.Context, domain string, sans []string)
 		}
 	}()
 
-	return m.issueWithIssuer(ctx, domain, sans, m.issuer)
+	return m.issueWithIssuer(ctx, domain, sans, m.currentIssuer())
 }
 
 func (m *Manager) issueWithIssuer(ctx context.Context, domain string, sans []string, iss Issuer) error {
@@ -232,10 +251,11 @@ func (m *Manager) CheckAndRenew(ctx context.Context) {
 }
 
 func (m *Manager) canUpgradeSelfSigned() bool {
-	if m.issuer == nil {
+	iss := m.currentIssuer()
+	if iss == nil {
 		return false
 	}
-	if _, isSelfSigned := m.issuer.(*SelfSignedIssuer); isSelfSigned {
+	if _, isSelfSigned := iss.(*SelfSignedIssuer); isSelfSigned {
 		return false
 	}
 	return true

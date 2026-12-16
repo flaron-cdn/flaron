@@ -37,6 +37,7 @@ type Store struct {
 	quasarBuckets       map[string]*pb.BucketConfig
 	quasarClusterConfig *pb.QuasarClusterConfig
 	allowedPeers        map[string]*pb.AllowedPeer
+	mitigations         map[string]*pb.MitigationRule
 	raftIndex           uint64
 }
 
@@ -60,6 +61,7 @@ func NewStore() *Store {
 		nebulaRetention:   make(map[string]*pb.NebulaSiteRetention),
 		quasarBuckets:     make(map[string]*pb.BucketConfig),
 		allowedPeers:      make(map[string]*pb.AllowedPeer),
+		mitigations:       make(map[string]*pb.MitigationRule),
 	}
 }
 
@@ -254,6 +256,13 @@ func (s *Store) ListAuroraRuleSets() []*pb.AuroraRuleSet {
 	return result
 }
 
+func (s *Store) GetAuroraMap(domain, name string) (*pb.AuroraMapEntry, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m, ok := s.auroraMaps[domain+":"+name]
+	return m, ok
+}
+
 func (s *Store) ListAuroraMaps() []*pb.AuroraMapEntry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -261,6 +270,27 @@ func (s *Store) ListAuroraMaps() []*pb.AuroraMapEntry {
 	for _, m := range s.auroraMaps {
 		result = append(result, m)
 	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Domain != result[j].Domain {
+			return result[i].Domain < result[j].Domain
+		}
+		return result[i].Name < result[j].Name
+	})
+	return result
+}
+
+func (s *Store) ListAuroraMapsForDomain(domain string) []*pb.AuroraMapEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var result []*pb.AuroraMapEntry
+	for _, m := range s.auroraMaps {
+		if m.Domain == domain {
+			result = append(result, m)
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Name < result[j].Name
+	})
 	return result
 }
 
@@ -448,6 +478,109 @@ func (s *Store) DeleteDNSRecord(zone, name string, rtype pb.DNSRecordType) {
 	delete(s.dnsRecords, key)
 }
 
+// DeleteDNSRecordExact removes only the single record in (zone, name, type)
+// whose rdata matches r, preserving all sibling records in the RRset.
+// For single-valued types (CNAME, DYNA), removes the record if present.
+// Returns true if a matching record was removed.
+func (s *Store) DeleteDNSRecordExact(r *pb.DNSRecord) bool {
+	if r == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := dnsRecordKey(r.Zone, r.Name, r.Type)
+	existing := s.dnsRecords[key]
+	if len(existing) == 0 {
+		return false
+	}
+
+	if r.Type == pb.DNSRecordType_CNAME || r.Type == pb.DNSRecordType_DYNA {
+		delete(s.dnsRecords, key)
+		return true
+	}
+
+	target := dnsRecordRdataKey(r)
+	updated := make([]*pb.DNSRecord, 0, len(existing))
+	removed := false
+	for _, cur := range existing {
+		if !removed && dnsRecordRdataKey(cur) == target {
+			removed = true
+			continue
+		}
+		updated = append(updated, cur)
+	}
+	if !removed {
+		return false
+	}
+	if len(updated) == 0 {
+		delete(s.dnsRecords, key)
+	} else {
+		s.dnsRecords[key] = updated
+	}
+	return true
+}
+
+// UpdateDNSRecordExact atomically replaces the single record matching oldRec
+// with newRec without disturbing sibling records in the RRset. If oldRec is not
+// found, newRec is inserted via SetDNSRecord semantics and returns false.
+func (s *Store) UpdateDNSRecordExact(oldRec, newRec *pb.DNSRecord) bool {
+	if newRec == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	found := false
+	if oldRec != nil {
+		oldKey := dnsRecordKey(oldRec.Zone, oldRec.Name, oldRec.Type)
+		existing := s.dnsRecords[oldKey]
+		if len(existing) > 0 {
+			if oldRec.Type == pb.DNSRecordType_CNAME || oldRec.Type == pb.DNSRecordType_DYNA {
+				delete(s.dnsRecords, oldKey)
+				found = true
+			} else {
+				target := dnsRecordRdataKey(oldRec)
+				kept := make([]*pb.DNSRecord, 0, len(existing))
+				for _, cur := range existing {
+					if !found && dnsRecordRdataKey(cur) == target {
+						found = true
+						continue
+					}
+					kept = append(kept, cur)
+				}
+				if found {
+					if len(kept) == 0 {
+						delete(s.dnsRecords, oldKey)
+					} else {
+						s.dnsRecords[oldKey] = kept
+					}
+				}
+			}
+		}
+	}
+
+	newKey := dnsRecordKey(newRec.Zone, newRec.Name, newRec.Type)
+	switch newRec.Type {
+	case pb.DNSRecordType_CNAME, pb.DNSRecordType_DYNA:
+		s.dnsRecords[newKey] = []*pb.DNSRecord{newRec}
+		return found
+	}
+
+	existing := s.dnsRecords[newKey]
+	rdataKey := dnsRecordRdataKey(newRec)
+	updated := make([]*pb.DNSRecord, len(existing), len(existing)+1)
+	copy(updated, existing)
+	for i, cur := range updated {
+		if dnsRecordRdataKey(cur) == rdataKey {
+			updated[i] = newRec
+			s.dnsRecords[newKey] = updated
+			return found
+		}
+	}
+	s.dnsRecords[newKey] = append(updated, newRec)
+	return found
+}
+
 func (s *Store) SetEdgeNode(n *pb.EdgeNode) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -556,6 +689,9 @@ func (s *Store) DeleteAuroraRuleSet(domain string) {
 }
 
 func (s *Store) SetAuroraMap(m *pb.AuroraMapEntry) {
+	if m == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := m.Domain + ":" + m.Name
@@ -809,6 +945,7 @@ func (s *Store) Snapshot() *pb.Snapshot {
 		QuasarBuckets:       make(map[string]*pb.BucketConfig, len(s.quasarBuckets)),
 		QuasarClusterConfig: s.quasarClusterConfig,
 		AllowedPeers:        make(map[string]*pb.AllowedPeer, len(s.allowedPeers)),
+		Mitigations:         make(map[string]*pb.MitigationRule, len(s.mitigations)),
 		GlobalSettings:      s.global,
 		RaftIndex:           s.raftIndex,
 		SchemaVersion:       1,
@@ -864,6 +1001,9 @@ func (s *Store) Snapshot() *pb.Snapshot {
 	}
 	for k, v := range s.allowedPeers {
 		snap.AllowedPeers[k] = v
+	}
+	for k, v := range s.mitigations {
+		snap.Mitigations[k] = v
 	}
 	if len(s.domainSecrets) > 0 {
 		snap.DomainSecrets = make(map[string]*pb.DomainSecretMap, len(s.domainSecrets))
@@ -1003,12 +1143,44 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 		}
 	}
 
+	s.mitigations = make(map[string]*pb.MitigationRule, len(snap.Mitigations))
+	for k, v := range snap.Mitigations {
+		if v == nil {
+			continue
+		}
+		id := v.Id
+		if id == "" {
+			id = k
+		}
+		if id == "" {
+			continue
+		}
+		s.mitigations[id] = &pb.MitigationRule{
+			Id:         id,
+			Domain:     v.Domain,
+			MatchType:  v.MatchType,
+			MatchValue: v.MatchValue,
+			Action:     v.Action,
+			PowBonus:   v.PowBonus,
+			ExpiresAt:  v.ExpiresAt,
+			Reason:     v.Reason,
+			CreatedBy:  v.CreatedBy,
+			CreatedAt:  v.CreatedAt,
+		}
+	}
+
 	s.global = snap.GlobalSettings
 	s.raftIndex = snap.RaftIndex
 }
 
 func dnsRecordKey(zone, name string, rtype pb.DNSRecordType) string {
 	return zone + ":" + name + ":" + rtype.String()
+}
+
+// DNSRecordRdataKey returns a canonical identity string for a record's rdata
+// within a (zone, name, type) RRset.
+func DNSRecordRdataKey(r *pb.DNSRecord) string {
+	return dnsRecordRdataKey(r)
 }
 
 func dnsRecordRdataKey(r *pb.DNSRecord) string {
@@ -1019,6 +1191,8 @@ func dnsRecordRdataKey(r *pb.DNSRecord) string {
 	case r.GetSrv() != nil:
 		srv := r.GetSrv()
 		return fmt.Sprintf("srv:%d:%d:%d:%s", srv.Priority, srv.Weight, srv.Port, strings.ToLower(strings.TrimSuffix(srv.Target, ".")))
+	case r.GetDyna() != nil:
+		return "dyna"
 	default:
 		return "v:" + r.GetValue()
 	}
@@ -1146,4 +1320,58 @@ func (s *Store) DeleteAllowedPeer(ip string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.allowedPeers, canonical)
+}
+
+// GetMitigation returns a dynamic security mitigation rule by ID.
+func (s *Store) GetMitigation(id string) (*pb.MitigationRule, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m, ok := s.mitigations[id]
+	return m, ok
+}
+
+// ListMitigations returns all stored dynamic mitigation rules sorted by CreatedAt desc, then ID.
+func (s *Store) ListMitigations() []*pb.MitigationRule {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.MitigationRule, 0, len(s.mitigations))
+	for _, m := range s.mitigations {
+		result = append(result, m)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].CreatedAt != result[j].CreatedAt {
+			return result[i].CreatedAt > result[j].CreatedAt
+		}
+		return result[i].Id < result[j].Id
+	})
+	return result
+}
+
+// SetMitigation stores or updates a dynamic mitigation rule.
+func (s *Store) SetMitigation(m *pb.MitigationRule) {
+	if m == nil || m.Id == "" {
+		return
+	}
+	cp := &pb.MitigationRule{
+		Id:         m.Id,
+		Domain:     m.Domain,
+		MatchType:  m.MatchType,
+		MatchValue: m.MatchValue,
+		Action:     m.Action,
+		PowBonus:   m.PowBonus,
+		ExpiresAt:  m.ExpiresAt,
+		Reason:     m.Reason,
+		CreatedBy:  m.CreatedBy,
+		CreatedAt:  m.CreatedAt,
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mitigations[cp.Id] = cp
+}
+
+// DeleteMitigation removes a dynamic mitigation rule by ID.
+func (s *Store) DeleteMitigation(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.mitigations, id)
 }

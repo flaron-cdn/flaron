@@ -217,9 +217,10 @@ func TestMiddleware_SecurityHeaders(t *testing.T) {
 		name     string
 		contains string
 	}{
-		{"script-src allows inline+eval for htmx/Alpine", "script-src 'self' 'unsafe-inline' 'unsafe-eval'"},
+		{"strict script-src self with sha256 hash", "script-src 'self' 'sha256-"},
 		{"style-src allows inline", "style-src 'self' 'unsafe-inline'"},
-		{"connect-src for htmx XHR", "connect-src 'self'"},
+		{"connect-src self", "connect-src 'self'"},
+		{"frame-src allows self for sandboxed srcdoc preview", "frame-src 'self'"},
 		{"frame-ancestors denied", "frame-ancestors 'none'"},
 		{"default-src self", "default-src 'self'"},
 	}
@@ -229,6 +230,16 @@ func TestMiddleware_SecurityHeaders(t *testing.T) {
 				t.Errorf("CSP missing %q, got: %s", tc.contains, csp)
 			}
 		})
+	}
+	if strings.Contains(csp, "'unsafe-eval'") {
+		t.Errorf("CSP must not contain 'unsafe-eval', got: %s", csp)
+	}
+	// Ensure script-src specifically does NOT allow 'unsafe-inline'
+	for _, dir := range strings.Split(csp, ";") {
+		dir = strings.TrimSpace(dir)
+		if strings.HasPrefix(dir, "script-src ") && strings.Contains(dir, "'unsafe-inline'") {
+			t.Errorf("script-src must not allow 'unsafe-inline', got: %s", dir)
+		}
 	}
 }
 

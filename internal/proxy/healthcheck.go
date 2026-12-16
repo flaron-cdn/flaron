@@ -20,16 +20,20 @@ type HealthCheckConfig struct {
 }
 
 type originCheck struct {
-	name     string
-	url      string
-	healthy  bool
-	failures int
+	name             string
+	url              string
+	interval         time.Duration
+	timeout          time.Duration
+	failureThreshold int
+	lastChecked      time.Time
+	healthy          bool
+	failures         int
 }
 
 type HealthChecker struct {
+	mu      sync.RWMutex
 	cfg     HealthCheckConfig
 	client  *http.Client
-	mu      sync.RWMutex
 	origins map[string]*originCheck
 }
 
@@ -54,13 +58,48 @@ func NewHealthChecker(cfg HealthCheckConfig) *HealthChecker {
 }
 
 func (hc *HealthChecker) AddOrigin(name, healthURL string) {
+	hc.AddOriginWithConfig(name, healthURL, HealthCheckConfig{})
+}
+
+// AddOriginWithConfig registers or updates an origin health check with optional
+// per-origin overrides for interval, timeout, and failure threshold. Zero values
+// fall back to the HealthChecker's cluster default config.
+func (hc *HealthChecker) AddOriginWithConfig(name, healthURL string, cfg HealthCheckConfig) {
 	hc.mu.Lock()
 	defer hc.mu.Unlock()
-	hc.origins[name] = &originCheck{
-		name:    name,
-		url:     healthURL,
-		healthy: true,
+	if existing, ok := hc.origins[name]; ok {
+		existing.url = healthURL
+		existing.interval = cfg.Interval
+		existing.timeout = cfg.Timeout
+		existing.failureThreshold = cfg.FailureThreshold
+		return
 	}
+	hc.origins[name] = &originCheck{
+		name:             name,
+		url:              healthURL,
+		interval:         cfg.Interval,
+		timeout:          cfg.Timeout,
+		failureThreshold: cfg.FailureThreshold,
+		healthy:          true,
+	}
+}
+
+// RemoveOrigin stops health checking the named origin.
+func (hc *HealthChecker) RemoveOrigin(name string) {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	delete(hc.origins, name)
+}
+
+// SetDefaultInterval updates the default check interval for origins without an
+// explicit per-origin interval.
+func (hc *HealthChecker) SetDefaultInterval(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	hc.cfg.Interval = d
 }
 
 func (hc *HealthChecker) IsHealthy(name string) bool {
@@ -84,37 +123,74 @@ func (hc *HealthChecker) Statuses() map[string]bool {
 }
 
 func (hc *HealthChecker) Start(ctx context.Context) {
-	ticker := time.NewTicker(hc.cfg.Interval)
+	hc.mu.RLock()
+	tickInterval := hc.cfg.Interval
+	hc.mu.RUnlock()
+	if tickInterval > time.Second {
+		tickInterval = time.Second
+	}
+	if tickInterval < 100*time.Millisecond {
+		tickInterval = 100 * time.Millisecond
+	}
+
+	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 
-	hc.checkAll(ctx)
+	hc.checkDue(ctx, true)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			hc.checkAll(ctx)
+			hc.checkDue(ctx, false)
 		}
 	}
 }
 
-func (hc *HealthChecker) checkAll(ctx context.Context) {
-	hc.mu.RLock()
-	origins := make([]*originCheck, 0, len(hc.origins))
-	for _, oc := range hc.origins {
-		origins = append(origins, oc)
-	}
-	hc.mu.RUnlock()
+type probeTask struct {
+	name    string
+	url     string
+	timeout time.Duration
+}
 
-	for _, oc := range origins {
-		healthy := hc.probe(ctx, oc.url)
-		hc.updateStatus(oc.name, healthy)
+func (hc *HealthChecker) checkDue(ctx context.Context, forceAll bool) {
+	now := time.Now()
+	hc.mu.Lock()
+	defaultInterval := hc.cfg.Interval
+	defaultTimeout := hc.cfg.Timeout
+	tasks := make([]probeTask, 0, len(hc.origins))
+	for _, oc := range hc.origins {
+		iv := oc.interval
+		if iv <= 0 {
+			iv = defaultInterval
+		}
+		if !forceAll && !oc.lastChecked.IsZero() && now.Sub(oc.lastChecked) < iv {
+			continue
+		}
+		to := oc.timeout
+		if to <= 0 {
+			to = defaultTimeout
+		}
+		oc.lastChecked = now
+		tasks = append(tasks, probeTask{name: oc.name, url: oc.url, timeout: to})
+	}
+	hc.mu.Unlock()
+
+	for _, t := range tasks {
+		healthy := hc.probe(ctx, t.url, t.timeout)
+		hc.updateStatus(t.name, healthy)
 	}
 }
 
-func (hc *HealthChecker) probe(ctx context.Context, url string) bool {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func (hc *HealthChecker) probe(ctx context.Context, url string, timeout time.Duration) bool {
+	probeCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		probeCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return false
 	}
@@ -143,8 +219,12 @@ func (hc *HealthChecker) updateStatus(name string, probeOK bool) {
 		return
 	}
 
+	threshold := oc.failureThreshold
+	if threshold <= 0 {
+		threshold = hc.cfg.FailureThreshold
+	}
 	oc.failures++
-	if oc.failures >= hc.cfg.FailureThreshold {
+	if oc.failures >= threshold {
 		oc.healthy = false
 	}
 }

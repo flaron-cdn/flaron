@@ -1,0 +1,789 @@
+// Complete TypeScript contracts matching Flaron Admin REST API & SSE (#120)
+
+export interface AuthMe {
+	username: string;
+	role: 'admin' | 'operator' | string;
+	is_admin: boolean;
+	allowed_domains: string[];
+	scopes?: string[];
+	key_id?: string;
+}
+
+export interface ClusterNodeSSE {
+	id: string;
+	location?: string;
+	public_ip?: string;
+	public_ipv6?: string;
+	raft_address?: string;
+	continent?: string;
+	country?: string;
+	raft_role: 'leader' | 'voter' | 'follower' | string;
+	joined_at?: string;
+	draining: boolean;
+	healthy: boolean;
+}
+
+export interface ClusterSSEPayload {
+	node_id: string;
+	health_status: 'healthy' | 'degraded' | 'warning' | string;
+	raft_state: string;
+	leader_id: string;
+	raft_term: number;
+	raft_index: number;
+	voter_count: number;
+	uptime_seconds: number;
+	domain_count: number;
+	zone_count: number;
+	cert_count: number;
+	expiring_cert_count: number;
+	nodes: ClusterNodeSSE[];
+}
+
+export interface ClusterStatusResponse {
+	local_id: string;
+	state: string;
+	leader: string;
+	leader_addr: string;
+	term: number;
+	voters: number;
+	peers?: string[];
+}
+
+// --- Domains ---
+export interface ExtraPort {
+	port: number;
+	origin_port?: number;
+	protocol?: string;
+}
+
+export interface HealthCheckConfig {
+	path?: string;
+	interval_seconds?: number;
+	timeout_seconds?: number;
+	failure_threshold?: number;
+}
+
+export interface BucketBindingCapabilities {
+	can_read?: boolean;
+	can_write?: boolean;
+	can_list?: boolean;
+	can_delete?: boolean;
+}
+
+export interface BucketBinding {
+	logical_name: string;
+	bucket_id: string;
+	capabilities?: BucketBindingCapabilities;
+	quota_bytes?: number;
+	max_object_size_bytes?: number;
+}
+
+export interface DomainConfig {
+	domain: string;
+	origin: string;
+	websocket?: boolean;
+	waf_enabled?: boolean;
+	waf_paranoia_level?: number;
+	waf_detection_only?: boolean;
+	cache_enabled?: boolean;
+	probe_inject?: boolean;
+	probe_inject_exclude_prefixes?: string[];
+	max_body_bytes?: number;
+	ipv6_preferred?: boolean;
+	redirect_to?: string;
+	redirect_status?: number;
+	wildcard?: boolean;
+	extra_ports?: ExtraPort[];
+	health_check?: HealthCheckConfig;
+	allowed_edges?: string[];
+	bucket_bindings?: BucketBinding[];
+	shield_enabled?: boolean;
+	shield_mode?: string;
+	halo_enabled?: boolean;
+	nebula_enabled?: boolean;
+	has_cert?: boolean;
+	created_at?: string;
+	updated_at?: string;
+}
+
+export interface DomainBulkUpdateRequest {
+	domains: string[];
+	waf_enabled?: boolean;
+	cache_enabled?: boolean;
+	probe_inject?: boolean;
+	shield_enabled?: boolean;
+	shield_mode?: string;
+}
+
+// --- Shield ---
+export interface ShieldAssetMeta {
+	content_type: string;
+	size: number;
+}
+
+export interface ShieldThemeConfig {
+	title?: string;
+	subtitle?: string;
+	challenge_message?: string;
+	rate_limit_title?: string;
+	rate_limit_message?: string;
+	contact_url?: string;
+	login_url?: string;
+	login_label?: string;
+	logo_url?: string;
+	done_logo_url?: string;
+	custom_css?: string;
+	custom_challenge_html?: string;
+	custom_429_html?: string;
+	assets?: Record<string, ShieldAssetMeta>;
+}
+
+export interface AuthVerifierRule {
+	name?: string;
+	local_storage_key?: string;
+	local_storage_json_path?: string;
+	cookie_names?: string[];
+	header_bearer?: boolean;
+	header_name?: string;
+	query_param?: string;
+	verify_method?: string;
+	verify_path?: string;
+	verify_host?: string;
+	credential_placement?: string;
+	json_body_field?: string;
+	verify_header_name?: string;
+	verify_cookie_name?: string;
+	valid_status_codes?: number[];
+	valid_json_field?: string;
+	require_jwt_format?: boolean;
+	min_token_length?: number;
+}
+
+export interface ShieldAuthConfig {
+	enabled: boolean;
+	cookie_name?: string;
+	session_ttl_seconds?: number;
+	cache_ttl_seconds?: number;
+	negative_cache_ttl_seconds?: number;
+	inject_spa_bridge?: boolean;
+	rules?: AuthVerifierRule[];
+}
+
+export interface RateLimitTier {
+	name?: string;
+	path_regex?: string;
+	query_regex?: string;
+	global_rps?: number;
+	global_burst?: number;
+	per_ip_rps?: number;
+	per_ip_burst?: number;
+	scope?: 'node' | 'cluster' | string;
+	key_by?: 'ip' | 'subnet' | 'asn' | 'ja4' | 'global' | string;
+}
+
+export interface ShieldRateLimitConfig {
+	enabled: boolean;
+	global_rps?: number;
+	global_burst?: number;
+	per_ip_rps?: number;
+	per_ip_burst?: number;
+	tiers?: RateLimitTier[];
+	retry_after_seconds?: number;
+	scope?: 'node' | 'cluster' | string;
+	key_by?: 'ip' | 'subnet' | 'asn' | 'ja4' | 'global' | string;
+	strict_factor?: number;
+}
+
+export interface ShieldPoWConfig {
+	enabled: boolean;
+	difficulty?: number;
+	max_difficulty?: number;
+	clearance_ttl_hours?: number;
+	challenge_http_code?: number;
+	challenge_before_cache?: boolean;
+	bind_ip_prefix?: boolean;
+	cookie_binding?: 'none' | 'ip' | 'subnet' | 'asn' | string;
+	headless_threshold?: number;
+	headless_action?: 'log' | 'bump_pow' | 'strict_ratelimit' | 'drop' | string;
+	headless_pow_bonus?: number;
+}
+
+export interface ShieldConfig {
+	enabled: boolean;
+	mode: 'enforce' | 'monitor' | string;
+	theme?: ShieldThemeConfig;
+	drop_ai_scrapers?: boolean;
+	extra_drop_user_agents?: string[];
+	allow_path_prefixes?: string[];
+	allow_user_agents?: string[];
+	exempt_api_from_pow?: boolean;
+	exempt_static_assets?: boolean;
+	exempt_well_known?: boolean;
+	exempt_machine_metadata?: boolean;
+	exempt_non_get_from_pow?: boolean;
+	exempt_accept_headers?: string[];
+	auth?: ShieldAuthConfig;
+	rate_limit?: ShieldRateLimitConfig;
+	pow?: ShieldPoWConfig;
+	under_attack?: boolean;
+	under_attack_pow_bonus?: number;
+	under_attack_rps_factor?: number;
+}
+
+// --- Cache Policy ---
+export interface CachePathRule {
+	path_prefix: string;
+	ttl_seconds?: number;
+	bypass?: boolean;
+}
+
+export interface CachePolicy {
+	cache_unauth_html: boolean;
+	cache_unauth_json: boolean;
+	default_unauth_ttl_seconds?: number;
+	stale_while_revalidate_seconds?: number;
+	path_rules?: CachePathRule[];
+	bypass_path_prefixes?: string[];
+}
+
+export interface CachePurgeResponse {
+	status: string;
+	domain: string;
+	edges?: Record<string, string>;
+}
+
+// --- Halo & Secrets ---
+export interface HaloConfig {
+	enabled: boolean;
+	users: string[];
+	exclude_path_prefixes?: string[];
+	cookie_name?: string;
+	session_ttl_days?: number;
+}
+
+export interface SecretKey {
+	key: string;
+}
+
+// --- Spark & Plasma KV (Read + Delete only) ---
+export interface SparkKeyItem {
+	key: string;
+	value_size: number;
+	ttl_remaining: number;
+}
+
+export interface SparkKeyDetail {
+	key: string;
+	value: string;
+	value_size: number;
+	ttl_remaining: number;
+}
+
+export interface PlasmaKeyItem {
+	key: string;
+}
+
+export interface PlasmaKeyDetail {
+	key: string;
+	type: string;
+	value?: string;
+	counter_value?: number;
+	base_node?: string;
+	updated_at?: string;
+	p_counters?: Record<string, number>;
+	n_counters?: Record<string, number>;
+}
+
+// --- Origins ---
+export interface OriginServer {
+	name: string;
+	address: string;
+	port?: number;
+	tls?: boolean;
+	sni_hostname?: string;
+	ipv4_addresses?: string[];
+	ipv6_addresses?: string[];
+	domains?: string[];
+}
+
+// --- DNS, Nameservers & GeoRouting ---
+export interface DNSZone {
+	zone: string;
+	primary_ns?: string;
+	admin_email?: string;
+	serial?: number;
+	refresh?: number;
+	retry?: number;
+	expire?: number;
+	min_ttl?: number;
+	nameservers?: string[];
+	nameserver_group?: string;
+}
+
+export interface GeoTarget {
+	datacenter: string;
+	ips?: string[];
+	continents?: string[];
+	countries?: string[];
+}
+
+export interface DYNARecord {
+	targets?: GeoTarget[];
+	fallback_ips?: string[];
+}
+
+export interface DNSRecord {
+	id?: string;
+	zone?: string;
+	name: string;
+	type: 'A' | 'AAAA' | 'CNAME' | 'MX' | 'TXT' | 'SRV' | 'NS' | 'DYNA' | string;
+	ttl: number;
+	value?: string;
+	priority?: number;
+	exchange?: string;
+	weight?: number;
+	port?: number;
+	target?: string;
+	dyna?: DYNARecord;
+	auto_managed?: boolean;
+}
+
+export interface NameserverGroup {
+	name: string;
+	nameservers: string[];
+	zones?: string[];
+	warnings?: string[];
+}
+
+export interface GeoRoutingRule {
+	continent?: string;
+	country?: string;
+	datacenter: string;
+	priority?: number;
+}
+
+export interface GeoRoutingConfig {
+	default_datacenter?: string;
+	rules: GeoRoutingRule[];
+}
+
+// --- Certificates ---
+export interface CertInfo {
+	domain: string;
+	sans?: string[];
+	not_before?: string;
+	not_after?: string;
+	fingerprint?: string;
+	issuer?: string;
+}
+
+export interface CertRenewalLock {
+	domain: string;
+	node_id: string;
+	acquired_at?: string;
+	expires_at?: string;
+}
+
+// --- Global WAF ---
+export interface WAFExclusion {
+	domain: string;
+	rule_ids?: number[];
+	reason?: string;
+}
+
+export interface WAFConfig {
+	global_enabled: boolean;
+	default_paranoia_level: number;
+	exclusions: WAFExclusion[];
+	custom_rules: string;
+}
+
+// --- Aurora Rules & Maps ---
+export interface AuroraCondition {
+	field: string;
+	operator: string;
+	value?: string;
+	values?: string[];
+	negate?: boolean;
+}
+
+export interface AuroraAction {
+	type: string;
+	[key: string]: unknown;
+}
+
+export interface AuroraRule {
+	id?: string;
+	name: string;
+	enabled: boolean;
+	priority: number;
+	match_all?: boolean;
+	conditions: AuroraCondition[];
+	actions: AuroraAction[];
+	description?: string;
+}
+
+export interface AuroraMap {
+	id?: string;
+	domain: string;
+	name: string;
+	entries: Record<string, string>;
+}
+
+// --- Flares / WASM ---
+export interface FlareResourceLimits {
+	max_execution_ms?: number;
+	max_memory_mb?: number;
+	max_subrequests?: number;
+	max_subrequest_bytes?: number;
+	max_kv_ops?: number;
+	max_kv_value_bytes?: number;
+	max_response_bytes?: number;
+	max_log_bytes?: number;
+	max_headers?: number;
+}
+
+export interface FlareRoute {
+	pattern: string;
+	methods?: string[];
+	priority?: number;
+}
+
+export interface FlareConfig {
+	id: string;
+	name: string;
+	domain: string;
+	routes: FlareRoute[];
+	limits?: FlareResourceLimits;
+	env?: Record<string, string>;
+	enabled: boolean;
+	deployed_at?: string;
+	deployed_by?: string;
+	checksum?: string;
+	requires_body?: boolean;
+	requires_raw_auth?: boolean;
+	requires_web_socket?: boolean;
+	max_ws_connections?: number;
+	writes_aurora_kv?: boolean;
+	writes_spark_kv?: boolean;
+	writes_plasma_kv?: boolean;
+	allowed_secrets?: string[];
+}
+
+// --- Nebula ---
+export interface NebulaDeploymentSummary {
+	manifest_hash: string;
+	file_count: number;
+	total_bytes: number;
+	deployed_by?: string;
+	deployed_at?: string;
+	version_tag?: string;
+	uploaded_from_edge?: string;
+}
+
+export interface NebulaStatus {
+	enabled: boolean;
+	overlay_mode?: string;
+	spa_fallback_path?: string;
+	bypass_path_prefixes?: string[];
+	current_manifest?: string;
+	deployment?: NebulaDeploymentSummary;
+	retention?: { active_bytes: number; deprecated_bytes: number };
+	error_pages?: Record<string, string>;
+}
+
+export interface NebulaSiteSummary {
+	site_id: string;
+	domain?: string;
+	enabled: boolean;
+	current_manifest?: string;
+	file_count?: number;
+	total_bytes?: number;
+	deployed_at?: string;
+}
+
+export interface NebulaRetentionEntry {
+	manifest_hash: string;
+	deprecated_at?: string;
+	total_bytes?: number;
+	file_count?: number;
+	version_tag?: string;
+}
+
+export interface NebulaHitEntry {
+	path: string;
+	count: number;
+}
+
+// --- Quasar ---
+export interface QuasarBucketReplication {
+	level?: string;
+	min_copies?: number;
+}
+
+export interface QuasarBucket {
+	bucket_id: string;
+	name?: string;
+	backend_type?: string;
+	node_ids?: string[];
+	replication?: QuasarBucketReplication;
+	kek_hint?: string;
+	endpoint?: string;
+	region?: string;
+	remote_bucket?: string;
+	prefix?: string;
+	created_at?: string;
+	updated_at?: string;
+	[key: string]: unknown;
+}
+
+export interface QuasarObjectMeta {
+	key: string;
+	size: number;
+	content_type?: string;
+	content_hash?: string;
+	created_at?: string;
+	custom_metadata?: Record<string, string>;
+}
+
+export interface QuasarClusterConfig {
+	default_replication_level?: string;
+	max_upload_bytes?: number;
+	gc_interval_seconds?: number;
+}
+
+// --- Nodes & Allowed Peers ---
+export interface EdgeNode {
+	id: string;
+	location?: string;
+	public_ip?: string;
+	public_ipv6?: string;
+	raft_address?: string;
+	continent?: string;
+	country?: string;
+	joined_at?: string;
+	draining?: boolean;
+	healthy?: boolean;
+}
+
+export interface AllowedPeer {
+	ip: string;
+	label?: string;
+	added_at?: string;
+	added_by?: string;
+}
+
+export interface AllowedPeersListResponse {
+	allowed_peers: AllowedPeer[];
+	effective_ips: string[];
+	leader_raft_address?: string;
+}
+
+// --- Settings, Users, API Keys ---
+export interface GlobalSettings {
+	admin_email: string;
+	default_ttl: number;
+	default_max_body_bytes: number;
+	proxy_timeout_seconds: number;
+	session_ttl_hours: number;
+	admin_rate_limit: number;
+	auth_lockout_threshold: number;
+	auth_lockout_minutes: number;
+	speed_probe_interval_seconds: number;
+	health_check_interval_seconds: number;
+	metrics_rollup_interval_seconds: number;
+	webrtc_session_timeout_seconds: number;
+	fetch_proxy_max_response_bytes: number;
+	acme_staging: boolean;
+}
+
+export interface AdminUser {
+	username: string;
+	role: 'admin' | 'operator' | string;
+	allowed_domains: string[];
+	created_at?: string;
+	last_login?: string;
+	locked_out?: boolean;
+	lockout_until?: string;
+}
+
+export interface APIKey {
+	key_id: string;
+	owner: string;
+	scopes?: string[];
+	allowed_sites?: string[];
+	description?: string;
+	created_at?: string;
+	last_used?: string;
+	plaintext_key?: string;
+}
+
+// --- Analytics, Security Telemetry & Mitigations ---
+export interface ASNStat {
+	asn: string;
+	org?: string;
+	requests: number;
+	blocked?: number;
+	challenged?: number;
+	unique_ips?: number;
+}
+
+export interface JA4Stat {
+	fingerprint: string;
+	requests: number;
+	blocked?: number;
+	challenged?: number;
+	sample_ua?: string;
+	spoof_mismatch?: boolean;
+	unique_ips?: number;
+}
+
+export interface SubnetStat {
+	subnet: string;
+	asn?: string;
+	country?: string;
+	requests: number;
+	blocked?: number;
+	challenged?: number;
+}
+
+export interface PathStat {
+	path: string;
+	requests: number;
+	blocked?: number;
+	challenged?: number;
+}
+
+export interface AnalyticsBucket {
+	timestamp: number | string;
+	requests?: number[]; // [2xx, 3xx, 4xx, 5xx]
+	bytes_in?: number;
+	bytes_out?: number;
+	cache_hits?: number;
+	cache_misses?: number;
+	cache_bypasses?: number;
+	waf_blocks?: number;
+	shield_drops?: number;
+	shield_ratelimits?: number;
+	shield_challenges?: number;
+	shield_pow_passed?: number;
+	shield_pow_failed?: number;
+	shield_auth_bypasses?: number;
+	domains?: Record<string, number>;
+	countries?: Record<string, number>;
+	protocols?: Record<string, number>;
+	ua_classes?: Record<string, number>;
+	headless_signals?: Record<string, number>;
+	pow_solve_ms_p50?: number;
+	pow_solve_ms_p95?: number;
+	asns?: ASNStat[];
+	ja4s?: JA4Stat[];
+	subnets?: SubnetStat[];
+	paths?: PathStat[];
+}
+
+export interface AnalyticsResponse {
+	buckets?: AnalyticsBucket[];
+	total_requests?: number;
+	bytes_in?: number;
+	bytes_out?: number;
+	cache_hits?: number;
+	cache_misses?: number;
+	cache_bypasses?: number;
+	waf_blocks?: number;
+	shield_drops?: number;
+	shield_ratelimits?: number;
+	shield_challenges?: number;
+	shield_pow_passed?: number;
+	shield_pow_failed?: number;
+	shield_auth_bypasses?: number;
+	domains?: Record<string, number>;
+	countries?: Record<string, number>;
+	protocols?: Record<string, number>;
+	paths?: PathStat[];
+}
+
+export interface SecurityEvent {
+	timestamp: string;
+	node_id?: string;
+	domain: string;
+	client_ip?: string;
+	subnet?: string;
+	asn?: string;
+	asn_org?: string;
+	country?: string;
+	method?: string;
+	path?: string;
+	protocol?: string;
+	status_code: number;
+	action: string;
+	reason?: string;
+	rule_id?: string;
+	ja4?: string;
+	user_agent?: string;
+	ua_class?: string;
+	spoof_mismatch?: boolean;
+	mismatch_flags?: string[];
+	headless_score?: number;
+	headless_signals?: string[];
+	pow_solve_ms?: number;
+}
+
+export interface SecuritySummary {
+	from?: string;
+	to?: string;
+	node?: string;
+	domain?: string;
+	total_requests: number;
+	waf_blocks: number;
+	shield_drops: number;
+	shield_ratelimits: number;
+	shield_challenges: number;
+	shield_pow_passed: number;
+	shield_pow_failed: number;
+	shield_auth_bypasses: number;
+	pow_solve_ms_p50?: number;
+	pow_solve_ms_p95?: number;
+	protocols?: Record<string, number>;
+	ua_classes?: Record<string, number>;
+	headless_signals?: Record<string, number>;
+	top_asns?: ASNStat[];
+	top_ja4s?: JA4Stat[];
+	top_subnets?: SubnetStat[];
+	top_paths?: PathStat[];
+	top_countries?: Record<string, number>;
+	top_domains?: Record<string, number>;
+}
+
+export interface MitigationRule {
+	id: string;
+	domain?: string;
+	match_type: 'asn' | 'ja4' | 'subnet' | 'ip' | 'country' | 'ua_class' | string;
+	match_value: string;
+	action: 'drop' | 'ratelimit' | 'challenge' | 'bump_pow' | string;
+	pow_bonus?: number;
+	expires_at?: string;
+	reason?: string;
+	created_by?: string;
+	created_at?: string;
+}
+
+export interface AuditEntry {
+	id?: string;
+	timestamp: string;
+	user?: string;
+	actor?: string;
+	action: string;
+	resource?: string;
+	result: string;
+	source_ip?: string;
+	key_id?: string;
+	detail?: string;
+}
+
+export interface AuditResponse {
+	entries: AuditEntry[];
+	total: number;
+	limit: number;
+	offset: number;
+}

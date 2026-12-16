@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
@@ -20,12 +21,13 @@ type APIKeyListReader interface {
 }
 
 type APIKeyResponse struct {
-	KeyID       string   `json:"key_id"`
-	Owner       string   `json:"owner"`
-	Scopes      []string `json:"scopes,omitempty"`
-	Description string   `json:"description,omitempty"`
-	CreatedAt   string   `json:"created_at,omitempty"`
-	LastUsed    string   `json:"last_used,omitempty"`
+	KeyID        string   `json:"key_id"`
+	Owner        string   `json:"owner"`
+	Scopes       []string `json:"scopes,omitempty"`
+	AllowedSites []string `json:"allowed_sites,omitempty"`
+	Description  string   `json:"description,omitempty"`
+	CreatedAt    string   `json:"created_at,omitempty"`
+	LastUsed     string   `json:"last_used,omitempty"`
 }
 
 type CreateAPIKeyResponse struct {
@@ -34,15 +36,17 @@ type CreateAPIKeyResponse struct {
 }
 
 type CreateAPIKeyRequest struct {
-	Description string   `json:"description"`
-	Scopes      []string `json:"scopes"`
+	Description  string   `json:"description"`
+	Scopes       []string `json:"scopes"`
+	AllowedSites []string `json:"allowed_sites,omitempty"`
 }
 
 func apiKeyToResponse(k *pb.APIKey) APIKeyResponse {
 	resp := APIKeyResponse{
-		KeyID:       k.KeyId,
-		Owner:       k.Owner,
-		Description: k.Description,
+		KeyID:        k.KeyId,
+		Owner:        k.Owner,
+		AllowedSites: k.AllowedSites,
+		Description:  k.Description,
 	}
 	if len(k.Scopes) > 0 {
 		resp.Scopes = make([]string, len(k.Scopes))
@@ -60,15 +64,21 @@ func apiKeyToResponse(k *pb.APIKey) APIKeyResponse {
 }
 
 var scopeStringMap = map[string]pb.APIKeyScope{
-	"read":  pb.APIKeyScope_SCOPE_READ,
-	"write": pb.APIKeyScope_SCOPE_WRITE,
-	"admin": pb.APIKeyScope_SCOPE_ADMIN,
+	"read":               pb.APIKeyScope_SCOPE_READ,
+	"write":              pb.APIKeyScope_SCOPE_WRITE,
+	"admin":              pb.APIKeyScope_SCOPE_ADMIN,
+	"deploy_sites":       pb.APIKeyScope_SCOPE_DEPLOY_SITES,
+	"SCOPE_READ":         pb.APIKeyScope_SCOPE_READ,
+	"SCOPE_WRITE":        pb.APIKeyScope_SCOPE_WRITE,
+	"SCOPE_ADMIN":        pb.APIKeyScope_SCOPE_ADMIN,
+	"SCOPE_DEPLOY_SITES": pb.APIKeyScope_SCOPE_DEPLOY_SITES,
 }
 
 var scopeEnumMap = map[pb.APIKeyScope]string{
-	pb.APIKeyScope_SCOPE_READ:  "read",
-	pb.APIKeyScope_SCOPE_WRITE: "write",
-	pb.APIKeyScope_SCOPE_ADMIN: "admin",
+	pb.APIKeyScope_SCOPE_READ:         "read",
+	pb.APIKeyScope_SCOPE_WRITE:        "write",
+	pb.APIKeyScope_SCOPE_ADMIN:        "admin",
+	pb.APIKeyScope_SCOPE_DEPLOY_SITES: "deploy_sites",
 }
 
 func scopeToString(s pb.APIKeyScope) string {
@@ -82,12 +92,17 @@ func parseScopes(names []string) ([]pb.APIKeyScope, error) {
 	if len(names) == 0 {
 		return nil, nil
 	}
+	seen := make(map[pb.APIKeyScope]struct{}, len(names))
 	scopes := make([]pb.APIKeyScope, 0, len(names))
 	for _, name := range names {
-		s, ok := scopeStringMap[name]
+		s, ok := scopeStringMap[strings.TrimSpace(name)]
 		if !ok {
 			return nil, fmt.Errorf("unknown scope: %s", name)
 		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
 		scopes = append(scopes, s)
 	}
 	return scopes, nil
@@ -120,6 +135,31 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 
 	info, _ := GetAuthInfoFromRequest(r)
 
+	scopes, err := parseScopes(req.Scopes)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Non-admins cannot mint SCOPE_ADMIN API keys.
+	if !info.IsAdmin() {
+		for _, s := range scopes {
+			if s == pb.APIKeyScope_SCOPE_ADMIN {
+				writeError(w, http.StatusForbidden, "only admins can create admin-scoped keys")
+				return
+			}
+		}
+	}
+
+	allowedSites := trimStrings(req.AllowedSites)
+	if !info.IsAdmin() {
+		for _, site := range allowedSites {
+			if !info.CanAccessDomain(site) {
+				writeError(w, http.StatusForbidden, fmt.Sprintf("access denied for site %q", site))
+				return
+			}
+		}
+	}
+
 	keyIDBytes := make([]byte, 8)
 	if _, err := rand.Read(keyIDBytes); err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("generate key id: %v", err))
@@ -140,19 +180,14 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	scopes, err := parseScopes(req.Scopes)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
 	apiKey := &pb.APIKey{
-		KeyId:       keyID,
-		KeyHash:     hash,
-		Owner:       info.Username,
-		Scopes:      scopes,
-		Description: req.Description,
-		CreatedAt:   timestamppb.Now(),
+		KeyId:        keyID,
+		KeyHash:      hash,
+		Owner:        info.Username,
+		Scopes:       scopes,
+		AllowedSites: allowedSites,
+		Description:  req.Description,
+		CreatedAt:    timestamppb.Now(),
 	}
 
 	if err := h.propose(pb.EntryType_API_KEY_CHANGE, apiKey); err != nil {

@@ -41,6 +41,13 @@ enum EntryType {
   QUASAR_BUCKET_DELETE = 29;
   ALLOWED_PEER_ADD = 30;
   ALLOWED_PEER_REMOVE = 31;
+  AURORA_MAP_SET = 32;
+  AURORA_MAP_DELETE = 33;
+  QUASAR_CLUSTER_CONFIG_SET = 34;
+  DNS_RECORD_DELETE_EXACT = 35;
+  DNS_RECORD_UPDATE_EXACT = 36;
+  MITIGATION_SET = 37;
+  MITIGATION_DELETE = 38;
 }
 
 message RaftLogEntry {
@@ -139,6 +146,11 @@ message ShieldConfig {
 
   // Configurable JS PoW challenge
   ShieldPoWConfig pow = 16;
+
+  // Under-attack emergency posture
+  bool under_attack = 17;
+  int32 under_attack_pow_bonus = 18;
+  double under_attack_rps_factor = 19;
 }
 
 message ShieldThemeConfig {
@@ -208,6 +220,9 @@ message ShieldRateLimitConfig {
   int32 per_ip_burst = 5;
   repeated RateLimitTier tiers = 6;
   int32 retry_after_seconds = 7;
+  string scope = 8; // "node" | "cluster"
+  string key_by = 9; // "ip" | "subnet" | "asn" | "ja4" | "global"
+  double strict_factor = 10;
 }
 
 message RateLimitTier {
@@ -218,6 +233,8 @@ message RateLimitTier {
   int32 global_burst = 5;
   double per_ip_rps = 6;
   int32 per_ip_burst = 7;
+  string scope = 8; // "node" | "cluster"
+  string key_by = 9; // "ip" | "subnet" | "asn" | "ja4" | "global"
 }
 
 message ShieldPoWConfig {
@@ -228,6 +245,25 @@ message ShieldPoWConfig {
   int32 challenge_http_code = 5;
   bool challenge_before_cache = 6;
   bool bind_ip_prefix = 7;
+  string cookie_binding = 8; // "none" | "ip" | "subnet" | "asn"
+  int32 headless_threshold = 9;
+  string headless_action = 10; // "log" | "bump_pow" | "strict_ratelimit" | "drop"
+  int32 headless_pow_bonus = 11;
+}
+
+// --- Dynamic Security Mitigations ---
+
+message MitigationRule {
+  string id = 1;
+  string domain = 2;      // empty = cluster-wide / all domains
+  string match_type = 3;  // "asn" | "ja4" | "subnet" | "ip" | "country" | "ua_class"
+  string match_value = 4;
+  string action = 5;      // "drop" | "ratelimit" | "challenge" | "bump_pow"
+  int32 pow_bonus = 6;
+  int64 expires_at = 7;   // Unix seconds; 0 = permanent
+  string reason = 8;
+  string created_by = 9;
+  int64 created_at = 10;  // Unix seconds
 }
 
 // --- Cache Policy (per-domain auth-aware edge caching) ---
@@ -302,6 +338,13 @@ message DNSRecord {
     SRVRecord srv = 7;
     DYNARecord dyna = 8;
   }
+}
+
+// DNSRecordUpdate atomically replaces a single matching record in an RRset
+// without disturbing sibling records of the same (zone, name, type).
+message DNSRecordUpdate {
+  DNSRecord old_record = 1;
+  DNSRecord new_record = 2;
 }
 
 message MXRecord {
@@ -761,4 +804,5 @@ message Snapshot {
   map<string, BucketConfig> quasar_buckets = 22;
   QuasarClusterConfig quasar_cluster_config = 23;
   map<string, AllowedPeer> allowed_peers = 24;
+  map<string, MitigationRule> mitigations = 25;
 }
