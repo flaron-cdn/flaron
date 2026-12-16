@@ -71,6 +71,9 @@ class ClusterSSEStore {
 		const handlePayload = (raw: string) => {
 			try {
 				const parsed = JSON.parse(raw) as ClusterSSEPayload;
+				if (Array.isArray(parsed.nodes)) {
+					parsed.nodes = [...parsed.nodes].sort((a, b) => a.id.localeCompare(b.id));
+				}
 				this.data = parsed;
 				this.lastUpdateMs = Date.now();
 				this.nowMs = this.lastUpdateMs;

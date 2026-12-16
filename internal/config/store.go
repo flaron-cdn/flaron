@@ -85,6 +85,7 @@ func (s *Store) ListDomains() []*pb.DomainConfig {
 	for _, d := range s.domains {
 		result = append(result, d)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Domain < result[j].Domain })
 	return result
 }
 
@@ -109,6 +110,7 @@ func (s *Store) ListDNSZones() []*pb.ZoneConfig {
 	for _, z := range s.dnsZones {
 		result = append(result, z)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Zone < result[j].Zone })
 	return result
 }
 
@@ -152,6 +154,15 @@ func (s *Store) GetAllDNSRecordsForZone(zone string) []*pb.DNSRecord {
 			}
 		}
 	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Name != result[j].Name {
+			return result[i].Name < result[j].Name
+		}
+		if result[i].Type != result[j].Type {
+			return result[i].Type < result[j].Type
+		}
+		return dnsRecordRdataKey(result[i]) < dnsRecordRdataKey(result[j])
+	})
 	return result
 }
 
@@ -169,6 +180,7 @@ func (s *Store) ListEdgeNodes() []*pb.EdgeNode {
 	for _, n := range s.edgeNodes {
 		result = append(result, n)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Id < result[j].Id })
 	return result
 }
 
@@ -192,6 +204,7 @@ func (s *Store) ListCertMeta() []*pb.CertMetadata {
 	for _, c := range s.certMeta {
 		result = append(result, c)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Domain < result[j].Domain })
 	return result
 }
 
@@ -222,6 +235,7 @@ func (s *Store) ListUsers() []*pb.User {
 	for _, u := range s.users {
 		result = append(result, u)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Username < result[j].Username })
 	return result
 }
 
@@ -239,6 +253,7 @@ func (s *Store) ListAPIKeys() []*pb.APIKey {
 	for _, k := range s.apiKeys {
 		result = append(result, k)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].KeyId < result[j].KeyId })
 	return result
 }
 
@@ -256,6 +271,7 @@ func (s *Store) ListNameserverGroups() []*pb.NameserverGroup {
 	for _, g := range s.nameserverGroups {
 		result = append(result, g)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result
 }
 
@@ -279,6 +295,7 @@ func (s *Store) ListAuroraRuleSets() []*pb.AuroraRuleSet {
 	for _, rs := range s.auroraRuleSets {
 		result = append(result, rs)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Domain < result[j].Domain })
 	return result
 }
 
@@ -334,6 +351,7 @@ func (s *Store) ListFlares() []*pb.FlareConfig {
 	for _, f := range s.flares {
 		result = append(result, f)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Id < result[j].Id })
 	return result
 }
 
@@ -346,6 +364,7 @@ func (s *Store) ListFlaresForDomain(domain string) []*pb.FlareConfig {
 			result = append(result, f)
 		}
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Id < result[j].Id })
 	return result
 }
 
@@ -365,6 +384,7 @@ func (s *Store) ListNebulaDeployments() []*pb.NebulaDeployment {
 	for _, d := range s.nebulaDeployments {
 		result = append(result, d)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].SiteId < result[j].SiteId })
 	return result
 }
 
@@ -384,6 +404,7 @@ func (s *Store) ListNebulaSiteRetentions() []*pb.NebulaSiteRetention {
 	for _, r := range s.nebulaRetention {
 		result = append(result, r)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].SiteId < result[j].SiteId })
 	return result
 }
 
@@ -437,6 +458,7 @@ func (s *Store) ListOrigins() []*pb.OriginServer {
 	for _, o := range s.origins {
 		result = append(result, o)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result
 }
 
@@ -866,6 +888,7 @@ func (s *Store) ListBuckets() []*pb.BucketConfig {
 	for _, bc := range s.quasarBuckets {
 		result = append(result, bc)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Id < result[j].Id })
 	return result
 }
 

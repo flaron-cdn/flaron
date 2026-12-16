@@ -89,13 +89,16 @@
 
 	let live = $derived(sseStore.data);
 	let nodes = $derived.by(() => {
-		if (live?.nodes && live.nodes.length > 0) return live.nodes;
-		return edgesFallback.map((e) => ({
-			...e,
-			raft_role: clusterFallback?.leader === e.id ? 'leader' : 'voter',
-			draining: Boolean(e.draining),
-			healthy: e.healthy !== false
-		}));
+		const list =
+			live?.nodes && live.nodes.length > 0
+				? live.nodes
+				: edgesFallback.map((e) => ({
+						...e,
+						raft_role: clusterFallback?.leader === e.id ? 'leader' : 'voter',
+						draining: Boolean(e.draining),
+						healthy: e.healthy !== false
+					}));
+		return [...list].sort((a, b) => a.id.localeCompare(b.id));
 	});
 
 	let healthyNodeCount = $derived(nodes.filter((n) => n.healthy && !n.draining).length);

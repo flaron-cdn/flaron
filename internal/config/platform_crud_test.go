@@ -137,3 +137,71 @@ func TestAuroraMapStoreCRUDAndSnapshot(t *testing.T) {
 		t.Fatal("expected blocked_ips deleted")
 	}
 }
+
+func TestStoreListMethods_DeterministicSortedOrder(t *testing.T) {
+	s := NewStore()
+	for _, id := range []string{"edge-yyz", "edge-ams", "edge-syd", "edge-fra", "edge-gru", "edge-jnb"} {
+		s.SetEdgeNode(&pb.EdgeNode{Id: id})
+	}
+	for _, d := range []string{"z.example.com", "a.example.com", "m.example.com"} {
+		s.SetDomain(&pb.DomainConfig{Domain: d})
+		s.SetCertMeta(&pb.CertMetadata{Domain: d})
+		s.SetAuroraRuleSet(&pb.AuroraRuleSet{Domain: d})
+	}
+	for _, o := range []string{"orig-z", "orig-a", "orig-m"} {
+		s.SetOrigin(&pb.OriginServer{Name: o})
+	}
+	for _, z := range []string{"z.example.org", "a.example.org", "m.example.org"} {
+		s.SetDNSZone(&pb.ZoneConfig{Zone: z})
+	}
+	for _, u := range []string{"charlie", "alice", "bob"} {
+		s.SetUser(&pb.User{Username: u})
+	}
+	for _, k := range []string{"key-3", "key-1", "key-2"} {
+		s.SetAPIKey(&pb.APIKey{KeyId: k})
+	}
+	for _, g := range []string{"ns-z", "ns-a", "ns-m"} {
+		s.SetNameserverGroup(&pb.NameserverGroup{Name: g})
+	}
+	for _, f := range []string{"flare-c", "flare-a", "flare-b"} {
+		s.SetFlare(&pb.FlareConfig{Id: f, Domain: "a.example.com"})
+	}
+	for _, b := range []string{"bucket-z", "bucket-a", "bucket-m"} {
+		s.SetBucket(&pb.BucketConfig{Id: b})
+	}
+
+	// Verify repeated calls never shuffle due to Go map randomization.
+	for iter := 0; iter < 20; iter++ {
+		nodes := s.ListEdgeNodes()
+		wantNodes := []string{"edge-ams", "edge-fra", "edge-gru", "edge-jnb", "edge-syd", "edge-yyz"}
+		for i, want := range wantNodes {
+			if nodes[i].Id != want {
+				t.Fatalf("iter %d: ListEdgeNodes[%d] = %q, want %q", iter, i, nodes[i].Id, want)
+			}
+		}
+		if doms := s.ListDomains(); doms[0].Domain != "a.example.com" || doms[2].Domain != "z.example.com" {
+			t.Fatalf("ListDomains unsorted: %+v", doms)
+		}
+		if origs := s.ListOrigins(); origs[0].Name != "orig-a" || origs[2].Name != "orig-z" {
+			t.Fatalf("ListOrigins unsorted: %+v", origs)
+		}
+		if zones := s.ListDNSZones(); zones[0].Zone != "a.example.org" || zones[2].Zone != "z.example.org" {
+			t.Fatalf("ListDNSZones unsorted: %+v", zones)
+		}
+		if users := s.ListUsers(); users[0].Username != "alice" || users[2].Username != "charlie" {
+			t.Fatalf("ListUsers unsorted: %+v", users)
+		}
+		if keys := s.ListAPIKeys(); keys[0].KeyId != "key-1" || keys[2].KeyId != "key-3" {
+			t.Fatalf("ListAPIKeys unsorted: %+v", keys)
+		}
+		if groups := s.ListNameserverGroups(); groups[0].Name != "ns-a" || groups[2].Name != "ns-z" {
+			t.Fatalf("ListNameserverGroups unsorted: %+v", groups)
+		}
+		if flares := s.ListFlares(); flares[0].Id != "flare-a" || flares[2].Id != "flare-c" {
+			t.Fatalf("ListFlares unsorted: %+v", flares)
+		}
+		if buckets := s.ListBuckets(); buckets[0].Id != "bucket-a" || buckets[2].Id != "bucket-z" {
+			t.Fatalf("ListBuckets unsorted: %+v", buckets)
+		}
+	}
+}
