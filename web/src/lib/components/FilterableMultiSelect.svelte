@@ -255,7 +255,7 @@
 					{emptyLabel || placeholder}
 				</span>
 			{:else}
-				{#each selected as val (val)}
+				{#each selected as val, idx (`${val}-${idx}`)}
 					{@const opt = optionMap.get(val)}
 					<span
 						class="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium {mono

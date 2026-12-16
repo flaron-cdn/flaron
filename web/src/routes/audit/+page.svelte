@@ -271,7 +271,7 @@
 							</td>
 						</tr>
 					{:else}
-						{#each entries as entry, idx (entry.id ?? `${entry.timestamp}-${idx}`)}
+						{#each entries as entry, idx (`${entry.id || entry.timestamp}-${idx}`)}
 							{@const actorName = entry.actor || entry.user || 'anonymous'}
 							{@const okResult = entry.result === 'success'}
 							<tr

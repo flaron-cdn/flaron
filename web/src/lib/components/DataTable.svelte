@@ -112,7 +112,19 @@
 	let safePage = $derived(Math.min(currentPage, totalPages));
 	let pagedRows = $derived(filteredRows.slice((safePage - 1) * perPage, safePage * perPage));
 
-	let pageRowKeys = $derived(pagedRows.map(rowKey));
+	// Deduplicate keys per render so Svelte's keyed {#each} can never throw each_key_duplicate
+	let pagedItems = $derived.by(() => {
+		const counts = new Map<string, number>();
+		return pagedRows.map((row) => {
+			const raw = String(rowKey(row) ?? '');
+			const n = (counts.get(raw) ?? 0) + 1;
+			counts.set(raw, n);
+			const uniqueKey = n === 1 ? raw : `${raw}__dup#${n}`;
+			return { row, key: raw, uniqueKey };
+		});
+	});
+
+	let pageRowKeys = $derived(Array.from(new Set(pagedItems.map((i) => i.key))));
 	let allPageSelected = $derived(
 		pageRowKeys.length > 0 && pageRowKeys.every((k) => selectedKeys.includes(k))
 	);
@@ -317,8 +329,8 @@
 						</td>
 					</tr>
 				{:else}
-					{#each pagedRows as row (rowKey(row))}
-						{@const k = rowKey(row)}
+					{#each pagedItems as item (item.uniqueKey)}
+						{@const k = item.key}
 						<tr
 							class="transition-colors hover:bg-[var(--bg-hover)]"
 							style="border-color: var(--border);"
@@ -333,7 +345,7 @@
 									/>
 								</td>
 							{/if}
-							{@render rowSnippet(row)}
+							{@render rowSnippet(item.row)}
 						</tr>
 					{/each}
 				{/if}

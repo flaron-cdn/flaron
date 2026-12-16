@@ -21,7 +21,7 @@
 	import type { ColumnDef, FacetChip, SelectOption } from '$lib/components';
 	import type { DNSRecord, DNSZone, GeoTarget, NameserverGroup } from '$lib/types';
 
-	type RecordRow = DNSRecord & Record<string, unknown>;
+	type RecordRow = DNSRecord & Record<string, unknown> & { _rowKey: string };
 
 	const RECORD_TYPE_OPTIONS: SelectOption[] = [
 		{ value: 'A', label: 'A — IPv4 Address', description: 'Points hostname to an IPv4 address (e.g. 192.0.2.10)' },
@@ -133,7 +133,7 @@
 			applyZone(z);
 			records = (recs ?? []).map((r, idx) => ({
 				...r,
-				id: r.id || `${r.name}:${r.type}:${idx}`
+				_rowKey: `${r.name}|${r.type}|${r.id || ''}|${idx}`
 			}));
 			nsGroups = groups ?? [];
 		} catch (err) {
@@ -522,7 +522,7 @@
 			rows={records}
 			{columns}
 			{facets}
-			rowKey={(r) => r.id ?? `${r.name}:${r.type}:${formatRdata(r)}`}
+			rowKey={(r) => r._rowKey}
 			defaultSort="name"
 			searchPlaceholder="Filter records by name, type, IP, exchange, or target…"
 			searchText={(r) => [r.name, r.type, formatRdata(r)].join(' ')}

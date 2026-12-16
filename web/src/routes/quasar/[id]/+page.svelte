@@ -402,7 +402,7 @@
 									</td>
 								</tr>
 							{:else}
-								{#each objects as obj (obj.key)}
+								{#each objects as obj, idx (`${obj.key}-${idx}`)}
 									<tr class="hover:bg-[var(--bg-hover)]">
 										<td class="px-4 py-2.5 font-mono text-xs font-medium">{obj.key}</td>
 										<td class="px-4 py-2.5 text-xs" style="color: var(--text-secondary);">

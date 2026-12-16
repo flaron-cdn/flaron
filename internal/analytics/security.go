@@ -13,6 +13,10 @@ const (
 	MaxTopK = 100
 	// MaxTopPaths caps per-bucket top path counts.
 	MaxTopPaths = 50
+	// MaxTopErrorDomains caps per-bucket top error domains.
+	MaxTopErrorDomains = 50
+	// MaxTopErrorSources caps per-bucket top (domain, path, status_code) error sources.
+	MaxTopErrorSources = 50
 	// DefaultMaxSecurityEvents is the bounded ring buffer capacity for recent security events.
 	DefaultMaxSecurityEvents = 2000
 
@@ -58,6 +62,25 @@ type PathStat struct {
 	Requests   int64  `json:"requests"`
 	Blocked    int64  `json:"blocked,omitempty"`
 	Challenged int64  `json:"challenged,omitempty"`
+}
+
+// DomainErrorStat summarizes error volume and exact HTTP status codes for a
+// single domain within a bucket (or merged time range).
+type DomainErrorStat struct {
+	Requests    int64            `json:"requests"`
+	Err4xx      int64            `json:"err_4xx,omitempty"`
+	Err5xx      int64            `json:"err_5xx,omitempty"`
+	StatusCodes map[string]int64 `json:"status_codes,omitempty"`
+}
+
+// ErrorSourceStat tracks a top failing (domain, path, status_code) tuple
+// along with the deduplicated edge node IDs that observed it.
+type ErrorSourceStat struct {
+	Domain     string   `json:"domain"`
+	Path       string   `json:"path"`
+	StatusCode int      `json:"status_code"`
+	Count      int64    `json:"count"`
+	Nodes      []string `json:"nodes,omitempty"`
 }
 
 // SecurityEvent captures a single security-relevant request (WAF block, Shield
@@ -108,29 +131,32 @@ type SecurityEventFilter struct {
 // SecuritySummary aggregates security telemetry across a queried time range
 // (single node or merged fleet-wide).
 type SecuritySummary struct {
-	From               time.Time        `json:"from"`
-	To                 time.Time        `json:"to"`
-	Node               string           `json:"node,omitempty"`
-	Domain             string           `json:"domain,omitempty"`
-	TotalRequests      int64            `json:"total_requests"`
-	WAFBlocks          int64            `json:"waf_blocks"`
-	ShieldDrops        int64            `json:"shield_drops"`
-	ShieldRateLimits   int64            `json:"shield_ratelimits"`
-	ShieldChallenges   int64            `json:"shield_challenges"`
-	ShieldPoWPassed    int64            `json:"shield_pow_passed"`
-	ShieldPoWFailed    int64            `json:"shield_pow_failed"`
-	ShieldAuthBypasses int64            `json:"shield_auth_bypasses"`
-	PoWSolveMsP50      int64            `json:"pow_solve_ms_p50,omitempty"`
-	PoWSolveMsP95      int64            `json:"pow_solve_ms_p95,omitempty"`
-	Protocols          map[string]int64 `json:"protocols,omitempty"`
-	UAClasses          map[string]int64 `json:"ua_classes,omitempty"`
-	HeadlessSignals    map[string]int64 `json:"headless_signals,omitempty"`
-	TopASNs            []ASNStat        `json:"top_asns,omitempty"`
-	TopJA4s            []JA4Stat        `json:"top_ja4s,omitempty"`
-	TopSubnets         []SubnetStat     `json:"top_subnets,omitempty"`
-	TopPaths           []PathStat       `json:"top_paths,omitempty"`
-	TopCountries       map[string]int64 `json:"top_countries,omitempty"`
-	TopDomains         map[string]int64 `json:"top_domains,omitempty"`
+	From               time.Time                  `json:"from"`
+	To                 time.Time                  `json:"to"`
+	Node               string                     `json:"node,omitempty"`
+	Domain             string                     `json:"domain,omitempty"`
+	TotalRequests      int64                      `json:"total_requests"`
+	WAFBlocks          int64                      `json:"waf_blocks"`
+	ShieldDrops        int64                      `json:"shield_drops"`
+	ShieldRateLimits   int64                      `json:"shield_ratelimits"`
+	ShieldChallenges   int64                      `json:"shield_challenges"`
+	ShieldPoWPassed    int64                      `json:"shield_pow_passed"`
+	ShieldPoWFailed    int64                      `json:"shield_pow_failed"`
+	ShieldAuthBypasses int64                      `json:"shield_auth_bypasses"`
+	PoWSolveMsP50      int64                      `json:"pow_solve_ms_p50,omitempty"`
+	PoWSolveMsP95      int64                      `json:"pow_solve_ms_p95,omitempty"`
+	Protocols          map[string]int64           `json:"protocols,omitempty"`
+	UAClasses          map[string]int64           `json:"ua_classes,omitempty"`
+	HeadlessSignals    map[string]int64           `json:"headless_signals,omitempty"`
+	TopASNs            []ASNStat                  `json:"top_asns,omitempty"`
+	TopJA4s            []JA4Stat                  `json:"top_ja4s,omitempty"`
+	TopSubnets         []SubnetStat               `json:"top_subnets,omitempty"`
+	TopPaths           []PathStat                 `json:"top_paths,omitempty"`
+	TopCountries       map[string]int64           `json:"top_countries,omitempty"`
+	TopDomains         map[string]int64           `json:"top_domains,omitempty"`
+	StatusCodes        map[string]int64           `json:"status_codes,omitempty"`
+	DomainErrors       map[string]DomainErrorStat `json:"domain_errors,omitempty"`
+	ErrorSources       []ErrorSourceStat          `json:"error_sources,omitempty"`
 }
 
 // securityEventRing is a fixed-capacity circular buffer of SecurityEvents.
@@ -247,15 +273,23 @@ func matchesSecurityEvent(
 	return true
 }
 
+type errorSourceKey struct {
+	domain     string
+	path       string
+	statusCode int
+}
+
 // accumState holds bounded live aggregation maps for the in-progress 1-minute
 // accumulator bucket. Freed on every Flush() so completed buckets carry only
 // pruned top-K slices and scalar percentiles.
 type accumState struct {
-	asns       map[string]*asnAccum
-	ja4s       map[string]*ja4Accum
-	subnets    map[string]*SubnetStat
-	paths      map[string]*PathStat
-	powSamples []int64
+	asns         map[string]*asnAccum
+	ja4s         map[string]*ja4Accum
+	subnets      map[string]*SubnetStat
+	paths        map[string]*PathStat
+	domainErrors map[string]*DomainErrorStat
+	errorSources map[errorSourceKey]*ErrorSourceStat
+	powSamples   []int64
 }
 
 type asnAccum struct {
@@ -278,7 +312,7 @@ func hashIP64(ip string) uint64 {
 	return h.Sum64()
 }
 
-func (a *accumState) record(ev RequestEvent) {
+func (a *accumState) record(ev RequestEvent, nodeID string) {
 	isBlocked := ev.WAFBlocked || ev.ShieldAction == "drop" || ev.ShieldAction == "ratelimit"
 	isChallenged := ev.ShieldAction == "challenge" || ev.ShieldAction == "pow_failed"
 
@@ -414,6 +448,64 @@ func (a *accumState) record(ev RequestEvent) {
 		}
 	}
 
+	if ev.StatusCode >= 400 && ev.StatusCode <= 599 {
+		codeStr := formatStatusCode(ev.StatusCode)
+		dom := strings.ToLower(strings.TrimSpace(ev.Domain))
+		if dom != "" {
+			if a.domainErrors == nil {
+				a.domainErrors = make(map[string]*DomainErrorStat)
+			}
+			de, ok := a.domainErrors[dom]
+			if !ok && len(a.domainErrors) < maxAccumEntities {
+				de = &DomainErrorStat{StatusCodes: make(map[string]int64)}
+				a.domainErrors[dom] = de
+				ok = true
+			}
+			if ok {
+				if ev.StatusCode < 500 {
+					de.Err4xx++
+				} else {
+					de.Err5xx++
+				}
+				if de.StatusCodes == nil {
+					de.StatusCodes = make(map[string]int64)
+				}
+				if _, exists := de.StatusCodes[codeStr]; exists || len(de.StatusCodes) < MaxTopK {
+					de.StatusCodes[codeStr]++
+				}
+			}
+		}
+
+		if dom != "" || ev.Path != "" {
+			normPath := normalizeErrorPath(ev.Path)
+			key := errorSourceKey{domain: dom, path: normPath, statusCode: ev.StatusCode}
+			if a.errorSources == nil {
+				a.errorSources = make(map[errorSourceKey]*ErrorSourceStat)
+			}
+			es, ok := a.errorSources[key]
+			if !ok && len(a.errorSources) < maxAccumEntities {
+				var nodes []string
+				if nodeID != "" {
+					nodes = []string{nodeID}
+				}
+				es = &ErrorSourceStat{
+					Domain:     dom,
+					Path:       normPath,
+					StatusCode: ev.StatusCode,
+					Nodes:      nodes,
+				}
+				a.errorSources[key] = es
+				ok = true
+			}
+			if ok {
+				es.Count++
+				if nodeID != "" {
+					es.Nodes = appendUniqueNode(es.Nodes, nodeID)
+				}
+			}
+		}
+	}
+
 	if ev.PoWSolveMs > 0 && len(a.powSamples) < maxPoWSamples {
 		a.powSamples = append(a.powSamples, ev.PoWSolveMs)
 	}
@@ -454,6 +546,34 @@ func (a *accumState) finalizeInto(b *Bucket) {
 			list = append(list, *v)
 		}
 		b.Paths = pruneTopPaths(list, MaxTopPaths)
+	}
+	if len(a.domainErrors) > 0 {
+		deMap := make(map[string]DomainErrorStat, len(a.domainErrors))
+		for dom, v := range a.domainErrors {
+			stat := DomainErrorStat{
+				Requests:    b.Domains[dom],
+				Err4xx:      v.Err4xx,
+				Err5xx:      v.Err5xx,
+				StatusCodes: copyMap(v.StatusCodes),
+			}
+			if minReq := stat.Err4xx + stat.Err5xx; stat.Requests < minReq {
+				stat.Requests = minReq
+			}
+			deMap[dom] = stat
+		}
+		b.DomainErrors = pruneTopDomainErrors(deMap, MaxTopErrorDomains)
+	}
+	if len(a.errorSources) > 0 {
+		list := make([]ErrorSourceStat, 0, len(a.errorSources))
+		for _, v := range a.errorSources {
+			cp := *v
+			if len(v.Nodes) > 0 {
+				cp.Nodes = append([]string(nil), v.Nodes...)
+				sort.Strings(cp.Nodes)
+			}
+			list = append(list, cp)
+		}
+		b.ErrorSources = pruneTopErrorSources(list, MaxTopErrorSources)
 	}
 	if len(a.powSamples) > 0 {
 		sort.Slice(a.powSamples, func(i, j int) bool { return a.powSamples[i] < a.powSamples[j] })
@@ -730,6 +850,9 @@ func SummarizeBuckets(buckets []Bucket, from, to time.Time, node, domain string)
 	sum.TopPaths = merged.Paths
 	sum.TopCountries = merged.Countries
 	sum.TopDomains = merged.Domains
+	sum.StatusCodes = merged.StatusCodes
+	sum.DomainErrors = merged.DomainErrors
+	sum.ErrorSources = merged.ErrorSources
 
 	if len(p50s) > 0 {
 		sort.Slice(p50s, func(i, j int) bool { return p50s[i] < p50s[j] })
@@ -740,4 +863,221 @@ func SummarizeBuckets(buckets []Bucket, from, to time.Time, node, domain string)
 		sum.PoWSolveMsP95 = percentileSorted(p95s, 95)
 	}
 	return sum
+}
+
+func formatStatusCode(code int) string {
+	// Fast path for standard 3-digit HTTP codes without extra fmt overhead.
+	if code >= 100 && code <= 599 {
+		b := [3]byte{
+			byte('0' + code/100),
+			byte('0' + (code/10)%10),
+			byte('0' + code%10),
+		}
+		return string(b[:])
+	}
+	return ""
+}
+
+func normalizeErrorPath(p string) string {
+	p = strings.TrimSpace(p)
+	if idx := strings.IndexByte(p, '?'); idx >= 0 {
+		p = p[:idx]
+	}
+	if p == "" {
+		return "/"
+	}
+	return truncateString(p, 160)
+}
+
+func appendUniqueNode(nodes []string, nodeID string) []string {
+	if nodeID == "" {
+		return nodes
+	}
+	for _, n := range nodes {
+		if n == nodeID {
+			return nodes
+		}
+	}
+	if len(nodes) >= 64 {
+		return nodes
+	}
+	return append(nodes, nodeID)
+}
+
+func cloneDomainErrors(m map[string]DomainErrorStat) map[string]DomainErrorStat {
+	if len(m) == 0 {
+		return nil
+	}
+	cp := make(map[string]DomainErrorStat, len(m))
+	for k, v := range m {
+		cp[k] = DomainErrorStat{
+			Requests:    v.Requests,
+			Err4xx:      v.Err4xx,
+			Err5xx:      v.Err5xx,
+			StatusCodes: copyMap(v.StatusCodes),
+		}
+	}
+	return cp
+}
+
+func pruneTopDomainErrors(m map[string]DomainErrorStat, limit int) map[string]DomainErrorStat {
+	if len(m) <= limit {
+		return m
+	}
+	type item struct {
+		dom  string
+		stat DomainErrorStat
+	}
+	items := make([]item, 0, len(m))
+	for k, v := range m {
+		items = append(items, item{dom: k, stat: v})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		totI := items[i].stat.Err4xx + items[i].stat.Err5xx
+		totJ := items[j].stat.Err4xx + items[j].stat.Err5xx
+		if totI != totJ {
+			return totI > totJ
+		}
+		if items[i].stat.Err5xx != items[j].stat.Err5xx {
+			return items[i].stat.Err5xx > items[j].stat.Err5xx
+		}
+		return items[i].dom < items[j].dom
+	})
+	out := make(map[string]DomainErrorStat, limit)
+	for _, it := range items[:limit] {
+		out[it.dom] = it.stat
+	}
+	return out
+}
+
+func mergeDomainErrors(dst, src map[string]DomainErrorStat, mergedDomains map[string]int64, limit int) map[string]DomainErrorStat {
+	if len(dst) == 0 && len(src) == 0 {
+		return nil
+	}
+	out := cloneDomainErrors(dst)
+	if out == nil {
+		out = make(map[string]DomainErrorStat, len(src))
+	}
+	for dom, s := range src {
+		cur, ok := out[dom]
+		if !ok {
+			out[dom] = DomainErrorStat{
+				Requests:    s.Requests,
+				Err4xx:      s.Err4xx,
+				Err5xx:      s.Err5xx,
+				StatusCodes: copyMap(s.StatusCodes),
+			}
+		} else {
+			cur.Requests += s.Requests
+			cur.Err4xx += s.Err4xx
+			cur.Err5xx += s.Err5xx
+			cur.StatusCodes = mergeCountMaps(cur.StatusCodes, s.StatusCodes, MaxTopK)
+			out[dom] = cur
+		}
+	}
+	// Sync domain total requests from mergedDomains when higher (handles
+	// buckets where a domain had traffic with 0 errors in one interval and
+	// errors in another).
+	if len(mergedDomains) > 0 {
+		for dom, cur := range out {
+			if total := mergedDomains[dom]; total > cur.Requests {
+				cur.Requests = total
+				out[dom] = cur
+			}
+		}
+	}
+	if len(out) > limit {
+		return pruneTopDomainErrors(out, limit)
+	}
+	return out
+}
+
+func cloneErrorSources(src []ErrorSourceStat) []ErrorSourceStat {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]ErrorSourceStat, len(src))
+	for i, s := range src {
+		out[i] = s
+		if len(s.Nodes) > 0 {
+			out[i].Nodes = append([]string(nil), s.Nodes...)
+		}
+	}
+	return out
+}
+
+func pruneTopErrorSources(list []ErrorSourceStat, limit int) []ErrorSourceStat {
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Count != list[j].Count {
+			return list[i].Count > list[j].Count
+		}
+		if list[i].StatusCode != list[j].StatusCode {
+			return list[i].StatusCode > list[j].StatusCode
+		}
+		if list[i].Domain != list[j].Domain {
+			return list[i].Domain < list[j].Domain
+		}
+		return list[i].Path < list[j].Path
+	})
+	if len(list) > limit {
+		return list[:limit]
+	}
+	return list
+}
+
+func mergeErrorSources(a, b []ErrorSourceStat, limit int) []ErrorSourceStat {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	m := make(map[errorSourceKey]*ErrorSourceStat, len(a)+len(b))
+	add := func(list []ErrorSourceStat) {
+		for _, s := range list {
+			k := errorSourceKey{
+				domain:     strings.ToLower(strings.TrimSpace(s.Domain)),
+				path:       normalizeErrorPath(s.Path),
+				statusCode: s.StatusCode,
+			}
+			cur, ok := m[k]
+			if !ok {
+				cp := ErrorSourceStat{
+					Domain:     k.domain,
+					Path:       k.path,
+					StatusCode: s.StatusCode,
+					Count:      s.Count,
+				}
+				for _, n := range s.Nodes {
+					cp.Nodes = appendUniqueNode(cp.Nodes, n)
+				}
+				m[k] = &cp
+				continue
+			}
+			cur.Count += s.Count
+			for _, n := range s.Nodes {
+				cur.Nodes = appendUniqueNode(cur.Nodes, n)
+			}
+		}
+	}
+	add(a)
+	add(b)
+	out := make([]ErrorSourceStat, 0, len(m))
+	for _, v := range m {
+		if len(v.Nodes) > 1 {
+			sort.Strings(v.Nodes)
+		}
+		out = append(out, *v)
+	}
+	return pruneTopErrorSources(out, limit)
+}
+
+func tagBucketsErrorSourceNode(buckets []Bucket, nodeID string) {
+	if nodeID == "" || len(buckets) == 0 {
+		return
+	}
+	for i := range buckets {
+		for j := range buckets[i].ErrorSources {
+			if len(buckets[i].ErrorSources[j].Nodes) == 0 {
+				buckets[i].ErrorSources[j].Nodes = []string{nodeID}
+			}
+		}
+	}
 }

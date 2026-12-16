@@ -362,7 +362,7 @@
 						</tr>
 					</thead>
 					<tbody class="divide-y" style="border-color: var(--border);">
-						{#each locks as lock (lock.domain)}
+						{#each locks as lock, idx (`${lock.domain}-${idx}`)}
 							<tr>
 								<td class="px-4 py-2.5 font-mono text-xs font-semibold">{lock.domain}</td>
 								<td class="px-4 py-2.5 font-mono text-xs">

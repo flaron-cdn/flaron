@@ -230,7 +230,7 @@
 							<p class="text-sm" style="color: var(--text-muted);">No additional SANs listed.</p>
 						{:else}
 							<div class="flex flex-wrap gap-2">
-								{#each cert.sans as san (san)}
+								{#each cert.sans as san, idx (`${san}-${idx}`)}
 									<Badge variant="neutral" mono>{san}</Badge>
 								{/each}
 							</div>

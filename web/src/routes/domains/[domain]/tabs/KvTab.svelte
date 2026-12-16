@@ -204,7 +204,7 @@
 							</tr>
 						</thead>
 						<tbody class="divide-y" style="border-color: var(--border);">
-							{#each filteredSpark as item (item.key)}
+							{#each filteredSpark as item, idx (`${item.key}-${idx}`)}
 								<tr class="hover:bg-[var(--bg-hover)]">
 									<td class="px-4 py-2 font-mono text-xs" style="color: var(--text-primary);">{item.key}</td>
 									<td class="px-4 py-2 font-mono text-xs" style="color: var(--text-secondary);">
@@ -285,7 +285,7 @@
 							</tr>
 						</thead>
 						<tbody class="divide-y" style="border-color: var(--border);">
-							{#each filteredPlasma as item (item.key)}
+							{#each filteredPlasma as item, idx (`${item.key}-${idx}`)}
 								<tr class="hover:bg-[var(--bg-hover)]">
 									<td class="px-4 py-2 font-mono text-xs" style="color: var(--text-primary);">{item.key}</td>
 									<td class="px-4 py-2 text-right">

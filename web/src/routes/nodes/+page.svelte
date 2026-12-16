@@ -546,7 +546,7 @@
 										</td>
 									</tr>
 								{:else}
-									{#each allowlist.allowed_peers as peer (peer.ip)}
+									{#each allowlist.allowed_peers as peer, idx (`${peer.ip}-${idx}`)}
 										<tr>
 											<td class="px-3.5 py-2.5 font-mono font-semibold">{peer.ip}</td>
 											<td class="px-3.5 py-2.5">{peer.label || '—'}</td>
@@ -603,7 +603,7 @@
 						</button>
 						{#if showEffectiveIps}
 							<div class="flex flex-wrap gap-1.5 border-t px-4 py-3" style="border-color: var(--border);">
-								{#each allowlist.effective_ips as ip (ip)}
+								{#each allowlist.effective_ips as ip, idx (`${ip}-${idx}`)}
 									<Badge variant="neutral" mono>{ip}</Badge>
 								{/each}
 							</div>
