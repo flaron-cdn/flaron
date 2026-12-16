@@ -76,6 +76,7 @@
 	let domains = $state<DomainConfig[]>([]);
 	let loading = $state(true);
 	let data = $state<AnalyticsResponse | null>(null);
+	let loadSeq = 0;
 
 	let securityChartMode = $state<'threats' | 'verified'>('threats');
 	let breakdownTab = $state<'errors' | 'paths' | 'domains' | 'countries' | 'protocols'>('errors');
@@ -97,11 +98,13 @@
 		node = selectedNode,
 		domain = selectedDomain
 	) {
+		const seq = ++loadSeq;
 		selectedRange = rangeId;
 		selectedNode = node;
 		selectedDomain = domain;
-		const opt = RANGES.find((r) => r.id === rangeId) ?? RANGES[2];
+		data = null;
 		loading = true;
+		const opt = RANGES.find((r) => r.id === rangeId) ?? RANGES[2];
 		try {
 			const to = Math.floor(Date.now() / 1000);
 			const from = to - opt.seconds;
@@ -116,16 +119,20 @@
 			const resp = await api.get<AnalyticsResponse | AnalyticsBucket[]>(
 				`/api/v1/analytics?${params.toString()}`
 			);
+			if (seq !== loadSeq) return;
 			if (Array.isArray(resp)) {
 				data = { buckets: resp };
 			} else {
 				data = resp ?? { buckets: [] };
 			}
 		} catch (err) {
+			if (seq !== loadSeq) return;
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to load analytics.');
 			data = { buckets: [] };
 		} finally {
-			loading = false;
+			if (seq === loadSeq) {
+				loading = false;
+			}
 		}
 	}
 
@@ -676,7 +683,7 @@
 	</PageHeader>
 
 	<!-- Smart, Specific Diagnostic 5xx Banner -->
-	{#if agg.totalReq >= 20 && agg.error5xxPct >= 1}
+	{#if !loading && agg.totalReq >= 20 && agg.error5xxPct >= 1}
 		<div
 			class="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs"
 			style="background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);"
@@ -729,7 +736,7 @@
 	{/if}
 
 	<!-- Smart Elevated 4xx / 404 Callout (excludes Shield/WAF blocks) -->
-	{#if agg.totalReq >= 20 && agg.nonShield4xx >= 10 && (agg.error404Pct >= 5 || agg.error4xxNonSecPct >= 10)}
+	{#if !loading && agg.totalReq >= 20 && agg.nonShield4xx >= 10 && (agg.error404Pct >= 5 || agg.error4xxNonSecPct >= 10)}
 		<div
 			class="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs"
 			style="background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);"
@@ -797,6 +804,44 @@
 		</div>
 	{/if}
 
+	{#if loading}
+		<!-- Immediate Loading Skeleton (never displays previous site/node/range stats) -->
+		<div
+			class="flex items-center gap-2.5 rounded-xl border px-4 py-3 text-xs font-medium"
+			style="background: var(--bg-surface); border-color: var(--border); color: var(--text-secondary);"
+			role="status"
+			aria-live="polite"
+		>
+			<RefreshCw class="h-3.5 w-3.5 shrink-0 animate-spin" style="color: var(--accent-text);" />
+			<span>
+				Loading analytics for
+				<strong class="font-mono" style="color: var(--text-primary);">{selectedDomain || 'all sites'}</strong>
+				{#if selectedNode !== 'all'}
+					on <strong class="font-mono" style="color: var(--text-primary);">{selectedNode}</strong>
+				{/if}
+				({selectedRange})…
+			</span>
+		</div>
+
+		<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+			{#each Array.from({ length: 4 }) as _, idx (idx)}
+				<div class="card space-y-2.5 p-4">
+					<div class="h-3 w-24 animate-pulse rounded" style="background: var(--bg-raised);"></div>
+					<div class="h-7 w-28 animate-pulse rounded" style="background: var(--bg-raised);"></div>
+					<div class="h-3 w-40 animate-pulse rounded" style="background: var(--bg-raised);"></div>
+				</div>
+			{/each}
+		</div>
+
+		<div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
+			{#each Array.from({ length: 4 }) as _, idx (idx)}
+				<div class="card p-5">
+					<div class="mb-4 h-4 w-44 animate-pulse rounded" style="background: var(--bg-raised);"></div>
+					<div class="h-44 animate-pulse rounded-lg" style="background: var(--bg-raised);"></div>
+				</div>
+			{/each}
+		</div>
+	{:else}
 	<!-- 4 Primary Hero KPIs -->
 	<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
 		<StatCard
@@ -1399,4 +1444,5 @@
 			</div>
 		{/if}
 	</div>
+	{/if}
 </div>

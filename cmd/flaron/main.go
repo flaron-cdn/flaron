@@ -1633,6 +1633,7 @@ func buildEdgePipelineWithOptions(
 	logger *slog.Logger,
 ) http.Handler {
 	pipelineStages := []pipeline.Stage{
+		{Name: "scrub_ingress", Wrap: proxy.ScrubIngressHeaders},
 		{Name: "trace_id", Wrap: proxy.TraceID},
 	}
 	if analyticsEngine != nil {
@@ -1644,6 +1645,13 @@ func buildEdgePipelineWithOptions(
 					analytics.MiddlewareOptions{ASNReader: asnReader},
 					injectClientGeoMiddleware(geoReader, asnReader, next),
 				)
+			},
+		})
+	} else {
+		pipelineStages = append(pipelineStages, pipeline.Stage{
+			Name: "client_attribution",
+			Wrap: func(next http.Handler) http.Handler {
+				return injectClientGeoMiddleware(geoReader, asnReader, next)
 			},
 		})
 	}

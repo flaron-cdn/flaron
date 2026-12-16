@@ -138,6 +138,11 @@
 	let loadingEvents = $state(true);
 	let loadingMitigations = $state(true);
 
+	let summarySeq = 0;
+	let eventsSeq = 0;
+	let mitSeq = 0;
+	let shieldSeq = 0;
+
 	let summary = $state<SummaryAPIResponse | null>(null);
 	let peerErrors = $state<PeerError[]>([]);
 	let events = $state<SecurityEvent[]>([]);
@@ -186,14 +191,15 @@
 	}
 
 	async function loadSelectedDomainShield() {
-		if (!selectedDomain) {
-			selectedDomainUnderAttack = null;
-			return;
-		}
+		const seq = ++shieldSeq;
+		selectedDomainUnderAttack = null;
+		if (!selectedDomain) return;
 		try {
 			const sc = await api.get<ShieldConfig>(`/api/v1/domains/${enc(selectedDomain)}/shield`);
+			if (seq !== shieldSeq) return;
 			selectedDomainUnderAttack = Boolean(sc?.under_attack);
 		} catch {
+			if (seq !== shieldSeq) return;
 			selectedDomainUnderAttack = null;
 		}
 	}
@@ -245,6 +251,9 @@
 	}
 
 	async function loadSummary() {
+		const seq = ++summarySeq;
+		summary = null;
+		peerErrors = [];
 		loadingSummary = true;
 		try {
 			const { from, to, tier } = getTimeRangeParams();
@@ -256,17 +265,23 @@
 			});
 			if (selectedDomain) params.set('domain', selectedDomain);
 			const res = await api.get<SummaryAPIResponse>(`/api/v1/security/summary?${params.toString()}`);
+			if (seq !== summarySeq) return;
 			summary = res;
 			peerErrors = res?.peer_errors ?? [];
 		} catch (err) {
+			if (seq !== summarySeq) return;
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to load security summary.');
 			summary = null;
 		} finally {
-			loadingSummary = false;
+			if (seq === summarySeq) {
+				loadingSummary = false;
+			}
 		}
 	}
 
 	async function loadEvents() {
+		const seq = ++eventsSeq;
+		events = [];
 		loadingEvents = true;
 		try {
 			const { from, to } = getTimeRangeParams();
@@ -289,6 +304,7 @@
 			const res = await api.get<EventsAPIResponse | SecurityEvent[]>(
 				`/api/v1/security/events?${params.toString()}`
 			);
+			if (seq !== eventsSeq) return;
 			if (Array.isArray(res)) {
 				events = res;
 			} else {
@@ -296,19 +312,24 @@
 				if (res?.peer_errors?.length) peerErrors = res.peer_errors;
 			}
 		} catch (err) {
+			if (seq !== eventsSeq) return;
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to load security events.');
 			events = [];
 		} finally {
-			loadingEvents = false;
+			if (seq === eventsSeq) {
+				loadingEvents = false;
+			}
 		}
 	}
 
 	async function loadMitigations() {
+		const seq = ++mitSeq;
 		if (!authStore.isAdmin) {
 			mitigations = [];
 			loadingMitigations = false;
 			return;
 		}
+		mitigations = [];
 		loadingMitigations = true;
 		try {
 			const params = new URLSearchParams();
@@ -318,12 +339,16 @@
 			const res = await api.get<MitigationAPIItem[]>(
 				`/api/v1/security/mitigations${qs ? `?${qs}` : ''}`
 			);
+			if (seq !== mitSeq) return;
 			mitigations = Array.isArray(res) ? res : [];
 		} catch (err) {
+			if (seq !== mitSeq) return;
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to load active blocks.');
 			mitigations = [];
 		} finally {
-			loadingMitigations = false;
+			if (seq === mitSeq) {
+				loadingMitigations = false;
+			}
 		}
 	}
 
@@ -668,30 +693,58 @@
 	{/if}
 
 	<!-- 4 Primary Security KPIs -->
-	<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-		<StatCard
-			label="Total Requests"
-			value={formatNumber(summary?.total_requests)}
-			sub="Auth bypasses: {formatNumber(summary?.shield_auth_bypasses)}"
-		/>
-		<StatCard
-			label="Blocked Threats"
-			value={formatNumber(totalBlocked)}
-			sub="Firewall (WAF) {formatNumber(summary?.waf_blocks)} · Shield drops {formatNumber(summary?.shield_drops)}"
-			tone={totalBlocked > 0 ? 'danger' : 'default'}
-		/>
-		<StatCard
-			label="Rate Limited (429)"
-			value={formatNumber(summary?.shield_ratelimits)}
-			sub="Throttled abusive traffic"
-			tone={(summary?.shield_ratelimits ?? 0) > 0 ? 'warning' : 'default'}
-		/>
-		<StatCard
-			label="Browser Checks (PoW)"
-			value={formatNumber(summary?.shield_challenges)}
-			sub="Pass {formatNumber(summary?.shield_pow_passed)} · Fail {formatNumber(summary?.shield_pow_failed)}{summary?.pow_solve_ms_p50 ? ` · p50 ${summary.pow_solve_ms_p50}ms` : ''}"
-		/>
-	</div>
+	{#if loadingSummary}
+		<div
+			class="flex items-center gap-2.5 rounded-xl border px-4 py-3 text-xs font-medium"
+			style="background: var(--bg-surface); border-color: var(--border); color: var(--text-secondary);"
+			role="status"
+			aria-live="polite"
+		>
+			<RefreshCw class="h-3.5 w-3.5 shrink-0 animate-spin" style="color: var(--accent-text);" />
+			<span>
+				Loading security telemetry for
+				<strong class="font-mono" style="color: var(--text-primary);">{selectedDomain || 'all sites'}</strong>
+				{#if selectedNode !== 'all'}
+					on <strong class="font-mono" style="color: var(--text-primary);">{selectedNode}</strong>
+				{/if}
+				({selectedRange})…
+			</span>
+		</div>
+		<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+			{#each Array.from({ length: 4 }) as _, idx (idx)}
+				<div class="card space-y-2.5 p-4">
+					<div class="h-3 w-24 animate-pulse rounded" style="background: var(--bg-raised);"></div>
+					<div class="h-7 w-24 animate-pulse rounded" style="background: var(--bg-raised);"></div>
+					<div class="h-3 w-36 animate-pulse rounded" style="background: var(--bg-raised);"></div>
+				</div>
+			{/each}
+		</div>
+	{:else}
+		<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+			<StatCard
+				label="Total Requests"
+				value={formatNumber(summary?.total_requests)}
+				sub="Auth bypasses: {formatNumber(summary?.shield_auth_bypasses)}"
+			/>
+			<StatCard
+				label="Blocked Threats"
+				value={formatNumber(totalBlocked)}
+				sub="Firewall (WAF) {formatNumber(summary?.waf_blocks)} · Shield drops {formatNumber(summary?.shield_drops)}"
+				tone={totalBlocked > 0 ? 'danger' : 'default'}
+			/>
+			<StatCard
+				label="Rate Limited (429)"
+				value={formatNumber(summary?.shield_ratelimits)}
+				sub="Throttled abusive traffic"
+				tone={(summary?.shield_ratelimits ?? 0) > 0 ? 'warning' : 'default'}
+			/>
+			<StatCard
+				label="Browser Checks (PoW)"
+				value={formatNumber(summary?.shield_challenges)}
+				sub="Pass {formatNumber(summary?.shield_pow_passed)} · Fail {formatNumber(summary?.shield_pow_failed)}{summary?.pow_solve_ms_p50 ? ` · p50 ${summary.pow_solve_ms_p50}ms` : ''}"
+			/>
+		</div>
+	{/if}
 
 	<!-- Sub-Tabs: Threats & Overview | Live Events | Temporary Blocks -->
 	<SectionTabs
@@ -702,6 +755,26 @@
 	/>
 
 	{#if activeMainTab === 'overview'}
+		{#if loadingSummary}
+			<div class="space-y-4">
+				<div class="card p-5">
+					<div class="mb-4 h-4 w-56 animate-pulse rounded" style="background: var(--bg-raised);"></div>
+					<div class="space-y-2.5">
+						{#each Array.from({ length: 5 }) as _, idx (idx)}
+							<div class="h-8 animate-pulse rounded" style="background: var(--bg-raised);"></div>
+						{/each}
+					</div>
+				</div>
+				<div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
+					<div class="card p-5">
+						<div class="h-40 animate-pulse rounded-lg" style="background: var(--bg-raised);"></div>
+					</div>
+					<div class="card p-5">
+						<div class="h-40 animate-pulse rounded-lg" style="background: var(--bg-raised);"></div>
+					</div>
+				</div>
+			</div>
+		{:else}
 		<div class="space-y-5">
 			<!-- Top Threat Sources (ASNs / TLS Signatures (JA4) / Subnets) -->
 			<div class="card overflow-hidden">
@@ -1037,6 +1110,7 @@
 				</div>
 			</div>
 		</div>
+		{/if}
 	{:else if activeMainTab === 'events'}
 		<!-- Live Security Events with Clean Compact Toolbar + Collapsible Advanced Filters -->
 		<div class="space-y-3">
@@ -1158,7 +1232,17 @@
 					</div>
 				{/if}
 
-				{#if !loadingEvents && events.length === 0}
+				{#if loadingEvents}
+					<div class="space-y-2.5 p-4" role="status" aria-live="polite">
+						<div class="flex items-center gap-2 text-xs" style="color: var(--text-muted);">
+							<RefreshCw class="h-3.5 w-3.5 animate-spin" style="color: var(--accent-text);" />
+							<span>Loading security events for <strong class="font-mono">{selectedDomain || 'all sites'}</strong>…</span>
+						</div>
+						{#each Array.from({ length: 5 }) as _, idx (idx)}
+							<div class="h-8 animate-pulse rounded" style="background: var(--bg-raised);"></div>
+						{/each}
+					</div>
+				{:else if events.length === 0}
 					<EmptyState
 						title="No security events match"
 						description="Try broadening your filters or expanding the selected time window."
@@ -1262,7 +1346,17 @@
 				</div>
 			</div>
 
-			{#if !loadingMitigations && mitigations.length === 0}
+			{#if loadingMitigations}
+				<div class="space-y-2.5 p-4" role="status" aria-live="polite">
+					<div class="flex items-center gap-2 text-xs" style="color: var(--text-muted);">
+						<RefreshCw class="h-3.5 w-3.5 animate-spin" style="color: var(--accent-text);" />
+						<span>Loading active block rules…</span>
+					</div>
+					{#each Array.from({ length: 3 }) as _, idx (idx)}
+						<div class="h-8 animate-pulse rounded" style="background: var(--bg-raised);"></div>
+					{/each}
+				</div>
+			{:else if mitigations.length === 0}
 				<EmptyState
 					title="No active block rules"
 					description="Block or challenge an abusive network (ASN), TLS signature, subnet, or IP address across every edge node in seconds."

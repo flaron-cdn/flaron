@@ -104,36 +104,100 @@ func (s *CookieSigner) VerifyAuthCookie(value, expectedDomain string, now time.T
 
 // ClearanceClaims holds verified fields decoded from a signed PoW clearance cookie.
 type ClearanceClaims struct {
-	Domain    string
-	UAFamily  string
-	IPPrefix  string
-	IssuedAt  time.Time
-	ExpiresAt time.Time
+	Domain          string
+	UAFamily        string
+	IPPrefix        string
+	IssuedAt        time.Time
+	ExpiresAt       time.Time
+	Difficulty      uint8
+	HeadlessScore   int
+	HeadlessSignals []string
 }
 
 // SignClearanceCookie creates an HMAC-SHA256 signed PoW clearance cookie bound to
 // domain, UA family, and optional IP prefix (never Accept-Encoding).
 func (s *CookieSigner) SignClearanceCookie(domain, uaFamily, ipPrefix string, now time.Time, ttl time.Duration) string {
+	return s.SignClearanceCookieWithMeta(domain, uaFamily, ipPrefix, 0, 0, nil, now, ttl)
+}
+
+// SignClearanceCookieWithMeta creates a signed PoW clearance cookie carrying
+// optional solve metadata (difficulty bits, headless score, compact signals).
+func (s *CookieSigner) SignClearanceCookieWithMeta(
+	domain, uaFamily, ipPrefix string,
+	difficulty uint8,
+	headlessScore int,
+	headlessSignals []string,
+	now time.Time,
+	ttl time.Duration,
+) string {
 	exp := now.Add(ttl)
-	payload := fmt.Sprintf("%s|%s|%s|%s|%d|%d",
+	if difficulty == 0 && headlessScore == 0 && len(headlessSignals) == 0 {
+		payload := fmt.Sprintf("%s|%s|%s|%s|%d|%d",
+			cookieVersion,
+			strings.ToLower(domain),
+			sanitizeCookieField(uaFamily),
+			sanitizeCookieField(ipPrefix),
+			now.Unix(),
+			exp.Unix(),
+		)
+		return signPayload(s.clearanceKey, payload)
+	}
+	if headlessScore < 0 {
+		headlessScore = 0
+	}
+	if headlessScore > 100 {
+		headlessScore = 100
+	}
+	sigCompact := compactHeadlessSignals(headlessSignals)
+	payload := fmt.Sprintf("%s|%s|%s|%s|%d|%d|%d|%d|%s",
 		cookieVersion,
 		strings.ToLower(domain),
 		sanitizeCookieField(uaFamily),
 		sanitizeCookieField(ipPrefix),
 		now.Unix(),
 		exp.Unix(),
+		difficulty,
+		headlessScore,
+		sigCompact,
 	)
 	return signPayload(s.clearanceKey, payload)
 }
 
+func compactHeadlessSignals(signals []string) string {
+	if len(signals) == 0 {
+		return ""
+	}
+	const maxSignals = 8
+	const maxTotalLen = 128
+	out := make([]string, 0, len(signals))
+	total := 0
+	for _, sig := range signals {
+		clean := strings.ReplaceAll(sanitizeCookieField(sig), ",", "_")
+		if clean == "" {
+			continue
+		}
+		addLen := len(clean)
+		if len(out) > 0 {
+			addLen++ // comma
+		}
+		if len(out) >= maxSignals || total+addLen > maxTotalLen {
+			break
+		}
+		out = append(out, clean)
+		total += addLen
+	}
+	return strings.Join(out, ",")
+}
+
 // VerifyClearanceCookie validates signature, domain, UA family, optional IP prefix, and expiry.
+// Accepts both legacy 6-field cookies and extended 9-field cookies carrying PoW provenance metadata.
 func (s *CookieSigner) VerifyClearanceCookie(value, expectedDomain, expectedUAFamily, expectedIPPrefix string, bindIP bool, now time.Time) (ClearanceClaims, error) {
 	payload, err := verifyPayload(s.clearanceKey, value)
 	if err != nil {
 		return ClearanceClaims{}, err
 	}
 	parts := strings.Split(payload, "|")
-	if len(parts) != 6 || parts[0] != cookieVersion {
+	if (len(parts) != 6 && len(parts) != 9) || parts[0] != cookieVersion {
 		return ClearanceClaims{}, ErrInvalidCookie
 	}
 	if !strings.EqualFold(parts[1], expectedDomain) {
@@ -154,13 +218,30 @@ func (s *CookieSigner) VerifyClearanceCookie(value, expectedDomain, expectedUAFa
 	if now.After(expTime) {
 		return ClearanceClaims{}, ErrExpiredCookie
 	}
-	return ClearanceClaims{
+	claims := ClearanceClaims{
 		Domain:    parts[1],
 		UAFamily:  parts[2],
 		IPPrefix:  parts[3],
 		IssuedAt:  time.Unix(iat, 0),
 		ExpiresAt: expTime,
-	}, nil
+	}
+	if len(parts) == 9 {
+		if d, err := strconv.ParseUint(parts[6], 10, 8); err == nil {
+			claims.Difficulty = uint8(d)
+		}
+		if hs, err := strconv.Atoi(parts[7]); err == nil && hs >= 0 {
+			claims.HeadlessScore = hs
+		}
+		if parts[8] != "" {
+			for _, tok := range strings.Split(parts[8], ",") {
+				tok = strings.TrimSpace(tok)
+				if tok != "" {
+					claims.HeadlessSignals = append(claims.HeadlessSignals, tok)
+				}
+			}
+		}
+	}
+	return claims, nil
 }
 
 // SetSignedCookie writes a secure HttpOnly SameSite=Lax cookie.

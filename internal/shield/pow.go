@@ -187,79 +187,86 @@ func (e *PoWEngine) MakeChallenge(domain, clientIP, uaFamily string, difficulty 
 // binding (domain, clientIP, uaFamily), verifies the SHA-256 PoW solution, and enforces
 // single-use via a compact expiring replay-guard set.
 func (e *PoWEngine) VerifySolution(domain, clientIP, uaFamily string, token string, challengeToken string) (bool, error) {
+	ok, _, err := e.VerifySolutionWithMeta(domain, clientIP, uaFamily, token, challengeToken)
+	return ok, err
+}
+
+// VerifySolutionWithMeta validates a PoW solution and also returns the verified
+// challenge difficulty bits on success.
+func (e *PoWEngine) VerifySolutionWithMeta(domain, clientIP, uaFamily string, token string, challengeToken string) (bool, uint8, error) {
 	normDomain := normalizeDomain(domain)
 	normUA := strings.TrimSpace(uaFamily)
 	normIP := strings.TrimSpace(clientIP)
 
 	parts := strings.Split(challengeToken, ".")
 	if len(parts) != 3 || parts[0] != powTokenVersion {
-		return false, ErrInvalidChallengeToken
+		return false, 0, ErrInvalidChallengeToken
 	}
 
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return false, ErrInvalidChallengeToken
+		return false, 0, ErrInvalidChallengeToken
 	}
 	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil || len(sigBytes) != sha256.Size {
-		return false, ErrInvalidChallengeToken
+		return false, 0, ErrInvalidChallengeToken
 	}
 
 	expectedSig := e.signPayload(payloadBytes, normIP)
 	if !hmac.Equal(expectedSig, sigBytes) {
-		return false, ErrInvalidChallengeToken
+		return false, 0, ErrInvalidChallengeToken
 	}
 
 	nonce, issuedAt, expiresAt, difficulty, tokDomain, tokUA, err := decodeChallengePayload(payloadBytes)
 	if err != nil {
-		return false, ErrInvalidChallengeToken
+		return false, 0, ErrInvalidChallengeToken
 	}
 
 	if tokDomain != normDomain || tokUA != normUA {
-		return false, ErrChallengeMismatch
+		return false, 0, ErrChallengeMismatch
 	}
 
 	now := e.now().Unix()
 	if now > expiresAt {
-		return false, ErrChallengeExpired
+		return false, 0, ErrChallengeExpired
 	}
 	skewSec := int64(e.maxClockSkew.Seconds())
 	if issuedAt > now+skewSec {
-		return false, ErrInvalidChallengeToken
+		return false, 0, ErrInvalidChallengeToken
 	}
 
 	// Fast replay check before hashing.
 	if e.isReplayed(nonce, now) {
-		return false, ErrChallengeReplayed
+		return false, 0, ErrChallengeReplayed
 	}
 
 	// Decode hex solution bytes.
 	solHex := strings.TrimSpace(token)
 	if len(solHex) == 0 || len(solHex)%2 != 0 || len(solHex) > powMaxSolutionBytes*2 {
-		return false, ErrInvalidSolution
+		return false, 0, ErrInvalidSolution
 	}
 	solBytes, err := hex.DecodeString(solHex)
 	if err != nil {
-		return false, ErrInvalidSolution
+		return false, 0, ErrInvalidSolution
 	}
 	if len(solBytes) < powMinSolutionBytes || len(solBytes) < powNonceBytes+powMinSolutionBytes {
-		return false, ErrInvalidSolution
+		return false, 0, ErrInvalidSolution
 	}
 	if !bytes.HasPrefix(solBytes, nonce[:]) {
-		return false, ErrInvalidSolution
+		return false, 0, ErrInvalidSolution
 	}
 
 	digest := sha256.Sum256(solBytes)
 	if LeadingZeroBits(digest[:]) < int(difficulty) {
-		return false, ErrInsufficientWork
+		return false, 0, ErrInsufficientWork
 	}
 
 	// Atomically record nonce in replay-guard set so concurrent replays cannot both pass.
 	if !e.markUsed(nonce, expiresAt, now) {
-		return false, ErrChallengeReplayed
+		return false, 0, ErrChallengeReplayed
 	}
 
-	return true, nil
+	return true, difficulty, nil
 }
 
 // AdaptiveDifficulty returns an effective PoW difficulty between base and max
