@@ -1,0 +1,64 @@
+{{define "content"}}
+<div class="card">
+  <div class="card__header">
+    <span class="card__title">Edge Network</span>
+  </div>
+  <div class="card__body">
+    <div class="node-grid" id="edge-node-grid">
+      {{template "edge-node-cards" .}}
+    </div>
+  </div>
+</div>
+{{end}}
+
+{{define "edge-node-cards"}}
+{{range .Cluster.Nodes}}
+<div class="node-card{{if eq .ID $.Cluster.NodeID}} node-card--self{{end}}">
+  <div class="node-card__header">
+    <span class="node-card__name">
+      <span class="node-card__edge-dot" style="background: var(--color-edge-{{.ID}})"></span>
+      {{.Location}}
+      {{if eq .ID $.Cluster.NodeID}}<span class="node-card__self-badge">Connected</span>{{end}}
+    </span>
+    <span class="node-card__role node-card__role--{{.RaftRole}}">{{.RaftRole}}</span>
+  </div>
+  <div class="node-card__detail">
+    <span class="node-card__detail-label">ID:</span>
+    <span class="mono">{{.ID}}</span>
+  </div>
+  <div class="node-card__detail">
+    <span class="node-card__detail-label">IPv4:</span>
+    <span class="mono">{{.PublicIP}}</span>
+  </div>
+  {{if .PublicIPv6}}
+  <div class="node-card__detail">
+    <span class="node-card__detail-label">IPv6:</span>
+    <span class="mono">{{.PublicIPv6}}</span>
+  </div>
+  {{end}}
+  <div class="node-card__detail">
+    <span class="node-card__detail-label">Region:</span>
+    {{.Continent}} / {{.Country}}
+  </div>
+  {{if .JoinedAt}}
+  <div class="node-card__detail">
+    <span class="node-card__detail-label">Joined:</span>
+    <span class="text-sm">{{.JoinedAt}}</span>
+  </div>
+  {{end}}
+  <div class="node-card__detail">
+    <span class="node-card__detail-label">Status:</span>
+    <span class="status-dot status-dot--{{.HealthDot}}"></span>
+    {{.HealthLabel}}
+  </div>
+</div>
+{{else}}
+<div class="table__empty">
+  <div class="table__empty-icon">
+    <svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><circle cx="6" cy="6" r="1"/><circle cx="6" cy="18" r="1"/></svg>
+  </div>
+  <div class="table__empty-title">No edge nodes registered</div>
+  <div class="table__empty-desc">Edge nodes will appear here once they register with the cluster.</div>
+</div>
+{{end}}
+{{end}}

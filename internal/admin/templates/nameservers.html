@@ -1,0 +1,214 @@
+{{define "content"}}
+<div x-data="nsManager()" x-init="load()" x-cloak>
+  <div class="card">
+    <div class="card__header">
+      <span class="card__title">Nameserver Groups</span>
+      {{if .Auth.IsAdmin}}
+      <button class="btn btn--primary btn--sm" @click="showCreate = !showCreate">
+        <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        Add group
+      </button>
+      {{end}}
+    </div>
+
+    <div class="inline-form" x-show="showCreate" x-transition>
+      <form class="inline-form__row" @submit.prevent="createGroup()">
+        <div class="alert alert--danger" x-show="error" x-text="error"></div>
+        <div class="inline-form__fields">
+          <div class="form__field">
+            <label class="form__label" for="ns-name">Group name</label>
+            <input class="form__input" id="ns-name" type="text" x-model="form.name" placeholder="primary" required autocomplete="off">
+          </div>
+          <div class="form__field">
+            <label class="form__label" for="ns-servers">Nameservers (comma-separated)</label>
+            <input class="form__input" id="ns-servers" type="text" x-model="form.nameserversRaw" placeholder="ns1.example.com., ns2.example.com." required autocomplete="off">
+          </div>
+        </div>
+        <div class="inline-form__actions">
+          <button class="btn btn--ghost btn--sm" type="button" @click="showCreate = false; error = ''">Cancel</button>
+          <button class="btn btn--primary btn--sm" type="submit" :disabled="submitting">
+            <span class="spinner" x-show="submitting"></span>
+            <span x-text="submitting ? 'Creating…' : 'Create Group'"></span>
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div class="table__toolbar">
+      <input class="table__search" type="search" placeholder="Filter groups…"
+             x-model="search" @input="filterGroups()">
+      <span class="table__count" x-text="countLabel"></span>
+    </div>
+
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Nameservers</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          <template x-if="loading">
+            <tr>
+              <td colspan="3">
+                <div class="skeleton skeleton--row"></div>
+                <div class="skeleton skeleton--row"></div>
+                <div class="skeleton skeleton--row"></div>
+              </td>
+            </tr>
+          </template>
+          <template x-for="group in filtered" :key="group.name">
+            <tr>
+              <td>
+                <a class="table__name-link"
+                   :href="'/nameservers/' + group.name"
+                   :hx-get="'/fragment/nameservers/' + group.name"
+                   hx-target="#page-content"
+                   :hx-push-url="'/nameservers/' + group.name"
+                   x-text="group.name"></a>
+              </td>
+              <td>
+                <span class="mono text-sm" x-text="group.nameservers.join(', ')"></span>
+              </td>
+              <td>
+                {{if .Auth.IsAdmin}}
+                <div class="table__actions">
+                  <button class="btn btn--ghost btn--sm"
+                          @click="deleteGroup(group.name)"
+                          :aria-label="'Delete ' + group.name">
+                    <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                  </button>
+                </div>
+                {{end}}
+              </td>
+            </tr>
+          </template>
+          <template x-if="!loading && filtered.length === 0">
+            <tr>
+              <td colspan="3">
+                <div class="table__empty">
+                  <div class="table__empty-icon">
+                    <svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+                  </div>
+                  <div class="table__empty-title" x-text="search ? 'No matching groups' : 'No nameserver groups'"></div>
+                  <div class="table__empty-desc" x-text="search ? 'Try a different search term.' : 'Create a nameserver group to share NS records across domains.'"></div>
+                </div>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+function nsManager() {
+  return {
+    groups: [],
+    filtered: [],
+    loading: true,
+    showCreate: false,
+    submitting: false,
+    error: '',
+    search: '',
+    form: { name: '', nameserversRaw: '' },
+
+    get countLabel() {
+      const total = this.groups.length;
+      const shown = this.filtered.length;
+      if (this.search && shown !== total) return `${shown} of ${total}`;
+      return `${total} group${total !== 1 ? 's' : ''}`;
+    },
+
+    async load() {
+      this.loading = true;
+      try {
+        const resp = await fetch('/api/v1/nameservers', {
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Failed to load nameserver groups');
+        this.groups = await resp.json();
+      } catch (e) {
+        Alpine.store('toasts').error(e.message);
+        this.groups = [];
+      } finally {
+        this.loading = false;
+        this.filterGroups();
+      }
+    },
+
+    filterGroups() {
+      const q = this.search.toLowerCase();
+      if (!q) {
+        this.filtered = this.groups;
+        return;
+      }
+      this.filtered = this.groups.filter(g =>
+        g.name.toLowerCase().includes(q) ||
+        g.nameservers.some(ns => ns.toLowerCase().includes(q))
+      );
+    },
+
+    async createGroup() {
+      this.submitting = true;
+      this.error = '';
+      try {
+        const nameservers = this.form.nameserversRaw
+          .split(',')
+          .map(s => s.trim())
+          .filter(Boolean);
+        if (nameservers.length === 0) {
+          this.error = 'At least one nameserver is required';
+          return;
+        }
+        const resp = await fetch('/api/v1/nameservers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+          body: JSON.stringify({ name: this.form.name, nameservers }),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Request failed (${resp.status})`);
+        }
+        const name = this.form.name;
+        this.showCreate = false;
+        this.form = { name: '', nameserversRaw: '' };
+        Alpine.store('toasts').success(`Nameserver group "${name}" created`);
+        this.load();
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.submitting = false;
+      }
+    },
+
+    async deleteGroup(name) {
+      const ok = await Alpine.store('confirm').show({
+        title: 'Delete Nameserver Group',
+        message: `Delete nameserver group "${name}"? This group must have no domains assigned. Reassign or remove domains first.`,
+        confirmLabel: 'Delete',
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const resp = await fetch(`/api/v1/nameservers/${name}`, {
+          method: 'DELETE',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Delete failed (${resp.status})`);
+        }
+        Alpine.store('toasts').success(`Nameserver group "${name}" deleted`);
+        this.load();
+      } catch (e) {
+        Alpine.store('toasts').error(e.message || `Failed to delete "${name}"`);
+      }
+    }
+  };
+}
+</script>
+{{end}}

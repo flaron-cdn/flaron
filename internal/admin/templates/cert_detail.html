@@ -1,0 +1,143 @@
+{{define "content"}}
+<div x-data="certDetail()" x-init="load()" x-cloak>
+  <div class="card">
+    <div class="card__header">
+      <div class="card__header-left">
+        <nav class="breadcrumb" aria-label="Navigation">
+          <a class="breadcrumb__item" href="/certs"
+             hx-get="/fragment/certs" hx-target="#page-content" hx-push-url="/certs">Certificates</a>
+          <span class="breadcrumb__sep" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+          </span>
+          <span class="breadcrumb__item breadcrumb__item--current" aria-current="page">{{.CertDomain}}</span>
+        </nav>
+        <span class="card__title">Certificate Details</span>
+      </div>
+      {{if .Auth.IsAdmin}}
+      <div class="card__header-actions">
+        <button class="btn btn--primary btn--sm" @click="renewCert()" :disabled="renewing">
+          <span class="spinner" x-show="renewing"></span>
+          <svg x-show="!renewing" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          <span x-text="renewing ? 'Renewing…' : 'Renew'"></span>
+        </button>
+      </div>
+      {{end}}
+    </div>
+
+    <div class="card__body" x-show="loading">
+      <div class="skeleton skeleton--row"></div>
+      <div class="skeleton skeleton--row"></div>
+    </div>
+
+    <div class="card__body" x-show="!loading && cert">
+      <div class="detail-grid">
+        <div>
+          <div class="detail-grid__label">Domain</div>
+          <div class="detail-grid__value" x-text="cert?.domain"></div>
+        </div>
+        <div>
+          <div class="detail-grid__label">Issuer</div>
+          <div class="detail-grid__value" x-text="cert?.issuer"></div>
+        </div>
+        <div>
+          <div class="detail-grid__label">Expires</div>
+          <div class="detail-grid__value mono" x-text="cert?.expires_at"></div>
+        </div>
+        <div>
+          <div class="detail-grid__label">Days Remaining</div>
+          <div class="detail-grid__value">
+            <span class="badge" :class="'badge--' + (cert?.expiry_class || 'neutral')"
+                  x-text="(cert?.days_left || 0) + 'd'"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card__body" x-show="!loading && !cert">
+      <div class="table__empty">
+        <div class="table__empty-title">Certificate not found</div>
+        <div class="table__empty-desc">No certificate exists for this domain. It will be provisioned automatically when a site is added.</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card card--spaced" x-show="!loading">
+    <div class="card__header">
+      <span class="card__title">Related</span>
+    </div>
+    <div class="card__body">
+      <div class="entity-list">
+        <a class="entity-link"
+           :href="'/domains/' + domainName"
+           @click.prevent="htmx.ajax('GET', '/fragment/domains/' + domainName, { target: '#page-content', swap: 'innerHTML' }); history.pushState(null, '', '/domains/' + domainName)">
+          <span class="entity-link__icon">
+            <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="21" x2="9" y2="9"/></svg>
+          </span>
+          <span class="entity-link__name">Site</span>
+          <span class="entity-link__meta" x-text="domainName"></span>
+          <svg class="entity-link__arrow" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+        </a>
+        <a class="entity-link"
+           :href="'/dns/' + domainName"
+           @click.prevent="htmx.ajax('GET', '/fragment/dns/' + domainName + '/records', { target: '#page-content', swap: 'innerHTML' }); history.pushState(null, '', '/dns/' + domainName)">
+          <span class="entity-link__icon">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10"/></svg>
+          </span>
+          <span class="entity-link__name">DNS Records</span>
+          <span class="entity-link__meta" x-text="domainName"></span>
+          <svg class="entity-link__arrow" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+        </a>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+function certDetail() {
+  const domainName = '{{.CertDomain}}';
+  return {
+    domainName,
+    cert: null,
+    loading: true,
+    renewing: false,
+
+    async load() {
+      this.loading = true;
+      try {
+        const resp = await fetch('/api/v1/certs', {
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Failed to load certificates');
+        const certs = await resp.json();
+        this.cert = certs.find(c => c.domain === domainName) || null;
+      } catch (e) {
+        Alpine.store('toasts').error(e.message);
+      } finally {
+        this.loading = false;
+      }
+    },
+
+    async renewCert() {
+      if (this.renewing) return;
+      this.renewing = true;
+      try {
+        const resp = await fetch(`/api/v1/certs/${domainName}/renew`, {
+          method: 'POST',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Renewal failed`);
+        }
+        Alpine.store('toasts').success(`Certificate renewal triggered for ${domainName}`);
+        this.load();
+      } catch (e) {
+        Alpine.store('toasts').error(e.message);
+      } finally {
+        this.renewing = false;
+      }
+    }
+  };
+}
+</script>
+{{end}}

@@ -1,0 +1,375 @@
+{{define "content"}}
+<div x-data="originManager()" x-init="load()" x-cloak>
+  <div class="card">
+    <div class="card__header">
+      <span class="card__title">Origin Servers</span>
+      {{if .Auth.IsAdmin}}
+      <button class="btn btn--primary btn--sm" @click="openCreate()">
+        <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        Add origin
+      </button>
+      {{end}}
+    </div>
+
+    <div class="table__toolbar">
+      <input class="table__search" type="search" placeholder="Filter origins…"
+             x-model="search" @input="filterOrigins()">
+      <span class="table__count" x-text="countLabel"></span>
+    </div>
+
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr>
+            <th class="table__th--sortable" :class="{ 'is-active': sortCol === 'name', 'is-desc': sortCol === 'name' && sortDir === 'desc' }" @click="setSort('name')">
+              Name
+              <span class="table__sort-indicator" :class="{ 'is-desc': sortCol === 'name' && sortDir === 'desc' }">
+                <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+              </span>
+            </th>
+            <th class="table__th--sortable" :class="{ 'is-active': sortCol === 'address', 'is-desc': sortCol === 'address' && sortDir === 'desc' }" @click="setSort('address')">
+              Address
+              <span class="table__sort-indicator" :class="{ 'is-desc': sortCol === 'address' && sortDir === 'desc' }">
+                <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+              </span>
+            </th>
+            <th>Port</th>
+            <th>TLS</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          <template x-if="loading">
+            <tr>
+              <td colspan="5">
+                <div class="skeleton skeleton--row"></div>
+                <div class="skeleton skeleton--row"></div>
+                <div class="skeleton skeleton--row"></div>
+              </td>
+            </tr>
+          </template>
+          <template x-for="origin in sorted" :key="origin.name">
+            <tr>
+              <td>
+                <a class="table__name-link"
+                   :href="'/origins/' + origin.name"
+                   :hx-get="'/fragment/origins/' + origin.name"
+                   hx-target="#page-content"
+                   :hx-push-url="'/origins/' + origin.name"
+                   x-text="origin.name"></a>
+              </td>
+              <td><span class="mono text-sm" x-text="origin.address"></span></td>
+              <td><span class="mono text-sm" x-text="origin.port || 443"></span></td>
+              <td>
+                <span class="badge" :class="origin.tls ? 'badge--success' : 'badge--neutral'"
+                      x-text="origin.tls ? 'Enabled' : 'Off'"></span>
+              </td>
+              <td>
+                {{if .Auth.IsAdmin}}
+                <div class="table__actions">
+                  <button class="btn btn--ghost btn--sm"
+                          @click="openEdit(origin)"
+                          :aria-label="'Edit ' + origin.name">
+                    <svg viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+                  </button>
+                  <button class="btn btn--ghost btn--sm"
+                          @click="deleteOrigin(origin.name)"
+                          :aria-label="'Delete ' + origin.name">
+                    <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                  </button>
+                </div>
+                {{end}}
+              </td>
+            </tr>
+          </template>
+          <template x-if="!loading && sorted.length === 0">
+            <tr>
+              <td colspan="5">
+                <div class="table__empty">
+                  <div class="table__empty-icon">
+                    <svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><circle cx="6" cy="6" r="1"/><circle cx="6" cy="18" r="1"/></svg>
+                  </div>
+                  <div class="table__empty-title" x-text="search ? 'No matching origins' : 'No origin servers'"></div>
+                  <div class="table__empty-desc" x-text="search ? 'Try a different search term.' : 'Add your first origin server to route traffic to your backends.'"></div>
+                </div>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="slide-over" x-show="panel" x-transition:enter="slide-over--enter" x-transition:leave="slide-over--leave" @keydown.escape.window="closePanel()">
+    <div class="slide-over__backdrop" @click="closePanel()"></div>
+    <div class="slide-over__panel" x-transition:enter="slide-over__panel--enter" x-transition:enter-start="slide-over__panel--enter-start" x-transition:enter-end="slide-over__panel--enter-end" x-transition:leave="slide-over__panel--leave" x-transition:leave-start="slide-over__panel--leave-start" x-transition:leave-end="slide-over__panel--leave-end">
+      <div class="slide-over__header">
+        <h2 class="slide-over__title" x-text="editing ? 'Edit Origin' : 'Add Origin'"></h2>
+        <button class="btn btn--ghost btn--sm" @click="closePanel()" aria-label="Close">
+          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <form class="slide-over__body" @submit.prevent="submit()">
+        <div class="alert alert--danger" x-show="error" x-text="error"></div>
+
+        <div class="form__field">
+          <label class="form__label" for="origin-name">Name</label>
+          <input class="form__input" id="origin-name" type="text" x-model="form.name" :disabled="editing" placeholder="primary-backend" required autocomplete="off">
+          <div class="form__help">Unique identifier for this origin. Cannot be changed after creation.</div>
+        </div>
+
+        <div class="form__field">
+          <label class="form__label" for="origin-address">Primary address</label>
+          <input class="form__input" id="origin-address" type="text" x-model="form.address" placeholder="192.168.1.10 or origin.example.com" required autocomplete="off">
+          <div class="form__help">Primary IP or hostname. Used when no protocol-specific addresses are configured.</div>
+        </div>
+
+        <div class="form__field">
+          <label class="form__label" for="origin-port">Port</label>
+          <input class="form__input" id="origin-port" type="number" x-model.number="form.port" placeholder="443" min="1" max="65535" autocomplete="off">
+          <div class="form__help">Backend port. Defaults to 443 if TLS is enabled, 80 otherwise.</div>
+        </div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">IPv4 Addresses</div>
+
+        <div class="form__repeatable">
+          <template x-for="(addr, i) in form.ipv4_addresses" :key="i">
+            <div class="form__repeatable-row">
+              <div class="form__field">
+                <input class="form__input" type="text" x-model="form.ipv4_addresses[i]" placeholder="192.168.1.10" autocomplete="off">
+              </div>
+              <button class="btn btn--ghost btn--sm" type="button" @click="form.ipv4_addresses.splice(i, 1)" aria-label="Remove address">
+                <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              </button>
+            </div>
+          </template>
+          <button class="form__add-btn" type="button" @click="form.ipv4_addresses.push('')">
+            <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            Add IPv4 address
+          </button>
+        </div>
+        <div class="form__help">Additional IPv4 addresses for failover or load balancing.</div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">IPv6 Addresses</div>
+
+        <div class="form__repeatable">
+          <template x-for="(addr, i) in form.ipv6_addresses" :key="i">
+            <div class="form__repeatable-row">
+              <div class="form__field">
+                <input class="form__input" type="text" x-model="form.ipv6_addresses[i]" placeholder="2001:db8::1" autocomplete="off">
+              </div>
+              <button class="btn btn--ghost btn--sm" type="button" @click="form.ipv6_addresses.splice(i, 1)" aria-label="Remove address">
+                <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              </button>
+            </div>
+          </template>
+          <button class="form__add-btn" type="button" @click="form.ipv6_addresses.push('')">
+            <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            Add IPv6 address
+          </button>
+        </div>
+        <div class="form__help">IPv6 addresses. Used when the domain has IPv6 preferred enabled.</div>
+
+        <div class="form__divider"></div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">TLS</div>
+            <div class="form__help">Connect to origin over HTTPS.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="form.tls">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__conditional" x-show="form.tls" x-transition>
+          <div class="form__field">
+            <label class="form__label" for="origin-sni">SNI Hostname</label>
+            <input class="form__input" id="origin-sni" type="text" x-model="form.sni_hostname" placeholder="backend.internal" autocomplete="off">
+            <div class="form__help">Override the TLS SNI server name. Defaults to the origin address if empty.</div>
+          </div>
+        </div>
+
+        <div class="form__actions">
+          <button class="btn btn--ghost" type="button" @click="closePanel()">Cancel</button>
+          <button class="btn btn--primary" type="submit" :disabled="submitting">
+            <span class="spinner" x-show="submitting"></span>
+            <span x-text="submitting ? 'Saving…' : (editing ? 'Save Changes' : 'Create Origin')"></span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<script>
+const BLANK_ORIGIN_FORM = { name: '', address: '', port: 443, tls: true, sni_hostname: '', ipv4_addresses: [], ipv6_addresses: [] };
+
+function originManager() {
+  return {
+    origins: [],
+    filtered: [],
+    sorted: [],
+    loading: true,
+    panel: false,
+    editing: false,
+    submitting: false,
+    error: '',
+    search: '',
+    sortCol: 'name',
+    sortDir: 'asc',
+    form: { ...BLANK_ORIGIN_FORM },
+
+    get countLabel() {
+      const total = this.origins.length;
+      const shown = this.sorted.length;
+      if (this.search && shown !== total) return `${shown} of ${total}`;
+      return `${total} origin${total !== 1 ? 's' : ''}`;
+    },
+
+    setSort(col) {
+      if (this.sortCol === col) {
+        this.sortDir = this.sortDir === 'asc' ? 'desc' : 'asc';
+      } else {
+        this.sortCol = col;
+        this.sortDir = 'asc';
+      }
+      this.applySort();
+    },
+
+    filterOrigins() {
+      const q = this.search.toLowerCase();
+      if (!q) {
+        this.filtered = this.origins;
+      } else {
+        this.filtered = this.origins.filter(o =>
+          o.name.toLowerCase().includes(q) ||
+          o.address.toLowerCase().includes(q)
+        );
+      }
+      this.applySort();
+    },
+
+    applySort() {
+      const col = this.sortCol;
+      const dir = this.sortDir;
+      this.sorted = [...this.filtered].sort((a, b) => {
+        const av = (a[col] || '').toString().toLowerCase();
+        const bv = (b[col] || '').toString().toLowerCase();
+        const cmp = av.localeCompare(bv, undefined, { sensitivity: 'base' });
+        return dir === 'desc' ? -cmp : cmp;
+      });
+    },
+
+    async load() {
+      this.loading = true;
+      try {
+        const resp = await fetch('/api/v1/origins', {
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Failed to load origins');
+        this.origins = await resp.json();
+      } catch (e) {
+        Alpine.store('toasts').error(e.message);
+        this.origins = [];
+      } finally {
+        this.loading = false;
+        this.filterOrigins();
+      }
+    },
+
+    openCreate() {
+      this.editing = false;
+      this.error = '';
+      this.form = { ...BLANK_ORIGIN_FORM };
+      this.panel = true;
+    },
+
+    openEdit(origin) {
+      this.editing = true;
+      this.error = '';
+      this.form = {
+        name: origin.name,
+        address: origin.address,
+        port: origin.port || 443,
+        tls: !!origin.tls,
+        sni_hostname: origin.sni_hostname || '',
+        ipv4_addresses: [...(origin.ipv4_addresses || [])],
+        ipv6_addresses: [...(origin.ipv6_addresses || [])],
+      };
+      this.panel = true;
+    },
+
+    closePanel() {
+      this.panel = false;
+    },
+
+    async submit() {
+      this.submitting = true;
+      this.error = '';
+      try {
+        const method = this.editing ? 'PUT' : 'POST';
+        const url = this.editing
+          ? `/api/v1/origins/${this.form.name}`
+          : '/api/v1/origins';
+        const body = {
+          name: this.form.name,
+          address: this.form.address,
+          port: this.form.port,
+          tls: this.form.tls,
+          sni_hostname: this.form.tls ? this.form.sni_hostname : '',
+          ipv4_addresses: (this.form.ipv4_addresses || []).filter(a => a.trim()),
+          ipv6_addresses: (this.form.ipv6_addresses || []).filter(a => a.trim()),
+        };
+        const resp = await fetch(url, {
+          method,
+          headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+          body: JSON.stringify(body),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Request failed (${resp.status})`);
+        }
+        const msg = this.editing ? `${this.form.name} updated` : `${this.form.name} created`;
+        this.closePanel();
+        Alpine.store('toasts').success(msg);
+        this.load();
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.submitting = false;
+      }
+    },
+
+    async deleteOrigin(name) {
+      const ok = await Alpine.store('confirm').show({
+        title: 'Delete Origin',
+        message: `Delete origin "${name}"? This origin must not be referenced by any domains. Reassign domains first.`,
+        confirmLabel: 'Delete',
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const resp = await fetch(`/api/v1/origins/${name}`, {
+          method: 'DELETE',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Delete failed (${resp.status})`);
+        }
+        Alpine.store('toasts').success(`Origin "${name}" deleted`);
+        this.load();
+      } catch (e) {
+        Alpine.store('toasts').error(e.message || `Failed to delete "${name}"`);
+      }
+    }
+  };
+}
+</script>
+{{end}}

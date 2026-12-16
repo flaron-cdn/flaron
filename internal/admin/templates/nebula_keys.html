@@ -1,0 +1,348 @@
+{{define "content"}}
+<div class="card card--spaced" x-data="deployKeyManager()" x-cloak>
+  <div class="card__header">
+    <span class="card__title">Deploy Keys</span>
+    <button class="btn btn--primary btn--sm" @click="showCreate = !showCreate">
+      <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      Create key
+    </button>
+  </div>
+
+  <div class="inline-form" x-show="showCreate" x-transition>
+    <form class="inline-form__row" @submit.prevent="createKey()">
+      <div class="alert alert--danger" x-show="error" x-text="error"></div>
+      <div class="inline-form__fields">
+        <div class="form__field">
+          <label class="form__label" for="dk-desc">Description</label>
+          <input class="form__input" id="dk-desc" type="text" x-model="form.description" placeholder="GitHub Actions deploy key" autocomplete="off">
+        </div>
+        <div class="form__field" x-data="siteTagInput()" x-effect="syncFromParent(form.allowed_sites_str)">
+          <label class="form__label">Allowed sites</label>
+          <div class="tag-input" @click="$refs.siteField.focus()">
+            <template x-for="(tag, i) in tags" :key="i">
+              <span class="tag-input__chip" :class="tag === '*' ? 'tag-input__chip--access' : ''">
+                <span x-text="tag === '*' ? 'All sites' : tag"></span>
+                <button class="tag-input__chip-remove" type="button" @click.stop="removeTag(i); form.allowed_sites_str = serializeTags()" :aria-label="'Remove ' + tag">
+                  <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+              </span>
+            </template>
+            <input class="tag-input__field" type="text"
+                   x-ref="siteField"
+                   x-model="tagQuery"
+                   @input="showSuggestions()"
+                   @keydown.enter.prevent="addFromInput(); form.allowed_sites_str = serializeTags()"
+                   @keydown.backspace="if (!tagQuery && tags.length > 0) { removeTag(tags.length - 1); form.allowed_sites_str = serializeTags() }"
+                   @keydown.escape="dropdownOpen = false"
+                   @keydown.arrow-down.prevent="highlightNext()"
+                   @keydown.arrow-up.prevent="highlightPrev()"
+                   @blur="setTimeout(() => dropdownOpen = false, 150)"
+                   placeholder="Type a site ID…"
+                   autocomplete="off">
+            <div class="tag-input__dropdown" x-show="dropdownOpen && filtered.length > 0" x-transition>
+              <template x-for="(opt, oi) in filtered" :key="oi">
+                <button class="tag-input__option" type="button"
+                        :class="{ 'is-highlighted': highlightIdx === oi }"
+                        @mousedown.prevent="addTag(opt); form.allowed_sites_str = serializeTags()">
+                  <span x-text="opt === '*' ? '* (All sites)' : opt"></span>
+                </button>
+              </template>
+            </div>
+          </div>
+          <div class="form__help">Restrict which sites this key can deploy to. Leave as "All sites" for unrestricted access.</div>
+        </div>
+      </div>
+      <div class="inline-form__actions">
+        <button class="btn btn--ghost btn--sm" type="button" @click="showCreate = false; error = ''">Cancel</button>
+        <button class="btn btn--primary btn--sm" type="submit" :disabled="submitting">
+          <span class="spinner" x-show="submitting"></span>
+          <span x-text="submitting ? 'Creating…' : 'Create Key'"></span>
+        </button>
+      </div>
+    </form>
+  </div>
+
+  <!-- key display modal -->
+  <div class="modal" x-show="newKey" @keydown.escape.window="newKey = ''">
+    <div class="modal__backdrop" @click="newKey = ''"></div>
+    <div class="modal__content" x-transition>
+      <div class="modal__header">
+        <h3 class="modal__title">Deploy Key Created</h3>
+        <button class="btn btn--ghost btn--sm" @click="newKey = ''" aria-label="Close">
+          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal__body">
+        <div class="alert alert--warning">This key will only be shown once. Copy it now.</div>
+        <div class="key-display">
+          <code class="key-display__value" x-text="newKey"></code>
+          <button class="btn btn--ghost btn--sm" @click="copyKey()" :class="{ 'is-copied': keyCopied }" aria-label="Copy key">
+            <svg x-show="!keyCopied" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <svg x-show="keyCopied" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>
+            <span x-text="keyCopied ? 'Copied' : 'Copy'"></span>
+          </button>
+        </div>
+        <div class="form__help">Use this key as the <code>FLARON_DEPLOY_KEY</code> secret in your GitHub Actions workflow.</div>
+      </div>
+      <div class="modal__footer">
+        <button class="btn btn--primary" @click="newKey = ''">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>Key ID</th>
+          <th>Owner</th>
+          <th>Description</th>
+          <th>Allowed sites</th>
+          <th>Created</th>
+          <th>Last used</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        <template x-if="loading">
+          <tr>
+            <td colspan="7">
+              <div class="skeleton skeleton--row"></div>
+              <div class="skeleton skeleton--row"></div>
+            </td>
+          </tr>
+        </template>
+        <template x-if="keys.length === 0 && !loading">
+          <tr>
+            <td colspan="7">
+              <div class="table__empty">
+                <div class="table__empty-title">No deploy keys</div>
+                <div class="table__empty-desc">Create a deploy key to allow GitHub Actions or other CI systems to publish static sites via the Nebula API.</div>
+              </div>
+            </td>
+          </tr>
+        </template>
+        <template x-for="k in keys" :key="k.key_id">
+          <tr>
+            <td><code class="mono text-sm" x-text="k.key_id"></code></td>
+            <td class="text-sm" x-text="k.owner || '-'"></td>
+            <td class="text-sm" x-text="k.description || '-'"></td>
+            <td class="text-sm">
+              <template x-if="!k.allowed_sites || k.allowed_sites.length === 0">
+                <span class="badge badge--neutral">All sites</span>
+              </template>
+              <template x-if="k.allowed_sites && k.allowed_sites.length > 0">
+                <span>
+                  <template x-for="site in k.allowed_sites" :key="site">
+                    <span class="badge badge--neutral" x-text="site"></span>
+                  </template>
+                </span>
+              </template>
+            </td>
+            <td class="text-sm" x-text="k.created_at ? new Date(k.created_at).toLocaleDateString() : '-'"></td>
+            <td class="text-sm" x-text="k.last_used ? new Date(k.last_used).toLocaleDateString() : 'Never'"></td>
+            <td>
+              <div class="table__actions">
+                <button class="btn btn--ghost btn--sm" @click="revokeKey(k.key_id)" aria-label="Revoke key">
+                  <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                </button>
+              </div>
+            </td>
+          </tr>
+        </template>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+let _availableSiteIDs = null;
+async function fetchAvailableSiteIDs() {
+  if (_availableSiteIDs) return _availableSiteIDs;
+  try {
+    const resp = await fetch('/api/v1/domains', { headers: { 'X-Flaron-Admin': '1' } });
+    if (resp.ok) {
+      const list = await resp.json();
+      _availableSiteIDs = ['*', ...list.map(d => d.site_id || d.id || d.domain).filter(Boolean)];
+      return _availableSiteIDs;
+    }
+  } catch {}
+  _availableSiteIDs = ['*'];
+  return _availableSiteIDs;
+}
+
+function siteTagInput() {
+  return {
+    tags: ['*'],
+    tagQuery: '',
+    allSites: [],
+    dropdownOpen: false,
+    highlightIdx: -1,
+    _lastSynced: '',
+
+    get filtered() {
+      const q = this.tagQuery.toLowerCase().trim();
+      return this.allSites.filter(s =>
+        !this.tags.includes(s) &&
+        (!q || s.toLowerCase().includes(q)) &&
+        !(this.tags.includes('*') && s !== '*')
+      );
+    },
+
+    async init() {
+      this.allSites = await fetchAvailableSiteIDs();
+    },
+
+    syncFromParent(str) {
+      if (str === this._lastSynced) return;
+      this._lastSynced = str;
+      const s = (str || '*').trim();
+      this.tags = s === '*' ? ['*'] : s.split(',').map(d => d.trim()).filter(Boolean);
+    },
+
+    serializeTags() {
+      const val = this.tags.length === 0 ? '*' : this.tags.join(', ');
+      this._lastSynced = val;
+      return val;
+    },
+
+    addTag(val) {
+      const v = val.trim();
+      if (!v || this.tags.includes(v)) return;
+      if (v === '*') {
+        this.tags = ['*'];
+      } else {
+        this.tags = this.tags.filter(t => t !== '*');
+        this.tags.push(v);
+      }
+      this.tagQuery = '';
+      this.dropdownOpen = false;
+      this.highlightIdx = -1;
+    },
+
+    addFromInput() {
+      if (this.highlightIdx >= 0 && this.highlightIdx < this.filtered.length) {
+        this.addTag(this.filtered[this.highlightIdx]);
+      } else if (this.tagQuery.trim()) {
+        this.addTag(this.tagQuery);
+      }
+    },
+
+    removeTag(i) {
+      this.tags.splice(i, 1);
+    },
+
+    showSuggestions() {
+      this.dropdownOpen = this.tagQuery.length > 0 || this.filtered.length > 0;
+      this.highlightIdx = -1;
+    },
+
+    highlightNext() {
+      if (!this.dropdownOpen) { this.dropdownOpen = true; return; }
+      this.highlightIdx = Math.min(this.highlightIdx + 1, this.filtered.length - 1);
+    },
+
+    highlightPrev() {
+      this.highlightIdx = Math.max(this.highlightIdx - 1, -1);
+      if (this.highlightIdx < 0) this.dropdownOpen = false;
+    },
+  };
+}
+
+function deployKeyManager() {
+  return {
+    keys: [],
+    loading: true,
+    showCreate: false,
+    submitting: false,
+    error: '',
+    newKey: '',
+    keyCopied: false,
+    form: { description: '', allowed_sites_str: '*' },
+
+    async copyKey() {
+      try {
+        await navigator.clipboard.writeText(this.newKey);
+        this.keyCopied = true;
+        Alpine.store('toasts').success('Deploy key copied to clipboard');
+        setTimeout(() => { this.keyCopied = false; }, 2000);
+      } catch (e) {
+        Alpine.store('toasts').error('Copy failed - select the key and copy manually');
+      }
+    },
+
+    parseAllowedSites() {
+      const s = (this.form.allowed_sites_str || '*').trim();
+      if (!s || s === '*') return [];
+      return s.split(',').map(d => d.trim()).filter(Boolean);
+    },
+
+    async init() {
+      try {
+        const resp = await fetch('/api/v1/keys', { headers: { 'X-Flaron-Admin': '1' } });
+        if (resp.ok) {
+          const all = await resp.json();
+          this.keys = all.filter(k => k.scopes && k.scopes.includes('deploy_sites'));
+        }
+      } catch (e) {
+        console.warn('deploy key list fetch failed:', e);
+      }
+      this.loading = false;
+    },
+
+    async createKey() {
+      this.submitting = true;
+      this.error = '';
+      try {
+        const body = {
+          description: this.form.description,
+          scopes: ['deploy_sites'],
+        };
+        const sites = this.parseAllowedSites();
+        if (sites.length > 0) body.allowed_sites = sites;
+
+        const resp = await fetch('/api/v1/keys', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+          body: JSON.stringify(body),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Request failed (${resp.status})`);
+        }
+        const data = await resp.json();
+        this.newKey = data.plaintext_key;
+        this.showCreate = false;
+        this.form = { description: '', allowed_sites_str: '*' };
+        this.keys.push(data);
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.submitting = false;
+      }
+    },
+
+    async revokeKey(keyId) {
+      const ok = await Alpine.store('confirm').show({
+        title: 'Revoke Deploy Key',
+        message: `Revoke deploy key ${keyId}? Any CI pipelines using this key will stop working immediately. This cannot be undone.`,
+        confirmLabel: 'Revoke',
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const resp = await fetch(`/api/v1/keys/${keyId}`, {
+          method: 'DELETE',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Revoke failed');
+        this.keys = this.keys.filter(k => k.key_id !== keyId);
+        Alpine.store('toasts').success('Deploy key revoked');
+      } catch (e) {
+        Alpine.store('toasts').error(e.message || 'Failed to revoke key');
+      }
+    },
+  };
+}
+</script>
+{{end}}

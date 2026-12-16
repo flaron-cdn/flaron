@@ -1,0 +1,1023 @@
+package config
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+
+	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+)
+
+// Store provides thread-safe read access to the in-memory config state.
+// Writes happen only through Raft FSM Apply — never directly.
+type Store struct {
+	mu sync.RWMutex
+
+	domains             map[string]*pb.DomainConfig
+	origins             map[string]*pb.OriginServer
+	dnsZones            map[string]*pb.ZoneConfig
+	dnsRecords          map[string][]*pb.DNSRecord // keyed by "zone:name:type"
+	edgeNodes           map[string]*pb.EdgeNode
+	geoRouting          *pb.GeoRoutingConfig
+	certMeta            map[string]*pb.CertMetadata
+	renewalLocks        map[string]*pb.CertRenewalLock
+	wafConfig           *pb.WAFConfig
+	users               map[string]*pb.User
+	apiKeys             map[string]*pb.APIKey
+	global              *pb.GlobalSettings
+	nameserverGroups    map[string]*pb.NameserverGroup
+	auroraRuleSets      map[string]*pb.AuroraRuleSet
+	auroraMaps          map[string]*pb.AuroraMapEntry // keyed by "domain:name"
+	flares              map[string]*pb.FlareConfig
+	domainSecrets       map[string]map[string][]byte // domain → key → encrypted_value
+	nebulaDeployments   map[string]*pb.NebulaDeployment
+	nebulaRetention     map[string]*pb.NebulaSiteRetention
+	quasarBuckets       map[string]*pb.BucketConfig
+	quasarClusterConfig *pb.QuasarClusterConfig
+	raftIndex           uint64
+}
+
+func NewStore() *Store {
+	return &Store{
+		domains:           make(map[string]*pb.DomainConfig),
+		origins:           make(map[string]*pb.OriginServer),
+		dnsZones:          make(map[string]*pb.ZoneConfig),
+		dnsRecords:        make(map[string][]*pb.DNSRecord),
+		edgeNodes:         make(map[string]*pb.EdgeNode),
+		certMeta:          make(map[string]*pb.CertMetadata),
+		renewalLocks:      make(map[string]*pb.CertRenewalLock),
+		users:             make(map[string]*pb.User),
+		apiKeys:           make(map[string]*pb.APIKey),
+		nameserverGroups:  make(map[string]*pb.NameserverGroup),
+		auroraRuleSets:    make(map[string]*pb.AuroraRuleSet),
+		auroraMaps:        make(map[string]*pb.AuroraMapEntry),
+		flares:            make(map[string]*pb.FlareConfig),
+		domainSecrets:     make(map[string]map[string][]byte),
+		nebulaDeployments: make(map[string]*pb.NebulaDeployment),
+		nebulaRetention:   make(map[string]*pb.NebulaSiteRetention),
+		quasarBuckets:     make(map[string]*pb.BucketConfig),
+	}
+}
+
+// --- Read methods (RLock) ---
+
+func (s *Store) GetDomain(domain string) (*pb.DomainConfig, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, ok := s.domains[domain]
+	return d, ok
+}
+
+func (s *Store) ListDomains() []*pb.DomainConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.DomainConfig, 0, len(s.domains))
+	for _, d := range s.domains {
+		result = append(result, d)
+	}
+	return result
+}
+
+func (s *Store) GetOrigin(name string) (*pb.OriginServer, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	o, ok := s.origins[name]
+	return o, ok
+}
+
+func (s *Store) GetDNSZone(zone string) (*pb.ZoneConfig, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	z, ok := s.dnsZones[zone]
+	return z, ok
+}
+
+func (s *Store) ListDNSZones() []*pb.ZoneConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.ZoneConfig, 0, len(s.dnsZones))
+	for _, z := range s.dnsZones {
+		result = append(result, z)
+	}
+	return result
+}
+
+func (s *Store) GetDNSRecords(zone, name string, rtype pb.DNSRecordType) []*pb.DNSRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	key := dnsRecordKey(zone, name, rtype)
+	return s.dnsRecords[key]
+}
+
+func (s *Store) GetAllDNSRecordsForZone(zone string) []*pb.DNSRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var result []*pb.DNSRecord
+	for _, records := range s.dnsRecords {
+		for _, r := range records {
+			if r.Zone == zone {
+				result = append(result, r)
+			}
+		}
+	}
+	return result
+}
+
+func (s *Store) GetEdgeNode(id string) (*pb.EdgeNode, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n, ok := s.edgeNodes[id]
+	return n, ok
+}
+
+func (s *Store) ListEdgeNodes() []*pb.EdgeNode {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.EdgeNode, 0, len(s.edgeNodes))
+	for _, n := range s.edgeNodes {
+		result = append(result, n)
+	}
+	return result
+}
+
+func (s *Store) GetGeoRouting() *pb.GeoRoutingConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.geoRouting
+}
+
+func (s *Store) GetCertMeta(domain string) (*pb.CertMetadata, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c, ok := s.certMeta[domain]
+	return c, ok
+}
+
+func (s *Store) ListCertMeta() []*pb.CertMetadata {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.CertMetadata, 0, len(s.certMeta))
+	for _, c := range s.certMeta {
+		result = append(result, c)
+	}
+	return result
+}
+
+func (s *Store) GetRenewalLock(domain string) (*pb.CertRenewalLock, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	l, ok := s.renewalLocks[domain]
+	return l, ok
+}
+
+func (s *Store) GetWAFConfig() *pb.WAFConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.wafConfig
+}
+
+func (s *Store) GetUser(username string) (*pb.User, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	u, ok := s.users[username]
+	return u, ok
+}
+
+func (s *Store) ListUsers() []*pb.User {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.User, 0, len(s.users))
+	for _, u := range s.users {
+		result = append(result, u)
+	}
+	return result
+}
+
+func (s *Store) GetAPIKey(keyID string) (*pb.APIKey, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	k, ok := s.apiKeys[keyID]
+	return k, ok
+}
+
+func (s *Store) ListAPIKeys() []*pb.APIKey {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.APIKey, 0, len(s.apiKeys))
+	for _, k := range s.apiKeys {
+		result = append(result, k)
+	}
+	return result
+}
+
+func (s *Store) GetNameserverGroup(name string) (*pb.NameserverGroup, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	g, ok := s.nameserverGroups[name]
+	return g, ok
+}
+
+func (s *Store) ListNameserverGroups() []*pb.NameserverGroup {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.NameserverGroup, 0, len(s.nameserverGroups))
+	for _, g := range s.nameserverGroups {
+		result = append(result, g)
+	}
+	return result
+}
+
+func (s *Store) GetGlobalSettings() *pb.GlobalSettings {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.global
+}
+
+func (s *Store) GetAuroraRuleSet(domain string) (*pb.AuroraRuleSet, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rs, ok := s.auroraRuleSets[domain]
+	return rs, ok
+}
+
+func (s *Store) ListAuroraRuleSets() []*pb.AuroraRuleSet {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.AuroraRuleSet, 0, len(s.auroraRuleSets))
+	for _, rs := range s.auroraRuleSets {
+		result = append(result, rs)
+	}
+	return result
+}
+
+func (s *Store) ListAuroraMaps() []*pb.AuroraMapEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.AuroraMapEntry, 0, len(s.auroraMaps))
+	for _, m := range s.auroraMaps {
+		result = append(result, m)
+	}
+	return result
+}
+
+func (s *Store) GetFlare(id string) (*pb.FlareConfig, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	f, ok := s.flares[id]
+	return f, ok
+}
+
+func (s *Store) ListFlares() []*pb.FlareConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.FlareConfig, 0, len(s.flares))
+	for _, f := range s.flares {
+		result = append(result, f)
+	}
+	return result
+}
+
+func (s *Store) ListFlaresForDomain(domain string) []*pb.FlareConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var result []*pb.FlareConfig
+	for _, f := range s.flares {
+		if f.Domain == domain {
+			result = append(result, f)
+		}
+	}
+	return result
+}
+
+// GetNebulaDeployment returns the active deployment for a site, or nil if none.
+func (s *Store) GetNebulaDeployment(siteID string) (*pb.NebulaDeployment, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, ok := s.nebulaDeployments[siteID]
+	return d, ok
+}
+
+// ListNebulaDeployments returns all active deployments across sites.
+func (s *Store) ListNebulaDeployments() []*pb.NebulaDeployment {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.NebulaDeployment, 0, len(s.nebulaDeployments))
+	for _, d := range s.nebulaDeployments {
+		result = append(result, d)
+	}
+	return result
+}
+
+// GetNebulaSiteRetention returns the retention table for a site, or nil if none.
+func (s *Store) GetNebulaSiteRetention(siteID string) (*pb.NebulaSiteRetention, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.nebulaRetention[siteID]
+	return r, ok
+}
+
+// ListNebulaSiteRetentions returns all per-site retention tables.
+func (s *Store) ListNebulaSiteRetentions() []*pb.NebulaSiteRetention {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.NebulaSiteRetention, 0, len(s.nebulaRetention))
+	for _, r := range s.nebulaRetention {
+		result = append(result, r)
+	}
+	return result
+}
+
+// HashesInUse returns the set of every content hash referenced by any site
+// in the ACTIVE state. The reaper uses this for the cross-site safety check
+// before unlinking a blob from disk.
+func (s *Store) HashesInUse() map[string]struct{} {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]struct{})
+	for _, sr := range s.nebulaRetention {
+		for hash, entry := range sr.Entries {
+			if entry.State == pb.RetentionState_ACTIVE {
+				out[hash] = struct{}{}
+			}
+		}
+	}
+	return out
+}
+
+func (s *Store) RaftIndex() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.raftIndex
+}
+
+// --- Write methods (called only from FSM Apply, under full Lock) ---
+
+func (s *Store) SetDomain(d *pb.DomainConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.domains[d.Domain] = d
+}
+
+func (s *Store) DeleteDomain(domain string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.domains, domain)
+}
+
+func (s *Store) SetOrigin(o *pb.OriginServer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.origins[o.Name] = o
+}
+
+func (s *Store) ListOrigins() []*pb.OriginServer {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.OriginServer, 0, len(s.origins))
+	for _, o := range s.origins {
+		result = append(result, o)
+	}
+	return result
+}
+
+func (s *Store) DeleteOrigin(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.origins, name)
+}
+
+func (s *Store) SetDNSZone(z *pb.ZoneConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dnsZones[z.Zone] = z
+}
+
+func (s *Store) DeleteDNSZone(zone string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.dnsZones, zone)
+}
+
+func (s *Store) DeleteDNSRecordsForZone(zone string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, records := range s.dnsRecords {
+		if len(records) > 0 && records[0].Zone == zone {
+			delete(s.dnsRecords, key)
+		}
+	}
+}
+
+func (s *Store) SetDNSRecord(r *pb.DNSRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := dnsRecordKey(r.Zone, r.Name, r.Type)
+
+	// Single-valued RRsets always replace the existing entry.
+	switch r.Type {
+	case pb.DNSRecordType_CNAME, pb.DNSRecordType_DYNA:
+		s.dnsRecords[key] = []*pb.DNSRecord{r}
+		return
+	}
+
+	// Multi-valued RRsets (A, AAAA, MX, TXT, SRV, NS, CAA) accumulate distinct
+	// rdata values under the same (zone, name, type) key while deduplicating
+	// updates to the same rdata (copy-on-write so concurrent readers never race).
+	existing := s.dnsRecords[key]
+	rdataKey := dnsRecordRdataKey(r)
+	updated := make([]*pb.DNSRecord, len(existing), len(existing)+1)
+	copy(updated, existing)
+	for i, cur := range updated {
+		if dnsRecordRdataKey(cur) == rdataKey {
+			updated[i] = r
+			s.dnsRecords[key] = updated
+			return
+		}
+	}
+	s.dnsRecords[key] = append(updated, r)
+}
+
+func (s *Store) DeleteDNSRecord(zone, name string, rtype pb.DNSRecordType) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := dnsRecordKey(zone, name, rtype)
+	delete(s.dnsRecords, key)
+}
+
+func (s *Store) SetEdgeNode(n *pb.EdgeNode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.edgeNodes[n.Id] = n
+}
+
+func (s *Store) DeleteEdgeNode(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.edgeNodes, id)
+}
+
+func (s *Store) SetGeoRouting(g *pb.GeoRoutingConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.geoRouting = g
+}
+
+func (s *Store) SetCertMeta(c *pb.CertMetadata) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.certMeta[c.Domain] = c
+}
+
+func (s *Store) DeleteCertMeta(domain string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.certMeta, domain)
+}
+
+func (s *Store) SetRenewalLock(l *pb.CertRenewalLock) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.renewalLocks[l.Domain] = l
+}
+
+func (s *Store) DeleteRenewalLock(domain string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.renewalLocks, domain)
+}
+
+func (s *Store) SetWAFConfig(w *pb.WAFConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.wafConfig = w
+}
+
+func (s *Store) SetUser(u *pb.User) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.users[u.Username] = u
+}
+
+func (s *Store) DeleteUser(username string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.users, username)
+	for id, k := range s.apiKeys {
+		if k.Owner == username {
+			delete(s.apiKeys, id)
+		}
+	}
+}
+
+func (s *Store) SetAPIKey(k *pb.APIKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.apiKeys[k.KeyId] = k
+}
+
+func (s *Store) DeleteAPIKey(keyID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.apiKeys, keyID)
+}
+
+func (s *Store) SetNameserverGroup(g *pb.NameserverGroup) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nameserverGroups[g.Name] = g
+}
+
+func (s *Store) DeleteNameserverGroup(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.nameserverGroups, name)
+}
+
+func (s *Store) SetGlobalSettings(g *pb.GlobalSettings) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.global = g
+}
+
+func (s *Store) SetAuroraRuleSet(rs *pb.AuroraRuleSet) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.auroraRuleSets[rs.Domain] = rs
+}
+
+func (s *Store) DeleteAuroraRuleSet(domain string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.auroraRuleSets, domain)
+}
+
+func (s *Store) SetAuroraMap(m *pb.AuroraMapEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := m.Domain + ":" + m.Name
+	s.auroraMaps[key] = m
+}
+
+func (s *Store) DeleteAuroraMap(domain, name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.auroraMaps, domain+":"+name)
+}
+
+func (s *Store) SetFlare(f *pb.FlareConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flares[f.Id] = f
+}
+
+func (s *Store) DeleteFlare(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.flares, id)
+}
+
+// SetNebulaDeployment stores the active deployment for a site, replacing any
+// previous entry. Called only from FSM Apply under full Lock.
+func (s *Store) SetNebulaDeployment(d *pb.NebulaDeployment) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nebulaDeployments[d.SiteId] = d
+}
+
+// DeleteNebulaDeployment removes the active deployment for a site.
+func (s *Store) DeleteNebulaDeployment(siteID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.nebulaDeployments, siteID)
+}
+
+// SetNebulaSiteRetention stores the per-site retention table.
+func (s *Store) SetNebulaSiteRetention(r *pb.NebulaSiteRetention) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nebulaRetention[r.SiteId] = r
+}
+
+// DeleteNebulaSiteRetention removes the per-site retention table.
+func (s *Store) DeleteNebulaSiteRetention(siteID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.nebulaRetention, siteID)
+}
+
+// --- Quasar bucket methods ---
+
+func (s *Store) GetBucket(id string) (*pb.BucketConfig, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	bc, ok := s.quasarBuckets[id]
+	return bc, ok
+}
+
+func (s *Store) SetBucket(bc *pb.BucketConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.quasarBuckets[bc.Id] = bc
+}
+
+func (s *Store) DeleteBucket(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.quasarBuckets, id)
+}
+
+func (s *Store) ListBuckets() []*pb.BucketConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.BucketConfig, 0, len(s.quasarBuckets))
+	for _, bc := range s.quasarBuckets {
+		result = append(result, bc)
+	}
+	return result
+}
+
+func (s *Store) GetQuasarClusterConfig() *pb.QuasarClusterConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.quasarClusterConfig
+}
+
+func (s *Store) SetQuasarClusterConfig(cfg *pb.QuasarClusterConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.quasarClusterConfig = cfg
+}
+
+// AppendQuasarSnapshotBytes appends quasar state (fields 22/23) to the given
+// snapshot bytes produced by proto.Marshal. Returns the extended byte slice.
+func (s *Store) AppendQuasarSnapshotBytes(base []byte) ([]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return pb.AppendQuasarSnapshotBytes(base, s.quasarBuckets, s.quasarClusterConfig)
+}
+
+// RestoreQuasarState parses quasar state from the unknown fields of a
+// deserialized pb.Snapshot. unknown should be snap.ProtoReflect().GetUnknown().
+func (s *Store) RestoreQuasarState(unknown []byte) error {
+	if len(unknown) == 0 {
+		return nil
+	}
+	buckets, clusterCfg, err := pb.ParseQuasarSnapshotBytes(unknown)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(buckets) > 0 {
+		s.quasarBuckets = buckets
+	}
+	if clusterCfg != nil {
+		s.quasarClusterConfig = clusterCfg
+	}
+	return nil
+}
+
+func (s *Store) SetDomainSecret(domain, key string, encryptedValue []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dm, ok := s.domainSecrets[domain]
+	if !ok {
+		dm = make(map[string][]byte)
+		s.domainSecrets[domain] = dm
+	}
+	dm[key] = encryptedValue
+}
+
+func (s *Store) DeleteDomainSecret(domain, key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dm, ok := s.domainSecrets[domain]
+	if !ok {
+		return
+	}
+	delete(dm, key)
+	if len(dm) == 0 {
+		delete(s.domainSecrets, domain)
+	}
+}
+
+func (s *Store) GetDomainSecret(domain, key string) ([]byte, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	dm, ok := s.domainSecrets[domain]
+	if !ok {
+		return nil, false
+	}
+	v, ok := dm[key]
+	return v, ok
+}
+
+func (s *Store) ListDomainSecretKeys(domain string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	dm, ok := s.domainSecrets[domain]
+	if !ok {
+		return nil
+	}
+	keys := make([]string, 0, len(dm))
+	for k := range dm {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+func (s *Store) GetDomainSecrets() map[string]map[string][]byte {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make(map[string]map[string][]byte, len(s.domainSecrets))
+	for d, dm := range s.domainSecrets {
+		cp := make(map[string][]byte, len(dm))
+		for k, v := range dm {
+			cp[k] = v
+		}
+		result[d] = cp
+	}
+	return result
+}
+
+func (s *Store) GetHaloConfig(domain string) (*pb.HaloConfig, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, ok := s.domains[domain]
+	if !ok || d.Halo == nil {
+		return nil, false
+	}
+	return d.Halo, true
+}
+
+func (s *Store) IsHaloEnabled(domain string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, ok := s.domains[domain]
+	if !ok || d.Halo == nil {
+		return false
+	}
+	return d.Halo.Enabled
+}
+
+func (s *Store) GetHaloUser(domain, username string) (*pb.HaloUser, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, ok := s.domains[domain]
+	if !ok || d.Halo == nil {
+		return nil, false
+	}
+	for _, u := range d.Halo.Users {
+		if u.Username == username {
+			return u, true
+		}
+	}
+	return nil, false
+}
+
+func (s *Store) SetRaftIndex(idx uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.raftIndex = idx
+}
+
+// Snapshot returns a protobuf Snapshot of the full store state.
+func (s *Store) Snapshot() *pb.Snapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	snap := &pb.Snapshot{
+		Domains:             make(map[string]*pb.DomainConfig, len(s.domains)),
+		Origins:             make(map[string]*pb.OriginServer, len(s.origins)),
+		DnsZones:            make(map[string]*pb.ZoneConfig, len(s.dnsZones)),
+		EdgeNodes:           make(map[string]*pb.EdgeNode, len(s.edgeNodes)),
+		GeoRouting:          s.geoRouting,
+		CertMetadata:        make(map[string]*pb.CertMetadata, len(s.certMeta)),
+		RenewalLocks:        make(map[string]*pb.CertRenewalLock, len(s.renewalLocks)),
+		WafConfig:           s.wafConfig,
+		Users:               make(map[string]*pb.User, len(s.users)),
+		ApiKeys:             make(map[string]*pb.APIKey, len(s.apiKeys)),
+		NameserverGroups:    make(map[string]*pb.NameserverGroup, len(s.nameserverGroups)),
+		AuroraRuleSets:      make(map[string]*pb.AuroraRuleSet, len(s.auroraRuleSets)),
+		Flares:              make(map[string]*pb.FlareConfig, len(s.flares)),
+		NebulaDeployments:   make(map[string]*pb.NebulaDeployment, len(s.nebulaDeployments)),
+		NebulaRetention:     make(map[string]*pb.NebulaSiteRetention, len(s.nebulaRetention)),
+		QuasarBuckets:       make(map[string]*pb.BucketConfig, len(s.quasarBuckets)),
+		QuasarClusterConfig: s.quasarClusterConfig,
+		GlobalSettings:      s.global,
+		RaftIndex:           s.raftIndex,
+		SchemaVersion:       1,
+	}
+
+	for k, v := range s.domains {
+		snap.Domains[k] = v
+	}
+	for k, v := range s.origins {
+		snap.Origins[k] = v
+	}
+	for k, v := range s.dnsZones {
+		snap.DnsZones[k] = v
+	}
+	for _, records := range s.dnsRecords {
+		snap.DnsRecords = append(snap.DnsRecords, records...)
+	}
+	for k, v := range s.edgeNodes {
+		snap.EdgeNodes[k] = v
+	}
+	for k, v := range s.certMeta {
+		snap.CertMetadata[k] = v
+	}
+	for k, v := range s.users {
+		snap.Users[k] = v
+	}
+	for k, v := range s.apiKeys {
+		snap.ApiKeys[k] = v
+	}
+	for k, v := range s.renewalLocks {
+		snap.RenewalLocks[k] = v
+	}
+	for k, v := range s.nameserverGroups {
+		snap.NameserverGroups[k] = v
+	}
+	for k, v := range s.auroraRuleSets {
+		snap.AuroraRuleSets[k] = v
+	}
+	for _, v := range s.auroraMaps {
+		snap.AuroraMaps = append(snap.AuroraMaps, v)
+	}
+	for k, v := range s.flares {
+		snap.Flares[k] = v
+	}
+	for k, v := range s.nebulaDeployments {
+		snap.NebulaDeployments[k] = v
+	}
+	for k, v := range s.nebulaRetention {
+		snap.NebulaRetention[k] = v
+	}
+	for k, v := range s.quasarBuckets {
+		snap.QuasarBuckets[k] = v
+	}
+	if len(s.domainSecrets) > 0 {
+		snap.DomainSecrets = make(map[string]*pb.DomainSecretMap, len(s.domainSecrets))
+		for domain, dm := range s.domainSecrets {
+			secretMap := &pb.DomainSecretMap{
+				Secrets: make(map[string][]byte, len(dm)),
+			}
+			for k, v := range dm {
+				secretMap.Secrets[k] = v
+			}
+			snap.DomainSecrets[domain] = secretMap
+		}
+	}
+
+	return snap
+}
+
+// Restore replaces the entire store state from a protobuf Snapshot.
+func (s *Store) Restore(snap *pb.Snapshot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.domains = snap.Domains
+	if s.domains == nil {
+		s.domains = make(map[string]*pb.DomainConfig)
+	}
+
+	s.origins = snap.Origins
+	if s.origins == nil {
+		s.origins = make(map[string]*pb.OriginServer)
+	}
+
+	s.dnsZones = snap.DnsZones
+	if s.dnsZones == nil {
+		s.dnsZones = make(map[string]*pb.ZoneConfig)
+	}
+
+	s.dnsRecords = make(map[string][]*pb.DNSRecord)
+	for _, r := range snap.DnsRecords {
+		key := dnsRecordKey(r.Zone, r.Name, r.Type)
+		s.dnsRecords[key] = append(s.dnsRecords[key], r)
+	}
+
+	s.edgeNodes = snap.EdgeNodes
+	if s.edgeNodes == nil {
+		s.edgeNodes = make(map[string]*pb.EdgeNode)
+	}
+
+	s.geoRouting = snap.GeoRouting
+
+	s.certMeta = snap.CertMetadata
+	if s.certMeta == nil {
+		s.certMeta = make(map[string]*pb.CertMetadata)
+	}
+
+	s.renewalLocks = snap.RenewalLocks
+	if s.renewalLocks == nil {
+		s.renewalLocks = make(map[string]*pb.CertRenewalLock)
+	}
+
+	s.wafConfig = snap.WafConfig
+
+	s.users = snap.Users
+	if s.users == nil {
+		s.users = make(map[string]*pb.User)
+	}
+
+	s.apiKeys = snap.ApiKeys
+	if s.apiKeys == nil {
+		s.apiKeys = make(map[string]*pb.APIKey)
+	}
+
+	s.nameserverGroups = snap.NameserverGroups
+	if s.nameserverGroups == nil {
+		s.nameserverGroups = make(map[string]*pb.NameserverGroup)
+	}
+
+	s.auroraRuleSets = snap.AuroraRuleSets
+	if s.auroraRuleSets == nil {
+		s.auroraRuleSets = make(map[string]*pb.AuroraRuleSet)
+	}
+
+	s.auroraMaps = make(map[string]*pb.AuroraMapEntry)
+	for _, m := range snap.AuroraMaps {
+		s.auroraMaps[m.Domain+":"+m.Name] = m
+	}
+
+	s.flares = snap.Flares
+	if s.flares == nil {
+		s.flares = make(map[string]*pb.FlareConfig)
+	}
+
+	s.nebulaDeployments = snap.NebulaDeployments
+	if s.nebulaDeployments == nil {
+		s.nebulaDeployments = make(map[string]*pb.NebulaDeployment)
+	}
+
+	s.nebulaRetention = snap.NebulaRetention
+	if s.nebulaRetention == nil {
+		s.nebulaRetention = make(map[string]*pb.NebulaSiteRetention)
+	}
+
+	s.domainSecrets = make(map[string]map[string][]byte)
+	for domain, secretMap := range snap.DomainSecrets {
+		dm := make(map[string][]byte, len(secretMap.Secrets))
+		for k, v := range secretMap.Secrets {
+			dm[k] = v
+		}
+		s.domainSecrets[domain] = dm
+	}
+
+	s.quasarBuckets = snap.QuasarBuckets
+	if s.quasarBuckets == nil {
+		s.quasarBuckets = make(map[string]*pb.BucketConfig)
+	}
+	s.quasarClusterConfig = snap.QuasarClusterConfig
+
+	s.global = snap.GlobalSettings
+	s.raftIndex = snap.RaftIndex
+}
+
+func dnsRecordKey(zone, name string, rtype pb.DNSRecordType) string {
+	return zone + ":" + name + ":" + rtype.String()
+}
+
+func dnsRecordRdataKey(r *pb.DNSRecord) string {
+	switch {
+	case r.GetMx() != nil:
+		mx := r.GetMx()
+		return fmt.Sprintf("mx:%d:%s", mx.Priority, strings.ToLower(strings.TrimSuffix(mx.Exchange, ".")))
+	case r.GetSrv() != nil:
+		srv := r.GetSrv()
+		return fmt.Sprintf("srv:%d:%d:%d:%s", srv.Priority, srv.Weight, srv.Port, strings.ToLower(strings.TrimSuffix(srv.Target, ".")))
+	default:
+		return "v:" + r.GetValue()
+	}
+}
+
+// GetShieldConfig returns the ShieldConfig for a domain, if configured.
+func (s *Store) GetShieldConfig(domain string) (*pb.ShieldConfig, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, ok := s.domains[domain]
+	if !ok || d.Shield == nil {
+		return nil, false
+	}
+	return d.Shield, true
+}
+
+// IsShieldEnabled reports whether Shield protection is enabled for a domain.
+func (s *Store) IsShieldEnabled(domain string) bool {
+	sc, ok := s.GetShieldConfig(domain)
+	return ok && sc.Enabled
+}
+
+// GetCachePolicyConfig returns the CachePolicyConfig for a domain, if configured.
+func (s *Store) GetCachePolicyConfig(domain string) (*pb.CachePolicyConfig, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, ok := s.domains[domain]
+	if !ok || d.CachePolicy == nil {
+		return nil, false
+	}
+	return d.CachePolicy, true
+}

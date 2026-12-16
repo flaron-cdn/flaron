@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+    <meta name="referrer" content="origin"/>
+    <meta name="robots" content="noindex, nofollow"/>
+    <title>{{ .Title }}</title>
+    <style>
+        :root {
+            --bg: #12151c;
+            --bg-accent: #1a2130;
+            --card: #1b202b;
+            --card-border: #2c3547;
+            --text: #eef2f7;
+            --text-muted: #9aa7bd;
+            --accent: #60a5fa;
+            --accent-2: #a78bfa;
+            --track: #262e3f;
+            --ok: #34d399;
+            --err: #f87171;
+            --warn: #fbbf24;
+            --warn-bg: rgba(251, 191, 36, 0.10);
+            --warn-border: rgba(251, 191, 36, 0.35);
+            --warn-text: #fde68a;
+            --code-bg: #131822;
+            --shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+        }
+
+        @media (prefers-color-scheme: light) {
+            :root {
+                --bg: #f3f6fb;
+                --bg-accent: #e6eefb;
+                --card: #ffffff;
+                --card-border: #dbe3ef;
+                --text: #111827;
+                --text-muted: #4b5563;
+                --accent: #2563eb;
+                --accent-2: #7c3aed;
+                --track: #e5e7eb;
+                --ok: #059669;
+                --err: #dc2626;
+                --warn: #d97706;
+                --warn-bg: #fffbeb;
+                --warn-border: #fcd34d;
+                --warn-text: #92400e;
+                --code-bg: #f1f5f9;
+                --shadow: 0 18px 40px rgba(15, 23, 42, 0.08);
+            }
+        }
+
+        *, *::before, *::after {
+            box-sizing: border-box;
+        }
+
+        html, body {
+            margin: 0;
+            padding: 0;
+            min-height: 100%;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+            background: radial-gradient(circle at top, var(--bg-accent), var(--bg) 65%);
+            color: var(--text);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 1.25rem;
+            line-height: 1.5;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        main {
+            width: 100%;
+            max-width: 30rem;
+        }
+
+        .card {
+            background: var(--card);
+            border: 1px solid var(--card-border);
+            border-radius: 16px;
+            padding: 2rem 1.65rem 1.5rem;
+            box-shadow: var(--shadow);
+            text-align: center;
+        }
+
+        #status-icon {
+            width: 68px;
+            height: 68px;
+            margin: 0 auto 1.15rem;
+            position: relative;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .icon {
+            width: 42px;
+            height: 42px;
+        }
+
+        .icon-ratelimit {
+            color: var(--warn);
+        }
+
+        .icon-done {
+            display: none;
+            width: 44px;
+            height: 44px;
+            color: var(--ok);
+        }
+
+        .brand-logo {
+            max-width: 48px;
+            max-height: 48px;
+            object-fit: contain;
+            position: relative;
+            z-index: 1;
+        }
+
+        .brand-logo-done {
+            display: none;
+        }
+
+        main.is-done .icon-ratelimit {
+            display: none;
+        }
+
+        main.is-done .icon-done {
+            display: block;
+        }
+
+        main.has-done-logo.is-done .brand-logo-active,
+        main.has-done-logo.is-done .icon-done {
+            display: none;
+        }
+
+        main.has-done-logo.is-done .brand-logo-done {
+            display: block;
+        }
+
+        h1#title {
+            margin: 0 0 0.5rem;
+            font-size: 1.4rem;
+            font-weight: 700;
+            letter-spacing: -0.015em;
+        }
+
+        p.subtitle {
+            margin: 0 0 0.35rem;
+            color: var(--accent);
+            font-size: 0.9rem;
+            font-weight: 500;
+        }
+
+        p#status {
+            margin: 0;
+            color: var(--text-muted);
+            font-size: 0.97rem;
+            min-height: 1.5em;
+        }
+
+        .retry-note {
+            margin: 0.85rem 0 0;
+            padding: 0.55rem 0.8rem;
+            border-radius: 10px;
+            background: var(--warn-bg);
+            border: 1px solid var(--warn-border);
+            color: var(--warn-text);
+            font-size: 0.85rem;
+        }
+
+        .actions {
+            margin-top: 1.35rem;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.65rem;
+            justify-content: center;
+        }
+
+        .btn {
+            display: inline-block;
+            padding: 0.62rem 1.2rem;
+            border-radius: 10px;
+            background: var(--accent);
+            color: #ffffff;
+            text-decoration: none;
+            font-weight: 600;
+            font-size: 0.92rem;
+            border: 1px solid transparent;
+            cursor: pointer;
+        }
+
+        .btn-secondary {
+            background: var(--track);
+            color: var(--text);
+            border-color: var(--card-border);
+        }
+
+        .btn:hover {
+            opacity: 0.92;
+        }
+
+        .req-id {
+            margin: 1.25rem 0 0;
+            font-size: 0.78rem;
+            color: var(--text-muted);
+        }
+
+        .req-id code {
+            display: inline-block;
+            margin-top: 0.25rem;
+            padding: 0.2rem 0.45rem;
+            border-radius: 6px;
+            background: var(--code-bg);
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.75rem;
+            color: var(--text);
+            word-break: break-all;
+        }
+
+        footer {
+            margin-top: 1rem;
+            text-align: center;
+            font-size: 0.78rem;
+            color: var(--text-muted);
+        }
+
+        footer p {
+            margin: 0;
+        }
+
+        footer a {
+            color: var(--accent);
+            text-decoration: none;
+        }
+
+        footer a:hover {
+            text-decoration: underline;
+        }
+
+        .brand-mascot,
+        .brand-caption {
+            display: none;
+        }
+    </style>
+    {{- if .HasThemeCSSAsset }}
+    <link rel="stylesheet" href="/_edge/shield/assets/theme.css"/>
+    {{- end }}
+    {{- if .CustomCSS }}
+    <style>{{ .CustomCSS }}</style>
+    {{- end }}
+</head>
+<body id="top">
+<main class="is-rate-limited{{ if .DoneLogoURL }} has-done-logo{{ end }}" data-shield-mode="ratelimit">
+    <div class="card">
+        <div id="status-icon" aria-hidden="true">
+            <div class="brand-mascot" aria-hidden="true"></div>
+            {{- if .LogoURL }}
+            <img class="brand-logo brand-logo-active" src="{{ .LogoURL }}" alt=""/>
+            {{- else }}
+            <svg class="icon icon-ratelimit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10"/>
+                <polyline points="12 6 12 12 16 14"/>
+            </svg>
+            {{- end }}
+            {{- if .DoneLogoURL }}
+            <img class="brand-logo brand-logo-done" src="{{ .DoneLogoURL }}" alt=""/>
+            {{- end }}
+            <svg class="icon icon-done" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10"/>
+                <path d="M8.5 12.5l2.5 2.5 4.5-5"/>
+            </svg>
+        </div>
+
+        <h1 id="title">{{ .Title }}</h1>
+        {{- if .Subtitle }}
+        <p class="subtitle">{{ .Subtitle }}</p>
+        {{- end }}
+
+        <p id="status">{{ .Message }}</p>
+        <p class="brand-caption" aria-hidden="true"></p>
+
+        {{ if gt .RetryAfterSeconds 0 }}
+        <p class="retry-note">Suggested wait: about {{ .RetryAfterSeconds }} seconds.</p>
+        {{ end }}
+
+        <div class="actions">
+            {{ if .LoginURL }}
+            <a id="login-btn" class="btn btn-primary" role="button" href="{{ .LoginURL }}">{{ .LoginLabel }}</a>
+            {{ end }}
+            <a class="btn btn-secondary" role="button" href="{{ .RetryURL }}">Try again</a>
+        </div>
+
+        {{ if .TraceID }}
+        <p class="req-id">
+            Request ID:<br/>
+            <code>{{ .TraceID }}</code>
+        </p>
+        {{ end }}
+    </div>
+
+    <footer>
+        <p>
+            Protected by Flaron Shield
+            {{- if .TraceID }} :: Request ID <em>{{ .TraceID }}</em>{{- end }}
+            {{- if .ContactURL }} :: <a href="{{ .ContactURL }}">Contact</a>{{- end }}
+        </p>
+    </footer>
+</main>
+<script>window.__FLARON_SHIELD_CONFIG__={{ .ClientConfigJSON }};</script>
+<script type="module" src="/_edge/shield/assets/load.mjs"></script>
+</body>
+</html>

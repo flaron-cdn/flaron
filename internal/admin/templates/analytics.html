@@ -1,0 +1,52 @@
+{{define "content"}}
+<div class="card">
+  <div class="card__header">
+    <span class="card__title">Traffic Analytics</span>
+    <div class="analytics__range" id="analytics-range">
+      {{template "analytics-range-buttons" .}}
+    </div>
+  </div>
+  <div class="card__body" id="analytics-charts">
+    {{template "analytics-charts" .}}
+  </div>
+</div>
+{{end}}
+
+{{define "analytics-range-buttons"}}
+<button class="btn btn--sm{{if eq .AnalyticsRange "1h"}} btn--primary{{else}} btn--ghost{{end}}"
+        hx-get="/fragment/analytics?range=1h" hx-target="#analytics-charts" hx-swap="innerHTML">1h</button>
+<button class="btn btn--sm{{if eq .AnalyticsRange "6h"}} btn--primary{{else}} btn--ghost{{end}}"
+        hx-get="/fragment/analytics?range=6h" hx-target="#analytics-charts" hx-swap="innerHTML">6h</button>
+<button class="btn btn--sm{{if eq .AnalyticsRange "24h"}} btn--primary{{else}} btn--ghost{{end}}"
+        hx-get="/fragment/analytics?range=24h" hx-target="#analytics-charts" hx-swap="innerHTML">24h</button>
+<button class="btn btn--sm{{if eq .AnalyticsRange "7d"}} btn--primary{{else}} btn--ghost{{end}}"
+        hx-get="/fragment/analytics?range=7d" hx-target="#analytics-charts" hx-swap="innerHTML">7d</button>
+<button class="btn btn--sm{{if eq .AnalyticsRange "30d"}} btn--primary{{else}} btn--ghost{{end}}"
+        hx-get="/fragment/analytics?range=30d" hx-target="#analytics-charts" hx-swap="innerHTML">30d</button>
+{{end}}
+
+{{define "analytics-charts"}}
+<div class="metrics">
+  <div class="metric">
+    <div class="metric__label">Total Requests</div>
+    <div class="metric__value">{{.AnalyticsSummary.TotalRequests}}</div>
+  </div>
+  <div class="metric">
+    <div class="metric__label">Bandwidth In</div>
+    <div class="metric__value">{{.AnalyticsSummary.BytesIn}}</div>
+  </div>
+  <div class="metric">
+    <div class="metric__label">Bandwidth Out</div>
+    <div class="metric__value">{{.AnalyticsSummary.BytesOut}}</div>
+  </div>
+  <div class="metric">
+    <div class="metric__label">Cache Hit Rate</div>
+    <div class="metric__value">{{.AnalyticsSummary.CacheHitRate}}%</div>
+  </div>
+  <div class="metric">
+    <div class="metric__label">WAF Blocks</div>
+    <div class="metric__value">{{.AnalyticsSummary.WAFBlocks}}</div>
+  </div>
+</div>
+<div id="analytics-data" data-buckets="{{.AnalyticsSummary.BucketsJSON}}" class="u-hidden"></div>
+{{end}}

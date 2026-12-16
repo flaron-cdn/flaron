@@ -1,0 +1,652 @@
+{{define "content"}}
+<div x-data="domainManager()" x-init="initTable()" x-cloak>
+  <div class="card">
+    <div class="card__header">
+      <span class="card__title">Sites</span>
+      {{if .Auth.IsAdmin}}
+      <button class="btn btn--primary btn--sm" @click="openCreate()">
+        <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        Add site
+      </button>
+      {{end}}
+    </div>
+
+    <div class="table__toolbar">
+      <input class="table__search" type="search" placeholder="Filter sites…"
+             x-model="search" @input="applySortFilter()">
+      <span class="table__count" x-text="countLabel"></span>
+    </div>
+
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr>
+            <th class="table__th--sortable" :class="{ 'is-active': sortCol === 'domain', 'is-desc': sortCol === 'domain' && sortDir === 'desc' }" @click="setSort('domain')">
+              Domain
+              <span class="table__sort-indicator">
+                <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+              </span>
+            </th>
+            <th class="table__th--sortable" :class="{ 'is-active': sortCol === 'origin', 'is-desc': sortCol === 'origin' && sortDir === 'desc' }" @click="setSort('origin')">
+              Origin
+              <span class="table__sort-indicator">
+                <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+              </span>
+            </th>
+            <th>TLS</th>
+            <th>WAF</th>
+            <th>Cache</th>
+            <th>Probe</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="domain-rows"
+               hx-get="/fragment/domains/rows"
+               hx-trigger="load"
+               hx-swap="innerHTML">
+          <tr>
+            <td colspan="7">
+              <div class="skeleton skeleton--row"></div>
+              <div class="skeleton skeleton--row"></div>
+              <div class="skeleton skeleton--row"></div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- slide-over: create / edit domain -->
+  <div class="slide-over" x-show="panel" x-transition:enter="slide-over--enter" x-transition:leave="slide-over--leave" @keydown.escape.window="closePanel()">
+    <div class="slide-over__backdrop" @click="closePanel()"></div>
+    <div class="slide-over__panel" x-transition:enter="slide-over__panel--enter" x-transition:enter-start="slide-over__panel--enter-start" x-transition:enter-end="slide-over__panel--enter-end" x-transition:leave="slide-over__panel--leave" x-transition:leave-start="slide-over__panel--leave-start" x-transition:leave-end="slide-over__panel--leave-end">
+      <div class="slide-over__header">
+        <h2 class="slide-over__title" x-text="editing ? 'Edit Site' : 'Add Site'"></h2>
+        <button class="btn btn--ghost btn--sm" @click="closePanel()" aria-label="Close">
+          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <form class="slide-over__body" @submit.prevent="submit()">
+        <div class="alert alert--danger" x-show="error" x-text="error"></div>
+
+        <div class="form__field">
+          <label class="form__label" for="domain-name">Domain</label>
+          <input class="form__input" id="domain-name" type="text" x-model="form.domain" :disabled="editing" placeholder="example.com" required autocomplete="off">
+          <div class="form__help">Fully qualified domain name. Cannot be changed after creation.</div>
+        </div>
+
+        <div class="form__field">
+          <label class="form__label">Origin</label>
+          <div class="form__origin-picker">
+            <select class="form__select" x-show="availableOrigins.length > 0"
+                    @change="if ($event.target.value === '__manual__') { originManual = true; form.origin = ''; } else { originManual = false; form.origin = $event.target.value; }"
+                    :value="originManual ? '__manual__' : form.origin">
+              <template x-for="o in availableOrigins" :key="o.name">
+                <option :value="o.name" x-text="o.name + ' - ' + o.address + ':' + (o.port || 443)"></option>
+              </template>
+              <option value="__manual__">Enter manually…</option>
+            </select>
+            <input class="form__input" x-show="originManual || availableOrigins.length === 0"
+                   type="text" x-model="form.origin" placeholder="https://origin.example.com" required autocomplete="off">
+          </div>
+          <div class="form__help" x-text="originManual || availableOrigins.length === 0 ? 'Backend server URL including scheme and optional port.' : 'Select a named origin server or enter manually.'"></div>
+        </div>
+
+        <div class="form__field">
+          <label class="form__label" for="domain-redirect">Redirect to</label>
+          <input class="form__input" id="domain-redirect" type="text" x-model="form.redirect_to" placeholder="https://new-domain.com" autocomplete="off">
+          <div x-show="form.redirect_to" x-transition>
+            <label class="form__label" for="domain-redirect-status">Redirect status</label>
+            <select class="form__select" id="domain-redirect-status" x-model.number="form.redirect_status">
+              <option value="301">301 - Permanent</option>
+              <option value="302">302 - Found (Temporary)</option>
+              <option value="307">307 - Temporary Redirect</option>
+              <option value="308">308 - Permanent Redirect</option>
+            </select>
+          </div>
+          <div class="form__help">Redirects all requests to this URL instead of proxying to the origin.</div>
+        </div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">Features</div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">WebSocket</div>
+            <div class="form__help">Proxy WebSocket upgrade requests to origin.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="form.websocket">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">IPv6 Preferred</div>
+            <div class="form__help">Prefer IPv6 when connecting to origin.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="form.ipv6_preferred">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">Cache</div>
+            <div class="form__help">Enable edge caching for static assets.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="form.cache_enabled">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">Security</div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">WAF</div>
+            <div class="form__help">Enable Web Application Firewall filtering.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="form.waf_enabled">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__conditional" x-show="form.waf_enabled" x-transition>
+          <div class="form__field">
+            <label class="form__label" for="waf-paranoia">Paranoia level</label>
+            <select class="form__select" id="waf-paranoia" x-model.number="form.waf_paranoia_level">
+              <option value="1">1 - Low (recommended)</option>
+              <option value="2">2 - Medium</option>
+              <option value="3">3 - High</option>
+              <option value="4">4 - Paranoid</option>
+            </select>
+            <div class="form__help">Higher levels catch more threats but may produce false positives.</div>
+          </div>
+          <div class="form__toggle-row">
+            <div>
+              <div class="form__label">Detection only</div>
+              <div class="form__help">Log threats without blocking requests.</div>
+            </div>
+            <label class="toggle">
+              <input class="toggle__input" type="checkbox" x-model="form.waf_detection_only">
+              <span class="toggle__track"></span>
+              <span class="toggle__thumb"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form__field">
+          <label class="form__label" for="max-body">Max body size (bytes)</label>
+          <input class="form__input" id="max-body" type="number" x-model.number="form.max_body_bytes" placeholder="0 = unlimited" min="0" autocomplete="off">
+          <div class="form__help">Maximum request body size. 0 or empty for unlimited.</div>
+        </div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">Monitoring</div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">Probe Inject</div>
+            <div class="form__help">Inject monitoring probe script into HTML responses.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="form.probe_inject">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__conditional" x-show="form.probe_inject" x-transition>
+          <div class="form__field">
+            <label class="form__label">Exclude prefixes</label>
+            <div class="form__repeatable">
+              <template x-for="(prefix, i) in form.probe_inject_exclude_prefixes" :key="i">
+                <div class="form__repeatable-row">
+                  <div class="form__field">
+                    <input class="form__input" type="text" x-model="form.probe_inject_exclude_prefixes[i]" placeholder="/api/" autocomplete="off">
+                  </div>
+                  <button class="btn btn--ghost btn--sm" type="button" @click="form.probe_inject_exclude_prefixes.splice(i, 1)" aria-label="Remove prefix">
+                    <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                  </button>
+                </div>
+              </template>
+              <button class="form__add-btn" type="button" @click="form.probe_inject_exclude_prefixes.push('')">
+                <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                Add prefix
+              </button>
+            </div>
+            <div class="form__help">URL path prefixes excluded from probe injection.</div>
+          </div>
+        </div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">Extra Ports</div>
+
+        <div class="form__repeatable">
+          <template x-for="(ep, i) in form.extra_ports" :key="i">
+            <div class="form__repeatable-row">
+              <div class="form__field">
+                <label class="form__label" x-show="i === 0">Port</label>
+                <input class="form__input" type="number" x-model.number="ep.port" placeholder="8080" min="1" max="65535" autocomplete="off">
+              </div>
+              <div class="form__field">
+                <label class="form__label" x-show="i === 0">Protocol</label>
+                <select class="form__select" x-model="ep.protocol">
+                  <option value="">TCP (default)</option>
+                  <option value="tcp">TCP</option>
+                  <option value="udp">UDP</option>
+                </select>
+              </div>
+              <button class="btn btn--ghost btn--sm" type="button" @click="form.extra_ports.splice(i, 1)" aria-label="Remove port">
+                <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              </button>
+            </div>
+          </template>
+          <button class="form__add-btn" type="button" @click="form.extra_ports.push({ port: null, protocol: '' })">
+            <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            Add port
+          </button>
+        </div>
+        <div class="form__help">Additional ports to proxy beyond 80/443.</div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">Health Check</div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">Enable health check</div>
+            <div class="form__help">Sends HTTP GET to the origin at the configured interval. After consecutive failures exceeding the threshold, the origin is marked unhealthy and deprioritized in DNS responses.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="healthCheckEnabled">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__conditional" x-show="healthCheckEnabled" x-transition>
+          <div class="form__field">
+            <label class="form__label" for="hc-path">Path</label>
+            <input class="form__input" id="hc-path" type="text" x-model="form.health_check.path" placeholder="/health" autocomplete="off">
+          </div>
+          <div class="form__row">
+            <div class="form__field">
+              <label class="form__label" for="hc-interval">Interval (seconds)</label>
+              <input class="form__input" id="hc-interval" type="number" x-model.number="form.health_check.interval_seconds" placeholder="30" min="5" autocomplete="off">
+            </div>
+            <div class="form__field">
+              <label class="form__label" for="hc-timeout">Timeout (seconds)</label>
+              <input class="form__input" id="hc-timeout" type="number" x-model.number="form.health_check.timeout_seconds" placeholder="5" min="1" autocomplete="off">
+            </div>
+          </div>
+          <div class="form__field">
+            <label class="form__label" for="hc-threshold">Failure threshold</label>
+            <input class="form__input" id="hc-threshold" type="number" x-model.number="form.health_check.failure_threshold" placeholder="3" min="1" autocomplete="off">
+            <div class="form__help">Number of consecutive failures before marking origin unhealthy.</div>
+          </div>
+        </div>
+
+        <div class="form__actions">
+          <button class="btn btn--ghost" type="button" @click="closePanel()">Cancel</button>
+          <button class="btn btn--primary" type="submit" :disabled="submitting">
+            <span class="spinner" x-show="submitting"></span>
+            <span x-text="submitting ? 'Saving…' : (editing ? 'Save Changes' : 'Create Site')"></span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<script>
+const BLANK_DOMAIN_FORM = {
+  domain: '', origin: '', redirect_to: '', redirect_status: 301,
+  websocket: false, ipv6_preferred: false, cache_enabled: false,
+  waf_enabled: false, waf_paranoia_level: 1, waf_detection_only: false,
+  max_body_bytes: 0,
+  probe_inject: false, probe_inject_exclude_prefixes: [],
+  extra_ports: [],
+  health_check: { path: '', interval_seconds: 30, timeout_seconds: 5, failure_threshold: 3 },
+};
+
+function domainManager() {
+  return {
+    ...tableMixin({ id: 'domain-rows', sort: 'domain', dir: 'asc' }),
+    panel: false,
+    editing: false,
+    submitting: false,
+    error: '',
+    form: structuredClone(BLANK_DOMAIN_FORM),
+    healthCheckEnabled: false,
+    availableOrigins: [],
+    originManual: false,
+    togglingDomains: {},
+
+    isToggling(domain) { return !!this.togglingDomains[domain]; },
+
+    async loadOrigins() {
+      try {
+        const resp = await fetch('/api/v1/origins', { headers: { 'X-Flaron-Admin': '1' } });
+        if (resp.ok) this.availableOrigins = await resp.json();
+      } catch { this.availableOrigins = []; }
+    },
+
+    async openCreate() {
+      this.editing = false;
+      this.error = '';
+      this.form = structuredClone(BLANK_DOMAIN_FORM);
+      this.healthCheckEnabled = false;
+      this.originManual = false;
+      await this.loadOrigins();
+      if (this.availableOrigins.length > 0) {
+        this.form.origin = this.availableOrigins[0].name;
+      } else {
+        this.originManual = true;
+      }
+      this.panel = true;
+    },
+
+    async openEdit(d) {
+      this.editing = true;
+      this.error = '';
+      this.form = structuredClone(BLANK_DOMAIN_FORM);
+      this.form.domain = d.domain;
+      this.panel = true;
+      await this.loadOrigins();
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(d.domain)}`, {
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Failed to load site');
+        const site = await resp.json();
+        const match = this.availableOrigins.find(o => o.name === site.origin);
+        this.originManual = !match;
+        this.form = {
+          domain: site.domain,
+          origin: site.origin || '',
+          redirect_to: site.redirect_to || '',
+          redirect_status: site.redirect_status || 301,
+          websocket: !!site.websocket,
+          ipv6_preferred: !!site.ipv6_preferred,
+          cache_enabled: !!site.cache_enabled,
+          waf_enabled: !!site.waf_enabled,
+          waf_paranoia_level: site.waf_paranoia_level || 1,
+          waf_detection_only: !!site.waf_detection_only,
+          max_body_bytes: site.max_body_bytes || 0,
+          probe_inject: !!site.probe_inject,
+          probe_inject_exclude_prefixes: site.probe_inject_exclude_prefixes || [],
+          extra_ports: (site.extra_ports || []).map(ep => ({ port: ep.port, protocol: ep.protocol || '' })),
+          health_check: site.health_check
+            ? { ...site.health_check }
+            : { path: '', interval_seconds: 30, timeout_seconds: 5, failure_threshold: 3 },
+        };
+        this.healthCheckEnabled = !!site.health_check;
+      } catch (e) {
+        this.error = e.message;
+      }
+    },
+
+    buildPayload() {
+      const payload = { ...this.form };
+      payload.extra_ports = (payload.extra_ports || []).filter(ep => ep.port > 0);
+      payload.probe_inject_exclude_prefixes = (payload.probe_inject_exclude_prefixes || []).filter(p => p.trim());
+      if (!this.healthCheckEnabled) {
+        payload.health_check = null;
+      }
+      return payload;
+    },
+
+    async submit() {
+      this.submitting = true;
+      this.error = '';
+      try {
+        const payload = this.buildPayload();
+        const isEdit = this.editing;
+        const url = isEdit ? `/api/v1/domains/${encodeURIComponent(payload.domain)}` : '/api/v1/domains';
+        const method = isEdit ? 'PUT' : 'POST';
+        const resp = await fetch(url, {
+          method,
+          headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+          body: JSON.stringify(payload),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Request failed (${resp.status})`);
+        }
+        const msg = isEdit ? `${payload.domain} updated` : `${payload.domain} created`;
+        this.closePanel();
+        Alpine.store('toasts').success(msg);
+        htmx.ajax('GET', '/fragment/domains/rows', { target: '#domain-rows', swap: 'innerHTML' });
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.submitting = false;
+      }
+    },
+
+    closePanel() {
+      this.panel = false;
+    },
+
+    async _applyToggle(domain, origin, fields) {
+      const getResp = await fetch(`/api/v1/domains/${encodeURIComponent(domain)}`, {
+        headers: { 'X-Flaron-Admin': '1' },
+      });
+      if (!getResp.ok) throw new Error('Toggle failed');
+      const current = await getResp.json();
+      current.waf_enabled = fields.waf;
+      current.cache_enabled = fields.cache;
+      current.probe_inject = fields.probe;
+      const putResp = await fetch(`/api/v1/domains/${encodeURIComponent(domain)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+        body: JSON.stringify(current),
+      });
+      if (!putResp.ok) throw new Error('Toggle failed');
+      await htmx.ajax('GET', '/fragment/domains/rows', { target: '#domain-rows', swap: 'innerHTML' });
+    },
+
+    toggleFieldFromEvent(e) {
+      const d = e.currentTarget.dataset;
+      return this.toggleField(d.domain, d.origin, d.field, {
+        waf: d.waf === 'true',
+        cache: d.cache === 'true',
+        probe: d.probe === 'true',
+      });
+    },
+
+    async toggleField(domain, origin, field, currentFields) {
+      if (this.isToggling(domain)) return;
+      this.togglingDomains = { ...this.togglingDomains, [domain]: true };
+      try {
+        const newFields = {
+          waf: currentFields.waf,
+          cache: currentFields.cache,
+          probe: currentFields.probe,
+        };
+        const keyMap = { waf_enabled: 'waf', cache_enabled: 'cache', probe_inject: 'probe' };
+        const key = keyMap[field];
+        newFields[key] = !newFields[key];
+
+        try {
+          await this._applyToggle(domain, origin, newFields);
+        } catch (e) {
+          Alpine.store('toasts').error(`Failed to update ${domain}`);
+          await htmx.ajax('GET', '/fragment/domains/rows', { target: '#domain-rows', swap: 'innerHTML' });
+          return;
+        }
+
+        if (field === 'waf_enabled') {
+          const nowEnabled = newFields.waf;
+          const label = nowEnabled ? 'enabled' : 'disabled';
+          Alpine.store('toasts').undoable(
+            `WAF ${label} for ${domain}`,
+            () => { this._applyToggle(domain, origin, currentFields).catch(() => {
+              Alpine.store('toasts').error(`Failed to revert ${domain}`);
+            }); },
+          );
+        } else {
+          const featureName = field === 'cache_enabled' ? 'Cache' : 'Probe Inject';
+          const state = newFields[key] ? 'enabled' : 'disabled';
+          Alpine.store('toasts').success(`${featureName} ${state} for ${domain}`);
+        }
+      } finally {
+        const next = { ...this.togglingDomains };
+        delete next[domain];
+        this.togglingDomains = next;
+      }
+    },
+
+    async deleteDomain(domain) {
+      const ok = await Alpine.store('confirm').show({
+        title: 'Delete Site',
+        message: `Delete site ${domain}? This removes the proxy configuration, certificates, and routing rules. This cannot be undone.`,
+        confirmLabel: 'Delete',
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const resp = await fetch(`/api/v1/domains/${domain}`, {
+          method: 'DELETE',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Delete failed');
+        Alpine.store('toasts').success(`${domain} deleted`);
+        htmx.ajax('GET', '/fragment/domains/rows', { target: '#domain-rows', swap: 'innerHTML' });
+      } catch (e) {
+        Alpine.store('toasts').error(`Failed to delete ${domain}`);
+        htmx.ajax('GET', '/fragment/domains/rows', { target: '#domain-rows', swap: 'innerHTML' });
+      }
+    }
+  };
+}
+</script>
+{{end}}
+
+
+{{define "domain-rows"}}
+{{if .Domains}}
+  {{range .Domains}}
+  <tr data-search="{{.Domain}} {{.Origin}}"
+      data-sort-domain="{{.Domain}}"
+      data-sort-origin="{{.Origin}}"
+      data-domain="{{.Domain}}"
+      data-origin="{{.Origin}}"
+      data-websocket="{{.Websocket}}"
+      data-waf="{{.WafEnabled}}"
+      data-cache="{{.CacheEnabled}}"
+      data-probe="{{.ProbeInject}}">
+    <td>
+      <span class="font-semibold">{{.Domain}}</span>
+      {{if .Wildcard}}<span class="badge badge--neutral">wildcard</span>{{end}}
+      {{if .HaloEnabled}}<span class="badge badge--success" title="Gateway auth enabled"><svg viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg> Halo</span>{{end}}
+    </td>
+    <td><span class="mono text-sm">{{.Origin}}</span></td>
+    <td>
+      {{if .HasCert}}
+        <span class="badge badge--success">
+          <span class="status-dot status-dot--healthy"></span>
+          Active
+        </span>
+      {{else}}
+        <span class="badge badge--warning">
+          <span class="status-dot status-dot--warning"></span>
+          Pending
+        </span>
+      {{end}}
+    </td>
+    <td>
+      <label class="toggle">
+        <input class="toggle__input" type="checkbox"
+               {{if .WafEnabled}}checked{{end}}
+               data-domain="{{.Domain}}"
+               data-origin="{{.Origin}}"
+               data-field="waf_enabled"
+               data-waf="{{.WafEnabled}}"
+               data-cache="{{.CacheEnabled}}"
+               data-probe="{{.ProbeInject}}"
+               :disabled="isToggling($el.dataset.domain)"
+               @change="toggleFieldFromEvent($event)"
+               aria-label="Toggle WAF for {{.Domain}}">
+        <span class="toggle__track"></span>
+        <span class="toggle__thumb"></span>
+      </label>
+    </td>
+    <td>
+      <label class="toggle">
+        <input class="toggle__input" type="checkbox"
+               {{if .CacheEnabled}}checked{{end}}
+               data-domain="{{.Domain}}"
+               data-origin="{{.Origin}}"
+               data-field="cache_enabled"
+               data-waf="{{.WafEnabled}}"
+               data-cache="{{.CacheEnabled}}"
+               data-probe="{{.ProbeInject}}"
+               :disabled="isToggling($el.dataset.domain)"
+               @change="toggleFieldFromEvent($event)"
+               aria-label="Toggle cache for {{.Domain}}">
+        <span class="toggle__track"></span>
+        <span class="toggle__thumb"></span>
+      </label>
+    </td>
+    <td>
+      <label class="toggle">
+        <input class="toggle__input" type="checkbox"
+               {{if .ProbeInject}}checked{{end}}
+               data-domain="{{.Domain}}"
+               data-origin="{{.Origin}}"
+               data-field="probe_inject"
+               data-waf="{{.WafEnabled}}"
+               data-cache="{{.CacheEnabled}}"
+               data-probe="{{.ProbeInject}}"
+               :disabled="isToggling($el.dataset.domain)"
+               @change="toggleFieldFromEvent($event)"
+               aria-label="Toggle probe for {{.Domain}}">
+        <span class="toggle__track"></span>
+        <span class="toggle__thumb"></span>
+      </label>
+    </td>
+    <td>
+      <div class="table__actions">
+        {{if $.Auth.IsAdmin}}
+        <button class="btn btn--ghost btn--sm"
+                @click="openEdit($event.currentTarget.closest('tr').dataset)"
+                aria-label="Edit {{.Domain}}">
+          <svg viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+        </button>
+        <button class="btn btn--ghost btn--sm"
+                data-domain="{{.Domain}}"
+                @click="deleteDomain($event.currentTarget.dataset.domain)"
+                aria-label="Delete {{.Domain}}">
+          <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+        </button>
+        {{end}}
+      </div>
+    </td>
+  </tr>
+  {{end}}
+{{else}}
+  <tr>
+    <td colspan="7">
+      <div class="table__empty">
+        <div class="table__empty-icon">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10"/></svg>
+        </div>
+        <div class="table__empty-title">No sites configured</div>
+        <div class="table__empty-desc">Add your first site to start proxying traffic through the edge network.</div>
+      </div>
+    </td>
+  </tr>
+{{end}}
+{{end}}

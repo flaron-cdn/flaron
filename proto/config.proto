@@ -1,0 +1,752 @@
+syntax = "proto3";
+
+package flaron;
+
+option go_package = "github.com/flaron-cdn/flaron/internal/config/pb";
+
+import "google/protobuf/timestamp.proto";
+
+// --- Raft Log Entry ---
+
+enum EntryType {
+  ENTRY_TYPE_UNSPECIFIED = 0;
+  CONFIG_UPDATE = 1;
+  CERT_METADATA = 2;
+  CERT_RENEWAL_LOCK = 3;
+  CERT_RENEWAL_RELEASE = 4;
+  DNS_RECORD_CHANGE = 5;
+  NODE_JOIN = 6;
+  NODE_LEAVE = 7;
+  WAF_RULE_UPDATE = 8;
+  USER_CREATE = 9;
+  USER_UPDATE = 10;
+  USER_DELETE = 11;
+  API_KEY_CHANGE = 12;
+  GLOBAL_SETTINGS_UPDATE = 13;
+  ORIGIN_UPDATE = 14;
+  DNS_ZONE_CHANGE = 15;
+  DOMAIN_DELETE = 16;
+  NAMESERVER_GROUP_CHANGE = 17;
+  AURORA_DEPLOY = 18;
+  AURORA_DELETE = 19;
+  FLARE_DEPLOY = 20;
+  FLARE_DELETE = 21;
+  GEO_ROUTING_UPDATE = 22;
+  DOMAIN_SECRET_CHANGE = 23;
+  NEBULA_DEPLOY = 24;
+  NEBULA_RETENTION_GC = 25;
+  NEBULA_PROMOTE = 26;
+  QUASAR_BUCKET_CREATE = 27;
+  QUASAR_BUCKET_UPDATE = 28;
+  QUASAR_BUCKET_DELETE = 29;
+}
+
+message RaftLogEntry {
+  EntryType type = 1;
+  bytes payload = 2;
+}
+
+// --- Domain / Proxy Config ---
+
+message DomainConfig {
+  string domain = 1;
+  string origin = 2;
+  bool websocket = 3;
+  bool waf_enabled = 4;
+  int32 waf_paranoia_level = 5;
+  bool waf_detection_only = 6;
+  bool cache_enabled = 7;
+  bool probe_inject = 8;
+  repeated string probe_inject_exclude_prefixes = 9;
+  int64 max_body_bytes = 10;
+  bool ipv6_preferred = 11;
+  string redirect_to = 12;
+  bool wildcard = 13;
+  repeated ExtraPort extra_ports = 14;
+  HealthCheckConfig health_check = 15;
+  google.protobuf.Timestamp created_at = 16;
+  google.protobuf.Timestamp updated_at = 17;
+  repeated string allowed_edges = 18;
+  int32 redirect_status = 19;
+  HaloConfig halo = 20;
+  NebulaConfig nebula = 21;
+  // Quasar v1.0 bucket binding reservation (Branch Q3). Server does not
+  // populate or validate these fields in v1.0; tag 22 is locked so the
+  // v1.1 Quasar implementation is a body change only. Tag pinned by
+  // cascade 2026-04-09.
+  repeated BucketBinding bucket_bindings = 22;
+  ShieldConfig shield = 23;
+  CachePolicyConfig cache_policy = 24;
+}
+
+message ExtraPort {
+  int32 port = 1;
+  string protocol = 2;
+  int32 origin_port = 3;
+}
+
+message HealthCheckConfig {
+  string path = 1;
+  int32 interval_seconds = 2;
+  int32 timeout_seconds = 3;
+  int32 failure_threshold = 4;
+}
+
+// --- Halo (per-domain gateway auth) ---
+
+message HaloUser {
+  string username = 1;
+  bytes password_hash = 2; // bcrypt
+}
+
+message HaloConfig {
+  bool enabled = 1;
+  repeated HaloUser users = 2;
+  repeated string exclude_path_prefixes = 3;
+  string cookie_name = 4;
+  bytes cookie_signing_key = 5;
+  int32 session_ttl_days = 6;
+}
+
+// --- Shield (general-purpose bot protection, declarative auth verification, rate limiting, PoW) ---
+
+message ShieldConfig {
+  bool enabled = 1;
+  string mode = 2; // "enforce" | "monitor"
+
+  // Per-domain customizable challenge & 429 presentation/branding
+  ShieldThemeConfig theme = 3;
+
+  // Bot/scraper rules & exemptions (all generic/configurable)
+  bool drop_ai_scrapers = 4;
+  repeated string extra_drop_user_agents = 5;
+  repeated string allow_path_prefixes = 6;
+  repeated string allow_user_agents = 7;
+  bool exempt_api_from_pow = 8;
+  bool exempt_static_assets = 9;
+  bool exempt_well_known = 10;
+  bool exempt_machine_metadata = 11;
+  bool exempt_non_get_from_pow = 12;
+  repeated string exempt_accept_headers = 13;
+
+  // Verified logged-in auth bypass (generic declarative rules)
+  ShieldAuthConfig auth = 14;
+
+  // Global & tiered unauthenticated rate limiting
+  ShieldRateLimitConfig rate_limit = 15;
+
+  // Configurable JS PoW challenge
+  ShieldPoWConfig pow = 16;
+}
+
+message ShieldThemeConfig {
+  string title = 1;
+  string subtitle = 2;
+  string challenge_message = 3;
+  string rate_limit_title = 4;
+  string rate_limit_message = 5;
+  string contact_url = 6;
+  string login_url = 7;
+  string login_label = 8;
+  string logo_url = 9;
+  string done_logo_url = 10;
+  string custom_css = 11;
+  string custom_challenge_html = 12;
+  string custom_429_html = 13;
+  map<string, ShieldAsset> assets = 14;
+}
+
+message ShieldAsset {
+  string content_type = 1;
+  bytes data = 2;
+}
+
+message ShieldAuthConfig {
+  bool enabled = 1;
+  string cookie_name = 2; // default "__Host-flaron-auth"
+  int32 session_ttl_seconds = 3; // default 86400
+  int32 cache_ttl_seconds = 4; // default 600
+  int32 negative_cache_ttl_seconds = 5; // default 30
+  bool inject_spa_bridge = 6;
+  repeated AuthVerifierRule rules = 7;
+}
+
+message AuthVerifierRule {
+  string name = 1;
+
+  // Client-side SPA localStorage extraction (exposed via window.__FLARON_SHIELD_CONFIG__)
+  string local_storage_key = 2;
+  string local_storage_json_path = 3;
+
+  // Incoming HTTP request credential extraction
+  repeated string cookie_names = 4;
+  bool header_bearer = 5;
+  string header_name = 6;
+  string query_param = 7;
+
+  // Origin verification HTTP request specification
+  string verify_method = 8; // "GET" | "POST" | "HEAD"
+  string verify_path = 9;
+  string verify_host = 10;
+  string credential_placement = 11; // "bearer_header" | "json_body" | "forward_cookies" | "header" | "cookie"
+  string json_body_field = 12;
+  string verify_header_name = 13;
+  string verify_cookie_name = 14;
+  repeated int32 valid_status_codes = 15;
+  string valid_json_field = 16; // optional dot-path in JSON response that must be non-null/non-empty
+  bool require_jwt_format = 17;
+  int32 min_token_length = 18;
+}
+
+message ShieldRateLimitConfig {
+  bool enabled = 1;
+  double global_rps = 2;
+  int32 global_burst = 3;
+  double per_ip_rps = 4;
+  int32 per_ip_burst = 5;
+  repeated RateLimitTier tiers = 6;
+  int32 retry_after_seconds = 7;
+}
+
+message RateLimitTier {
+  string name = 1;
+  string path_regex = 2;
+  string query_regex = 3;
+  double global_rps = 4;
+  int32 global_burst = 5;
+  double per_ip_rps = 6;
+  int32 per_ip_burst = 7;
+}
+
+message ShieldPoWConfig {
+  bool enabled = 1;
+  int32 difficulty = 2;
+  int32 max_difficulty = 3;
+  int32 clearance_ttl_hours = 4;
+  int32 challenge_http_code = 5;
+  bool challenge_before_cache = 6;
+  bool bind_ip_prefix = 7;
+}
+
+// --- Cache Policy (per-domain auth-aware edge caching) ---
+
+message CachePolicyConfig {
+  bool cache_unauth_html = 1;
+  bool cache_unauth_json = 2;
+  int32 default_unauth_ttl_seconds = 3;
+  int32 stale_while_revalidate_seconds = 4;
+  repeated CachePathRule path_rules = 5;
+  repeated string bypass_path_prefixes = 6;
+}
+
+message CachePathRule {
+  string path_prefix = 1;
+  int32 ttl_seconds = 2;
+  bool bypass = 3;
+}
+
+// --- Origin Server ---
+
+message OriginServer {
+  string name = 1;
+  string address = 2;
+  int32 port = 3;
+  bool tls = 4;
+  string sni_hostname = 5;
+  repeated string ipv4_addresses = 6;
+  repeated string ipv6_addresses = 7;
+}
+
+// --- DNS ---
+
+message ZoneConfig {
+  string zone = 1;
+  string primary_ns = 2;
+  string admin_email = 3;
+  uint32 serial = 4;
+  uint32 refresh = 5;
+  uint32 retry = 6;
+  uint32 expire = 7;
+  uint32 min_ttl = 8;
+  repeated string nameservers = 9;
+  string nameserver_group = 10;
+}
+
+message NameserverGroup {
+  string name = 1;
+  repeated string nameservers = 2;
+}
+
+enum DNSRecordType {
+  DNS_RECORD_TYPE_UNSPECIFIED = 0;
+  A = 1;
+  AAAA = 2;
+  CNAME = 3;
+  MX = 4;
+  TXT = 5;
+  SRV = 6;
+  NS = 7;
+  DYNA = 8;
+}
+
+message DNSRecord {
+  string zone = 1;
+  string name = 2;
+  DNSRecordType type = 3;
+  uint32 ttl = 4;
+  oneof rdata {
+    string value = 5;
+    MXRecord mx = 6;
+    SRVRecord srv = 7;
+    DYNARecord dyna = 8;
+  }
+}
+
+message MXRecord {
+  uint32 priority = 1;
+  string exchange = 2;
+}
+
+message SRVRecord {
+  uint32 priority = 1;
+  uint32 weight = 2;
+  uint32 port = 3;
+  string target = 4;
+}
+
+message DYNARecord {
+  repeated GeoTarget targets = 1;
+  repeated string fallback_ips = 2;
+}
+
+message GeoTarget {
+  string datacenter = 1;
+  repeated string ips = 2;
+  repeated string continents = 3;
+  repeated string countries = 4;
+}
+
+// --- Edge Nodes ---
+
+message EdgeNode {
+  string id = 1;
+  string location = 2;
+  string public_ip = 3;
+  string public_ipv6 = 4;
+  string raft_address = 5;
+  string continent = 6;
+  string country = 7;
+  google.protobuf.Timestamp joined_at = 8;
+  // cert_cn is the TLS peer CN (with .flaron.internal suffix stripped)
+  // that was used to register this node. Used for duplicate-ID protection —
+  // a re-registration must present the same CN as the original registrant.
+  string cert_cn = 9;
+}
+
+// --- Certificates ---
+
+message CertMetadata {
+  string domain = 1;
+  repeated string sans = 2;
+  google.protobuf.Timestamp not_before = 3;
+  google.protobuf.Timestamp not_after = 4;
+  bytes sha256_fingerprint = 5;
+  string issuer = 6;
+}
+
+message CertRenewalLock {
+  string domain = 1;
+  string locked_by_node = 2;
+  google.protobuf.Timestamp locked_at = 3;
+  google.protobuf.Timestamp expires_at = 4;
+}
+
+// --- GeoIP Routing ---
+
+message GeoRoutingConfig {
+  repeated GeoRoutingRule rules = 1;
+  string default_datacenter = 2;
+}
+
+message GeoRoutingRule {
+  string continent = 1;
+  string country = 2;
+  string datacenter = 3;
+  int32 priority = 4;
+}
+
+// --- WAF ---
+
+message WAFConfig {
+  bool global_enabled = 1;
+  int32 default_paranoia_level = 2;
+  repeated WAFExclusion exclusions = 3;
+  repeated string custom_rules = 4;
+}
+
+message WAFExclusion {
+  string domain = 1;
+  repeated int32 rule_ids = 2;
+  string reason = 3;
+}
+
+// --- Users & API Keys ---
+
+enum UserRole {
+  USER_ROLE_UNSPECIFIED = 0;
+  ADMIN = 1;
+  OPERATOR = 2;
+}
+
+message User {
+  string username = 1;
+  bytes password_hash = 2;
+  UserRole role = 3;
+  repeated string allowed_domains = 4;
+  google.protobuf.Timestamp created_at = 5;
+  google.protobuf.Timestamp last_login = 6;
+}
+
+enum APIKeyScope {
+  API_KEY_SCOPE_UNSPECIFIED = 0;
+  SCOPE_READ = 1;
+  SCOPE_WRITE = 2;
+  SCOPE_ADMIN = 3;
+  SCOPE_DEPLOY_SITES = 4;
+}
+
+message APIKey {
+  string key_id = 1;
+  bytes key_hash = 2;
+  string owner = 3;
+  repeated APIKeyScope scopes = 4;
+  string description = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Timestamp last_used = 7;
+  repeated string allowed_sites = 8;
+}
+
+// --- Global Settings ---
+
+message GlobalSettings {
+  string admin_email = 1;
+  uint32 default_ttl = 2;
+  int64 default_max_body_bytes = 3;
+  int32 proxy_timeout_seconds = 4;
+  int32 session_ttl_hours = 5;
+  int32 admin_rate_limit = 6;
+  int32 auth_lockout_threshold = 7;
+  int32 auth_lockout_minutes = 8;
+  int32 speed_probe_interval_seconds = 9;
+  int32 health_check_interval_seconds = 10;
+  int32 metrics_rollup_interval_seconds = 11;
+  int32 webrtc_session_timeout_seconds = 12;
+  int64 fetch_proxy_max_response_bytes = 13;
+  bytes session_signing_key = 14;
+  bool acme_staging = 15;
+}
+
+// --- Aurora Rules Engine ---
+
+message AuroraCondition {
+  string field = 1;
+  string operator = 2;
+  string value = 3;
+  bool negate = 4;
+}
+
+message AuroraAction {
+  string type = 1;
+  string url = 2;
+  int32 status = 3;
+  string path = 4;
+  map<string, string> headers = 5;
+  repeated string header_names = 6;
+  string body = 7;
+  string content_type = 8;
+  // Route action target. Scheme-prefixed URI with strict allowlist:
+  // origin://[name], redirect://<status>/<url>, flare://<flare-name>,
+  // nebula://<path>. storage://<binding>/<path> is rejected at config
+  // load until Quasar lands in v1.1. See working/design/v1-phasing.md
+  // Branch A and working/design/quasar-v1-stubs.md section 10.
+  string target = 9;
+  string input = 10;
+  string output = 11;
+  string secret_key = 12;
+  string algorithm = 13;
+  map<string, string> claims = 14;
+  map<string, string> config = 15;
+  int32 length = 16;
+}
+
+message AuroraRule {
+  string id = 1;
+  string name = 2;
+  int32 position = 3;
+  bool enabled = 4;
+  repeated AuroraCondition conditions = 5;
+  repeated AuroraAction actions = 6;
+}
+
+message AuroraRuleSet {
+  string domain = 1;
+  repeated AuroraRule rules = 2;
+}
+
+message AuroraMapEntry {
+  string id = 1;
+  string domain = 2;
+  string name = 3;
+  map<string, string> entries = 4;
+}
+
+// --- Flares (Edge Functions) ---
+
+message FlareConfig {
+  string id                           = 1;
+  string name                         = 2;
+  bytes wasm_bytes                    = 3;
+  string domain                       = 4;
+  repeated FlareRoute routes          = 5;
+  FlareResourceLimits limits          = 6;
+  map<string, string> env             = 7;
+  bool enabled                        = 8;
+  int64 deployed_at                   = 9;
+  string deployed_by                  = 10;
+  string checksum                     = 11;
+  bool requires_body                  = 12;
+  bool requires_raw_auth              = 13;
+  bool writes_aurora_kv               = 14;
+
+  // v2 capabilities
+  bool writes_spark_kv                = 15;
+  bool writes_plasma_kv               = 16;
+  bool requires_web_socket            = 17;
+  int32 max_ws_connections            = 18;
+  repeated string allowed_secrets     = 19;
+}
+
+message FlareRoute {
+  string path     = 1;
+  string method   = 2;
+  int32 priority  = 3;
+}
+
+message FlareResourceLimits {
+  int64 max_memory_bytes    = 1;
+  int64 max_fuel            = 2;
+  int64 max_duration_ms     = 3;
+  int64 max_fetch_requests  = 4;
+  int64 max_ttl_secs        = 5;
+
+  // v2 per-invocation rate limits and instance pool
+  int32 max_spark_writes_per    = 6;
+  int32 max_spark_reads_per     = 7;
+  int32 max_plasma_writes_per   = 8;
+  int32 max_plasma_reads_per    = 9;
+  int32 max_kv_value_bytes      = 10;
+  int32 max_snowflake_per       = 11;
+  int32 max_concurrent          = 12;
+  int32 pool_min                = 13;
+  int32 pool_max                = 14;
+}
+
+// --- Nebula (static asset hosting) ---
+
+message NebulaConfig {
+  bool enabled = 1;
+  string current_manifest = 2;
+  bool overlay_mode = 3;
+  string spa_fallback_path = 4;
+  repeated string bypass_path_prefixes = 5;
+  map<int32, string> error_pages = 6;
+
+  reserved 7 to 15;
+}
+
+message NebulaFile {
+  string request_path = 1;
+  string content_hash = 2;
+  int64 size = 3;
+  string content_type = 4;
+  string content_encoding = 5;
+  string etag = 6;
+}
+
+message NebulaDeployment {
+  string manifest_hash = 1;
+  string site_id = 2;
+  repeated NebulaFile files = 3;
+  int64 total_bytes = 4;
+  int32 file_count = 5;
+  string version_tag = 6;
+  string deployed_by = 7;
+  google.protobuf.Timestamp deployed_at = 8;
+  string uploaded_from_edge = 9;
+}
+
+enum RetentionState {
+  RETENTION_STATE_UNSPECIFIED = 0;
+  ACTIVE = 1;
+  DEPRECATED = 2;
+  EXPIRED = 3;
+}
+
+message NebulaRetentionEntry {
+  string content_hash = 1;
+  int64 size = 2;
+  RetentionState state = 3;
+  google.protobuf.Timestamp first_seen_at = 4;
+  google.protobuf.Timestamp deprecated_at = 5;
+}
+
+message NebulaSiteRetention {
+  string site_id = 1;
+  map<string, NebulaRetentionEntry> entries = 2;
+  int64 total_active_bytes = 3;
+  int64 total_deprecated_bytes = 4;
+}
+
+// --- Quasar v1.1 (object storage engine) ---
+
+enum ReplicationLevel {
+  REPLICATION_LEVEL_UNSPECIFIED = 0;
+  REPLICATION_ALL = 1;
+  REPLICATION_TWO = 2;
+  REPLICATION_ONE = 3;
+}
+
+message ReplicationPolicy {
+  ReplicationLevel level = 1;
+  int32 min_copies = 2;
+}
+
+// BackendCredential stores credentials for a remote backend.
+// encrypted_secret is AES-256-GCM encrypted; never log raw values.
+message BackendCredential {
+  string access_key_id = 1;
+  bytes encrypted_secret = 2;
+  string kek_hint = 3;
+}
+
+message QuasarInternalBackend {
+  repeated string node_ids = 1;
+}
+
+message WebDAVBackend {
+  string url = 1;
+  BackendCredential credential = 2;
+}
+
+message S3CompatBackend {
+  string endpoint = 1;
+  string bucket = 2;
+  string region = 3;
+  BackendCredential credential = 4;
+  bool path_style = 5;
+}
+
+// BucketConfig is the Raft-replicated config record for a single bucket.
+message BucketConfig {
+  string id = 1;
+  string name = 2;
+  oneof backend {
+    QuasarInternalBackend quasar_internal = 3;
+    WebDAVBackend webdav = 4;
+    S3CompatBackend s3_compat = 5;
+  }
+  ReplicationPolicy replication = 6;
+  int64 max_object_bytes = 7;
+  google.protobuf.Timestamp created_at = 8;
+  google.protobuf.Timestamp updated_at = 9;
+}
+
+// ObjectMetadata is stored in the per-node bbolt index; not Raft-replicated.
+message ObjectMetadata {
+  string key = 1;
+  string bucket_id = 2;
+  int64 size = 3;
+  string content_type = 4;
+  string etag = 5;
+  string content_hash = 6;
+  google.protobuf.Timestamp created_at = 7;
+  google.protobuf.Timestamp updated_at = 8;
+  map<string, string> custom_metadata = 9;
+}
+
+message QuasarClusterConfig {
+  ReplicationLevel default_replication_level = 1;
+  int64 max_upload_bytes = 2;
+  int32 gc_interval_seconds = 3;
+}
+
+message QuasarListCursor {
+  string bucket_id = 1;
+  string last_key = 2;
+  int32 page_size = 3;
+}
+
+// --- Quasar v1.0 stubs (bucket bindings) ---
+//
+// BucketBinding pins the wire shape flare authors will see in v1.1. The
+// server does not populate, validate, or persist these fields in v1.0 —
+// tag 22 on DomainConfig is reserved so the v1.1 Quasar implementation
+// is a body change only. See working/design/quasar-v1-stubs.md section 9.
+message BucketBinding {
+  string logical_name = 1;
+  string bucket_id = 2;
+  BucketCapability capabilities = 3;
+  int64 quota_bytes = 4;
+  int32 max_object_size_bytes = 5;
+}
+
+// BucketCapability uses the can_ prefix because `delete` collides with a
+// Go built-in and with keywords in several SDK target languages.
+message BucketCapability {
+  bool can_read = 1;
+  bool can_write = 2;
+  bool can_list = 3;
+  bool can_delete = 4;
+}
+
+// --- Domain Secrets ---
+
+message DomainSecret {
+  string domain = 1;
+  string key = 2;
+  bytes encrypted_value = 3;
+}
+
+message DomainSecretMap {
+  map<string, bytes> secrets = 1;
+}
+
+// --- Full Snapshot ---
+
+message Snapshot {
+  map<string, DomainConfig> domains = 1;
+  map<string, OriginServer> origins = 2;
+  map<string, ZoneConfig> dns_zones = 3;
+  repeated DNSRecord dns_records = 4;
+  map<string, EdgeNode> edge_nodes = 5;
+  GeoRoutingConfig geo_routing = 6;
+  map<string, CertMetadata> cert_metadata = 7;
+  WAFConfig waf_config = 8;
+  map<string, User> users = 9;
+  map<string, APIKey> api_keys = 10;
+  GlobalSettings global_settings = 11;
+  uint64 raft_index = 12;
+  uint32 schema_version = 13;
+  map<string, CertRenewalLock> renewal_locks = 14;
+  map<string, NameserverGroup> nameserver_groups = 15;
+  map<string, AuroraRuleSet> aurora_rule_sets = 16;
+  repeated AuroraMapEntry aurora_maps = 17;
+  map<string, FlareConfig> flares = 18;
+  map<string, DomainSecretMap> domain_secrets = 19;
+  map<string, NebulaDeployment> nebula_deployments = 20;
+  map<string, NebulaSiteRetention> nebula_retention = 21;
+  // Quasar v1.1 fields. config.pb.go reflects these after protoc regeneration;
+  // until then store/fsm use protowire to append/parse these as unknown fields.
+  map<string, BucketConfig> quasar_buckets = 22;
+  QuasarClusterConfig quasar_cluster_config = 23;
+}

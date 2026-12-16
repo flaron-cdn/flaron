@@ -1,0 +1,192 @@
+{{define "content"}}
+<div x-data="zoneManager()" x-init="initTable()" x-cloak>
+  <div class="card">
+    <div class="card__header">
+      <span class="card__title">Domains</span>
+      {{if .Auth.IsAdmin}}
+      <button class="btn btn--primary btn--sm" @click="showCreate = !showCreate">
+        <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        Add domain
+      </button>
+      {{end}}
+    </div>
+
+    <div class="inline-form" x-show="showCreate" x-transition>
+      <form class="inline-form__row" @submit.prevent="createZone()">
+        <div class="alert alert--danger" x-show="error" x-text="error"></div>
+        <div class="inline-form__fields">
+          <div class="form__field">
+            <label class="form__label" for="zone-name">Domain name</label>
+            <input class="form__input" id="zone-name" type="text" x-model="form.zone" placeholder="example.com" required autocomplete="off">
+          </div>
+          <div class="form__field">
+            <label class="form__label" for="zone-ns">Primary NS (optional)</label>
+            <input class="form__input" id="zone-ns" type="text" x-model="form.primary_ns" placeholder="Auto-generated" autocomplete="off">
+          </div>
+          <div class="form__field">
+            <label class="form__label" for="zone-email">Admin email (optional)</label>
+            <input class="form__input" id="zone-email" type="text" x-model="form.admin_email" placeholder="From global settings" autocomplete="off">
+          </div>
+        </div>
+        <div class="inline-form__actions">
+          <button class="btn btn--ghost btn--sm" type="button" @click="showCreate = false; error = ''">Cancel</button>
+          <button class="btn btn--primary btn--sm" type="submit" :disabled="submitting">
+            <span class="spinner" x-show="submitting"></span>
+            <span x-text="submitting ? 'Creating…' : 'Create Domain'"></span>
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div class="table__toolbar">
+      <input class="table__search" type="search" placeholder="Filter domains…"
+             x-model="search" @input="applySortFilter()">
+      <span class="table__count" x-text="countLabel"></span>
+    </div>
+
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr>
+            <th class="table__th--sortable" :class="{ 'is-active': sortCol === 'zone', 'is-desc': sortCol === 'zone' && sortDir === 'desc' }" @click="setSort('zone')">
+              Domain
+              <span class="table__sort-indicator">
+                <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+              </span>
+            </th>
+            <th>Primary NS</th>
+            <th>NS Group</th>
+            <th class="table__th--sortable" :class="{ 'is-active': sortCol === 'serial', 'is-desc': sortCol === 'serial' && sortDir === 'desc' }" @click="setSort('serial')">
+              Serial
+              <span class="table__sort-indicator">
+                <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+              </span>
+            </th>
+            <th>Admin Email</th>
+            <th class="table__th--sortable" :class="{ 'is-active': sortCol === 'records', 'is-desc': sortCol === 'records' && sortDir === 'desc' }" @click="setSort('records')">
+              Records
+              <span class="table__sort-indicator">
+                <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+              </span>
+            </th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="dns-zone-rows">
+          {{template "dns-zone-rows" .}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+function zoneManager() {
+  return {
+    ...tableMixin({ id: 'dns-zone-rows', sort: 'zone', dir: 'asc' }),
+    showCreate: false,
+    submitting: false,
+    error: '',
+    form: { zone: '', primary_ns: '', admin_email: '' },
+
+    async createZone() {
+      this.submitting = true;
+      this.error = '';
+      try {
+        const body = { zone: this.form.zone };
+        if (this.form.primary_ns) body.primary_ns = this.form.primary_ns;
+        if (this.form.admin_email) body.admin_email = this.form.admin_email;
+
+        const resp = await fetch('/api/v1/dns/zones', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+          body: JSON.stringify(body),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Request failed (${resp.status})`);
+        }
+        const name = this.form.zone;
+        this.showCreate = false;
+        this.form = { zone: '', primary_ns: '', admin_email: '' };
+        Alpine.store('toasts').success(`Domain ${name} created`);
+        htmx.ajax('GET', '/fragment/dns', { target: '#page-content', swap: 'innerHTML' });
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.submitting = false;
+      }
+    },
+
+    async deleteZone(zone, recordCount) {
+      const records = parseInt(recordCount, 10) || 0;
+      const extra = records > 0 ? ` This will also delete ${records} DNS record${records !== 1 ? 's' : ''}.` : '';
+      const ok = await Alpine.store('confirm').show({
+        title: 'Delete Domain',
+        message: `Delete domain "${zone}"?${extra} This cannot be undone.`,
+        confirmLabel: 'Delete',
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const resp = await fetch(`/api/v1/dns/zones/${zone}`, {
+          method: 'DELETE',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Delete failed (${resp.status})`);
+        }
+        Alpine.store('toasts').success(`Domain ${zone} deleted`);
+        htmx.ajax('GET', '/fragment/dns', { target: '#page-content', swap: 'innerHTML' });
+      } catch (e) {
+        Alpine.store('toasts').error(e.message || `Failed to delete domain ${zone}`);
+      }
+    }
+  };
+}
+</script>
+{{end}}
+
+{{define "dns-zone-rows"}}
+{{range .DNSZones}}
+<tr data-search="{{.Zone}} {{.PrimaryNs}} {{.NameserverGroup}} {{.AdminEmail}}"
+    data-sort-zone="{{.Zone}}"
+    data-sort-serial="{{.Serial}}"
+    data-sort-records="{{.RecordCount}}">
+  <td><span class="font-semibold">{{.Zone}}</span></td>
+  <td class="mono text-sm">{{.PrimaryNs}}</td>
+  <td class="text-sm">{{if .NameserverGroup}}{{.NameserverGroup}}{{else}}-{{end}}</td>
+  <td class="mono text-sm">{{.Serial}}</td>
+  <td class="text-sm">{{if .AdminEmail}}{{.AdminEmail}}{{else}}-{{end}}</td>
+  <td>{{.RecordCount}}</td>
+  <td>
+    <div class="table__actions">
+      <a class="btn btn--ghost btn--sm" href="/dns/{{.Zone}}"
+         hx-get="/fragment/dns/{{.Zone}}/records" hx-target="#page-content" hx-push-url="/dns/{{.Zone}}">View records</a>
+      {{if $.Auth.IsAdmin}}
+      <button class="btn btn--ghost btn--sm"
+              data-zone="{{.Zone}}"
+              data-records="{{.RecordCount}}"
+              @click="deleteZone($event.currentTarget.dataset.zone, $event.currentTarget.dataset.records)"
+              aria-label="Delete domain {{.Zone}}">
+        <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+      </button>
+      {{end}}
+    </div>
+  </td>
+</tr>
+{{else}}
+<tr>
+  <td colspan="7">
+    <div class="table__empty">
+      <div class="table__empty-icon">
+        <svg viewBox="0 0 24 24"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2"/><path d="M22 6l-10 7L2 6"/></svg>
+      </div>
+      <div class="table__empty-title">No domains configured</div>
+      <div class="table__empty-desc">Add a domain to start managing DNS records.</div>
+    </div>
+  </td>
+</tr>
+{{end}}
+{{end}}

@@ -1,0 +1,2510 @@
+{{define "content"}}
+<div x-data="siteDetail()" x-init="load()" x-cloak>
+  <div class="card">
+    <div class="card__header">
+      <div class="card__header-left">
+        <nav class="breadcrumb" aria-label="Navigation">
+          <a class="breadcrumb__item" href="/domains"
+             hx-get="/fragment/domains" hx-target="#page-content" hx-push-url="/domains">Sites</a>
+          <span class="breadcrumb__sep" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+          </span>
+          <span class="breadcrumb__item breadcrumb__item--current" aria-current="page">{{.SiteDomain}}</span>
+        </nav>
+        <span class="card__title">Site Configuration</span>
+      </div>
+      {{if .Auth.IsAdmin}}
+      <div class="card__header-actions">
+        <button class="btn btn--ghost btn--sm" @click="showEdit = !showEdit">
+          <svg viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+          Edit
+        </button>
+        <button class="btn btn--ghost btn--sm" @click="deleteSite()">
+          <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+          Delete
+        </button>
+      </div>
+      {{end}}
+    </div>
+
+    <div class="card__body" x-show="loading">
+      <div class="skeleton skeleton--row"></div>
+      <div class="skeleton skeleton--row"></div>
+    </div>
+
+    <div class="card__body" x-show="!loading && site">
+      <div class="detail-grid">
+        <div>
+          <div class="detail-grid__label">Domain</div>
+          <div class="detail-grid__value" x-text="site?.domain"></div>
+        </div>
+        <div>
+          <div class="detail-grid__label">Origin</div>
+          <div class="detail-grid__value mono" x-text="site?.origin"></div>
+        </div>
+        <div>
+          <div class="detail-grid__label">TLS</div>
+          <div class="detail-grid__value">
+            <span class="badge" :class="site?.has_cert ? 'badge--success' : 'badge--warning'"
+                  x-text="site?.has_cert ? 'Active' : 'Pending'"></span>
+          </div>
+        </div>
+        <div x-show="site?.redirect_to">
+          <div class="detail-grid__label">Redirect to</div>
+          <div class="detail-grid__value">
+            <span class="mono" x-text="site?.redirect_to"></span>
+            <span class="badge badge--neutral" x-text="site?.redirect_status || 301"></span>
+          </div>
+        </div>
+        <div>
+          <div class="detail-grid__label">WebSocket</div>
+          <div class="detail-grid__value" x-text="site?.websocket ? 'Enabled' : 'Disabled'"></div>
+        </div>
+        <div>
+          <div class="detail-grid__label">IPv6 Preferred</div>
+          <div class="detail-grid__value" x-text="site?.ipv6_preferred ? 'Yes' : 'No'"></div>
+        </div>
+        <div>
+          <div class="detail-grid__label">Cache</div>
+          <div class="detail-grid__value" x-text="site?.cache_enabled ? 'Enabled' : 'Disabled'"></div>
+        </div>
+        <div>
+          <div class="detail-grid__label">WAF</div>
+          <div class="detail-grid__value">
+            <template x-if="site?.waf_enabled">
+              <span>
+                Level <span x-text="site?.waf_paranoia_level || 1"></span>
+                <template x-if="site?.waf_detection_only"><span class="badge badge--warning">Detection only</span></template>
+              </span>
+            </template>
+            <template x-if="!site?.waf_enabled"><span>Disabled</span></template>
+          </div>
+        </div>
+        <div>
+          <div class="detail-grid__label">Max Body</div>
+          <div class="detail-grid__value" x-text="site?.max_body_bytes ? formatBytes(site.max_body_bytes) : 'Unlimited'"></div>
+        </div>
+        <div>
+          <div class="detail-grid__label">Probe Inject</div>
+          <div class="detail-grid__value" x-text="site?.probe_inject ? 'Enabled' : 'Disabled'"></div>
+        </div>
+        <div x-show="site?.probe_inject && site?.probe_inject_exclude_prefixes?.length > 0">
+          <div class="detail-grid__label">Probe Excludes</div>
+          <div class="detail-grid__value mono text-sm" x-text="(site?.probe_inject_exclude_prefixes || []).join(', ')"></div>
+        </div>
+        <div x-show="site?.extra_ports?.length > 0">
+          <div class="detail-grid__label">Extra Ports</div>
+          <div class="detail-grid__value mono text-sm" x-text="(site?.extra_ports || []).map(ep => ep.port + (ep.protocol ? '/' + ep.protocol : '')).join(', ')"></div>
+        </div>
+        <div x-show="site?.health_check">
+          <div class="detail-grid__label">Health Check</div>
+          <div class="detail-grid__value text-sm" x-text="site?.health_check ? site.health_check.path + ' every ' + site.health_check.interval_seconds + 's' : ''"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card__body" x-show="!loading && !site">
+      <div class="table__empty">
+        <div class="table__empty-title">Site not found</div>
+        <div class="table__empty-desc">This site may have been deleted.</div>
+      </div>
+    </div>
+  </div>
+
+  {{/* Edit form - slide-over reuses the same pattern as the list page */}}
+  <div class="slide-over" x-show="showEdit && site" x-transition:enter="slide-over--enter" x-transition:leave="slide-over--leave" @keydown.escape.window="showEdit = false">
+    <div class="slide-over__backdrop" @click="showEdit = false"></div>
+    <div class="slide-over__panel" x-transition:enter="slide-over__panel--enter" x-transition:enter-start="slide-over__panel--enter-start" x-transition:enter-end="slide-over__panel--enter-end" x-transition:leave="slide-over__panel--leave" x-transition:leave-start="slide-over__panel--leave-start" x-transition:leave-end="slide-over__panel--leave-end">
+      <div class="slide-over__header">
+        <h2 class="slide-over__title">Edit Site</h2>
+        <button class="btn btn--ghost btn--sm" @click="showEdit = false" aria-label="Close">
+          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <form class="slide-over__body" @submit.prevent="saveSite()">
+        <div class="alert alert--danger" x-show="editError" x-text="editError"></div>
+
+        <div class="form__field">
+          <label class="form__label">Domain</label>
+          <input class="form__input" type="text" :value="site?.domain" disabled>
+        </div>
+
+        <div class="form__field">
+          <label class="form__label">Origin</label>
+          <div class="form__origin-picker">
+            <select class="form__select" x-show="availableOrigins.length > 0"
+                    @change="if ($event.target.value === '__manual__') { originManual = true; editForm.origin = ''; } else { originManual = false; editForm.origin = $event.target.value; }"
+                    :value="originManual ? '__manual__' : editForm.origin">
+              <template x-for="o in availableOrigins" :key="o.name">
+                <option :value="o.name" x-text="o.name + ' - ' + o.address + ':' + (o.port || 443)"></option>
+              </template>
+              <option value="__manual__">Enter manually…</option>
+            </select>
+            <input class="form__input" x-show="originManual || availableOrigins.length === 0"
+                   type="text" x-model="editForm.origin" required autocomplete="off">
+          </div>
+          <div class="form__help" x-text="originManual || availableOrigins.length === 0 ? 'Backend server URL including scheme and optional port.' : 'Select a named origin or enter manually.'"></div>
+        </div>
+
+        <div class="form__field">
+          <label class="form__label">Redirect to</label>
+          <input class="form__input" type="text" x-model="editForm.redirect_to" placeholder="https://new-domain.com" autocomplete="off">
+          <div x-show="editForm.redirect_to" x-transition>
+            <label class="form__label">Redirect status</label>
+            <select class="form__select" x-model.number="editForm.redirect_status">
+              <option value="301">301 - Permanent</option>
+              <option value="302">302 - Found (Temporary)</option>
+              <option value="307">307 - Temporary Redirect</option>
+              <option value="308">308 - Permanent Redirect</option>
+            </select>
+          </div>
+          <div class="form__help">Redirects all requests to this URL instead of proxying to the origin.</div>
+        </div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">Features</div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">WebSocket</div>
+            <div class="form__help">Proxy WebSocket upgrade requests to origin.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="editForm.websocket">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">IPv6 Preferred</div>
+            <div class="form__help">Prefer IPv6 when connecting to origin.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="editForm.ipv6_preferred">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">Cache</div>
+            <div class="form__help">Enable edge caching for static assets.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="editForm.cache_enabled">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">Security</div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">WAF</div>
+            <div class="form__help">Enable Web Application Firewall filtering.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="editForm.waf_enabled">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__conditional" x-show="editForm.waf_enabled" x-transition>
+          <div class="form__field">
+            <label class="form__label">Paranoia level</label>
+            <select class="form__select" x-model.number="editForm.waf_paranoia_level">
+              <option value="1">1 - Low (recommended)</option>
+              <option value="2">2 - Medium</option>
+              <option value="3">3 - High</option>
+              <option value="4">4 - Paranoid</option>
+            </select>
+            <div class="form__help">Higher levels catch more threats but may produce false positives.</div>
+          </div>
+          <div class="form__toggle-row">
+            <div>
+              <div class="form__label">Detection only</div>
+              <div class="form__help">Log threats without blocking requests.</div>
+            </div>
+            <label class="toggle">
+              <input class="toggle__input" type="checkbox" x-model="editForm.waf_detection_only">
+              <span class="toggle__track"></span>
+              <span class="toggle__thumb"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form__field">
+          <label class="form__label">Max body size (bytes)</label>
+          <input class="form__input" type="number" x-model.number="editForm.max_body_bytes" placeholder="0 = unlimited" min="0" autocomplete="off">
+          <div class="form__help">Maximum request body size. 0 or empty for unlimited.</div>
+        </div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">Monitoring</div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">Probe Inject</div>
+            <div class="form__help">Inject monitoring probe script into HTML responses.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="editForm.probe_inject">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__conditional" x-show="editForm.probe_inject" x-transition>
+          <div class="form__field">
+            <label class="form__label">Exclude prefixes</label>
+            <div class="form__repeatable">
+              <template x-for="(prefix, i) in editForm.probe_inject_exclude_prefixes" :key="i">
+                <div class="form__repeatable-row">
+                  <div class="form__field">
+                    <input class="form__input" type="text" x-model="editForm.probe_inject_exclude_prefixes[i]" placeholder="/api/" autocomplete="off">
+                  </div>
+                  <button class="btn btn--ghost btn--sm" type="button" @click="editForm.probe_inject_exclude_prefixes.splice(i, 1)" aria-label="Remove prefix">
+                    <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                  </button>
+                </div>
+              </template>
+              <button class="form__add-btn" type="button" @click="editForm.probe_inject_exclude_prefixes.push('')">
+                <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                Add prefix
+              </button>
+            </div>
+            <div class="form__help">URL path prefixes excluded from probe injection.</div>
+          </div>
+        </div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">Extra Ports</div>
+
+        <div class="form__repeatable">
+          <template x-for="(ep, i) in editForm.extra_ports" :key="i">
+            <div class="form__repeatable-row">
+              <div class="form__field">
+                <label class="form__label" x-show="i === 0">Port</label>
+                <input class="form__input" type="number" x-model.number="ep.port" placeholder="8080" min="1" max="65535" autocomplete="off">
+              </div>
+              <div class="form__field">
+                <label class="form__label" x-show="i === 0">Protocol</label>
+                <select class="form__select" x-model="ep.protocol">
+                  <option value="">TCP (default)</option>
+                  <option value="tcp">TCP</option>
+                  <option value="udp">UDP</option>
+                </select>
+              </div>
+              <button class="btn btn--ghost btn--sm" type="button" @click="editForm.extra_ports.splice(i, 1)" aria-label="Remove port">
+                <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              </button>
+            </div>
+          </template>
+          <button class="form__add-btn" type="button" @click="editForm.extra_ports.push({ port: null, protocol: '' })">
+            <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            Add port
+          </button>
+        </div>
+        <div class="form__help">Additional ports to proxy beyond 80/443.</div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">Health Check</div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">Enable health check</div>
+            <div class="form__help">Sends HTTP GET to the origin at the configured interval. After consecutive failures exceeding the threshold, the origin is marked unhealthy and deprioritized in DNS responses.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="editHealthCheckEnabled">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__conditional" x-show="editHealthCheckEnabled" x-transition>
+          <div class="form__field">
+            <label class="form__label">Path</label>
+            <input class="form__input" type="text" x-model="editForm.health_check.path" placeholder="/health" autocomplete="off">
+          </div>
+          <div class="form__row">
+            <div class="form__field">
+              <label class="form__label">Interval (seconds)</label>
+              <input class="form__input" type="number" x-model.number="editForm.health_check.interval_seconds" placeholder="30" min="5" autocomplete="off">
+            </div>
+            <div class="form__field">
+              <label class="form__label">Timeout (seconds)</label>
+              <input class="form__input" type="number" x-model.number="editForm.health_check.timeout_seconds" placeholder="5" min="1" autocomplete="off">
+            </div>
+          </div>
+          <div class="form__field">
+            <label class="form__label">Failure threshold</label>
+            <input class="form__input" type="number" x-model.number="editForm.health_check.failure_threshold" placeholder="3" min="1" autocomplete="off">
+            <div class="form__help">Number of consecutive failures before marking origin unhealthy.</div>
+          </div>
+        </div>
+
+        <div class="form__actions">
+          <button class="btn btn--ghost" type="button" @click="showEdit = false">Cancel</button>
+          <button class="btn btn--primary" type="submit" :disabled="editSubmitting">
+            <span class="spinner" x-show="editSubmitting"></span>
+            <span x-text="editSubmitting ? 'Saving…' : 'Save Changes'"></span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  {{if .Auth.IsAdmin}}
+  <div class="card card--spaced" x-show="!loading && site">
+    <div class="card__header">
+      <div class="card__header-left">
+        <span class="card__title">Shield (Edge Protection)</span>
+        <span class="badge" :class="shieldForm.enabled ? 'badge--success' : 'badge--neutral'"
+              x-text="shieldForm.enabled ? (shieldForm.mode === 'monitor' ? 'Monitor' : 'Enforce') : 'Disabled'"></span>
+      </div>
+      <div class="card__header-actions">
+        <button class="btn btn--ghost btn--sm" type="button" @click="deleteShield()" :disabled="shieldSaving">Reset</button>
+      </div>
+    </div>
+
+    <template x-if="shieldLoading">
+      <div class="card__body">
+        <div class="skeleton skeleton--row"></div>
+        <div class="skeleton skeleton--row"></div>
+      </div>
+    </template>
+
+    <template x-if="!shieldLoading">
+      <form class="card__body" @submit.prevent="saveShield()">
+        <div class="alert alert--danger" x-show="shieldError" x-text="shieldError"></div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">Enable Shield</div>
+            <div class="form__help">Apply bot filtering, rate limiting, verified session bypass, and proof-of-work challenges.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="shieldForm.enabled" aria-label="Enable Shield">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__row">
+          <div class="form__field">
+            <label class="form__label" for="shield-mode">Mode</label>
+            <select class="form__select" id="shield-mode" x-model="shieldForm.mode">
+              <option value="enforce">Enforce (block/challenge)</option>
+              <option value="monitor">Monitor (log only)</option>
+            </select>
+          </div>
+          <div class="form__field">
+            <label class="form__label">Drop AI scrapers</label>
+            <label class="toggle">
+              <input class="toggle__input" type="checkbox" x-model="shieldForm.drop_ai_scrapers">
+              <span class="toggle__track"></span>
+              <span class="toggle__thumb"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form__row">
+          <div class="form__field">
+            <label class="form__label">Extra drop user agents (comma-separated)</label>
+            <input class="form__input" type="text" x-model="shieldExtraDropUAs" placeholder="BadBot, ScraperX" autocomplete="off">
+          </div>
+          <div class="form__field">
+            <label class="form__label">Allow user agents (comma-separated)</label>
+            <input class="form__input" type="text" x-model="shieldAllowUAs" placeholder="UptimeMonitor" autocomplete="off">
+          </div>
+        </div>
+
+        <div class="form__row">
+          <div class="form__field">
+            <label class="form__label">Allow path prefixes (comma-separated)</label>
+            <input class="form__input" type="text" x-model="shieldAllowPrefixes" placeholder="/health, /webhooks/" autocomplete="off">
+          </div>
+          <div class="form__field">
+            <label class="form__label">Exempt Accept headers (comma-separated)</label>
+            <input class="form__input" type="text" x-model="shieldExemptAccepts" placeholder="application/activity+json" autocomplete="off">
+          </div>
+        </div>
+
+        <div class="form__row">
+          <label class="form__label"><input type="checkbox" x-model="shieldForm.exempt_static_assets"> Exempt static assets</label>
+          <label class="form__label"><input type="checkbox" x-model="shieldForm.exempt_well_known"> Exempt /.well-known/</label>
+          <label class="form__label"><input type="checkbox" x-model="shieldForm.exempt_machine_metadata"> Exempt machine metadata</label>
+          <label class="form__label"><input type="checkbox" x-model="shieldForm.exempt_api_from_pow"> Exempt API from PoW</label>
+          <label class="form__label"><input type="checkbox" x-model="shieldForm.exempt_non_get_from_pow"> Exempt non-GET from PoW</label>
+        </div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">Rate Limiting</div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">Enable unauthenticated rate limits</div>
+            <div class="form__help">Global, per-IP, and path/query regex tier limits for unauthenticated traffic.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="shieldForm.rate_limit.enabled">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__conditional" x-show="shieldForm.rate_limit.enabled" x-transition>
+          <div class="form__row">
+            <div class="form__field">
+              <label class="form__label">Global RPS</label>
+              <input class="form__input" type="number" step="0.1" min="0" x-model.number="shieldForm.rate_limit.global_rps">
+            </div>
+            <div class="form__field">
+              <label class="form__label">Global Burst</label>
+              <input class="form__input" type="number" min="0" x-model.number="shieldForm.rate_limit.global_burst">
+            </div>
+            <div class="form__field">
+              <label class="form__label">Per-IP RPS</label>
+              <input class="form__input" type="number" step="0.1" min="0" x-model.number="shieldForm.rate_limit.per_ip_rps">
+            </div>
+            <div class="form__field">
+              <label class="form__label">Per-IP Burst</label>
+              <input class="form__input" type="number" min="0" x-model.number="shieldForm.rate_limit.per_ip_burst">
+            </div>
+            <div class="form__field">
+              <label class="form__label">Retry-After (s)</label>
+              <input class="form__input" type="number" min="0" x-model.number="shieldForm.rate_limit.retry_after_seconds">
+            </div>
+          </div>
+
+          <div class="form__label">Rate Limit Tiers</div>
+          <div class="form__repeatable">
+            <template x-for="(tier, i) in shieldForm.rate_limit.tiers" :key="i">
+              <div class="inline-form">
+                <div class="form__row">
+                  <div class="form__field">
+                    <label class="form__label">Tier Name</label>
+                    <input class="form__input" type="text" x-model="tier.name" placeholder="deep-pagination">
+                  </div>
+                  <div class="form__field">
+                    <label class="form__label">Path Regex</label>
+                    <input class="form__input mono" type="text" x-model="tier.path_regex" placeholder="^/api/">
+                  </div>
+                  <div class="form__field">
+                    <label class="form__label">Query Regex</label>
+                    <input class="form__input mono" type="text" x-model="tier.query_regex" placeholder="page=[0-9]{2,}">
+                  </div>
+                </div>
+                <div class="form__row">
+                  <div class="form__field">
+                    <label class="form__label">Global RPS</label>
+                    <input class="form__input" type="number" step="0.1" min="0" x-model.number="tier.global_rps">
+                  </div>
+                  <div class="form__field">
+                    <label class="form__label">Global Burst</label>
+                    <input class="form__input" type="number" min="0" x-model.number="tier.global_burst">
+                  </div>
+                  <div class="form__field">
+                    <label class="form__label">Per-IP RPS</label>
+                    <input class="form__input" type="number" step="0.1" min="0" x-model.number="tier.per_ip_rps">
+                  </div>
+                  <div class="form__field">
+                    <label class="form__label">Per-IP Burst</label>
+                    <input class="form__input" type="number" min="0" x-model.number="tier.per_ip_burst">
+                  </div>
+                  <button class="btn btn--ghost btn--sm" type="button" @click="shieldForm.rate_limit.tiers.splice(i, 1)">Remove</button>
+                </div>
+              </div>
+            </template>
+            <button class="form__add-btn" type="button" @click="shieldForm.rate_limit.tiers.push({ name: '', path_regex: '', query_regex: '', global_rps: 0, global_burst: 0, per_ip_rps: 0, per_ip_burst: 0 })">
+              Add rate-limit tier
+            </button>
+          </div>
+        </div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">Proof-of-Work Challenge</div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">Enable JS PoW Challenge</div>
+            <div class="form__help">Issue stateless SHA-256 challenges to unverified clients.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="shieldForm.pow.enabled">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__conditional" x-show="shieldForm.pow.enabled" x-transition>
+          <div class="form__row">
+            <div class="form__field">
+              <label class="form__label">Difficulty (bits, 8-32)</label>
+              <input class="form__input" type="number" min="0" max="32" x-model.number="shieldForm.pow.difficulty" placeholder="20">
+            </div>
+            <div class="form__field">
+              <label class="form__label">Max Difficulty</label>
+              <input class="form__input" type="number" min="0" max="32" x-model.number="shieldForm.pow.max_difficulty" placeholder="24">
+            </div>
+            <div class="form__field">
+              <label class="form__label">Clearance TTL (hours)</label>
+              <input class="form__input" type="number" min="0" x-model.number="shieldForm.pow.clearance_ttl_hours" placeholder="168">
+            </div>
+            <div class="form__field">
+              <label class="form__label">HTTP Status Code</label>
+              <input class="form__input" type="number" min="200" max="599" x-model.number="shieldForm.pow.challenge_http_code" placeholder="418">
+            </div>
+          </div>
+          <div class="form__row">
+            <label class="form__label"><input type="checkbox" x-model="shieldForm.pow.challenge_before_cache"> Challenge before cache</label>
+            <label class="form__label"><input type="checkbox" x-model="shieldForm.pow.bind_ip_prefix"> Bind clearance to IP prefix</label>
+          </div>
+        </div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">Verified Auth Bypass</div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">Enable Origin-Verified Auth Bypass</div>
+            <div class="form__help">Verify cookies, headers, or SPA localStorage tokens against origin endpoints so authenticated users bypass rate limits and challenges.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="shieldForm.auth.enabled">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__conditional" x-show="shieldForm.auth.enabled" x-transition>
+          <div class="form__row">
+            <div class="form__field">
+              <label class="form__label">Session Cookie Name</label>
+              <input class="form__input mono" type="text" x-model="shieldForm.auth.cookie_name" placeholder="__Host-flaron-auth">
+            </div>
+            <div class="form__field">
+              <label class="form__label">Session TTL (s)</label>
+              <input class="form__input" type="number" min="0" x-model.number="shieldForm.auth.session_ttl_seconds" placeholder="86400">
+            </div>
+            <div class="form__field">
+              <label class="form__label">Verify Cache TTL (s)</label>
+              <input class="form__input" type="number" min="0" x-model.number="shieldForm.auth.cache_ttl_seconds" placeholder="600">
+            </div>
+            <div class="form__field">
+              <label class="form__label">Negative Cache TTL (s)</label>
+              <input class="form__input" type="number" min="0" x-model.number="shieldForm.auth.negative_cache_ttl_seconds" placeholder="30">
+            </div>
+          </div>
+          <div class="form__field">
+            <label class="form__label"><input type="checkbox" x-model="shieldForm.auth.inject_spa_bridge"> Inject SPA localStorage verification bridge</label>
+          </div>
+
+          <div class="form__label">Declarative Auth Verifier Rules</div>
+          <div class="form__repeatable">
+            <template x-for="(rule, i) in shieldForm.auth.rules" :key="i">
+              <div class="inline-form">
+                <div class="form__row">
+                  <div class="form__field">
+                    <label class="form__label">Rule Name</label>
+                    <input class="form__input" type="text" x-model="rule.name" placeholder="session-check">
+                  </div>
+                  <div class="form__field">
+                    <label class="form__label">Verify Method</label>
+                    <select class="form__select" x-model="rule.verify_method">
+                      <option value="GET">GET</option>
+                      <option value="POST">POST</option>
+                      <option value="HEAD">HEAD</option>
+                    </select>
+                  </div>
+                  <div class="form__field">
+                    <label class="form__label">Verify Path</label>
+                    <input class="form__input mono" type="text" x-model="rule.verify_path" placeholder="/api/me">
+                  </div>
+                  <div class="form__field">
+                    <label class="form__label">Verify Host (optional)</label>
+                    <input class="form__input mono" type="text" x-model="rule.verify_host" placeholder="api.example.com">
+                  </div>
+                </div>
+                <div class="form__row">
+                  <div class="form__field">
+                    <label class="form__label">Credential Placement</label>
+                    <select class="form__select" x-model="rule.credential_placement">
+                      <option value="bearer_header">bearer_header</option>
+                      <option value="json_body">json_body</option>
+                      <option value="forward_cookies">forward_cookies</option>
+                      <option value="header">header</option>
+                      <option value="cookie">cookie</option>
+                    </select>
+                  </div>
+                  <div class="form__field" x-show="rule.credential_placement === 'json_body'">
+                    <label class="form__label">JSON Body Field</label>
+                    <input class="form__input mono" type="text" x-model="rule.json_body_field" placeholder="token">
+                  </div>
+                  <div class="form__field" x-show="rule.credential_placement === 'header'">
+                    <label class="form__label">Verify Header Name</label>
+                    <input class="form__input mono" type="text" x-model="rule.verify_header_name" placeholder="X-Auth-Token">
+                  </div>
+                  <div class="form__field" x-show="rule.credential_placement === 'cookie'">
+                    <label class="form__label">Verify Cookie Name</label>
+                    <input class="form__input mono" type="text" x-model="rule.verify_cookie_name" placeholder="session">
+                  </div>
+                  <div class="form__field">
+                    <label class="form__label">Valid Status Codes</label>
+                    <input class="form__input mono" type="text" x-model="rule.valid_status_codes_str" placeholder="200">
+                  </div>
+                  <div class="form__field">
+                    <label class="form__label">Valid JSON Field (optional)</label>
+                    <input class="form__input mono" type="text" x-model="rule.valid_json_field" placeholder="user.id">
+                  </div>
+                </div>
+                <div class="form__row">
+                  <div class="form__field">
+                    <label class="form__label">localStorage Key</label>
+                    <input class="form__input mono" type="text" x-model="rule.local_storage_key" placeholder="session">
+                  </div>
+                  <div class="form__field">
+                    <label class="form__label">localStorage JSON Path</label>
+                    <input class="form__input mono" type="text" x-model="rule.local_storage_json_path" placeholder="auth.token">
+                  </div>
+                  <div class="form__field">
+                    <label class="form__label">Cookie Names (comma-sep)</label>
+                    <input class="form__input mono" type="text" x-model="rule.cookie_names_str" placeholder="session, token">
+                  </div>
+                  <div class="form__field">
+                    <label class="form__label">Header Name / Query Param</label>
+                    <input class="form__input mono" type="text" x-model="rule.header_name" placeholder="X-API-Token">
+                  </div>
+                </div>
+                <div class="form__row">
+                  <label class="form__label"><input type="checkbox" x-model="rule.header_bearer"> Accept Authorization: Bearer</label>
+                  <label class="form__label"><input type="checkbox" x-model="rule.require_jwt_format"> Require JWT format</label>
+                  <div class="form__field">
+                    <label class="form__label">Min Token Length</label>
+                    <input class="form__input" type="number" min="0" x-model.number="rule.min_token_length" placeholder="16">
+                  </div>
+                  <button class="btn btn--ghost btn--sm" type="button" @click="shieldForm.auth.rules.splice(i, 1)">Remove rule</button>
+                </div>
+              </div>
+            </template>
+            <button class="form__add-btn" type="button" @click="addAuthVerifierRule()">
+              Add auth verifier rule
+            </button>
+          </div>
+        </div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">Custom Theme &amp; Branding</div>
+
+        <div class="form__row">
+          <div class="form__field">
+            <label class="form__label">Title</label>
+            <input class="form__input" type="text" x-model="shieldForm.theme.title" placeholder="Verifying your connection">
+          </div>
+          <div class="form__field">
+            <label class="form__label">Subtitle</label>
+            <input class="form__input" type="text" x-model="shieldForm.theme.subtitle" placeholder="Automated security check">
+          </div>
+        </div>
+        <div class="form__row">
+          <div class="form__field">
+            <label class="form__label">Challenge Message</label>
+            <input class="form__input" type="text" x-model="shieldForm.theme.challenge_message" placeholder="This check will complete automatically.">
+          </div>
+          <div class="form__field">
+            <label class="form__label">Contact URL</label>
+            <input class="form__input" type="text" x-model="shieldForm.theme.contact_url" placeholder="https://example.com/contact">
+          </div>
+        </div>
+        <div class="form__row">
+          <div class="form__field">
+            <label class="form__label">Rate Limit Title (429)</label>
+            <input class="form__input" type="text" x-model="shieldForm.theme.rate_limit_title" placeholder="Too Many Requests">
+          </div>
+          <div class="form__field">
+            <label class="form__label">Rate Limit Message (429)</label>
+            <input class="form__input" type="text" x-model="shieldForm.theme.rate_limit_message" placeholder="Please sign in or try again shortly.">
+          </div>
+        </div>
+        <div class="form__row">
+          <div class="form__field">
+            <label class="form__label">Login URL</label>
+            <input class="form__input" type="text" x-model="shieldForm.theme.login_url" placeholder="/login">
+          </div>
+          <div class="form__field">
+            <label class="form__label">Login Button Label</label>
+            <input class="form__input" type="text" x-model="shieldForm.theme.login_label" placeholder="Log in">
+          </div>
+        </div>
+        <div class="form__row">
+          <div class="form__field">
+            <label class="form__label">Logo URL</label>
+            <input class="form__input mono" type="text" x-model="shieldForm.theme.logo_url" placeholder="/_edge/shield/assets/logo.svg">
+          </div>
+          <div class="form__field">
+            <label class="form__label">Completed Logo URL</label>
+            <input class="form__input mono" type="text" x-model="shieldForm.theme.done_logo_url" placeholder="/_edge/shield/assets/done.webp">
+          </div>
+        </div>
+        <div class="form__field">
+          <label class="form__label">Custom CSS</label>
+          <textarea class="form__input mono" rows="4" x-model="shieldForm.theme.custom_css" placeholder=":root { --accent: #2563eb; }"></textarea>
+        </div>
+        <div class="form__row">
+          <div class="form__field">
+            <label class="form__label">Custom Challenge HTML (optional)</label>
+            <textarea class="form__input mono" rows="3" x-model="shieldForm.theme.custom_challenge_html" placeholder="Optional Go html/template override"></textarea>
+          </div>
+          <div class="form__field">
+            <label class="form__label">Custom 429 HTML (optional)</label>
+            <textarea class="form__input mono" rows="3" x-model="shieldForm.theme.custom_429_html" placeholder="Optional Go html/template override"></textarea>
+          </div>
+        </div>
+
+        <div class="form__divider"></div>
+        <div class="form__section-title">Per-Domain Theme Assets</div>
+        <div class="form__help">Uploaded assets are served strictly on this domain at <code class="mono">/_edge/shield/assets/&lt;name&gt;</code> (max 512 KiB each; SVG, WebP, PNG, JPEG, GIF, CSS, fonts).</div>
+        <div class="form__row">
+          <div class="form__field">
+            <label class="form__label">Asset filename</label>
+            <input class="form__input mono" type="text" x-model="shieldAssetName" placeholder="logo.svg" autocomplete="off">
+          </div>
+          <div class="form__field">
+            <label class="form__label">File</label>
+            <input class="form__input" type="file" x-ref="shieldAssetFile" accept="image/*,.css,.woff,.woff2,.ttf,.otf"
+                   @change="if ($event.target.files[0] && !shieldAssetName) shieldAssetName = $event.target.files[0].name">
+          </div>
+          <div class="form__field">
+            <label class="form__label">&nbsp;</label>
+            <button class="btn btn--ghost btn--sm" type="button" @click="uploadShieldAsset()" :disabled="shieldAssetUploading">
+              <span x-text="shieldAssetUploading ? 'Uploading…' : 'Upload Asset'"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="table-wrap" x-show="Object.keys(shieldAssets).length > 0">
+          <table class="table">
+            <thead>
+              <tr><th>Asset Name</th><th>Content-Type</th><th>Size</th><th></th></tr>
+            </thead>
+            <tbody>
+              <template x-for="[name, meta] in Object.entries(shieldAssets)" :key="name">
+                <tr>
+                  <td><code class="mono text-sm" x-text="'/_edge/shield/assets/' + name"></code></td>
+                  <td class="text-sm mono" x-text="meta.content_type"></td>
+                  <td class="text-sm" x-text="formatBytes(meta.size)"></td>
+                  <td>
+                    <button class="btn btn--ghost btn--sm" type="button" @click="deleteShieldAsset(name)">Delete</button>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="form__actions">
+          <button class="btn btn--primary" type="submit" :disabled="shieldSaving">
+            <span class="spinner" x-show="shieldSaving"></span>
+            <span x-text="shieldSaving ? 'Saving…' : 'Save Shield Config'"></span>
+          </button>
+        </div>
+      </form>
+    </template>
+  </div>
+
+  <div class="card card--spaced" x-show="!loading && site">
+    <div class="card__header">
+      <div class="card__header-left">
+        <span class="card__title">Edge Cache Policy</span>
+        <span class="badge" :class="(cachePolicyForm.cache_unauth_html || cachePolicyForm.cache_unauth_json) ? 'badge--success' : 'badge--neutral'"
+              x-text="(cachePolicyForm.cache_unauth_html || cachePolicyForm.cache_unauth_json) ? 'Dynamic Enabled' : 'Static Only'"></span>
+      </div>
+      <div class="card__header-actions">
+        <button class="btn btn--ghost btn--sm" type="button" @click="purgeDomainCache()" :disabled="cachePurging">
+          <span x-text="cachePurging ? 'Purging…' : 'Purge Cache'"></span>
+        </button>
+        <button class="btn btn--ghost btn--sm" type="button" @click="deleteCachePolicy()" :disabled="cachePolicySaving">Reset</button>
+      </div>
+    </div>
+
+    <template x-if="cachePolicyLoading">
+      <div class="card__body">
+        <div class="skeleton skeleton--row"></div>
+      </div>
+    </template>
+
+    <template x-if="!cachePolicyLoading">
+      <form class="card__body" @submit.prevent="saveCachePolicy()">
+        <div class="alert alert--danger" x-show="cachePolicyError" x-text="cachePolicyError"></div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">Cache unauthenticated HTML</div>
+            <div class="form__help">Cache public HTML responses only when the request has no verified session, auth header, or session cookies.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="cachePolicyForm.cache_unauth_html">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">Cache unauthenticated JSON</div>
+            <div class="form__help">Cache public JSON/API responses for unauthenticated GET requests.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox" x-model="cachePolicyForm.cache_unauth_json">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div class="form__row">
+          <div class="form__field">
+            <label class="form__label">Default Unauth TTL (seconds)</label>
+            <input class="form__input" type="number" min="0" x-model.number="cachePolicyForm.default_unauth_ttl_seconds" placeholder="30">
+          </div>
+          <div class="form__field">
+            <label class="form__label">Stale-While-Revalidate (seconds)</label>
+            <input class="form__input" type="number" min="0" x-model.number="cachePolicyForm.stale_while_revalidate_seconds" placeholder="60">
+          </div>
+        </div>
+
+        <div class="form__field">
+          <label class="form__label">Bypass Path Prefixes (comma-separated)</label>
+          <input class="form__input mono" type="text" x-model="cacheBypassPrefixesStr" placeholder="/admin/, /api/private/" autocomplete="off">
+          <div class="form__help">Requests matching these prefixes always bypass the edge cache.</div>
+        </div>
+
+        <div class="form__label">Per-Path Cache Rules</div>
+        <div class="form__repeatable">
+          <template x-for="(rule, i) in cachePolicyForm.path_rules" :key="i">
+            <div class="form__repeatable-row">
+              <div class="form__field">
+                <input class="form__input mono" type="text" x-model="rule.path_prefix" placeholder="/feeds/">
+              </div>
+              <div class="form__field">
+                <input class="form__input" type="number" min="0" x-model.number="rule.ttl_seconds" placeholder="TTL (s)">
+              </div>
+              <label class="form__label"><input type="checkbox" x-model="rule.bypass"> Bypass</label>
+              <button class="btn btn--ghost btn--sm" type="button" @click="cachePolicyForm.path_rules.splice(i, 1)">Remove</button>
+            </div>
+          </template>
+          <button class="form__add-btn" type="button" @click="cachePolicyForm.path_rules.push({ path_prefix: '', ttl_seconds: 60, bypass: false })">
+            Add path rule
+          </button>
+        </div>
+
+        <div class="form__actions">
+          <button class="btn btn--primary" type="submit" :disabled="cachePolicySaving">
+            <span class="spinner" x-show="cachePolicySaving"></span>
+            <span x-text="cachePolicySaving ? 'Saving…' : 'Save Cache Policy'"></span>
+          </button>
+        </div>
+      </form>
+    </template>
+  </div>
+  {{end}}
+
+  {{if .Auth.IsAdmin}}
+  <div class="card card--spaced" x-show="!loading && site">
+    <div class="card__header">
+      <span class="card__title">Gateway Auth (Halo)</span>
+      <span class="badge" :class="haloEnabled ? 'badge--success' : 'badge--neutral'"
+            x-text="haloEnabled ? 'Enabled' : 'Disabled'"></span>
+    </div>
+
+    <template x-if="haloLoading">
+      <div class="card__body">
+        <div class="skeleton skeleton--row"></div>
+        <div class="skeleton skeleton--row"></div>
+      </div>
+    </template>
+
+    <template x-if="!haloLoading">
+      <div class="card__body">
+        <div class="form__toggle-row">
+          <div>
+            <div class="form__label">Gateway authentication</div>
+            <div class="form__help">Require visitors to sign in before accessing this site.</div>
+          </div>
+          <label class="toggle">
+            <input class="toggle__input" type="checkbox"
+                   x-model="haloEnabled"
+                   @change="toggleHalo()"
+                   :disabled="haloToggling"
+                   aria-label="Enable gateway authentication">
+            <span class="toggle__track"></span>
+            <span class="toggle__thumb"></span>
+          </label>
+        </div>
+
+        <div x-show="haloEnabled" x-transition>
+          <div class="form__divider"></div>
+          <div class="form__toggle-row">
+            <div class="form__section-title">Users</div>
+            <button class="btn btn--primary btn--sm" @click="showHaloUserCreate = !showHaloUserCreate">
+              <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              Add user
+            </button>
+          </div>
+
+          <div class="inline-form" x-show="showHaloUserCreate" x-transition>
+            <form @submit.prevent="createHaloUser()">
+              <div class="alert alert--danger" x-show="haloUserError" x-text="haloUserError"></div>
+              <div class="alert alert--warning">Passwords are write-only. Once saved, the value cannot be retrieved - only replaced or deleted.</div>
+              <div class="inline-form__fields">
+                <div class="form__field">
+                  <label class="form__label" for="halo-username">Username</label>
+                  <input class="form__input" id="halo-username" type="text"
+                         x-model="haloUserForm.username"
+                         placeholder="operator" required autocomplete="off"
+                         pattern="[A-Za-z0-9_\-\.]+">
+                </div>
+                <div class="form__field">
+                  <label class="form__label" for="halo-password">Password</label>
+                  <input class="form__input" id="halo-password" type="password"
+                         x-model="haloUserForm.password"
+                         placeholder="Min 12 characters" required autocomplete="new-password"
+                         minlength="12">
+                </div>
+              </div>
+              <div class="inline-form__actions">
+                <button class="btn btn--ghost btn--sm" type="button"
+                        @click="showHaloUserCreate = false; haloUserError = ''">Cancel</button>
+                <button class="btn btn--primary btn--sm" type="submit" :disabled="haloUserSubmitting">
+                  <span class="spinner" x-show="haloUserSubmitting"></span>
+                  <span x-text="haloUserSubmitting ? 'Creating…' : 'Add User'"></span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <template x-if="haloUsers.length === 0 && !showHaloUserCreate">
+            <div class="table__empty">
+              <div class="table__empty-icon">
+                <svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+              </div>
+              <div class="table__empty-title">No users configured</div>
+              <div class="table__empty-desc">Add users who can access this site through the gateway.</div>
+            </div>
+          </template>
+
+          <div class="table-wrap" x-show="haloUsers.length > 0">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>Username</th>
+                  <th>Password</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                <template x-for="u in haloUsers" :key="u">
+                  <tr>
+                    <td><code class="mono text-sm" x-text="u"></code></td>
+                    <td class="text-muted text-sm">••••••••</td>
+                    <td>
+                      <div class="table__actions">
+                        <button class="btn btn--ghost btn--sm"
+                                @click="openPasswordModal(u)"
+                                :aria-label="'Change password for ' + u">
+                          <svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                        </button>
+                        <button class="btn btn--ghost btn--sm"
+                                @click="deleteHaloUser(u)"
+                                :aria-label="'Delete user ' + u">
+                          <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="form__divider"></div>
+          <div class="form__section-title">Path Exclusions</div>
+          <div class="form__help">Paths that bypass gateway authentication (webhooks, API callbacks, health checks).</div>
+
+          <div class="form__repeatable">
+            <template x-for="(path, i) in haloExclusions" :key="i">
+              <div class="form__repeatable-row">
+                <div class="form__field">
+                  <input class="form__input" type="text"
+                         x-model="haloExclusions[i]"
+                         placeholder="/webhook"
+                         autocomplete="off"
+                         @blur="saveHaloExclusions()">
+                </div>
+                <button class="btn btn--ghost btn--sm" type="button"
+                        @click="haloExclusions.splice(i, 1); saveHaloExclusions()"
+                        aria-label="Remove exclusion">
+                  <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+              </div>
+            </template>
+            <button class="form__add-btn" type="button" @click="haloExclusions.push('')">
+              <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              Add path
+            </button>
+          </div>
+
+          <div class="form__divider"></div>
+          <div class="form__section-title">Advanced</div>
+
+          <div class="form__row">
+            <div class="form__field">
+              <label class="form__label" for="halo-cookie-name">Cookie name</label>
+              <input class="form__input" id="halo-cookie-name" type="text"
+                     x-model="haloCookieName"
+                     placeholder="__halo_session"
+                     autocomplete="off"
+                     @blur="saveHaloAdvanced()">
+              <div class="form__help">Session cookie name.</div>
+            </div>
+            <div class="form__field">
+              <label class="form__label" for="halo-ttl">Session TTL (days)</label>
+              <input class="form__input" id="halo-ttl" type="number"
+                     x-model.number="haloSessionTTL"
+                     placeholder="7" min="1" max="365"
+                     autocomplete="off"
+                     @blur="saveHaloAdvanced()">
+              <div class="form__help">Session duration in days.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </template>
+  </div>
+
+  <div class="modal" x-show="showPasswordModal" x-transition @keydown.escape.window="showPasswordModal = false">
+    <div class="modal__backdrop" @click="showPasswordModal = false"></div>
+    <div class="modal__content">
+      <div class="modal__header">
+        <span class="modal__title">Change Password</span>
+        <button class="btn btn--ghost btn--sm" @click="showPasswordModal = false" aria-label="Close">
+          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <form @submit.prevent="changeHaloPassword()">
+        <div class="modal__body">
+          <div class="alert alert--danger" x-show="passwordError" x-text="passwordError"></div>
+          <div class="modal__message">
+            Set a new password for <strong x-text="passwordModalUser"></strong>.
+          </div>
+          <div class="form__field">
+            <label class="form__label" for="halo-new-password">New password</label>
+            <input class="form__input" id="halo-new-password" type="password"
+                   x-model="newPassword" required autocomplete="new-password" minlength="12"
+                   placeholder="Min 12 characters">
+          </div>
+        </div>
+        <div class="modal__footer">
+          <button class="btn btn--ghost" type="button" @click="showPasswordModal = false">Cancel</button>
+          <button class="btn btn--primary" type="submit" :disabled="passwordSubmitting">
+            <span class="spinner" x-show="passwordSubmitting"></span>
+            <span x-text="passwordSubmitting ? 'Saving…' : 'Save Password'"></span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+  {{end}}
+
+  {{if .Auth.IsAdmin}}
+  <div class="card card--spaced" x-show="!loading && site">
+    <div class="card__header">
+      <span class="card__title">Secrets</span>
+      <button class="btn btn--primary btn--sm" @click="showSecretCreate = !showSecretCreate">
+        <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        Add secret
+      </button>
+    </div>
+
+    <div class="inline-form" x-show="showSecretCreate" x-transition>
+      <form class="inline-form__row" @submit.prevent="createSecret()">
+        <div class="alert alert--danger" x-show="secretError" x-text="secretError"></div>
+        <div class="alert alert--warning">Secret values are write-only. Once saved, the value cannot be retrieved - only replaced or deleted.</div>
+        <div class="inline-form__fields">
+          <div class="form__field">
+            <label class="form__label" for="secret-key">Key name</label>
+            <input class="form__input" id="secret-key" type="text" x-model="secretForm.key" placeholder="SIGNING_KEY" required autocomplete="off" pattern="[A-Za-z0-9_\-]+">
+          </div>
+          <div class="form__field">
+            <label class="form__label" for="secret-value">Value</label>
+            <input class="form__input" id="secret-value" type="password" x-model="secretForm.value" placeholder="Secret value…" required autocomplete="new-password">
+          </div>
+        </div>
+        <div class="inline-form__actions">
+          <button class="btn btn--ghost btn--sm" type="button" @click="showSecretCreate = false; secretError = ''">Cancel</button>
+          <button class="btn btn--primary btn--sm" type="submit" :disabled="secretSubmitting">
+            <span class="spinner" x-show="secretSubmitting"></span>
+            <span x-text="secretSubmitting ? 'Saving…' : 'Create Secret'"></span>
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <template x-if="secretsLoading">
+      <div class="card__body">
+        <div class="skeleton skeleton--row"></div>
+      </div>
+    </template>
+
+    <template x-if="!secretsLoading && secrets.length === 0 && !showSecretCreate">
+      <div class="table__empty">
+        <div class="table__empty-icon">
+          <svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        </div>
+        <div class="table__empty-title">No secrets</div>
+        <div class="table__empty-desc">Add secrets for this domain (signing keys, API tokens, salts). Available to Auroras, Flares, and other edge services.</div>
+      </div>
+    </template>
+
+    <template x-if="!secretsLoading && secrets.length > 0">
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr><th>Key</th><th>Value</th><th></th></tr>
+          </thead>
+          <tbody>
+            <template x-for="s in secrets" :key="s.key">
+              <tr>
+                <td><code class="mono text-sm" x-text="s.key"></code></td>
+                <td class="text-muted text-sm">••••••••</td>
+                <td>
+                  <div class="table__actions">
+                    <button class="btn btn--ghost btn--sm" @click="deleteSecret(s.key)" :aria-label="'Delete secret ' + s.key">
+                      <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+    </template>
+  </div>
+  {{end}}
+
+  {{if .Auth.IsAdmin}}
+  <div class="card card--spaced" x-show="!loading && site">
+    <div class="card__header">
+      <span class="card__title">Spark (Local KV)</span>
+    </div>
+
+    <template x-if="sparkLoading">
+      <div class="card__body">
+        <div class="skeleton skeleton--row"></div>
+        <div class="skeleton skeleton--row"></div>
+        <div class="skeleton skeleton--row"></div>
+      </div>
+    </template>
+
+    <template x-if="!sparkLoading && sparkKeys.length === 0 && !sparkSearch">
+      <div class="table__empty">
+        <div class="table__empty-icon">
+          <svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+        </div>
+        <div class="table__empty-title">No keys in Spark</div>
+        <div class="table__empty-desc">This site has no local KV entries on this node.</div>
+      </div>
+    </template>
+
+    <template x-if="!sparkLoading && sparkKeys.length > 0">
+      <div>
+        <div class="table__toolbar">
+          <input class="table__search" type="search" placeholder="Search keys…"
+                 x-model="sparkSearch" @input="applySparkFilter()">
+          <span class="table__count" x-text="sparkCountLabel"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th class="table__th--sortable" :class="{ 'is-active': sparkSortCol === 'key', 'is-desc': sparkSortCol === 'key' && sparkSortDir === 'desc' }"
+                    @click="setSparkSort('key')">
+                  Key
+                  <span class="table__sort-indicator">
+                    <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+                  </span>
+                </th>
+                <th>Size</th>
+                <th class="table__th--sortable" :class="{ 'is-active': sparkSortCol === 'ttl', 'is-desc': sparkSortCol === 'ttl' && sparkSortDir === 'desc' }"
+                    @click="setSparkSort('ttl')">
+                  TTL
+                  <span class="table__sort-indicator">
+                    <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+                  </span>
+                </th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              <template x-for="k in filteredSparkKeys" :key="k.key">
+                <tr>
+                  <td>
+                    <button class="btn-link mono text-sm text-truncate" @click="openSparkDetail(k.key)" x-text="k.key"></button>
+                  </td>
+                  <td class="text-sm" x-text="formatBytes(k.value_size)"></td>
+                  <td class="text-sm" x-text="formatTTL(k.ttl_remaining)"></td>
+                  <td>
+                    <div class="table__actions">
+                      <button class="btn btn--ghost btn--sm" @click="deleteSparkKey(k.key)"
+                              :aria-label="'Delete key ' + k.key">
+                        <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              </template>
+              <tr x-show="sparkSearch && filteredSparkKeys.length === 0">
+                <td colspan="4">
+                  <div class="table__empty">
+                    <div class="table__empty-title">No matching keys</div>
+                    <div class="table__empty-desc">No Spark keys match your search. Try a different query.</div>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </template>
+  </div>
+
+  <div class="slide-over" x-show="showSparkDetail" x-transition:enter="slide-over--enter" x-transition:leave="slide-over--leave" @keydown.escape.window="showSparkDetail = false">
+    <div class="slide-over__backdrop" @click="showSparkDetail = false"></div>
+    <div class="slide-over__panel" x-transition:enter="slide-over__panel--enter" x-transition:enter-start="slide-over__panel--enter-start" x-transition:enter-end="slide-over__panel--enter-end" x-transition:leave="slide-over__panel--leave" x-transition:leave-start="slide-over__panel--leave-start" x-transition:leave-end="slide-over__panel--leave-end">
+      <div class="slide-over__header">
+        <h2 class="slide-over__title mono" x-text="sparkDetail?.key"></h2>
+        <button class="btn btn--ghost btn--sm" @click="showSparkDetail = false" aria-label="Close">
+          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="slide-over__body">
+        <template x-if="sparkDetailLoading">
+          <div>
+            <div class="skeleton skeleton--row"></div>
+            <div class="skeleton skeleton--row"></div>
+          </div>
+        </template>
+        <template x-if="!sparkDetailLoading && sparkDetail">
+          <div>
+            <div class="detail-grid">
+              <div>
+                <div class="detail-grid__label">Key</div>
+                <div class="detail-grid__value mono" x-text="sparkDetail.key"></div>
+              </div>
+              <div>
+                <div class="detail-grid__label">Size</div>
+                <div class="detail-grid__value" x-text="formatBytes(sparkDetail.value_size)"></div>
+              </div>
+              <div>
+                <div class="detail-grid__label">TTL</div>
+                <div class="detail-grid__value" x-text="formatTTL(sparkDetail.ttl_remaining)"></div>
+              </div>
+            </div>
+            <div class="key-display">
+              <div class="key-display__value" x-text="sparkDetail.value"></div>
+            </div>
+            <div class="slide-over__actions">
+              <button class="btn btn--ghost" @click="showSparkDetail = false">Close</button>
+              <button class="btn btn--danger" @click="deleteSparkKey(sparkDetail.key); showSparkDetail = false">
+                <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                Delete
+              </button>
+            </div>
+          </div>
+        </template>
+      </div>
+    </div>
+  </div>
+
+  <div class="card card--spaced" x-show="!loading && site">
+    <div class="card__header">
+      <span class="card__title">Plasma (Replicated KV)</span>
+    </div>
+
+    <template x-if="plasmaLoading">
+      <div class="card__body">
+        <div class="skeleton skeleton--row"></div>
+        <div class="skeleton skeleton--row"></div>
+        <div class="skeleton skeleton--row"></div>
+      </div>
+    </template>
+
+    <template x-if="!plasmaLoading && plasmaKeys.length === 0 && !plasmaSearch">
+      <div class="table__empty">
+        <div class="table__empty-icon">
+          <svg viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+        </div>
+        <div class="table__empty-title">No keys in Plasma</div>
+        <div class="table__empty-desc">This site has no replicated KV entries.</div>
+      </div>
+    </template>
+
+    <template x-if="!plasmaLoading && plasmaKeys.length > 0">
+      <div>
+        <div class="table__toolbar">
+          <input class="table__search" type="search" placeholder="Search keys…"
+                 x-model="plasmaSearch" @input="applyPlasmaFilter()">
+          <span class="table__count" x-text="plasmaCountLabel"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th class="table__th--sortable" :class="{ 'is-active': plasmaSortCol === 'key', 'is-desc': plasmaSortCol === 'key' && plasmaSortDir === 'desc' }"
+                    @click="setPlasmaSort('key')">
+                  Key
+                  <span class="table__sort-indicator">
+                    <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+                  </span>
+                </th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              <template x-for="k in filteredPlasmaKeys" :key="k.key">
+                <tr>
+                  <td>
+                    <button class="btn-link mono text-sm text-truncate" @click="openPlasmaDetail(k.key)" x-text="k.key"></button>
+                  </td>
+                  <td>
+                    <div class="table__actions">
+                      <button class="btn btn--ghost btn--sm" @click="deletePlasmaKey(k.key)"
+                              :aria-label="'Delete key ' + k.key">
+                        <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              </template>
+              <tr x-show="plasmaSearch && filteredPlasmaKeys.length === 0">
+                <td colspan="2">
+                  <div class="table__empty">
+                    <div class="table__empty-title">No matching keys</div>
+                    <div class="table__empty-desc">No Plasma keys match your search.</div>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </template>
+  </div>
+
+  <div class="slide-over" x-show="showPlasmaDetail" x-transition:enter="slide-over--enter" x-transition:leave="slide-over--leave" @keydown.escape.window="showPlasmaDetail = false">
+    <div class="slide-over__backdrop" @click="showPlasmaDetail = false"></div>
+    <div class="slide-over__panel" x-transition:enter="slide-over__panel--enter" x-transition:enter-start="slide-over__panel--enter-start" x-transition:enter-end="slide-over__panel--enter-end" x-transition:leave="slide-over__panel--leave" x-transition:leave-start="slide-over__panel--leave-start" x-transition:leave-end="slide-over__panel--leave-end">
+      <div class="slide-over__header">
+        <h2 class="slide-over__title mono" x-text="plasmaDetail?.key"></h2>
+        <button class="btn btn--ghost btn--sm" @click="showPlasmaDetail = false" aria-label="Close">
+          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="slide-over__body">
+        <template x-if="plasmaDetailLoading">
+          <div>
+            <div class="skeleton skeleton--row"></div>
+            <div class="skeleton skeleton--row"></div>
+          </div>
+        </template>
+        <template x-if="!plasmaDetailLoading && plasmaDetail">
+          <div>
+            <div class="detail-grid">
+              <div>
+                <div class="detail-grid__label">Key</div>
+                <div class="detail-grid__value mono" x-text="plasmaDetail.key"></div>
+              </div>
+              <div>
+                <div class="detail-grid__label">Type</div>
+                <div class="detail-grid__value">
+                  <span class="badge" :class="plasmaDetail.type === 'counter' ? 'badge--primary-muted' : 'badge--neutral'"
+                        x-text="plasmaDetail.type === 'counter' ? 'PN-Counter' : 'LWW Register'"></span>
+                </div>
+              </div>
+              <div x-show="plasmaDetail.base_node">
+                <div class="detail-grid__label">Base Node</div>
+                <div class="detail-grid__value mono" x-text="plasmaDetail.base_node"></div>
+              </div>
+              <div x-show="plasmaDetail.updated_at">
+                <div class="detail-grid__label">Last Modified</div>
+                <div class="detail-grid__value" x-text="plasmaDetail.updated_at ? timeAgo(plasmaDetail.updated_at * 1000) : '-'"></div>
+              </div>
+            </div>
+            <template x-if="plasmaDetail.type === 'counter'">
+              <div>
+                <div class="key-display">
+                  <div class="key-display__value" x-text="plasmaDetail.counter_value != null ? plasmaDetail.counter_value.toLocaleString() : '0'"></div>
+                </div>
+                <div class="detail-grid detail-grid--spaced" x-show="plasmaDetail.p_counters || plasmaDetail.n_counters">
+                  <div x-show="plasmaDetail.p_counters">
+                    <div class="detail-grid__label">Positive Counters</div>
+                    <div class="detail-grid__value mono text-sm">
+                      <template x-for="[node, val] in Object.entries(plasmaDetail.p_counters || {})" :key="node">
+                        <div><span x-text="node"></span>: <span x-text="val.toLocaleString()"></span></div>
+                      </template>
+                    </div>
+                  </div>
+                  <div x-show="plasmaDetail.n_counters">
+                    <div class="detail-grid__label">Negative Counters</div>
+                    <div class="detail-grid__value mono text-sm">
+                      <template x-for="[node, val] in Object.entries(plasmaDetail.n_counters || {})" :key="node">
+                        <div><span x-text="node"></span>: <span x-text="val.toLocaleString()"></span></div>
+                      </template>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </template>
+            <template x-if="plasmaDetail.type !== 'counter'">
+              <div class="key-display">
+                <div class="key-display__value" x-text="plasmaDetail.value"></div>
+              </div>
+            </template>
+            <div class="slide-over__actions">
+              <button class="btn btn--ghost" @click="showPlasmaDetail = false">Close</button>
+              <button class="btn btn--danger" @click="deletePlasmaKey(plasmaDetail.key); showPlasmaDetail = false">
+                <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                Delete
+              </button>
+            </div>
+          </div>
+        </template>
+      </div>
+    </div>
+  </div>
+  {{end}}
+
+  <div class="card card--spaced" x-show="!loading && site">
+    <div class="card__header">
+      <span class="card__title">Related</span>
+    </div>
+    <div class="card__body">
+      <div class="entity-list">
+        <a class="entity-link" x-show="matchedOrigin"
+           :href="'/origins/' + matchedOrigin"
+           @click.prevent="htmx.ajax('GET', '/fragment/origins/' + matchedOrigin, { target: '#page-content', swap: 'innerHTML' }); history.pushState(null, '', '/origins/' + matchedOrigin)">
+          <span class="entity-link__icon">
+            <svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><circle cx="6" cy="6" r="1"/><circle cx="6" cy="18" r="1"/></svg>
+          </span>
+          <span class="entity-link__name">Origin</span>
+          <span class="entity-link__meta" x-text="matchedOrigin"></span>
+          <svg class="entity-link__arrow" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+        </a>
+        <div class="entity-link entity-link--static" x-show="!matchedOrigin && site?.origin">
+          <span class="entity-link__icon">
+            <svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><circle cx="6" cy="6" r="1"/><circle cx="6" cy="18" r="1"/></svg>
+          </span>
+          <span class="entity-link__name">Origin</span>
+          <span class="entity-link__meta mono" x-text="site?.origin"></span>
+        </div>
+        <a class="entity-link"
+           :href="'/dns/' + domainName"
+           @click.prevent="htmx.ajax('GET', '/fragment/dns/' + domainName + '/records', { target: '#page-content', swap: 'innerHTML' }); history.pushState(null, '', '/dns/' + domainName)">
+          <span class="entity-link__icon">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10"/></svg>
+          </span>
+          <span class="entity-link__name">DNS Records</span>
+          <span class="entity-link__meta" x-text="domainName"></span>
+          <svg class="entity-link__arrow" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+        </a>
+        <a class="entity-link"
+           :href="'/certs/' + domainName"
+           @click.prevent="htmx.ajax('GET', '/fragment/certs/' + domainName, { target: '#page-content', swap: 'innerHTML' }); history.pushState(null, '', '/certs/' + domainName)">
+          <span class="entity-link__icon">
+            <svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          </span>
+          <span class="entity-link__name">Certificate</span>
+          <span class="entity-link__meta" x-text="site?.has_cert ? 'Active' : 'Pending provisioning'"></span>
+          <svg class="entity-link__arrow" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+        </a>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+function siteDetail() {
+  const domainName = '{{.SiteDomain}}';
+  const BLANK_EDIT = {
+    origin: '', redirect_to: '', redirect_status: 301,
+    websocket: false, ipv6_preferred: false, cache_enabled: false,
+    waf_enabled: false, waf_paranoia_level: 1, waf_detection_only: false,
+    max_body_bytes: 0,
+    probe_inject: false, probe_inject_exclude_prefixes: [],
+    extra_ports: [],
+    health_check: { path: '', interval_seconds: 30, timeout_seconds: 5, failure_threshold: 3 },
+  };
+  return {
+    domainName,
+    site: null,
+    matchedOrigin: null,
+    availableOrigins: [],
+    originManual: false,
+    loading: true,
+    showEdit: false,
+    editSubmitting: false,
+    editError: '',
+    editForm: structuredClone(BLANK_EDIT),
+    editHealthCheckEnabled: false,
+    secrets: [],
+    secretsLoading: false,
+    showSecretCreate: false,
+    secretForm: { key: '', value: '' },
+    secretSubmitting: false,
+    secretError: '',
+    haloEnabled: false,
+    haloUsers: [],
+    haloExclusions: [],
+    haloCookieName: '',
+    haloSessionTTL: 7,
+    haloLoading: true,
+    haloToggling: false,
+    showHaloUserCreate: false,
+    haloUserForm: { username: '', password: '' },
+    haloUserSubmitting: false,
+    haloUserError: '',
+    showPasswordModal: false,
+    passwordModalUser: '',
+    newPassword: '',
+    passwordSubmitting: false,
+    passwordError: '',
+
+    shieldLoading: true,
+    shieldSaving: false,
+    shieldError: '',
+    shieldExtraDropUAs: '',
+    shieldAllowUAs: '',
+    shieldAllowPrefixes: '',
+    shieldExemptAccepts: '',
+    shieldAssets: {},
+    shieldAssetName: '',
+    shieldAssetUploading: false,
+    shieldForm: {
+      enabled: false,
+      mode: 'enforce',
+      drop_ai_scrapers: false,
+      exempt_api_from_pow: true,
+      exempt_static_assets: true,
+      exempt_well_known: true,
+      exempt_machine_metadata: true,
+      exempt_non_get_from_pow: true,
+      theme: {
+        title: '', subtitle: '', challenge_message: '',
+        rate_limit_title: '', rate_limit_message: '',
+        contact_url: '', login_url: '', login_label: '',
+        logo_url: '', done_logo_url: '',
+        custom_css: '', custom_challenge_html: '', custom_429_html: '',
+      },
+      auth: {
+        enabled: false, cookie_name: '', session_ttl_seconds: 86400,
+        cache_ttl_seconds: 600, negative_cache_ttl_seconds: 30,
+        inject_spa_bridge: false, rules: [],
+      },
+      rate_limit: {
+        enabled: false, global_rps: 0, global_burst: 0,
+        per_ip_rps: 0, per_ip_burst: 0, retry_after_seconds: 30, tiers: [],
+      },
+      pow: {
+        enabled: false, difficulty: 20, max_difficulty: 24,
+        clearance_ttl_hours: 168, challenge_http_code: 418,
+        challenge_before_cache: false, bind_ip_prefix: false,
+      },
+    },
+
+    cachePolicyLoading: true,
+    cachePolicySaving: false,
+    cachePolicyError: '',
+    cachePurging: false,
+    cacheBypassPrefixesStr: '',
+    cachePolicyForm: {
+      cache_unauth_html: false,
+      cache_unauth_json: false,
+      default_unauth_ttl_seconds: 30,
+      stale_while_revalidate_seconds: 60,
+      path_rules: [],
+    },
+
+    sparkKeys: [],
+    sparkLoading: true,
+    sparkSearch: '',
+    sparkSortCol: 'key',
+    sparkSortDir: 'asc',
+    showSparkDetail: false,
+    sparkDetail: null,
+    sparkDetailLoading: false,
+
+    plasmaKeys: [],
+    plasmaLoading: true,
+    plasmaSearch: '',
+    plasmaSortCol: 'key',
+    plasmaSortDir: 'asc',
+    showPlasmaDetail: false,
+    plasmaDetail: null,
+    plasmaDetailLoading: false,
+
+    formatBytes(bytes) {
+      if (!bytes) return '0';
+      const units = ['B', 'KB', 'MB', 'GB'];
+      let i = 0;
+      let val = bytes;
+      while (val >= 1024 && i < units.length - 1) { val /= 1024; i++; }
+      return (i === 0 ? val : val.toFixed(1)) + ' ' + units[i];
+    },
+
+    async load() {
+      this.loading = true;
+      try {
+        const [domResp, origResp] = await Promise.all([
+          fetch(`/api/v1/domains/${encodeURIComponent(domainName)}`, { headers: { 'X-Flaron-Admin': '1' } }),
+          fetch('/api/v1/origins', { headers: { 'X-Flaron-Admin': '1' } }),
+        ]);
+        if (!domResp.ok) throw new Error('Failed to load site');
+        this.site = await domResp.json();
+        const origins = origResp.ok ? await origResp.json() : [];
+        this.availableOrigins = origins;
+        if (this.site) {
+          const match = origins.find(o => o.name === this.site.origin);
+          this.matchedOrigin = match ? match.name : null;
+          this.originManual = !match;
+          this.editForm = {
+            origin: this.site.origin || '',
+            redirect_to: this.site.redirect_to || '',
+            redirect_status: this.site.redirect_status || 301,
+            websocket: !!this.site.websocket,
+            ipv6_preferred: !!this.site.ipv6_preferred,
+            cache_enabled: !!this.site.cache_enabled,
+            waf_enabled: !!this.site.waf_enabled,
+            waf_paranoia_level: this.site.waf_paranoia_level || 1,
+            waf_detection_only: !!this.site.waf_detection_only,
+            max_body_bytes: this.site.max_body_bytes || 0,
+            probe_inject: !!this.site.probe_inject,
+            probe_inject_exclude_prefixes: this.site.probe_inject_exclude_prefixes || [],
+            extra_ports: (this.site.extra_ports || []).map(ep => ({ port: ep.port, protocol: ep.protocol || '' })),
+            health_check: this.site.health_check
+              ? { ...this.site.health_check }
+              : { path: '', interval_seconds: 30, timeout_seconds: 5, failure_threshold: 3 },
+          };
+          this.editHealthCheckEnabled = !!this.site.health_check;
+        }
+      } catch (e) {
+        Alpine.store('toasts').error(e.message);
+      } finally {
+        this.loading = false;
+        this.loadShield();
+        this.loadCachePolicy();
+        this.loadSecrets();
+        this.loadHalo();
+        this.loadSparkKeys();
+        this.loadPlasmaKeys();
+      }
+    },
+
+    parseCSV(str) {
+      return (str || '').split(',').map(s => s.trim()).filter(Boolean);
+    },
+
+    addAuthVerifierRule() {
+      this.shieldForm.auth.rules.push({
+        name: '',
+        local_storage_key: '',
+        local_storage_json_path: '',
+        cookie_names_str: '',
+        header_bearer: false,
+        header_name: '',
+        query_param: '',
+        verify_method: 'GET',
+        verify_path: '/api/me',
+        verify_host: '',
+        credential_placement: 'bearer_header',
+        json_body_field: '',
+        verify_header_name: '',
+        verify_cookie_name: '',
+        valid_status_codes_str: '200',
+        valid_json_field: '',
+        require_jwt_format: false,
+        min_token_length: 16,
+      });
+    },
+
+    async loadShield() {
+      this.shieldLoading = true;
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/shield`, {
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          this.shieldForm.enabled = !!data.enabled;
+          this.shieldForm.mode = data.mode || 'enforce';
+          this.shieldForm.drop_ai_scrapers = !!data.drop_ai_scrapers;
+          this.shieldExtraDropUAs = (data.extra_drop_user_agents || []).join(', ');
+          this.shieldAllowPrefixes = (data.allow_path_prefixes || []).join(', ');
+          this.shieldAllowUAs = (data.allow_user_agents || []).join(', ');
+          this.shieldExemptAccepts = (data.exempt_accept_headers || []).join(', ');
+          this.shieldForm.exempt_api_from_pow = !!data.exempt_api_from_pow;
+          this.shieldForm.exempt_static_assets = !!data.exempt_static_assets;
+          this.shieldForm.exempt_well_known = !!data.exempt_well_known;
+          this.shieldForm.exempt_machine_metadata = !!data.exempt_machine_metadata;
+          this.shieldForm.exempt_non_get_from_pow = !!data.exempt_non_get_from_pow;
+
+          const t = data.theme || {};
+          this.shieldForm.theme = {
+            title: t.title || '', subtitle: t.subtitle || '',
+            challenge_message: t.challenge_message || '',
+            rate_limit_title: t.rate_limit_title || '',
+            rate_limit_message: t.rate_limit_message || '',
+            contact_url: t.contact_url || '', login_url: t.login_url || '',
+            login_label: t.login_label || '', logo_url: t.logo_url || '',
+            done_logo_url: t.done_logo_url || '', custom_css: t.custom_css || '',
+            custom_challenge_html: t.custom_challenge_html || '',
+            custom_429_html: t.custom_429_html || '',
+          };
+          this.shieldAssets = t.assets || {};
+
+          const a = data.auth || {};
+          this.shieldForm.auth = {
+            enabled: !!a.enabled,
+            cookie_name: a.cookie_name || '',
+            session_ttl_seconds: a.session_ttl_seconds || 86400,
+            cache_ttl_seconds: a.cache_ttl_seconds || 600,
+            negative_cache_ttl_seconds: a.negative_cache_ttl_seconds || 30,
+            inject_spa_bridge: !!a.inject_spa_bridge,
+            rules: (a.rules || []).map(r => ({
+              ...r,
+              cookie_names_str: (r.cookie_names || []).join(', '),
+              valid_status_codes_str: (r.valid_status_codes || [200]).join(', '),
+            })),
+          };
+
+          const rl = data.rate_limit || {};
+          this.shieldForm.rate_limit = {
+            enabled: !!rl.enabled,
+            global_rps: rl.global_rps || 0,
+            global_burst: rl.global_burst || 0,
+            per_ip_rps: rl.per_ip_rps || 0,
+            per_ip_burst: rl.per_ip_burst || 0,
+            retry_after_seconds: rl.retry_after_seconds || 30,
+            tiers: (rl.tiers || []).map(tr => ({ ...tr })),
+          };
+
+          const p = data.pow || {};
+          this.shieldForm.pow = {
+            enabled: !!p.enabled,
+            difficulty: p.difficulty || 20,
+            max_difficulty: p.max_difficulty || 24,
+            clearance_ttl_hours: p.clearance_ttl_hours || 168,
+            challenge_http_code: p.challenge_http_code || 418,
+            challenge_before_cache: !!p.challenge_before_cache,
+            bind_ip_prefix: !!p.bind_ip_prefix,
+          };
+        }
+      } catch (e) { console.warn('loadShield:', e); }
+      this.shieldLoading = false;
+    },
+
+    async saveShield() {
+      this.shieldSaving = true;
+      this.shieldError = '';
+      try {
+        const payload = {
+          enabled: this.shieldForm.enabled,
+          mode: this.shieldForm.mode,
+          drop_ai_scrapers: this.shieldForm.drop_ai_scrapers,
+          extra_drop_user_agents: this.parseCSV(this.shieldExtraDropUAs),
+          allow_path_prefixes: this.parseCSV(this.shieldAllowPrefixes),
+          allow_user_agents: this.parseCSV(this.shieldAllowUAs),
+          exempt_api_from_pow: this.shieldForm.exempt_api_from_pow,
+          exempt_static_assets: this.shieldForm.exempt_static_assets,
+          exempt_well_known: this.shieldForm.exempt_well_known,
+          exempt_machine_metadata: this.shieldForm.exempt_machine_metadata,
+          exempt_non_get_from_pow: this.shieldForm.exempt_non_get_from_pow,
+          exempt_accept_headers: this.parseCSV(this.shieldExemptAccepts),
+          theme: { ...this.shieldForm.theme },
+          auth: {
+            enabled: this.shieldForm.auth.enabled,
+            cookie_name: this.shieldForm.auth.cookie_name,
+            session_ttl_seconds: this.shieldForm.auth.session_ttl_seconds || 0,
+            cache_ttl_seconds: this.shieldForm.auth.cache_ttl_seconds || 0,
+            negative_cache_ttl_seconds: this.shieldForm.auth.negative_cache_ttl_seconds || 0,
+            inject_spa_bridge: this.shieldForm.auth.inject_spa_bridge,
+            rules: (this.shieldForm.auth.rules || []).map(r => ({
+              name: r.name || '',
+              local_storage_key: r.local_storage_key || '',
+              local_storage_json_path: r.local_storage_json_path || '',
+              cookie_names: this.parseCSV(r.cookie_names_str),
+              header_bearer: !!r.header_bearer,
+              header_name: r.header_name || '',
+              query_param: r.query_param || '',
+              verify_method: r.verify_method || 'GET',
+              verify_path: r.verify_path || '',
+              verify_host: r.verify_host || '',
+              credential_placement: r.credential_placement || 'bearer_header',
+              json_body_field: r.json_body_field || '',
+              verify_header_name: r.verify_header_name || '',
+              verify_cookie_name: r.verify_cookie_name || '',
+              valid_status_codes: this.parseCSV(r.valid_status_codes_str).map(Number).filter(n => !isNaN(n)),
+              valid_json_field: r.valid_json_field || '',
+              require_jwt_format: !!r.require_jwt_format,
+              min_token_length: r.min_token_length || 0,
+            })),
+          },
+          rate_limit: { ...this.shieldForm.rate_limit },
+          pow: { ...this.shieldForm.pow },
+        };
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/shield`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+          body: JSON.stringify(payload),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Save failed (${resp.status})`);
+        }
+        Alpine.store('toasts').success('Shield configuration saved');
+        await this.loadShield();
+      } catch (e) {
+        this.shieldError = e.message;
+      } finally {
+        this.shieldSaving = false;
+      }
+    },
+
+    async deleteShield() {
+      const ok = await Alpine.store('confirm').show({
+        title: 'Reset Shield',
+        message: `Remove all Shield configuration and theme assets for ${domainName}?`,
+        confirmLabel: 'Reset',
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/shield`, {
+          method: 'DELETE',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Reset failed');
+        Alpine.store('toasts').success('Shield configuration reset');
+        await this.loadShield();
+      } catch (e) {
+        Alpine.store('toasts').error(e.message);
+      }
+    },
+
+    async uploadShieldAsset() {
+      const fileInput = this.$refs.shieldAssetFile;
+      const file = fileInput && fileInput.files && fileInput.files[0];
+      const name = (this.shieldAssetName || (file && file.name) || '').trim();
+      if (!file || !name) {
+        this.shieldError = 'Choose an asset file and filename first';
+        return;
+      }
+      this.shieldAssetUploading = true;
+      this.shieldError = '';
+      try {
+        const ct = file.type || 'application/octet-stream';
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/shield/assets/${encodeURIComponent(name)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': ct, 'X-Flaron-Admin': '1' },
+          body: file,
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Upload failed (${resp.status})`);
+        }
+        this.shieldAssetName = '';
+        if (fileInput) fileInput.value = '';
+        Alpine.store('toasts').success(`Asset "${name}" uploaded`);
+        await this.loadShield();
+      } catch (e) {
+        this.shieldError = e.message;
+      } finally {
+        this.shieldAssetUploading = false;
+      }
+    },
+
+    async deleteShieldAsset(name) {
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/shield/assets/${encodeURIComponent(name)}`, {
+          method: 'DELETE',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Delete asset failed');
+        Alpine.store('toasts').success(`Asset "${name}" deleted`);
+        await this.loadShield();
+      } catch (e) {
+        Alpine.store('toasts').error(e.message);
+      }
+    },
+
+    async loadCachePolicy() {
+      this.cachePolicyLoading = true;
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/cache-policy`, {
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          this.cachePolicyForm = {
+            cache_unauth_html: !!data.cache_unauth_html,
+            cache_unauth_json: !!data.cache_unauth_json,
+            default_unauth_ttl_seconds: data.default_unauth_ttl_seconds || 0,
+            stale_while_revalidate_seconds: data.stale_while_revalidate_seconds || 0,
+            path_rules: (data.path_rules || []).map(r => ({ ...r })),
+          };
+          this.cacheBypassPrefixesStr = (data.bypass_path_prefixes || []).join(', ');
+        }
+      } catch (e) { console.warn('loadCachePolicy:', e); }
+      this.cachePolicyLoading = false;
+    },
+
+    async saveCachePolicy() {
+      this.cachePolicySaving = true;
+      this.cachePolicyError = '';
+      try {
+        const payload = {
+          cache_unauth_html: this.cachePolicyForm.cache_unauth_html,
+          cache_unauth_json: this.cachePolicyForm.cache_unauth_json,
+          default_unauth_ttl_seconds: this.cachePolicyForm.default_unauth_ttl_seconds || 0,
+          stale_while_revalidate_seconds: this.cachePolicyForm.stale_while_revalidate_seconds || 0,
+          bypass_path_prefixes: this.parseCSV(this.cacheBypassPrefixesStr),
+          path_rules: (this.cachePolicyForm.path_rules || []).filter(r => r.path_prefix && r.path_prefix.trim()),
+        };
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/cache-policy`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+          body: JSON.stringify(payload),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Save failed (${resp.status})`);
+        }
+        Alpine.store('toasts').success('Cache policy saved');
+        await this.loadCachePolicy();
+      } catch (e) {
+        this.cachePolicyError = e.message;
+      } finally {
+        this.cachePolicySaving = false;
+      }
+    },
+
+    async deleteCachePolicy() {
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/cache-policy`, {
+          method: 'DELETE',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Reset failed');
+        Alpine.store('toasts').success('Cache policy reset');
+        await this.loadCachePolicy();
+      } catch (e) {
+        Alpine.store('toasts').error(e.message);
+      }
+    },
+
+    async purgeDomainCache() {
+      this.cachePurging = true;
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/cache/purge`, {
+          method: 'POST',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Purge failed (${resp.status})`);
+        }
+        Alpine.store('toasts').success(`Cache purged for ${domainName}`);
+      } catch (e) {
+        Alpine.store('toasts').error(e.message);
+      } finally {
+        this.cachePurging = false;
+      }
+    },
+
+    async loadSecrets() {
+      this.secretsLoading = true;
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/secrets`, {
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (resp.ok) this.secrets = await resp.json();
+      } catch (e) { console.warn("loadSecrets:", e); this.secrets = []; }
+      this.secretsLoading = false;
+    },
+
+    async createSecret() {
+      this.secretSubmitting = true;
+      this.secretError = '';
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/secrets`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+          body: JSON.stringify(this.secretForm),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Request failed (${resp.status})`);
+        }
+        Alpine.store('toasts').success(`Secret "${this.secretForm.key}" created`);
+        this.secretForm = { key: '', value: '' };
+        this.showSecretCreate = false;
+        this.loadSecrets();
+      } catch (e) {
+        this.secretError = e.message;
+      } finally {
+        this.secretSubmitting = false;
+      }
+    },
+
+    async deleteSecret(key) {
+      const ok = await Alpine.store('confirm').show({
+        title: 'Delete Secret',
+        message: `Delete secret "${key}"? Any Auroras, Flares, or other services referencing this secret will fail. This cannot be undone.`,
+        confirmLabel: 'Delete',
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/secrets/${encodeURIComponent(key)}`, {
+          method: 'DELETE',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Delete failed');
+        Alpine.store('toasts').success(`Secret "${key}" deleted`);
+        this.loadSecrets();
+      } catch (e) {
+        Alpine.store('toasts').error(e.message || `Failed to delete secret "${key}"`);
+      }
+    },
+
+    async saveSite() {
+      this.editSubmitting = true;
+      this.editError = '';
+      try {
+        const payload = { domain: domainName, ...this.editForm };
+        payload.extra_ports = (payload.extra_ports || []).filter(ep => ep.port > 0);
+        payload.probe_inject_exclude_prefixes = (payload.probe_inject_exclude_prefixes || []).filter(p => p.trim());
+        if (!this.editHealthCheckEnabled) payload.health_check = null;
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+          body: JSON.stringify(payload),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Update failed (${resp.status})`);
+        }
+        this.showEdit = false;
+        Alpine.store('toasts').success(`${domainName} updated`);
+        this.load();
+      } catch (e) {
+        this.editError = e.message;
+      } finally {
+        this.editSubmitting = false;
+      }
+    },
+
+    async deleteSite() {
+      const ok = await Alpine.store('confirm').show({
+        title: 'Delete Site',
+        message: `Delete site ${domainName}? This removes the proxy configuration, certificates, and routing rules. This cannot be undone.`,
+        confirmLabel: 'Delete',
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const resp = await fetch(`/api/v1/domains/${domainName}`, {
+          method: 'DELETE',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Delete failed');
+        Alpine.store('toasts').success(`${domainName} deleted`);
+        htmx.ajax('GET', '/fragment/domains', { target: '#page-content', swap: 'innerHTML' });
+        history.pushState(null, '', '/domains');
+      } catch (e) {
+        Alpine.store('toasts').error(`Failed to delete ${domainName}`);
+      }
+    },
+
+    async loadHalo() {
+      this.haloLoading = true;
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/halo`, {
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          this.haloEnabled = !!data.enabled;
+          this.haloUsers = data.users || [];
+          this.haloExclusions = data.exclude_path_prefixes || [];
+          this.haloCookieName = data.cookie_name || '';
+          this.haloSessionTTL = data.session_ttl_days || 7;
+        }
+      } catch (e) { console.warn("loadHalo:", e); }
+      this.haloLoading = false;
+    },
+
+    async toggleHalo() {
+      this.haloToggling = true;
+      const target = this.haloEnabled;
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/halo`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+          body: JSON.stringify({ enabled: target }),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || 'Toggle failed');
+        }
+        Alpine.store('toasts').success(`Halo ${target ? 'enabled' : 'disabled'}`);
+      } catch (e) {
+        this.haloEnabled = !target;
+        Alpine.store('toasts').error(e.message);
+      } finally {
+        this.haloToggling = false;
+      }
+    },
+
+    async createHaloUser() {
+      if (this.haloUserForm.password.length < 12) {
+        this.haloUserError = 'Password must be at least 12 characters';
+        return;
+      }
+      this.haloUserSubmitting = true;
+      this.haloUserError = '';
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/halo/users`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+          body: JSON.stringify(this.haloUserForm),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Request failed (${resp.status})`);
+        }
+        Alpine.store('toasts').success(`User "${this.haloUserForm.username}" created`);
+        this.haloUserForm = { username: '', password: '' };
+        this.showHaloUserCreate = false;
+        this.loadHalo();
+      } catch (e) {
+        this.haloUserError = e.message;
+      } finally {
+        this.haloUserSubmitting = false;
+      }
+    },
+
+    async deleteHaloUser(username) {
+      const ok = await Alpine.store('confirm').show({
+        title: 'Delete User',
+        message: `Delete user "${username}" from Halo? They will no longer be able to access this site through the gateway.`,
+        confirmLabel: 'Delete',
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/halo/users/${encodeURIComponent(username)}`, {
+          method: 'DELETE',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Delete failed');
+        Alpine.store('toasts').success(`User "${username}" deleted`);
+        this.loadHalo();
+      } catch (e) {
+        Alpine.store('toasts').error(e.message || `Failed to delete user "${username}"`);
+      }
+    },
+
+    openPasswordModal(username) {
+      this.passwordModalUser = username;
+      this.newPassword = '';
+      this.passwordError = '';
+      this.showPasswordModal = true;
+    },
+
+    async changeHaloPassword() {
+      if (this.newPassword.length < 12) {
+        this.passwordError = 'Password must be at least 12 characters';
+        return;
+      }
+      this.passwordSubmitting = true;
+      this.passwordError = '';
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/halo/users/${encodeURIComponent(this.passwordModalUser)}/password`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+          body: JSON.stringify({ password: this.newPassword }),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `Request failed (${resp.status})`);
+        }
+        Alpine.store('toasts').success(`Password updated for "${this.passwordModalUser}"`);
+        this.showPasswordModal = false;
+      } catch (e) {
+        this.passwordError = e.message;
+      } finally {
+        this.passwordSubmitting = false;
+      }
+    },
+
+    async saveHaloExclusions() {
+      const paths = this.haloExclusions.filter(p => p.trim());
+      for (const p of paths) {
+        if (!p.startsWith('/')) {
+          Alpine.store('toasts').error('Exclusion paths must start with /');
+          return;
+        }
+      }
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/halo`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+          body: JSON.stringify({ exclude_path_prefixes: paths }),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || 'Save failed');
+        }
+      } catch (e) {
+        Alpine.store('toasts').error(e.message);
+        this.loadHalo();
+      }
+    },
+
+    async saveHaloAdvanced() {
+      try {
+        const body = {};
+        if (this.haloCookieName.trim()) body.cookie_name = this.haloCookieName.trim();
+        if (this.haloSessionTTL > 0) body.session_ttl_days = this.haloSessionTTL;
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/halo`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', 'X-Flaron-Admin': '1' },
+          body: JSON.stringify(body),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || 'Save failed');
+        }
+      } catch (e) {
+        Alpine.store('toasts').error(e.message);
+        this.loadHalo();
+      }
+    },
+
+    get filteredSparkKeys() {
+      let keys = this.sparkKeys;
+      if (this.sparkSearch) {
+        const q = this.sparkSearch.toLowerCase();
+        keys = keys.filter(k => k.key.toLowerCase().includes(q));
+      }
+      const col = this.sparkSortCol;
+      const dir = this.sparkSortDir;
+      keys = [...keys].sort((a, b) => {
+        let cmp;
+        if (col === 'ttl') {
+          cmp = a.ttl_remaining - b.ttl_remaining;
+        } else {
+          cmp = a.key.localeCompare(b.key, undefined, { sensitivity: 'base' });
+        }
+        return dir === 'desc' ? -cmp : cmp;
+      });
+      return keys;
+    },
+
+    get sparkCountLabel() {
+      const filtered = this.filteredSparkKeys.length;
+      const total = this.sparkKeys.length;
+      if (total === 0) return '';
+      if (filtered === total) return `${total} total`;
+      return `Showing ${filtered} of ${total}`;
+    },
+
+    get filteredPlasmaKeys() {
+      let keys = this.plasmaKeys;
+      if (this.plasmaSearch) {
+        const q = this.plasmaSearch.toLowerCase();
+        keys = keys.filter(k => k.key.toLowerCase().includes(q));
+      }
+      const col = this.plasmaSortCol;
+      const dir = this.plasmaSortDir;
+      keys = [...keys].sort((a, b) => {
+        const cmp = a.key.localeCompare(b.key, undefined, { sensitivity: 'base' });
+        return dir === 'desc' ? -cmp : cmp;
+      });
+      return keys;
+    },
+
+    get plasmaCountLabel() {
+      const filtered = this.filteredPlasmaKeys.length;
+      const total = this.plasmaKeys.length;
+      if (total === 0) return '';
+      if (filtered === total) return `${total} total`;
+      return `Showing ${filtered} of ${total}`;
+    },
+
+    setSparkSort(col) {
+      if (this.sparkSortCol === col) {
+        this.sparkSortDir = this.sparkSortDir === 'asc' ? 'desc' : 'asc';
+      } else {
+        this.sparkSortCol = col;
+        this.sparkSortDir = 'asc';
+      }
+    },
+
+    applySparkFilter() {},
+
+    setPlasmaSort(col) {
+      if (this.plasmaSortCol === col) {
+        this.plasmaSortDir = this.plasmaSortDir === 'asc' ? 'desc' : 'asc';
+      } else {
+        this.plasmaSortCol = col;
+        this.plasmaSortDir = 'asc';
+      }
+    },
+
+    applyPlasmaFilter() {},
+
+    formatTTL(seconds) {
+      if (!seconds || seconds <= 0) return '-';
+      if (seconds < 60) return `${Math.floor(seconds)}s`;
+      const mins = Math.floor(seconds / 60);
+      if (mins < 60) return `${mins}m ${Math.floor(seconds % 60)}s`;
+      const hours = Math.floor(mins / 60);
+      if (hours < 24) return `${hours}h ${mins % 60}m`;
+      const days = Math.floor(hours / 24);
+      return `${days}d ${hours % 24}h`;
+    },
+
+    timeAgo(ms) {
+      const diff = Math.floor((Date.now() - ms) / 1000);
+      if (diff < 5) return 'Just now';
+      if (diff < 60) return `${diff}s ago`;
+      const mins = Math.floor(diff / 60);
+      if (mins < 60) return `${mins}m ago`;
+      const hours = Math.floor(mins / 60);
+      if (hours < 24) return `${hours}h ago`;
+      const days = Math.floor(hours / 24);
+      if (days < 7) return `${days}d ago`;
+      return new Date(ms).toLocaleDateString();
+    },
+
+    async loadSparkKeys() {
+      this.sparkLoading = true;
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/spark/keys`, {
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (resp.ok) this.sparkKeys = await resp.json();
+      } catch (e) { console.warn('loadSparkKeys:', e); this.sparkKeys = []; }
+      this.sparkLoading = false;
+    },
+
+    async openSparkDetail(key) {
+      this.showSparkDetail = true;
+      this.sparkDetailLoading = true;
+      this.sparkDetail = null;
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/spark/keys/${encodeURIComponent(key)}`, {
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Failed to load key');
+        this.sparkDetail = await resp.json();
+      } catch (e) {
+        Alpine.store('toasts').error(e.message);
+        this.showSparkDetail = false;
+      } finally {
+        this.sparkDetailLoading = false;
+      }
+    },
+
+    async deleteSparkKey(key) {
+      const ok = await Alpine.store('confirm').show({
+        title: 'Delete Key',
+        message: `Delete key "${key}" from Spark? This cannot be undone.`,
+        confirmLabel: 'Delete',
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/spark/keys/${encodeURIComponent(key)}`, {
+          method: 'DELETE',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Delete failed');
+        Alpine.store('toasts').success(`Key "${key}" deleted`);
+        this.loadSparkKeys();
+      } catch (e) {
+        Alpine.store('toasts').error(e.message || `Failed to delete key "${key}"`);
+      }
+    },
+
+    async loadPlasmaKeys() {
+      this.plasmaLoading = true;
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/plasma/keys`, {
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (resp.ok) this.plasmaKeys = await resp.json();
+      } catch (e) { console.warn('loadPlasmaKeys:', e); this.plasmaKeys = []; }
+      this.plasmaLoading = false;
+    },
+
+    async openPlasmaDetail(key) {
+      this.showPlasmaDetail = true;
+      this.plasmaDetailLoading = true;
+      this.plasmaDetail = null;
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/plasma/keys/${encodeURIComponent(key)}`, {
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Failed to load key');
+        this.plasmaDetail = await resp.json();
+      } catch (e) {
+        Alpine.store('toasts').error(e.message);
+        this.showPlasmaDetail = false;
+      } finally {
+        this.plasmaDetailLoading = false;
+      }
+    },
+
+    async deletePlasmaKey(key) {
+      const ok = await Alpine.store('confirm').show({
+        title: 'Delete Key',
+        message: `Delete key "${key}" from Plasma? This cannot be undone.`,
+        confirmLabel: 'Delete',
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const resp = await fetch(`/api/v1/domains/${encodeURIComponent(domainName)}/plasma/keys/${encodeURIComponent(key)}`, {
+          method: 'DELETE',
+          headers: { 'X-Flaron-Admin': '1' },
+        });
+        if (!resp.ok) throw new Error('Delete failed');
+        Alpine.store('toasts').success(`Key "${key}" deleted`);
+        this.loadPlasmaKeys();
+      } catch (e) {
+        Alpine.store('toasts').error(e.message || `Failed to delete key "${key}"`);
+      }
+    }
+  };
+}
+</script>
+{{end}}
