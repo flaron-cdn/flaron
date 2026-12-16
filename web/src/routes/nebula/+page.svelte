@@ -864,7 +864,7 @@
 										</tr>
 									</thead>
 									<tbody class="divide-y" style="border-color: var(--border);">
-										{#each deploymentDetail.files as f (f.request_path)}
+										{#each deploymentDetail.files as f, idx (`${f.request_path}-${idx}`)}
 											<tr>
 												<td class="px-3 py-2 font-mono">{f.request_path}</td>
 												<td class="px-3 py-2" style="color: var(--text-muted);">{f.content_type || '—'}</td>
@@ -918,7 +918,7 @@
 							</tr>
 						</thead>
 						<tbody class="divide-y" style="border-color: var(--border);">
-							{#each retention.entries as entry (entry.content_hash)}
+							{#each retention.entries as entry, idx (`${entry.content_hash}-${idx}`)}
 								<tr>
 									<td class="px-4 py-2.5 font-mono">{entry.content_hash.slice(0, 24)}…</td>
 									<td class="px-4 py-2.5">
@@ -983,7 +983,7 @@
 							</tr>
 						</thead>
 						<tbody class="divide-y" style="border-color: var(--border);">
-							{#each hits as h (h.path)}
+							{#each hits as h, idx (`${h.path}-${idx}`)}
 								<tr>
 									<td class="px-4 py-2.5 font-mono">{h.path}</td>
 									<td class="px-4 py-2.5 text-right font-mono font-semibold">

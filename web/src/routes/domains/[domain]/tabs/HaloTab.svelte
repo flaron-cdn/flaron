@@ -224,7 +224,7 @@
 				/>
 			{:else}
 				<div class="divide-y rounded-lg border" style="border-color: var(--border);">
-					{#each users as u (u)}
+					{#each users as u, idx (`${u}-${idx}`)}
 						<div class="flex items-center justify-between gap-2 px-4 py-2.5">
 							<span class="font-mono text-sm font-medium" style="color: var(--text-primary);">{u}</span>
 							<div class="flex items-center gap-1.5">

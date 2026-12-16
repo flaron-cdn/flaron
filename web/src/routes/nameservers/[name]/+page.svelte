@@ -174,7 +174,7 @@
 						</p>
 					{:else}
 						<ul class="space-y-2">
-							{#each group.zones as z (z)}
+							{#each group.zones as z, idx (`${z}-${idx}`)}
 								<li
 									class="flex items-center justify-between rounded-lg border px-3 py-2"
 									style="border-color: var(--border); background: var(--bg-raised);"

@@ -179,7 +179,7 @@
 					<Badge variant="warning">All accessible sites</Badge>
 				{:else}
 					<div class="flex flex-wrap gap-1">
-						{#each row.allowed_sites as s (s)}
+						{#each row.allowed_sites as s, idx (`${s}-${idx}`)}
 							<Badge variant="neutral" mono>{s}</Badge>
 						{/each}
 					</div>

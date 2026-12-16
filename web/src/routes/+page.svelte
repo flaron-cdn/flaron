@@ -393,7 +393,7 @@
 				</EmptyState>
 			{:else}
 				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-					{#each nodes as node (node.id)}
+					{#each nodes as node, idx (`${node.id}-${idx}`)}
 						{@const isSelf = live?.node_id === node.id}
 						<div
 							class="rounded-xl border p-3.5 transition-colors"

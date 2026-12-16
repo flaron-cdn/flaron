@@ -164,7 +164,7 @@
 			</td>
 			<td class="px-4 py-3">
 				<div class="flex flex-wrap gap-1.5">
-					{#each row.nameservers ?? [] as ns (ns)}
+					{#each row.nameservers ?? [] as ns, idx (`${ns}-${idx}`)}
 						<Badge variant="neutral" mono>{ns}</Badge>
 					{/each}
 				</div>

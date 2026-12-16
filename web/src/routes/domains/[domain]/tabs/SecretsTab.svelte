@@ -165,7 +165,7 @@
 				</EmptyState>
 			{:else}
 				<div class="divide-y rounded-lg border" style="border-color: var(--border);">
-					{#each keys as s (s.key)}
+					{#each keys as s, idx (`${s.key}-${idx}`)}
 						<div class="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
 							<div class="flex flex-wrap items-center gap-2">
 								<span class="font-mono text-sm font-medium" style="color: var(--text-primary);">

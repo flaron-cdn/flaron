@@ -167,6 +167,7 @@
 		enabled: boolean;
 		conditions: WireCondition[];
 		actions: WireAction[];
+		_rowKey: string;
 	}
 
 	interface EditableCondition {
@@ -413,7 +414,12 @@
 					.catch(() => [] as AuroraMap[])
 			]);
 			const rawRules = Array.isArray(ruleResp) ? ruleResp : (ruleResp?.rules ?? []);
-			rules = [...rawRules].sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+			rules = [...rawRules]
+				.sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+				.map((r, idx) => ({
+					...r,
+					_rowKey: `${r.id || ''}|${r.name || ''}|${r.position ?? 0}|${idx}`
+				}));
 			maps = (mapResp ?? []).map((m) => ({ ...m }));
 			simResult = null;
 		} catch (err) {
@@ -825,7 +831,7 @@
 		<DataTable
 			rows={rules}
 			columns={ruleColumns}
-			rowKey={(r) => r.id || r.name}
+			rowKey={(r) => r._rowKey}
 			defaultSort="position"
 			searchPlaceholder="Filter rules by name, condition, or action…"
 			searchText={(r) => JSON.stringify(r)}

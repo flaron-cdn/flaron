@@ -112,6 +112,7 @@ func (f *ClusterAnalyticsFanout) QueryAnalytics(
 	includeLocal := node == "" || node == "all" || node == f.localNodeID
 	if includeLocal && f.engine != nil {
 		local := f.engine.QueryFiltered(from, to, tier, domain)
+		tagBucketsErrorSourceNode(local, f.localNodeID)
 		merged = MergeBuckets(merged, local)
 	}
 	if node != "" && node != "all" && node == f.localNodeID {
@@ -149,6 +150,7 @@ func (f *ClusterAnalyticsFanout) QueryAnalytics(
 				mu.Unlock()
 				return
 			}
+			tagBucketsErrorSourceNode(buckets, p.NodeID)
 			mu.Lock()
 			merged = MergeBuckets(merged, buckets)
 			mu.Unlock()

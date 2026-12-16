@@ -97,31 +97,34 @@ const (
 )
 
 type Bucket struct {
-	Timestamp          time.Time        `json:"timestamp"`
-	Requests           [4]int64         `json:"requests"`
-	BytesIn            int64            `json:"bytes_in"`
-	BytesOut           int64            `json:"bytes_out"`
-	CacheHits          int64            `json:"cache_hits"`
-	CacheMisses        int64            `json:"cache_misses"`
-	CacheBypasses      int64            `json:"cache_bypasses"`
-	WAFBlocks          int64            `json:"waf_blocks"`
-	ShieldDrops        int64            `json:"shield_drops,omitempty"`
-	ShieldRateLimits   int64            `json:"shield_ratelimits,omitempty"`
-	ShieldChallenges   int64            `json:"shield_challenges,omitempty"`
-	ShieldPoWPassed    int64            `json:"shield_pow_passed,omitempty"`
-	ShieldPoWFailed    int64            `json:"shield_pow_failed,omitempty"`
-	ShieldAuthBypasses int64            `json:"shield_auth_bypasses,omitempty"`
-	Domains            map[string]int64 `json:"domains,omitempty"`
-	Countries          map[string]int64 `json:"countries,omitempty"`
-	Protocols          map[string]int64 `json:"protocols,omitempty"`
-	UAClasses          map[string]int64 `json:"ua_classes,omitempty"`
-	HeadlessSignals    map[string]int64 `json:"headless_signals,omitempty"`
-	PoWSolveMsP50      int64            `json:"pow_solve_ms_p50,omitempty"`
-	PoWSolveMsP95      int64            `json:"pow_solve_ms_p95,omitempty"`
-	ASNs               []ASNStat        `json:"asns,omitempty"`
-	JA4s               []JA4Stat        `json:"ja4s,omitempty"`
-	Subnets            []SubnetStat     `json:"subnets,omitempty"`
-	Paths              []PathStat       `json:"paths,omitempty"`
+	Timestamp          time.Time                  `json:"timestamp"`
+	Requests           [4]int64                   `json:"requests"`
+	BytesIn            int64                      `json:"bytes_in"`
+	BytesOut           int64                      `json:"bytes_out"`
+	CacheHits          int64                      `json:"cache_hits"`
+	CacheMisses        int64                      `json:"cache_misses"`
+	CacheBypasses      int64                      `json:"cache_bypasses"`
+	WAFBlocks          int64                      `json:"waf_blocks"`
+	ShieldDrops        int64                      `json:"shield_drops,omitempty"`
+	ShieldRateLimits   int64                      `json:"shield_ratelimits,omitempty"`
+	ShieldChallenges   int64                      `json:"shield_challenges,omitempty"`
+	ShieldPoWPassed    int64                      `json:"shield_pow_passed,omitempty"`
+	ShieldPoWFailed    int64                      `json:"shield_pow_failed,omitempty"`
+	ShieldAuthBypasses int64                      `json:"shield_auth_bypasses,omitempty"`
+	Domains            map[string]int64           `json:"domains,omitempty"`
+	Countries          map[string]int64           `json:"countries,omitempty"`
+	Protocols          map[string]int64           `json:"protocols,omitempty"`
+	UAClasses          map[string]int64           `json:"ua_classes,omitempty"`
+	HeadlessSignals    map[string]int64           `json:"headless_signals,omitempty"`
+	StatusCodes        map[string]int64           `json:"status_codes,omitempty"`
+	DomainErrors       map[string]DomainErrorStat `json:"domain_errors,omitempty"`
+	ErrorSources       []ErrorSourceStat          `json:"error_sources,omitempty"`
+	PoWSolveMsP50      int64                      `json:"pow_solve_ms_p50,omitempty"`
+	PoWSolveMsP95      int64                      `json:"pow_solve_ms_p95,omitempty"`
+	ASNs               []ASNStat                  `json:"asns,omitempty"`
+	JA4s               []JA4Stat                  `json:"ja4s,omitempty"`
+	Subnets            []SubnetStat               `json:"subnets,omitempty"`
+	Paths              []PathStat                 `json:"paths,omitempty"`
 }
 
 func newBucket(ts time.Time) Bucket {
@@ -139,6 +142,9 @@ func cloneBucket(src Bucket) Bucket {
 	cp.Protocols = copyMap(src.Protocols)
 	cp.UAClasses = copyMap(src.UAClasses)
 	cp.HeadlessSignals = copyMap(src.HeadlessSignals)
+	cp.StatusCodes = copyMap(src.StatusCodes)
+	cp.DomainErrors = cloneDomainErrors(src.DomainErrors)
+	cp.ErrorSources = cloneErrorSources(src.ErrorSources)
 	if len(src.ASNs) > 0 {
 		cp.ASNs = append([]ASNStat(nil), src.ASNs...)
 	}
@@ -277,6 +283,14 @@ func (e *Engine) Record(ev RequestEvent) {
 
 	sg := StatusGroupFromCode(ev.StatusCode)
 	e.accum.Requests[sg]++
+	if codeStr := formatStatusCode(ev.StatusCode); codeStr != "" {
+		if e.accum.StatusCodes == nil {
+			e.accum.StatusCodes = make(map[string]int64)
+		}
+		if _, ok := e.accum.StatusCodes[codeStr]; ok || len(e.accum.StatusCodes) < maxAccumEntities {
+			e.accum.StatusCodes[codeStr]++
+		}
+	}
 	if ev.BytesIn > 0 {
 		e.accum.BytesIn += ev.BytesIn
 	}
@@ -358,7 +372,7 @@ func (e *Engine) Record(ev RequestEvent) {
 		}
 	}
 
-	e.accumExt.record(ev)
+	e.accumExt.record(ev, e.nodeID)
 
 	if shouldRecordSecurityEvent(ev) {
 		ts := ev.Timestamp
@@ -513,7 +527,8 @@ func (e *Engine) Query(from, to time.Time, tier Tier) []Bucket {
 }
 
 // QueryFiltered queries buckets in [from, to) for tier, optionally restricting
-// results to buckets containing traffic for domain.
+// results to buckets containing traffic for domain. When domain is specified,
+// DomainErrors, ErrorSources, and StatusCodes are scoped strictly to that domain.
 func (e *Engine) QueryFiltered(from, to time.Time, tier Tier, domain string) []Bucket {
 	buckets := e.Query(from, to, tier)
 	domain = strings.ToLower(strings.TrimSpace(domain))
@@ -522,10 +537,55 @@ func (e *Engine) QueryFiltered(from, to time.Time, tier Tier, domain string) []B
 	}
 	out := make([]Bucket, 0, len(buckets))
 	for _, b := range buckets {
-		if cnt, ok := b.Domains[domain]; ok && cnt > 0 {
-			b.Domains = map[string]int64{domain: cnt}
-			out = append(out, b)
+		cnt, ok := b.Domains[domain]
+		if !ok || cnt <= 0 {
+			continue
 		}
+		multiDomain := len(b.Domains) > 1
+		b.Domains = map[string]int64{domain: cnt}
+
+		var domErr DomainErrorStat
+		hasDomErr := false
+		if b.DomainErrors != nil {
+			if de, exists := b.DomainErrors[domain]; exists {
+				domErr = DomainErrorStat{
+					Requests:    de.Requests,
+					Err4xx:      de.Err4xx,
+					Err5xx:      de.Err5xx,
+					StatusCodes: copyMap(de.StatusCodes),
+				}
+				hasDomErr = true
+				b.DomainErrors = map[string]DomainErrorStat{domain: domErr}
+			} else {
+				b.DomainErrors = nil
+			}
+		}
+
+		if len(b.ErrorSources) > 0 {
+			filtered := make([]ErrorSourceStat, 0)
+			for _, es := range b.ErrorSources {
+				if strings.EqualFold(es.Domain, domain) {
+					filtered = append(filtered, es)
+				}
+			}
+			if len(filtered) > 0 {
+				b.ErrorSources = filtered
+			} else {
+				b.ErrorSources = nil
+			}
+		}
+
+		// When the bucket mixed multiple domains, scope StatusCodes to this
+		// domain's recorded error codes rather than leaking unrelated domains' errors.
+		if multiDomain {
+			if hasDomErr && len(domErr.StatusCodes) > 0 {
+				b.StatusCodes = copyMap(domErr.StatusCodes)
+			} else {
+				b.StatusCodes = nil
+			}
+		}
+
+		out = append(out, b)
 	}
 	return out
 }
@@ -579,6 +639,9 @@ func mergeBucketInto(dst, src *Bucket) {
 	dst.Protocols = mergeCountMaps(dst.Protocols, src.Protocols, MaxTopK)
 	dst.UAClasses = mergeCountMaps(dst.UAClasses, src.UAClasses, MaxTopK)
 	dst.HeadlessSignals = mergeCountMaps(dst.HeadlessSignals, src.HeadlessSignals, MaxTopK)
+	dst.StatusCodes = mergeCountMaps(dst.StatusCodes, src.StatusCodes, MaxTopK)
+	dst.DomainErrors = mergeDomainErrors(dst.DomainErrors, src.DomainErrors, dst.Domains, MaxTopErrorDomains)
+	dst.ErrorSources = mergeErrorSources(dst.ErrorSources, src.ErrorSources, MaxTopErrorSources)
 
 	dst.ASNs = mergeASNs(dst.ASNs, src.ASNs, MaxTopK)
 	dst.JA4s = mergeJA4s(dst.JA4s, src.JA4s, MaxTopK)

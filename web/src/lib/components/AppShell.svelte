@@ -687,7 +687,7 @@
 						No matching pages, sites, or actions.
 					</div>
 				{:else}
-					{#each paletteItems as item, idx (item.id)}
+					{#each paletteItems as item, idx (`${item.id}-${idx}`)}
 						<button
 							type="button"
 							onmouseenter={() => (paletteIdx = idx)}

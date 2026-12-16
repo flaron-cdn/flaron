@@ -484,12 +484,12 @@
 				<td class="hidden px-4 py-3 font-mono text-xs md:table-cell">{row.owner}</td>
 				<td class="px-4 py-3">
 					<div class="flex flex-wrap gap-1">
-						{#each row.scopes ?? [] as sc (sc)}
+						{#each row.scopes ?? [] as sc, idx (`${sc}-${idx}`)}
 							<Badge variant={sc === 'admin' ? 'danger' : 'neutral'} mono>
 								{sc}
 							</Badge>
 						{/each}
-						{#each row.allowed_sites ?? [] as site (site)}
+						{#each row.allowed_sites ?? [] as site, idx (`${site}-${idx}`)}
 							<Badge variant="neutral" mono>site:{site}</Badge>
 						{/each}
 					</div>

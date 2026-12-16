@@ -654,6 +654,21 @@ export interface PathStat {
 	challenged?: number;
 }
 
+export interface DomainErrorStat {
+	requests: number;
+	err_4xx: number;
+	err_5xx: number;
+	status_codes?: Record<string, number>;
+}
+
+export interface ErrorSourceStat {
+	domain: string;
+	path: string;
+	status_code: number;
+	count: number;
+	nodes?: string[];
+}
+
 export interface AnalyticsBucket {
 	timestamp: number | string;
 	requests?: number[]; // [2xx, 3xx, 4xx, 5xx]
@@ -680,6 +695,9 @@ export interface AnalyticsBucket {
 	ja4s?: JA4Stat[];
 	subnets?: SubnetStat[];
 	paths?: PathStat[];
+	status_codes?: Record<string, number>;
+	domain_errors?: Record<string, DomainErrorStat>;
+	error_sources?: ErrorSourceStat[];
 }
 
 export interface AnalyticsResponse {
@@ -701,6 +719,9 @@ export interface AnalyticsResponse {
 	countries?: Record<string, number>;
 	protocols?: Record<string, number>;
 	paths?: PathStat[];
+	status_codes?: Record<string, number>;
+	domain_errors?: Record<string, DomainErrorStat>;
+	error_sources?: ErrorSourceStat[];
 }
 
 export interface SecurityEvent {

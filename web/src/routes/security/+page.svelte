@@ -764,7 +764,7 @@
 									</tr>
 								</thead>
 								<tbody class="divide-y" style="border-color: var(--border);">
-									{#each summary.top_asns as row (row.asn)}
+									{#each summary.top_asns as row, idx (`${row.asn}-${idx}`)}
 										<tr class="hover:bg-[var(--bg-hover)]">
 											<td class="px-4 py-2 font-mono font-semibold" style="color: var(--text-primary);">
 												{row.asn}
@@ -829,7 +829,7 @@
 									</tr>
 								</thead>
 								<tbody class="divide-y" style="border-color: var(--border);">
-									{#each summary.top_ja4s as row (row.fingerprint)}
+									{#each summary.top_ja4s as row, idx (`${row.fingerprint}-${idx}`)}
 										<tr class="hover:bg-[var(--bg-hover)]">
 											<td class="px-4 py-2">
 												<div class="flex flex-wrap items-center gap-1.5">
@@ -908,7 +908,7 @@
 									</tr>
 								</thead>
 								<tbody class="divide-y" style="border-color: var(--border);">
-									{#each summary.top_subnets as row (row.subnet)}
+									{#each summary.top_subnets as row, idx (`${row.subnet}-${idx}`)}
 										<tr class="hover:bg-[var(--bg-hover)]">
 											<td class="px-4 py-2 font-mono font-semibold" style="color: var(--text-primary);">
 												{row.subnet}
@@ -1294,7 +1294,7 @@
 							</tr>
 						</thead>
 						<tbody class="divide-y" style="border-color: var(--border);">
-							{#each mitigations as rule (rule.id)}
+							{#each mitigations as rule, idx (`${rule.id}-${idx}`)}
 								<tr class="hover:bg-[var(--bg-hover)] {rule.expired ? 'opacity-50' : ''}">
 									<td class="px-4 py-2 font-mono">
 										<Badge variant={rule.domain ? 'primary' : 'neutral'} mono>
