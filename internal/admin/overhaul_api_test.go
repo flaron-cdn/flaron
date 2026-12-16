@@ -859,3 +859,79 @@ func TestAudit_MutationMiddlewareAndPersistentStore(t *testing.T) {
 		t.Errorf("unexpected audit entry: %+v", res.Entries[0])
 	}
 }
+
+func TestDomains_AutoCreateDYNA_SkipsStaticRecords(t *testing.T) {
+	store := config.NewStore()
+	store.SetDNSZone(&pb.ZoneConfig{
+		Zone:       "example.com",
+		PrimaryNs:  "ns1.example.com",
+		AdminEmail: "hostmaster@example.com",
+		Serial:     1,
+	})
+	store.SetEdgeNode(&pb.EdgeNode{
+		Id:        "edge-us",
+		PublicIp:  "198.51.100.1",
+		Continent: "NA",
+		Country:   "US",
+	})
+	// Pre-existing static A record on pinned.example.com
+	store.SetDNSRecord(&pb.DNSRecord{
+		Zone: "example.com", Name: "pinned", Type: pb.DNSRecordType_A, Ttl: 300,
+		Rdata: &pb.DNSRecord_Value{Value: "203.0.113.50"},
+	})
+	// Pre-existing static CNAME on alias.example.com
+	store.SetDNSRecord(&pb.DNSRecord{
+		Zone: "example.com", Name: "alias", Type: pb.DNSRecordType_CNAME, Ttl: 300,
+		Rdata: &pb.DNSRecord_Value{Value: "target.example.net."},
+	})
+
+	proposer := &mockRaftProposer{isLeader: true, leaderAddr: "10.0.0.1:4647"}
+	h := admin.NewHandler(store, proposer)
+	routes := h.Routes()
+
+	// 1. Creating domain for pinned.example.com must NOT propose a DYNA record.
+	w1 := doRequest(t, routes, "POST", "/api/v1/domains", `{"domain":"pinned.example.com","origin":"10.0.0.1"}`, adminAuth())
+	if w1.Code != http.StatusCreated {
+		t.Fatalf("POST pinned domain: status=%d body=%s", w1.Code, w1.Body.String())
+	}
+	for _, entry := range proposer.appliedEntries() {
+		if entry.Type == pb.EntryType_DNS_RECORD_CHANGE {
+			t.Fatal("expected autoCreateDYNA to skip when static A record already exists")
+		}
+	}
+
+	// 2. Creating domain for alias.example.com must NOT propose a DYNA record.
+	w2 := doRequest(t, routes, "POST", "/api/v1/domains", `{"domain":"alias.example.com","origin":"10.0.0.1"}`, adminAuth())
+	if w2.Code != http.StatusCreated {
+		t.Fatalf("POST alias domain: status=%d body=%s", w2.Code, w2.Body.String())
+	}
+	for _, entry := range proposer.appliedEntries() {
+		if entry.Type == pb.EntryType_DNS_RECORD_CHANGE {
+			t.Fatal("expected autoCreateDYNA to skip when static CNAME record already exists")
+		}
+	}
+
+	// 3. Creating domain for fresh.example.com (no static A/AAAA/CNAME) MUST propose DYNA with geo metadata.
+	w3 := doRequest(t, routes, "POST", "/api/v1/domains", `{"domain":"fresh.example.com","origin":"10.0.0.1"}`, adminAuth())
+	if w3.Code != http.StatusCreated {
+		t.Fatalf("POST fresh domain: status=%d body=%s", w3.Code, w3.Body.String())
+	}
+	foundDYNA := false
+	for _, entry := range proposer.appliedEntries() {
+		if entry.Type == pb.EntryType_DNS_RECORD_CHANGE {
+			var rec pb.DNSRecord
+			if err := proto.Unmarshal(entry.Payload, &rec); err != nil {
+				t.Fatalf("unmarshal DNSRecord: %v", err)
+			}
+			if rec.Zone == "example.com" && rec.Name == "fresh" && rec.Type == pb.DNSRecordType_DYNA {
+				if dyna := rec.GetDyna(); dyna == nil || len(dyna.Targets) != 1 || len(dyna.Targets[0].Countries) != 1 || dyna.Targets[0].Countries[0] != "US" {
+					t.Fatalf("expected DYNA target with edge country metadata, got %+v", dyna)
+				}
+				foundDYNA = true
+			}
+		}
+	}
+	if !foundDYNA {
+		t.Fatal("expected autoCreateDYNA to create DYNA record for fresh.example.com")
+	}
+}

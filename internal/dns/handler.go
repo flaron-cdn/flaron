@@ -11,6 +11,11 @@ import (
 	"github.com/miekg/dns"
 )
 
+const (
+	maxCNAMEDepth = 8
+	maxTXTChunk   = 255
+)
+
 // EdgeHealthProvider reports whether an edge IP is healthy.
 type EdgeHealthProvider interface {
 	IsEdgeHealthy(ip string) bool
@@ -46,6 +51,15 @@ func NewHandler(store *config.Store, geo GeoLookup, logger *slog.Logger, opts ..
 	return h
 }
 
+type ownerStatus uint8
+
+const (
+	ownerNXDOMAIN ownerStatus = iota
+	ownerExact
+	ownerENT
+	ownerWildcard
+)
+
 func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	m := new(dns.Msg)
 	m.SetReply(r)
@@ -54,55 +68,253 @@ func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 
 	if len(r.Question) == 0 {
 		m.Rcode = dns.RcodeServerFailure
-		_ = w.WriteMsg(m)
+		h.writeReply(w, r, m)
 		return
 	}
 
 	q := r.Question[0]
-	qname := strings.ToLower(q.Name)
-	zone := h.findZone(qname)
+	origQname := q.Name
+	qnameLower := strings.ToLower(origQname)
+	zone := h.findZone(qnameLower)
 
 	if zone == "" {
 		m.Rcode = dns.RcodeRefused
-		_ = w.WriteMsg(m)
+		h.writeReply(w, r, m)
 		return
 	}
 
+	zoneClean := trimDot(zone)
 	// Extract the record name relative to the zone.
 	// e.g., "app.example.com." in zone "example.com." → name "app"
-	name := extractName(qname, zone)
+	name := extractName(qnameLower, zone)
+	ecs := extractECS(r)
 
-	// Check for subzone NS delegation cuts (RFC 1034): if an ancestor subzone
-	// or the queried non-apex name has NS records, return a delegation referral.
+	// 1. Subzone NS delegation cut precedence (RFC 1034 §4.3.2):
+	// If an ancestor subzone or the queried non-apex name has NS records,
+	// return a non-authoritative delegation referral (+ in-bailiwick glue).
 	if name != "@" {
-		if h.tryDelegation(m, zone, name) {
-			_ = w.WriteMsg(m)
+		if h.tryDelegation(m, zoneClean, name) {
+			h.writeReply(w, r, m)
 			return
 		}
 	}
 
-	switch q.Qtype {
-	case dns.TypeA:
-		h.handleA(m, zone, name, qname, w)
-	case dns.TypeAAAA:
-		h.handleAAAA(m, zone, name, qname, w)
-	case dns.TypeCNAME:
-		h.handleCNAME(m, zone, name, qname)
-	case dns.TypeMX:
-		h.handleMX(m, zone, name, qname)
-	case dns.TypeTXT:
-		h.handleTXT(m, zone, name, qname)
-	case dns.TypeNS:
-		h.handleNS(m, zone, name, qname)
-	case dns.TypeSRV:
-		h.handleSRV(m, zone, name, qname)
-	case dns.TypeSOA:
-		h.handleSOA(m, zone, qname)
-	default:
-		// Return empty answer (NOERROR with no records) for unsupported types
+	// 2. Resolve owner via exact match, RFC 4592 Empty Non-Terminal (ENT),
+	// or RFC 4592 closest-encloser wildcard synthesis.
+	resolvedOwner, status := h.resolveOwner(zoneClean, name)
+	switch status {
+	case ownerNXDOMAIN:
+		m.Rcode = dns.RcodeNameError
+		h.appendAuthoritySOA(m, zoneClean)
+		h.writeReply(w, r, m)
+		return
+	case ownerENT:
+		// Empty non-terminal exists (RFC 4592 §2.2.2): NOERROR + SOA (NODATA).
+		h.appendAuthoritySOA(m, zoneClean)
+		h.writeReply(w, r, m)
+		return
 	}
 
+	// 3. Explicit QTYPE=CNAME returns the CNAME RR without chasing.
+	if q.Qtype == dns.TypeCNAME {
+		h.handleCNAME(m, zoneClean, resolvedOwner, origQname)
+		if len(m.Answer) == 0 {
+			h.appendAuthoritySOA(m, zoneClean)
+		}
+		h.writeReply(w, r, m)
+		return
+	}
+
+	// 4. RFC 1034 §3.6.2 CNAME handling for any non-CNAME query type.
+	if !(resolvedOwner == "@" && (q.Qtype == dns.TypeNS || q.Qtype == dns.TypeSOA)) {
+		if cnameRecs := h.store.GetDNSRecords(zoneClean, resolvedOwner, pb.DNSRecordType_CNAME); len(cnameRecs) > 0 {
+			h.resolveCNAMEChain(m, origQname, cnameRecs[0], q.Qtype, w, ecs)
+			h.writeReply(w, r, m)
+			return
+		}
+	}
+
+	// 5. Direct authoritative answer generation for resolvedOwner.
+	h.appendTypeAnswers(m, zoneClean, resolvedOwner, origQname, q.Qtype, w, ecs)
+	if len(m.Answer) == 0 {
+		// Owner exists (exact or wildcard) but has no records for Qtype: NODATA + SOA (RFC 2308).
+		h.appendAuthoritySOA(m, zoneClean)
+	}
+
+	h.writeReply(w, r, m)
+}
+
+// writeReply enforces RFC 6891 EDNS0 OPT echoing and RFC 1035 UDP truncation
+// (setting the TC bit cleanly when a UDP reply exceeds the client's buffer).
+func (h *Handler) writeReply(w dns.ResponseWriter, r, m *dns.Msg) {
+	maxSize := 512
+	if reqOpt := r.IsEdns0(); reqOpt != nil {
+		if m.IsEdns0() == nil {
+			m.SetEdns0(1232, false)
+		}
+		if sz := int(reqOpt.UDPSize()); sz > maxSize {
+			maxSize = sz
+		}
+		if maxSize > 1232 {
+			maxSize = 1232
+		}
+	}
+	if w.LocalAddr() != nil && strings.HasPrefix(w.LocalAddr().Network(), "udp") {
+		m.Truncate(maxSize)
+	}
 	_ = w.WriteMsg(m)
+}
+
+// resolveOwner implements RFC 4592 §2.2.1 closest-encloser wildcard matching
+// while preserving Empty Non-Terminal (ENT) precedence.
+func (h *Handler) resolveOwner(zoneClean, name string) (string, ownerStatus) {
+	exact, ent := h.store.HasDNSOwner(zoneClean, name)
+	if exact {
+		return name, ownerExact
+	}
+	if ent {
+		return "", ownerENT
+	}
+
+	// Walk proper parent suffixes of name to locate the closest encloser.
+	// Per RFC 4592, only the wildcard directly below the closest encloser may
+	// match; we must never walk past an existing exact/ENT ancestor.
+	cur := name
+	for {
+		idx := strings.IndexByte(cur, '.')
+		if idx < 0 {
+			break
+		}
+		anc := cur[idx+1:]
+		if anc == "" {
+			break
+		}
+		ancExact, ancENT := h.store.HasDNSOwner(zoneClean, anc)
+		if ancExact || ancENT {
+			wc := "*." + anc
+			if wcExact, _ := h.store.HasDNSOwner(zoneClean, wc); wcExact {
+				return wc, ownerWildcard
+			}
+			return "", ownerNXDOMAIN
+		}
+		cur = anc
+	}
+
+	// Closest encloser is the zone apex ("@").
+	if wcExact, _ := h.store.HasDNSOwner(zoneClean, "*"); wcExact {
+		return "*", ownerWildcard
+	}
+	return "", ownerNXDOMAIN
+}
+
+// resolveCNAMEChain emits the initial CNAME and chases in-zone CNAME targets
+// up to maxCNAMEDepth hops (with cycle detection) per RFC 1034 §3.6.2.
+func (h *Handler) resolveCNAMEChain(
+	m *dns.Msg,
+	origQname string,
+	firstCNAME *pb.DNSRecord,
+	qtype uint16,
+	w dns.ResponseWriter,
+	ecs *dns.EDNS0_SUBNET,
+) {
+	visited := map[string]struct{}{
+		strings.ToLower(dns.Fqdn(origQname)): {},
+	}
+
+	curOwnerFQDN := origQname
+	curCNAME := firstCNAME
+
+	for depth := 0; depth < maxCNAMEDepth; depth++ {
+		targetFQDN := dns.Fqdn(curCNAME.GetValue())
+		if targetFQDN == "." {
+			return
+		}
+		m.Answer = append(m.Answer, &dns.CNAME{
+			Hdr:    dns.RR_Header{Name: curOwnerFQDN, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: h.effectiveTTL(curCNAME.Ttl)},
+			Target: targetFQDN,
+		})
+
+		targetLower := strings.ToLower(targetFQDN)
+		if _, seen := visited[targetLower]; seen {
+			// Cycle detected — stop chasing cleanly.
+			return
+		}
+		visited[targetLower] = struct{}{}
+
+		targetZone := h.findZone(targetLower)
+		if targetZone == "" {
+			// External CNAME target: return CNAME only with NOERROR.
+			return
+		}
+		targetZoneClean := trimDot(targetZone)
+		targetName := extractName(targetLower, targetZone)
+
+		// Stop chasing if target crosses a delegated subzone cut.
+		if targetName != "@" && h.hasDelegationCut(targetZoneClean, targetName) {
+			return
+		}
+
+		tOwner, tStatus := h.resolveOwner(targetZoneClean, targetName)
+		switch tStatus {
+		case ownerNXDOMAIN:
+			m.Rcode = dns.RcodeNameError
+			h.appendAuthoritySOA(m, targetZoneClean)
+			return
+		case ownerENT:
+			h.appendAuthoritySOA(m, targetZoneClean)
+			return
+		}
+
+		// If target is itself a CNAME, continue chasing.
+		if !(tOwner == "@" && (qtype == dns.TypeNS || qtype == dns.TypeSOA)) {
+			if nextCNAMEs := h.store.GetDNSRecords(targetZoneClean, tOwner, pb.DNSRecordType_CNAME); len(nextCNAMEs) > 0 {
+				curOwnerFQDN = targetFQDN
+				curCNAME = nextCNAMEs[0]
+				continue
+			}
+		}
+
+		before := len(m.Answer)
+		h.appendTypeAnswers(m, targetZoneClean, tOwner, targetFQDN, qtype, w, ecs)
+		if len(m.Answer) == before {
+			// Target exists but has no RRs for qtype: NODATA + target zone SOA.
+			h.appendAuthoritySOA(m, targetZoneClean)
+		}
+		return
+	}
+}
+
+func (h *Handler) appendTypeAnswers(
+	m *dns.Msg,
+	zoneClean, owner, rrName string,
+	qtype uint16,
+	w dns.ResponseWriter,
+	ecs *dns.EDNS0_SUBNET,
+) {
+	switch qtype {
+	case dns.TypeA:
+		h.handleA(m, zoneClean, owner, rrName, w, ecs)
+	case dns.TypeAAAA:
+		h.handleAAAA(m, zoneClean, owner, rrName, w, ecs)
+	case dns.TypeCNAME:
+		h.handleCNAME(m, zoneClean, owner, rrName)
+	case dns.TypeMX:
+		h.handleMX(m, zoneClean, owner, rrName)
+	case dns.TypeTXT:
+		h.handleTXT(m, zoneClean, owner, rrName)
+	case dns.TypeNS:
+		if owner == "@" {
+			h.handleApexNS(m, zoneClean, rrName)
+		}
+	case dns.TypeSRV:
+		h.handleSRV(m, zoneClean, owner, rrName)
+	case dns.TypeSOA:
+		if owner == "@" {
+			h.handleSOA(m, zoneClean, rrName)
+		}
+	default:
+		// Unsupported RR type on an existing owner → NODATA (handled by caller).
+	}
 }
 
 func (h *Handler) effectiveTTL(ttl uint32) uint32 {
@@ -115,11 +327,23 @@ func (h *Handler) effectiveTTL(ttl uint32) uint32 {
 	return 300
 }
 
+// hasDelegationCut reports whether name or any proper ancestor of name inside
+// zoneClean has subzone NS delegation records.
+func (h *Handler) hasDelegationCut(zoneClean, name string) bool {
+	labels := strings.Split(name, ".")
+	for i := len(labels) - 1; i >= 0; i-- {
+		candidate := strings.Join(labels[i:], ".")
+		if len(h.store.GetDNSRecords(zoneClean, candidate, pb.DNSRecordType_NS)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // tryDelegation walks labels of name (from shallowest subzone down to name)
 // looking for DNSRecordType_NS records. If found, populates a non-authoritative
 // delegation referral in m.Ns (plus any in-zone A/AAAA glue in m.Extra).
-func (h *Handler) tryDelegation(m *dns.Msg, zone, name string) bool {
-	zoneClean := trimDot(zone)
+func (h *Handler) tryDelegation(m *dns.Msg, zoneClean, name string) bool {
 	labels := strings.Split(name, ".")
 	for i := len(labels) - 1; i >= 0; i-- {
 		candidate := strings.Join(labels[i:], ".")
@@ -129,6 +353,7 @@ func (h *Handler) tryDelegation(m *dns.Msg, zone, name string) bool {
 		}
 		m.Authoritative = false
 		ownerFQDN := dns.Fqdn(candidate + "." + zoneClean)
+		seenGlue := make(map[string]struct{})
 		for _, r := range nsRecs {
 			nsHost := dns.Fqdn(r.GetValue())
 			if nsHost == "." {
@@ -139,74 +364,85 @@ func (h *Handler) tryDelegation(m *dns.Msg, zone, name string) bool {
 				Hdr: dns.RR_Header{Name: ownerFQDN, Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: ttl},
 				Ns:  nsHost,
 			})
-			// Attach in-zone glue A/AAAA records if present.
-			if strings.HasSuffix(strings.ToLower(nsHost), "."+strings.ToLower(dns.Fqdn(zoneClean))) {
-				glueRel := extractName(strings.ToLower(nsHost), strings.ToLower(dns.Fqdn(zoneClean)))
-				for _, ga := range h.store.GetDNSRecords(zoneClean, glueRel, pb.DNSRecordType_A) {
-					if ip := net.ParseIP(ga.GetValue()); ip != nil && ip.To4() != nil {
-						m.Extra = append(m.Extra, &dns.A{
-							Hdr: dns.RR_Header{Name: nsHost, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: h.effectiveTTL(ga.Ttl)},
-							A:   ip.To4(),
-						})
-					}
-				}
-				for _, gaaaa := range h.store.GetDNSRecords(zoneClean, glueRel, pb.DNSRecordType_AAAA) {
-					if ip := net.ParseIP(gaaaa.GetValue()); ip != nil && ip.To4() == nil {
-						m.Extra = append(m.Extra, &dns.AAAA{
-							Hdr:  dns.RR_Header{Name: nsHost, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: h.effectiveTTL(gaaaa.Ttl)},
-							AAAA: ip,
-						})
-					}
-				}
-			}
+			h.appendInZoneGlue(m, zoneClean, nsHost, seenGlue)
 		}
 		return len(m.Ns) > 0
 	}
 	return false
 }
 
-func (h *Handler) handleA(m *dns.Msg, zone, name, qname string, w dns.ResponseWriter) {
-	// Check for DYNA (GeoDNS) records first
-	dynaRecords := h.store.GetDNSRecords(trimDot(zone), name, pb.DNSRecordType_DYNA)
+func (h *Handler) appendInZoneGlue(m *dns.Msg, zoneClean, nsHost string, seen map[string]struct{}) {
+	lowerHost := strings.ToLower(nsHost)
+	lowerZoneFQDN := strings.ToLower(dns.Fqdn(zoneClean))
+	if !strings.HasSuffix(lowerHost, "."+lowerZoneFQDN) && lowerHost != lowerZoneFQDN {
+		return
+	}
+	if _, dup := seen[lowerHost]; dup {
+		return
+	}
+	seen[lowerHost] = struct{}{}
+
+	glueRel := extractName(lowerHost, lowerZoneFQDN)
+	for _, ga := range h.store.GetDNSRecords(zoneClean, glueRel, pb.DNSRecordType_A) {
+		if ip := net.ParseIP(ga.GetValue()); ip != nil && ip.To4() != nil {
+			m.Extra = append(m.Extra, &dns.A{
+				Hdr: dns.RR_Header{Name: nsHost, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: h.effectiveTTL(ga.Ttl)},
+				A:   ip.To4(),
+			})
+		}
+	}
+	for _, gaaaa := range h.store.GetDNSRecords(zoneClean, glueRel, pb.DNSRecordType_AAAA) {
+		if ip := net.ParseIP(gaaaa.GetValue()); ip != nil && ip.To4() == nil {
+			m.Extra = append(m.Extra, &dns.AAAA{
+				Hdr:  dns.RR_Header{Name: nsHost, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: h.effectiveTTL(gaaaa.Ttl)},
+				AAAA: ip,
+			})
+		}
+	}
+}
+
+func (h *Handler) handleA(m *dns.Msg, zoneClean, owner, rrName string, w dns.ResponseWriter, ecs *dns.EDNS0_SUBNET) {
+	// Check for DYNA (GeoDNS) records first.
+	dynaRecords := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_DYNA)
 	if len(dynaRecords) > 0 {
-		h.handleDYNA(m, dynaRecords[0], qname, dns.TypeA, w)
+		h.handleDYNA(m, dynaRecords[0], rrName, dns.TypeA, w, ecs)
 		return
 	}
 
-	records := h.store.GetDNSRecords(trimDot(zone), name, pb.DNSRecordType_A)
+	records := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_A)
 	for _, r := range records {
 		ip := net.ParseIP(r.GetValue())
-		if ip == nil {
+		if ip == nil || ip.To4() == nil {
 			continue
 		}
 		m.Answer = append(m.Answer, &dns.A{
-			Hdr: dns.RR_Header{Name: qname, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: h.effectiveTTL(r.Ttl)},
-			A:   ip,
+			Hdr: dns.RR_Header{Name: rrName, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: h.effectiveTTL(r.Ttl)},
+			A:   ip.To4(),
 		})
 	}
 }
 
-func (h *Handler) handleAAAA(m *dns.Msg, zone, name, qname string, w dns.ResponseWriter) {
-	dynaRecords := h.store.GetDNSRecords(trimDot(zone), name, pb.DNSRecordType_DYNA)
+func (h *Handler) handleAAAA(m *dns.Msg, zoneClean, owner, rrName string, w dns.ResponseWriter, ecs *dns.EDNS0_SUBNET) {
+	dynaRecords := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_DYNA)
 	if len(dynaRecords) > 0 {
-		h.handleDYNA(m, dynaRecords[0], qname, dns.TypeAAAA, w)
+		h.handleDYNA(m, dynaRecords[0], rrName, dns.TypeAAAA, w, ecs)
 		return
 	}
 
-	records := h.store.GetDNSRecords(trimDot(zone), name, pb.DNSRecordType_AAAA)
+	records := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_AAAA)
 	for _, r := range records {
 		ip := net.ParseIP(r.GetValue())
-		if ip == nil {
+		if ip == nil || ip.To4() != nil {
 			continue
 		}
 		m.Answer = append(m.Answer, &dns.AAAA{
-			Hdr:  dns.RR_Header{Name: qname, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: h.effectiveTTL(r.Ttl)},
+			Hdr:  dns.RR_Header{Name: rrName, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: h.effectiveTTL(r.Ttl)},
 			AAAA: ip,
 		})
 	}
 }
 
-func (h *Handler) handleDYNA(m *dns.Msg, record *pb.DNSRecord, qname string, qtype uint16, w dns.ResponseWriter) {
+func (h *Handler) handleDYNA(m *dns.Msg, record *pb.DNSRecord, rrName string, qtype uint16, w dns.ResponseWriter, ecs *dns.EDNS0_SUBNET) {
 	dyna := record.GetDyna()
 	if dyna == nil {
 		return
@@ -217,37 +453,336 @@ func (h *Handler) handleDYNA(m *dns.Msg, record *pb.DNSRecord, qname string, qty
 	if autoEdgeTargets {
 		targets = h.edgeNodeTargets()
 	}
-	targets = h.filterAllowedEdges(targets, trimDot(qname))
+	targets = h.filterAllowedEdges(targets, trimDot(strings.ToLower(rrName)))
 	filtered := &pb.DYNARecord{Targets: targets, FallbackIps: dyna.FallbackIps}
 
 	var clientIP net.IP
-	if addr, ok := w.RemoteAddr().(*net.UDPAddr); ok {
-		clientIP = addr.IP
-	} else if addr, ok := w.RemoteAddr().(*net.TCPAddr); ok {
-		clientIP = addr.IP
+	skipGeo := false
+	ecsUsed := false
+	if ecs != nil {
+		if ecs.SourceNetmask == 0 {
+			// RFC 7871 §7.1.2: /0 requests non-geo-targeted answer with scope 0.
+			skipGeo = true
+		} else if ecs.Address != nil {
+			clientIP = ecs.Address
+			ecsUsed = true
+		}
+	}
+	if !skipGeo && clientIP == nil && w != nil && w.RemoteAddr() != nil {
+		if addr, ok := w.RemoteAddr().(*net.UDPAddr); ok {
+			clientIP = addr.IP
+		} else if addr, ok := w.RemoteAddr().(*net.TCPAddr); ok {
+			clientIP = addr.IP
+		}
 	}
 
-	ordered := h.orderByGeo(filtered, clientIP, autoEdgeTargets)
-	ordered = h.filterHealthy(ordered)
+	var geo *GeoResult
+	if !skipGeo && h.geo != nil && clientIP != nil {
+		geo = h.geo.Lookup(clientIP)
+	}
+
+	selected, usedGeo := h.selectDYNAIPs(filtered, geo, autoEdgeTargets, qtype)
 
 	ttl := h.effectiveTTL(record.Ttl)
-	for _, ip := range ordered {
+	for _, ip := range selected {
 		parsed := net.ParseIP(ip)
 		if parsed == nil {
 			continue
 		}
 		if qtype == dns.TypeA && parsed.To4() != nil {
 			m.Answer = append(m.Answer, &dns.A{
-				Hdr: dns.RR_Header{Name: qname, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ttl},
+				Hdr: dns.RR_Header{Name: rrName, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ttl},
 				A:   parsed.To4(),
 			})
 		} else if qtype == dns.TypeAAAA && parsed.To4() == nil {
 			m.Answer = append(m.Answer, &dns.AAAA{
-				Hdr:  dns.RR_Header{Name: qname, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: ttl},
+				Hdr:  dns.RR_Header{Name: rrName, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: ttl},
 				AAAA: parsed,
 			})
 		}
 	}
+
+	if ecs != nil {
+		var scope uint8
+		if ecsUsed && geo != nil && usedGeo {
+			scope = ecs.SourceNetmask
+			if ecs.Family == 1 && scope > 24 {
+				scope = 24
+			} else if ecs.Family == 2 && scope > 56 {
+				scope = 56
+			}
+		}
+		appendECSReply(m, ecs, scope)
+	}
+}
+
+// selectDYNAIPs chooses the IPs for the requested family (A or AAAA).
+// When GeoIP or DefaultDatacenter identifies a ranked datacenter order, it
+// returns ONLY the single highest-priority healthy datacenter's IPs for qtype,
+// failing over to the next healthy datacenter (or fallback_ips) only when the
+// primary DC is unhealthy or lacks IPs for that address family.
+// When neither GeoIP nor DefaultDatacenter matches (unconfigured geo fallback),
+// it returns healthy fallback/target IPs for qtype.
+func (h *Handler) selectDYNAIPs(dyna *pb.DYNARecord, geo *GeoResult, autoEdgeTargets bool, qtype uint16) ([]string, bool) {
+	ranked, matchedGeo := h.rankGeoTargets(dyna.Targets, geo, autoEdgeTargets)
+	if matchedGeo {
+		// 1. Return ONLY the first healthy datacenter with IPs of the requested family.
+		for _, t := range ranked {
+			if ips := h.healthyFamilyIPs(t.Ips, qtype); len(ips) > 0 {
+				return ips, geo != nil
+			}
+		}
+		// 2. Fallback to healthy FallbackIps if no target DC had healthy IPs for qtype.
+		if ips := h.healthyFamilyIPs(dyna.FallbackIps, qtype); len(ips) > 0 {
+			return ips, geo != nil
+		}
+		// 3. All DCs unhealthy: return the primary ranked DC's IPs for qtype (better than empty).
+		for _, t := range ranked {
+			if ips := familyIPs(t.Ips, qtype); len(ips) > 0 {
+				return ips, geo != nil
+			}
+		}
+		return familyIPs(dyna.FallbackIps, qtype), geo != nil
+	}
+
+	fallback := dyna.FallbackIps
+	if len(fallback) == 0 {
+		fallback = allTargetIPs(dyna.Targets)
+	}
+	if ips := h.healthyFamilyIPs(fallback, qtype); len(ips) > 0 {
+		return ips, false
+	}
+	return familyIPs(fallback, qtype), false
+}
+
+// rankGeoTargets orders candidate GeoTargets by proximity/priority for geo
+// (consulting explicit target tags, cluster GeoRoutingConfig, EdgeNode geo
+// metadata, and DefaultDatacenter). Returns matchedGeo=true if at least one
+// geo/default-DC rule selected a primary datacenter.
+func (h *Handler) rankGeoTargets(targets []*pb.GeoTarget, geo *GeoResult, autoEdgeTargets bool) ([]*pb.GeoTarget, bool) {
+	if len(targets) == 0 {
+		return nil, false
+	}
+
+	ranked := make([]*pb.GeoTarget, 0, len(targets))
+	seen := make(map[*pb.GeoTarget]struct{}, len(targets))
+	add := func(t *pb.GeoTarget) {
+		if t == nil {
+			return
+		}
+		if _, ok := seen[t]; ok {
+			return
+		}
+		seen[t] = struct{}{}
+		ranked = append(ranked, t)
+	}
+
+	matched := false
+	if geo != nil {
+		// 1. Explicit custom DYNA target country tags.
+		if !autoEdgeTargets {
+			for _, t := range targets {
+				if hasStringFold(t.Countries, geo.CountryCode) {
+					add(t)
+					matched = true
+				}
+			}
+		}
+
+		// 2. Cluster-wide GeoRoutingConfig rules (country first, then continent, ascending priority).
+		for _, t := range h.matchGeoRoutingTargets(targets, geo) {
+			add(t)
+			matched = true
+		}
+
+		// 3. Explicit custom DYNA target continent tags.
+		if !autoEdgeTargets {
+			for _, t := range targets {
+				if hasStringFold(t.Continents, geo.Continent) {
+					add(t)
+					matched = true
+				}
+			}
+		}
+
+		// 4. EdgeNode country metadata (for auto-edge targets or targets referencing registered EdgeNodes).
+		for _, t := range targets {
+			countries, _ := h.targetEdgeGeo(t)
+			if hasStringFold(countries, geo.CountryCode) {
+				add(t)
+				matched = true
+			}
+		}
+
+		// 5. EdgeNode continent metadata.
+		for _, t := range targets {
+			_, continents := h.targetEdgeGeo(t)
+			if hasStringFold(continents, geo.Continent) {
+				add(t)
+				matched = true
+			}
+		}
+	}
+
+	// 6. Cluster DefaultDatacenter fallback.
+	if geoCfg := h.store.GetGeoRouting(); geoCfg != nil && geoCfg.DefaultDatacenter != "" {
+		if t := findTargetByDatacenter(targets, geoCfg.DefaultDatacenter); t != nil {
+			add(t)
+			matched = true
+		}
+	}
+
+	if !matched {
+		return nil, false
+	}
+
+	// Append remaining targets strictly as failover candidates if higher-priority DCs are unhealthy.
+	for _, t := range targets {
+		add(t)
+	}
+	return ranked, true
+}
+
+func (h *Handler) targetEdgeGeo(t *pb.GeoTarget) (countries, continents []string) {
+	if len(t.Countries) > 0 || len(t.Continents) > 0 {
+		return t.Countries, t.Continents
+	}
+	if n, ok := h.store.GetEdgeNode(t.Datacenter); ok && n != nil {
+		if n.Country != "" {
+			countries = []string{n.Country}
+		}
+		if n.Continent != "" {
+			continents = []string{n.Continent}
+		}
+	}
+	return countries, continents
+}
+
+func hasStringFold(list []string, target string) bool {
+	if target == "" {
+		return false
+	}
+	for _, v := range list {
+		if strings.EqualFold(v, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) matchGeoRoutingTargets(targets []*pb.GeoTarget, geo *GeoResult) []*pb.GeoTarget {
+	geoCfg := h.store.GetGeoRouting()
+	if geoCfg == nil || len(geoCfg.Rules) == 0 {
+		return nil
+	}
+	rules := make([]*pb.GeoRoutingRule, len(geoCfg.Rules))
+	copy(rules, geoCfg.Rules)
+	sort.SliceStable(rules, func(i, j int) bool {
+		return rules[i].Priority < rules[j].Priority
+	})
+
+	var countryMatches []*pb.GeoTarget
+	var continentMatches []*pb.GeoTarget
+	for _, rule := range rules {
+		if rule.Datacenter == "" {
+			continue
+		}
+		target := findTargetByDatacenter(targets, rule.Datacenter)
+		if target == nil {
+			continue
+		}
+		hasCountry := rule.Country != ""
+		hasContinent := rule.Continent != ""
+		if hasCountry {
+			if !strings.EqualFold(rule.Country, geo.CountryCode) {
+				continue
+			}
+			if hasContinent && !strings.EqualFold(rule.Continent, geo.Continent) {
+				continue
+			}
+			countryMatches = append(countryMatches, target)
+			continue
+		}
+		if hasContinent && strings.EqualFold(rule.Continent, geo.Continent) {
+			continentMatches = append(continentMatches, target)
+		}
+	}
+	return append(countryMatches, continentMatches...)
+}
+
+func familyIPs(ips []string, qtype uint16) []string {
+	out := make([]string, 0, len(ips))
+	seen := make(map[string]struct{}, len(ips))
+	for _, ip := range ips {
+		parsed := net.ParseIP(ip)
+		if parsed == nil {
+			continue
+		}
+		if qtype == dns.TypeA && parsed.To4() == nil {
+			continue
+		}
+		if qtype == dns.TypeAAAA && parsed.To4() != nil {
+			continue
+		}
+		canon := parsed.String()
+		if _, dup := seen[canon]; dup {
+			continue
+		}
+		seen[canon] = struct{}{}
+		out = append(out, ip)
+	}
+	return out
+}
+
+func (h *Handler) healthyFamilyIPs(ips []string, qtype uint16) []string {
+	fam := familyIPs(ips, qtype)
+	if h.health == nil || len(fam) == 0 {
+		return fam
+	}
+	out := make([]string, 0, len(fam))
+	for _, ip := range fam {
+		if h.health.IsEdgeHealthy(ip) {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+func extractECS(r *dns.Msg) *dns.EDNS0_SUBNET {
+	if r == nil {
+		return nil
+	}
+	opt := r.IsEdns0()
+	if opt == nil {
+		return nil
+	}
+	for _, o := range opt.Option {
+		if ecs, ok := o.(*dns.EDNS0_SUBNET); ok {
+			return ecs
+		}
+	}
+	return nil
+}
+
+func appendECSReply(m *dns.Msg, reqECS *dns.EDNS0_SUBNET, scope uint8) {
+	replyECS := &dns.EDNS0_SUBNET{
+		Code:          dns.EDNS0SUBNET,
+		Family:        reqECS.Family,
+		SourceNetmask: reqECS.SourceNetmask,
+		SourceScope:   scope,
+		Address:       reqECS.Address,
+	}
+	if opt := m.IsEdns0(); opt != nil {
+		opt.Option = append(opt.Option, replyECS)
+		return
+	}
+	opt := &dns.OPT{
+		Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Class: 1232},
+		Option: []dns.EDNS0{
+			replyECS,
+		},
+	}
+	m.Extra = append(m.Extra, opt)
 }
 
 // filterAllowedEdges returns only the GeoTargets whose datacenter ID is in the
@@ -278,26 +813,6 @@ func (h *Handler) filterAllowedEdges(targets []*pb.GeoTarget, domain string) []*
 	return filtered
 }
 
-// filterHealthy removes unhealthy edge IPs from the list.
-// If all IPs are unhealthy, returns the original list to avoid empty responses.
-func (h *Handler) filterHealthy(ips []string) []string {
-	if h.health == nil {
-		return ips
-	}
-
-	healthy := make([]string, 0, len(ips))
-	for _, ip := range ips {
-		if h.health.IsEdgeHealthy(ip) {
-			healthy = append(healthy, ip)
-		}
-	}
-
-	if len(healthy) == 0 {
-		return ips
-	}
-	return healthy
-}
-
 // edgeNodeTargets builds GeoTargets from live EdgeNode entries in the store.
 // Used when a DYNA record has no static targets — DNS is driven by the cluster's
 // registered edge nodes instead.
@@ -326,122 +841,10 @@ func (h *Handler) edgeNodeTargets() []*pb.GeoTarget {
 		}
 		targets = append(targets, gt)
 	}
-	return targets
-}
-
-// orderByGeo returns IPs ordered by proximity to the client.
-// When explicit DYNA targets specify country/continent tags (autoEdgeTargets == false),
-// those override cluster-wide GeoRoutingConfig; otherwise cluster-wide GeoRoutingConfig
-// rules (by ascending priority) and default_datacenter are consulted as the default policy.
-func (h *Handler) orderByGeo(dyna *pb.DYNARecord, clientIP net.IP, autoEdgeTargets bool) []string {
-	fallback := dyna.FallbackIps
-	if len(fallback) == 0 {
-		fallback = allTargetIPs(dyna.Targets)
-	}
-
-	var geo *GeoResult
-	if h.geo != nil && clientIP != nil {
-		geo = h.geo.Lookup(clientIP)
-	}
-
-	var bestTarget *pb.GeoTarget
-
-	// 1. If DYNA has explicit custom targets, match their explicit country/continent tags first.
-	if !autoEdgeTargets && geo != nil {
-		bestTarget = matchTargetGeo(dyna.Targets, geo)
-	}
-
-	// 2. Consult cluster-wide GeoRoutingConfig rules (default GeoDNS policy).
-	if bestTarget == nil && geo != nil {
-		bestTarget = h.matchGeoRoutingRules(dyna.Targets, geo)
-	}
-
-	// 3. For auto-generated edgeNodeTargets, fall back to edge node country/continent tags.
-	if bestTarget == nil && autoEdgeTargets && geo != nil {
-		bestTarget = matchTargetGeo(dyna.Targets, geo)
-	}
-
-	// 4. Fall back to GeoRoutingConfig.DefaultDatacenter if configured.
-	if bestTarget == nil {
-		if geoCfg := h.store.GetGeoRouting(); geoCfg != nil && geoCfg.DefaultDatacenter != "" {
-			bestTarget = findTargetByDatacenter(dyna.Targets, geoCfg.DefaultDatacenter)
-		}
-	}
-
-	if bestTarget == nil {
-		return fallback
-	}
-
-	// Return best target's IPs first, then remaining IPs (excluding duplicates)
-	result := make([]string, 0, len(bestTarget.Ips)+len(fallback))
-	result = append(result, bestTarget.Ips...)
-	seen := make(map[string]struct{}, len(bestTarget.Ips))
-	for _, ip := range bestTarget.Ips {
-		seen[ip] = struct{}{}
-	}
-	for _, ip := range fallback {
-		if _, ok := seen[ip]; !ok {
-			result = append(result, ip)
-		}
-	}
-	return result
-}
-
-func matchTargetGeo(targets []*pb.GeoTarget, geo *GeoResult) *pb.GeoTarget {
-	var continentTarget *pb.GeoTarget
-	for _, target := range targets {
-		for _, country := range target.Countries {
-			if strings.EqualFold(country, geo.CountryCode) {
-				return target
-			}
-		}
-		for _, continent := range target.Continents {
-			if strings.EqualFold(continent, geo.Continent) && continentTarget == nil {
-				continentTarget = target
-			}
-		}
-	}
-	return continentTarget
-}
-
-func (h *Handler) matchGeoRoutingRules(targets []*pb.GeoTarget, geo *GeoResult) *pb.GeoTarget {
-	geoCfg := h.store.GetGeoRouting()
-	if geoCfg == nil || len(geoCfg.Rules) == 0 {
-		return nil
-	}
-	rules := make([]*pb.GeoRoutingRule, len(geoCfg.Rules))
-	copy(rules, geoCfg.Rules)
-	sort.SliceStable(rules, func(i, j int) bool {
-		return rules[i].Priority < rules[j].Priority
+	sort.Slice(targets, func(i, j int) bool {
+		return targets[i].Datacenter < targets[j].Datacenter
 	})
-
-	// Country-specific rules take precedence over continent-only rules,
-	// each evaluated in ascending priority order.
-	var continentMatch *pb.GeoTarget
-	for _, rule := range rules {
-		if rule.Datacenter == "" {
-			continue
-		}
-		target := findTargetByDatacenter(targets, rule.Datacenter)
-		if target == nil {
-			continue
-		}
-		hasCountry := rule.Country != ""
-		hasContinent := rule.Continent != ""
-		if hasCountry {
-			if !strings.EqualFold(rule.Country, geo.CountryCode) {
-				continue
-			}
-			if hasContinent && !strings.EqualFold(rule.Continent, geo.Continent) {
-				continue
-			}
-			return target
-		}
-		if hasContinent && strings.EqualFold(rule.Continent, geo.Continent) && continentMatch == nil {
-			continentMatch = target
-		}
-	}
-	return continentMatch
+	return targets
 }
 
 func findTargetByDatacenter(targets []*pb.GeoTarget, dc string) *pb.GeoTarget {
@@ -468,50 +871,67 @@ func allTargetIPs(targets []*pb.GeoTarget) []string {
 	return ips
 }
 
-func (h *Handler) handleCNAME(m *dns.Msg, zone, name, qname string) {
-	records := h.store.GetDNSRecords(trimDot(zone), name, pb.DNSRecordType_CNAME)
+func (h *Handler) handleCNAME(m *dns.Msg, zoneClean, owner, rrName string) {
+	records := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_CNAME)
 	for _, r := range records {
 		m.Answer = append(m.Answer, &dns.CNAME{
-			Hdr:    dns.RR_Header{Name: qname, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: h.effectiveTTL(r.Ttl)},
+			Hdr:    dns.RR_Header{Name: rrName, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: h.effectiveTTL(r.Ttl)},
 			Target: dns.Fqdn(r.GetValue()),
 		})
 	}
 }
 
-func (h *Handler) handleMX(m *dns.Msg, zone, name, qname string) {
-	records := h.store.GetDNSRecords(trimDot(zone), name, pb.DNSRecordType_MX)
+func (h *Handler) handleMX(m *dns.Msg, zoneClean, owner, rrName string) {
+	records := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_MX)
 	for _, r := range records {
 		mx := r.GetMx()
 		if mx == nil {
 			continue
 		}
 		m.Answer = append(m.Answer, &dns.MX{
-			Hdr:        dns.RR_Header{Name: qname, Rrtype: dns.TypeMX, Class: dns.ClassINET, Ttl: h.effectiveTTL(r.Ttl)},
+			Hdr:        dns.RR_Header{Name: rrName, Rrtype: dns.TypeMX, Class: dns.ClassINET, Ttl: h.effectiveTTL(r.Ttl)},
 			Preference: uint16(mx.Priority),
 			Mx:         dns.Fqdn(mx.Exchange),
 		})
 	}
 }
 
-func (h *Handler) handleTXT(m *dns.Msg, zone, name, qname string) {
-	records := h.store.GetDNSRecords(trimDot(zone), name, pb.DNSRecordType_TXT)
+func (h *Handler) handleTXT(m *dns.Msg, zoneClean, owner, rrName string) {
+	records := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_TXT)
 	for _, r := range records {
 		m.Answer = append(m.Answer, &dns.TXT{
-			Hdr: dns.RR_Header{Name: qname, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: h.effectiveTTL(r.Ttl)},
-			Txt: []string{r.GetValue()},
+			Hdr: dns.RR_Header{Name: rrName, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: h.effectiveTTL(r.Ttl)},
+			Txt: splitTXTChunks(r.GetValue()),
 		})
 	}
 }
 
-func (h *Handler) handleSRV(m *dns.Msg, zone, name, qname string) {
-	records := h.store.GetDNSRecords(trimDot(zone), name, pb.DNSRecordType_SRV)
+// splitTXTChunks splits a TXT string into RFC 1035 <=255-byte character-strings
+// so long records (e.g., 2048-bit DKIM keys) pack cleanly on the wire.
+func splitTXTChunks(s string) []string {
+	if len(s) <= maxTXTChunk {
+		return []string{s}
+	}
+	chunks := make([]string, 0, (len(s)+maxTXTChunk-1)/maxTXTChunk)
+	for len(s) > maxTXTChunk {
+		chunks = append(chunks, s[:maxTXTChunk])
+		s = s[maxTXTChunk:]
+	}
+	if len(s) > 0 {
+		chunks = append(chunks, s)
+	}
+	return chunks
+}
+
+func (h *Handler) handleSRV(m *dns.Msg, zoneClean, owner, rrName string) {
+	records := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_SRV)
 	for _, r := range records {
 		srv := r.GetSrv()
 		if srv == nil {
 			continue
 		}
 		m.Answer = append(m.Answer, &dns.SRV{
-			Hdr:      dns.RR_Header{Name: qname, Rrtype: dns.TypeSRV, Class: dns.ClassINET, Ttl: h.effectiveTTL(r.Ttl)},
+			Hdr:      dns.RR_Header{Name: rrName, Rrtype: dns.TypeSRV, Class: dns.ClassINET, Ttl: h.effectiveTTL(r.Ttl)},
 			Priority: uint16(srv.Priority),
 			Weight:   uint16(srv.Weight),
 			Port:     uint16(srv.Port),
@@ -520,24 +940,33 @@ func (h *Handler) handleSRV(m *dns.Msg, zone, name, qname string) {
 	}
 }
 
-func (h *Handler) handleNS(m *dns.Msg, zone, name, qname string) {
-	zoneClean := trimDot(zone)
+// handleApexNS answers authoritative apex QTYPE=NS queries in m.Answer
+// (RFC 1034) and attaches in-bailiwick glue A/AAAA records in m.Extra.
+func (h *Handler) handleApexNS(m *dns.Msg, zoneClean, rrName string) {
 	zoneConfig, ok := h.store.GetDNSZone(zoneClean)
 	if !ok {
 		return
 	}
 
 	seen := make(map[string]struct{})
+	seenGlue := make(map[string]struct{})
 	for _, ns := range zoneConfig.Nameservers {
 		fqdn := dns.Fqdn(ns)
+		if fqdn == "." {
+			continue
+		}
 		key := strings.ToLower(fqdn)
+		if _, dup := seen[key]; dup {
+			continue
+		}
 		seen[key] = struct{}{}
-		m.Ns = append(m.Ns, &dns.NS{
-			Hdr: dns.RR_Header{Name: qname, Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 86400},
+		m.Answer = append(m.Answer, &dns.NS{
+			Hdr: dns.RR_Header{Name: rrName, Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 86400},
 			Ns:  fqdn,
 		})
+		h.appendInZoneGlue(m, zoneClean, fqdn, seenGlue)
 	}
-	for _, r := range h.store.GetDNSRecords(zoneClean, name, pb.DNSRecordType_NS) {
+	for _, r := range h.store.GetDNSRecords(zoneClean, "@", pb.DNSRecordType_NS) {
 		fqdn := dns.Fqdn(r.GetValue())
 		if fqdn == "." {
 			continue
@@ -547,33 +976,49 @@ func (h *Handler) handleNS(m *dns.Msg, zone, name, qname string) {
 			continue
 		}
 		seen[key] = struct{}{}
-		m.Ns = append(m.Ns, &dns.NS{
-			Hdr: dns.RR_Header{Name: qname, Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: h.effectiveTTL(r.Ttl)},
+		m.Answer = append(m.Answer, &dns.NS{
+			Hdr: dns.RR_Header{Name: rrName, Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: h.effectiveTTL(r.Ttl)},
 			Ns:  fqdn,
 		})
+		h.appendInZoneGlue(m, zoneClean, fqdn, seenGlue)
 	}
 }
 
-func (h *Handler) handleSOA(m *dns.Msg, zone, qname string) {
-	zoneConfig, ok := h.store.GetDNSZone(trimDot(zone))
+func (h *Handler) buildSOA(zoneClean, rrName string) *dns.SOA {
+	zoneConfig, ok := h.store.GetDNSZone(zoneClean)
 	if !ok {
-		return
+		return nil
 	}
-	m.Answer = append(m.Answer, &dns.SOA{
-		Hdr:     dns.RR_Header{Name: dns.Fqdn(zone), Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: zoneConfig.MinTtl},
+	ttl := zoneConfig.MinTtl
+	if ttl == 0 {
+		ttl = h.effectiveTTL(0)
+	}
+	return &dns.SOA{
+		Hdr:     dns.RR_Header{Name: rrName, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: ttl},
 		Ns:      dns.Fqdn(zoneConfig.PrimaryNs),
 		Mbox:    dns.Fqdn(strings.ReplaceAll(zoneConfig.AdminEmail, "@", ".")),
 		Serial:  zoneConfig.Serial,
 		Refresh: zoneConfig.Refresh,
 		Retry:   zoneConfig.Retry,
 		Expire:  zoneConfig.Expire,
-		Minttl:  zoneConfig.MinTtl,
-	})
+		Minttl:  ttl,
+	}
 }
 
-// findZone finds the longest matching zone for a query name.
+func (h *Handler) handleSOA(m *dns.Msg, zoneClean, rrName string) {
+	if soa := h.buildSOA(zoneClean, rrName); soa != nil {
+		m.Answer = append(m.Answer, soa)
+	}
+}
+
+func (h *Handler) appendAuthoritySOA(m *dns.Msg, zoneClean string) {
+	if soa := h.buildSOA(zoneClean, dns.Fqdn(zoneClean)); soa != nil {
+		m.Ns = append(m.Ns, soa)
+	}
+}
+
+// findZone finds the longest matching zone for a lowercased query name.
 func (h *Handler) findZone(qname string) string {
-	// Walk up the domain labels looking for a configured zone
 	name := qname
 	for {
 		if _, ok := h.store.GetDNSZone(trimDot(name)); ok {
@@ -598,7 +1043,6 @@ func extractName(qname, zone string) string {
 	if qname == zone {
 		return "@"
 	}
-	// qname is "app.example.com.", zone is "example.com."
 	rel := strings.TrimSuffix(qname, "."+zone)
 	if rel == qname {
 		return "@"
