@@ -43,6 +43,10 @@ type UpdateEdgeRequest struct {
 	WebRTCProbesEnabled  *string `json:"webrtc_probes_enabled,omitempty"`
 	RUMCollectionEnabled *string `json:"rum_collection_enabled,omitempty"`
 	FetchProxyEnabled    *string `json:"fetch_proxy_enabled,omitempty"`
+	CometCacheMaxBytes   *int64  `json:"comet_cache_max_bytes,omitempty"`
+	CometCacheMaxFiles   *int64  `json:"comet_cache_max_files,omitempty"`
+	CometEnabled         *string `json:"comet_enabled,omitempty"`
+	CometShieldEligible  *string `json:"comet_shield_eligible,omitempty"`
 }
 
 // NodeDrainController reads and toggles health-drain state for any cluster node
@@ -71,6 +75,10 @@ type EdgeResponse struct {
 	WebRTCProbesEnabled  string `json:"webrtc_probes_enabled,omitempty"`
 	RUMCollectionEnabled string `json:"rum_collection_enabled,omitempty"`
 	FetchProxyEnabled    string `json:"fetch_proxy_enabled,omitempty"`
+	CometCacheMaxBytes   int64  `json:"comet_cache_max_bytes,omitempty"`
+	CometCacheMaxFiles   int64  `json:"comet_cache_max_files,omitempty"`
+	CometEnabled         string `json:"comet_enabled,omitempty"`
+	CometShieldEligible  string `json:"comet_shield_eligible,omitempty"`
 }
 
 func (h *Handler) edgeToResponse(ctx context.Context, n *pb.EdgeNode) EdgeResponse {
@@ -92,6 +100,10 @@ func (h *Handler) edgeToResponse(ctx context.Context, n *pb.EdgeNode) EdgeRespon
 		WebRTCProbesEnabled:  formatTriState(n.WebrtcProbesEnabled),
 		RUMCollectionEnabled: formatTriState(n.RumCollectionEnabled),
 		FetchProxyEnabled:    formatTriState(n.FetchProxyEnabled),
+		CometCacheMaxBytes:   n.CometCacheMaxBytes,
+		CometCacheMaxFiles:   n.CometCacheMaxFiles,
+		CometEnabled:         formatTriState(n.CometEnabled),
+		CometShieldEligible:  formatTriState(n.CometShieldEligible),
 	}
 	if n.JoinedAt != nil {
 		resp.JoinedAt = n.JoinedAt.AsTime().UTC().Format(time.RFC3339)
@@ -251,6 +263,36 @@ func (h *Handler) handleUpdateEdge(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		updated.FetchProxyEnabled = ts
+	}
+	if req.CometCacheMaxBytes != nil {
+		if *req.CometCacheMaxBytes < 0 {
+			writeError(w, http.StatusBadRequest, "comet_cache_max_bytes must be >= 0")
+			return
+		}
+		updated.CometCacheMaxBytes = *req.CometCacheMaxBytes
+	}
+	if req.CometCacheMaxFiles != nil {
+		if *req.CometCacheMaxFiles < 0 {
+			writeError(w, http.StatusBadRequest, "comet_cache_max_files must be >= 0")
+			return
+		}
+		updated.CometCacheMaxFiles = *req.CometCacheMaxFiles
+	}
+	if req.CometEnabled != nil {
+		ts, err := parseTriState(*req.CometEnabled)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("comet_enabled: %v", err))
+			return
+		}
+		updated.CometEnabled = ts
+	}
+	if req.CometShieldEligible != nil {
+		ts, err := parseTriState(*req.CometShieldEligible)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("comet_shield_eligible: %v", err))
+			return
+		}
+		updated.CometShieldEligible = ts
 	}
 
 	if err := h.propose(pb.EntryType_NODE_JOIN, updated); err != nil {

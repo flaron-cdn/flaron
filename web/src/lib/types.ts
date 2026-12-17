@@ -1,4 +1,4 @@
-// Complete TypeScript contracts matching Flaron Admin REST API & SSE (#120, #322)
+// Complete TypeScript contracts matching Flaron Admin REST API & SSE (#120, #322, #379)
 
 export type TriState = '' | 'enabled' | 'disabled';
 export type OriginTLSVerifyMode = '' | 'strict' | 'permissive_warn' | 'insecure';
@@ -161,6 +161,8 @@ export interface DomainConfig {
 	shield_mode?: string;
 	halo_enabled?: boolean;
 	nebula_enabled?: boolean;
+	comet_profile?: string;
+	comet_path_prefixes?: string[];
 	has_cert?: boolean;
 	created_at?: string;
 	updated_at?: string;
@@ -632,6 +634,71 @@ export interface QuasarClusterConfig {
 	gc_interval_seconds?: number;
 }
 
+// --- Comet (Pull-Through Media Cache) ---
+export interface CometProfile {
+	name: string;
+	description?: string;
+	enabled: boolean;
+	upstream_urls: string[];
+	path_prefix?: string;
+	strip_query?: boolean;
+	max_object_bytes?: number;
+	max_age_seconds?: number;
+	client_cache_ttl_seconds?: number;
+	negative_cache_ttl_seconds?: number;
+	peer_shield_enabled?: boolean;
+	shield_node_ids?: string[];
+	allowed_content_types?: string[];
+	custom_error_bodies?: Record<string, string>;
+	upstream_timeout_seconds?: number;
+	domains?: string[];
+	created_at?: string;
+	updated_at?: string;
+}
+
+export interface CometNodeStats {
+	node_id?: string;
+	enabled?: boolean;
+	hits: number;
+	peer_hits: number;
+	misses: number;
+	neg_hits: number;
+	errors: number;
+	bytes_served: number;
+	bytes_saved: number;
+	cached_files: number;
+	cached_bytes: number;
+	max_bytes: number;
+	max_files: number;
+	evictions: number;
+	hit_rate: number;
+}
+
+export interface CometPeerError {
+	node_id: string;
+	error: string;
+}
+
+export interface CometStats {
+	node: string;
+	totals: CometNodeStats;
+	nodes?: CometNodeStats[];
+	peer_errors?: CometPeerError[];
+}
+
+export interface CometPurgeRequest {
+	profile?: string;
+	path_prefix?: string;
+}
+
+export interface CometPurgeResponse {
+	status: string;
+	profile?: string;
+	path_prefix?: string;
+	purged_entries?: number;
+	edges?: Record<string, string>;
+}
+
 // --- Nodes & Allowed Peers ---
 export interface EdgeNode {
 	id: string;
@@ -653,6 +720,10 @@ export interface EdgeNode {
 	webrtc_probes_enabled?: TriState;
 	rum_collection_enabled?: TriState;
 	fetch_proxy_enabled?: TriState;
+	comet_cache_max_bytes?: number;
+	comet_cache_max_files?: number;
+	comet_enabled?: TriState;
+	comet_shield_eligible?: TriState;
 }
 
 export interface AllowedPeer {
@@ -692,6 +763,7 @@ export interface GlobalSettings {
 	geodns_health_check_enabled?: TriState;
 	proxy_cache_enabled?: TriState;
 	probe_inject_enabled?: TriState;
+	default_comet_cache_max_bytes?: number;
 }
 
 export interface AdminUser {

@@ -50,6 +50,9 @@ enum EntryType {
   MITIGATION_DELETE = 38;
   TRUSTED_CA_ADD = 39;
   TRUSTED_CA_DELETE = 40;
+  COMET_PROFILE_ADD = 41;
+  COMET_PROFILE_UPDATE = 42;
+  COMET_PROFILE_DELETE = 43;
 }
 
 message RaftLogEntry {
@@ -131,6 +134,8 @@ message DomainConfig {
   int32 proxy_timeout_seconds = 27;
   repeated string waf_custom_rules = 28;
   SecurityHeadersConfig security_headers = 29;
+  string comet_profile = 30;
+  repeated string comet_path_prefixes = 31;
 }
 
 message ExtraPort {
@@ -456,6 +461,10 @@ message EdgeNode {
   TriState webrtc_probes_enabled = 17;
   TriState rum_collection_enabled = 18;
   TriState fetch_proxy_enabled = 19;
+  int64 comet_cache_max_bytes = 20;
+  int64 comet_cache_max_files = 21;
+  TriState comet_enabled = 22;
+  TriState comet_shield_eligible = 23;
 }
 
 // --- Certificates ---
@@ -570,6 +579,7 @@ message GlobalSettings {
   TriState geodns_health_check_enabled = 21;
   TriState proxy_cache_enabled = 22;
   TriState probe_inject_enabled = 23;
+  int64 default_comet_cache_max_bytes = 24;
 }
 
 // --- Aurora Rules Engine ---
@@ -873,6 +883,28 @@ message TrustedOriginCA {
   string added_by = 10;
 }
 
+// --- Comet (Pull-Through Disk Media Cache) ---
+
+message CometProfile {
+  string name = 1;
+  bool enabled = 2;
+  repeated string upstream_urls = 3;
+  string path_prefix = 4;
+  bool strip_query = 5;
+  int64 max_object_bytes = 6;
+  int32 max_age_seconds = 7;
+  int32 client_cache_ttl_seconds = 8;
+  int32 negative_cache_ttl_seconds = 9;
+  bool peer_shield_enabled = 10;
+  repeated string allowed_content_types = 11;
+  map<int32, string> custom_error_bodies = 12;
+  int32 upstream_timeout_seconds = 13;
+  int64 created_at = 14;
+  int64 updated_at = 15;
+  repeated string shield_node_ids = 16;
+  string description = 17;
+}
+
 // --- Full Snapshot ---
 
 message Snapshot {
@@ -904,4 +936,5 @@ message Snapshot {
   map<string, AllowedPeer> allowed_peers = 24;
   map<string, MitigationRule> mitigations = 25;
   map<string, TrustedOriginCA> trusted_origin_cas = 26;
+  map<string, CometProfile> comet_profiles = 27;
 }

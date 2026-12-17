@@ -70,6 +70,8 @@ type DomainResponse struct {
 	ShieldMode                 string               `json:"shield_mode,omitempty"`
 	HaloEnabled                bool                 `json:"halo_enabled,omitempty"`
 	NebulaEnabled              bool                 `json:"nebula_enabled,omitempty"`
+	CometProfile               string               `json:"comet_profile,omitempty"`
+	CometPathPrefixes          []string             `json:"comet_path_prefixes,omitempty"`
 	HasCert                    bool                 `json:"has_cert,omitempty"`
 	CreatedAt                  string               `json:"created_at,omitempty"`
 	UpdatedAt                  string               `json:"updated_at,omitempty"`
@@ -111,6 +113,8 @@ type DomainRequest struct {
 	HealthCheck                *HealthCheckRequest `json:"health_check"`
 	AllowedEdges               []string            `json:"allowed_edges"`
 	BucketBindings             []BucketBindingDTO  `json:"bucket_bindings,omitempty"`
+	CometProfile               string              `json:"comet_profile,omitempty"`
+	CometPathPrefixes          []string            `json:"comet_path_prefixes,omitempty"`
 }
 
 type BulkDomainUpdateRequest struct {
@@ -153,6 +157,8 @@ func (h *Handler) domainToResponse(d *pb.DomainConfig) DomainResponse {
 		ShieldMode:                 d.GetShield().GetMode(),
 		HaloEnabled:                d.GetHalo().GetEnabled(),
 		NebulaEnabled:              d.GetNebula().GetEnabled(),
+		CometProfile:               d.CometProfile,
+		CometPathPrefixes:          d.CometPathPrefixes,
 	}
 	if h != nil && h.store != nil {
 		_, resp.HasCert = h.store.GetCertMeta(d.Domain)
@@ -273,6 +279,26 @@ func domainFromRequest(req *DomainRequest) (*pb.DomainConfig, error) {
 		return nil, err
 	}
 
+	cometProfile := strings.ToLower(strings.TrimSpace(req.CometProfile))
+	var cometPrefixes []string
+	if len(req.CometPathPrefixes) > 0 {
+		seen := make(map[string]struct{}, len(req.CometPathPrefixes))
+		for _, rawPrefix := range req.CometPathPrefixes {
+			p, err := normalizeCometPathPrefix(rawPrefix)
+			if err != nil {
+				return nil, fmt.Errorf("comet_path_prefixes: %w", err)
+			}
+			if p == "" {
+				continue
+			}
+			if _, dup := seen[p]; dup {
+				continue
+			}
+			seen[p] = struct{}{}
+			cometPrefixes = append(cometPrefixes, p)
+		}
+	}
+
 	d := &pb.DomainConfig{
 		Domain:                     req.Domain,
 		Origin:                     req.Origin,
@@ -294,6 +320,8 @@ func domainFromRequest(req *DomainRequest) (*pb.DomainConfig, error) {
 		RedirectStatus:             req.RedirectStatus,
 		Wildcard:                   strings.HasPrefix(req.Domain, "*."),
 		AllowedEdges:               req.AllowedEdges,
+		CometProfile:               cometProfile,
+		CometPathPrefixes:          cometPrefixes,
 	}
 
 	if len(req.ExtraPorts) > 0 {
@@ -411,6 +439,12 @@ func (h *Handler) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if domain.CometProfile != "" {
+		if _, ok := h.store.GetCometProfile(domain.CometProfile); !ok {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("comet_profile %q not found", domain.CometProfile))
+			return
+		}
+	}
 	domain.CreatedAt = now
 	domain.UpdatedAt = now
 
@@ -482,6 +516,12 @@ func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if domain.CometProfile != "" {
+		if _, ok := h.store.GetCometProfile(domain.CometProfile); !ok {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("comet_profile %q not found", domain.CometProfile))
+			return
+		}
 	}
 
 	// Preserve sub-configs managed by dedicated endpoints

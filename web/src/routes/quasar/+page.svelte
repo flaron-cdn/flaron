@@ -16,12 +16,18 @@
 		FilterableSelect,
 		Modal,
 		PageHeader,
+		SectionTabs,
 		SlideOver,
 		StatCard,
 		ToggleSwitch
 	} from '$lib/components';
-	import type { ColumnDef, FacetChip, SelectOption } from '$lib/components';
+	import type { ColumnDef, FacetChip, SectionTabItem, SelectOption } from '$lib/components';
 	import type { EdgeNode, QuasarClusterConfig } from '$lib/types';
+
+	const STORAGE_TABS: SectionTabItem[] = [
+		{ id: 'quasar', label: 'Object Storage (Quasar)', href: '/quasar' },
+		{ id: 'comet', label: 'Media Cache (Comet)', href: '/comet' }
+	];
 
 	interface BucketRow extends Record<string, unknown> {
 		id: string;
@@ -271,8 +277,8 @@
 
 <div class="space-y-6">
 	<PageHeader
-		title="Object Storage (Quasar)"
-		subtitle="Edge-replicated file buckets or connected S3/WebDAV storage for sites and edge functions."
+		title="Storage & Media Cache"
+		subtitle="Quasar stores authoritative edge-replicated, S3, or WebDAV object buckets — pair with Media Cache (Comet) for pull-through CDN caching of large media."
 	>
 		{#snippet actions()}
 			{#if !unavailable && clusterCfg}
@@ -293,6 +299,8 @@
 			{/if}
 		{/snippet}
 	</PageHeader>
+
+	<SectionTabs tabs={STORAGE_TABS} activeId="quasar" ariaLabel="Edge storage sections" />
 
 	{#if unavailable}
 		<div class="card p-8 text-center">

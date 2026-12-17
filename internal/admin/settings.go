@@ -35,6 +35,7 @@ type SettingsRequest struct {
 	GeoDNSHealthCheckEnabled     string   `json:"geodns_health_check_enabled,omitempty"`
 	ProxyCacheEnabled            string   `json:"proxy_cache_enabled,omitempty"`
 	ProbeInjectEnabled           string   `json:"probe_inject_enabled,omitempty"`
+	DefaultCometCacheMaxBytes    int64    `json:"default_comet_cache_max_bytes,omitempty"`
 }
 
 // SettingsResponse is the JSON representation of global settings.
@@ -61,6 +62,7 @@ type SettingsResponse struct {
 	GeoDNSHealthCheckEnabled     string   `json:"geodns_health_check_enabled,omitempty"`
 	ProxyCacheEnabled            string   `json:"proxy_cache_enabled,omitempty"`
 	ProbeInjectEnabled           string   `json:"probe_inject_enabled,omitempty"`
+	DefaultCometCacheMaxBytes    int64    `json:"default_comet_cache_max_bytes,omitempty"`
 }
 
 func settingsToResponse(g *pb.GlobalSettings) SettingsResponse {
@@ -90,6 +92,7 @@ func settingsToResponse(g *pb.GlobalSettings) SettingsResponse {
 		GeoDNSHealthCheckEnabled:     formatTriState(g.GeodnsHealthCheckEnabled),
 		ProxyCacheEnabled:            formatTriState(g.ProxyCacheEnabled),
 		ProbeInjectEnabled:           formatTriState(g.ProbeInjectEnabled),
+		DefaultCometCacheMaxBytes:    g.DefaultCometCacheMaxBytes,
 	}
 }
 
@@ -150,7 +153,7 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if req.DefaultMaxBodyBytes < 0 || req.ProxyTimeoutSeconds < 0 || req.FetchProxyMaxResponseBytes < 0 {
+	if req.DefaultMaxBodyBytes < 0 || req.ProxyTimeoutSeconds < 0 || req.FetchProxyMaxResponseBytes < 0 || req.DefaultCometCacheMaxBytes < 0 {
 		writeError(w, http.StatusBadRequest, "timeout and size limits must be >= 0")
 		return
 	}
@@ -185,6 +188,7 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		GeodnsHealthCheckEnabled:     geodnsHC,
 		ProxyCacheEnabled:            proxyCache,
 		ProbeInjectEnabled:           probeInject,
+		DefaultCometCacheMaxBytes:    req.DefaultCometCacheMaxBytes,
 		SessionSigningKey:            signingKey,
 	}
 

@@ -68,6 +68,10 @@
 		webrtc_probes_enabled?: TriState;
 		rum_collection_enabled?: TriState;
 		fetch_proxy_enabled?: TriState;
+		comet_enabled?: TriState;
+		comet_cache_max_bytes?: number;
+		comet_cache_max_files?: number;
+		comet_shield_eligible?: TriState;
 	}
 
 	const CONTINENT_OPTIONS: SelectOption[] = [
@@ -141,10 +145,26 @@
 	let cfgWebrtcProbes = $state<string>('');
 	let cfgRumCollection = $state<string>('');
 	let cfgFetchProxy = $state<string>('');
+	let cfgCometEnabled = $state<string>('');
+	let cfgCometMaxBytes = $state(0);
+	let cfgCometMaxFiles = $state(0);
+	let cfgCometShieldEligible = $state<string>('');
 	let cfgCacheOpen = $state(false);
+	let cfgCometOpen = $state(false);
 	let cfgProbesOpen = $state(false);
 	let savingConfig = $state(false);
 	let cfgError = $state('');
+
+	let cfgCometSummary = $derived.by(() => {
+		const parts: string[] = [];
+		if (cfgCometEnabled === 'disabled') parts.push('Disabled');
+		else if (cfgCometEnabled === 'enabled') parts.push('Enabled');
+		if (cfgCometMaxBytes > 0) parts.push(`Quota ${formatBytes(cfgCometMaxBytes)}`);
+		if (cfgCometMaxFiles > 0) parts.push(`${cfgCometMaxFiles.toLocaleString()} files`);
+		if (cfgCometShieldEligible === 'disabled') parts.push('Peer Shield: Off');
+		else if (cfgCometShieldEligible === 'enabled') parts.push('Peer Shield: Eligible');
+		return parts.length > 0 ? parts.join(' · ') : 'Cluster / Host defaults';
+	});
 
 	let cfgCacheSummary = $derived.by(() => {
 		const parts: string[] = [];
@@ -179,7 +199,14 @@
 		cfgWebrtcProbes = node.webrtc_probes_enabled ?? '';
 		cfgRumCollection = node.rum_collection_enabled ?? '';
 		cfgFetchProxy = node.fetch_proxy_enabled ?? '';
+		cfgCometEnabled = node.comet_enabled ?? '';
+		cfgCometMaxBytes = node.comet_cache_max_bytes ?? 0;
+		cfgCometMaxFiles = node.comet_cache_max_files ?? 0;
+		cfgCometShieldEligible = node.comet_shield_eligible ?? '';
 		cfgCacheOpen = Boolean(cfgCacheEnabled || cfgCacheMaxBytes > 0 || cfgCacheMaxEntryBytes > 0);
+		cfgCometOpen = Boolean(
+			cfgCometEnabled || cfgCometMaxBytes > 0 || cfgCometMaxFiles > 0 || cfgCometShieldEligible
+		);
 		cfgProbesOpen = Boolean(cfgSpeedProbes || cfgWebrtcProbes || cfgRumCollection || cfgFetchProxy);
 		cfgError = '';
 	}
@@ -208,7 +235,11 @@
 				speed_probes_enabled: cfgSpeedProbes,
 				webrtc_probes_enabled: cfgWebrtcProbes,
 				rum_collection_enabled: cfgRumCollection,
-				fetch_proxy_enabled: cfgFetchProxy
+				fetch_proxy_enabled: cfgFetchProxy,
+				comet_enabled: cfgCometEnabled,
+				comet_cache_max_bytes: Math.max(0, Number(cfgCometMaxBytes) || 0),
+				comet_cache_max_files: Math.max(0, Number(cfgCometMaxFiles) || 0),
+				comet_shield_eligible: cfgCometShieldEligible
 			});
 			toastStore.success(`Updated live configuration for "${cfgNode.id}".`);
 			cfgNode = null;
@@ -269,7 +300,11 @@
 				speed_probes_enabled: e.speed_probes_enabled,
 				webrtc_probes_enabled: e.webrtc_probes_enabled,
 				rum_collection_enabled: e.rum_collection_enabled,
-				fetch_proxy_enabled: e.fetch_proxy_enabled
+				fetch_proxy_enabled: e.fetch_proxy_enabled,
+				comet_enabled: e.comet_enabled,
+				comet_cache_max_bytes: e.comet_cache_max_bytes,
+				comet_cache_max_files: e.comet_cache_max_files,
+				comet_shield_eligible: e.comet_shield_eligible
 			});
 		}
 		for (const n of sseStore.data?.nodes ?? []) {
@@ -340,6 +375,11 @@
 		if (node.speed_probes_enabled === 'disabled') tags.push('Speed: Off');
 		if (node.webrtc_probes_enabled === 'disabled') tags.push('WebRTC: Off');
 		if (node.rum_collection_enabled === 'disabled') tags.push('RUM: Off');
+		if (node.comet_enabled === 'disabled') tags.push('Comet: Off');
+		else if (node.comet_cache_max_bytes && node.comet_cache_max_bytes > 0) {
+			tags.push(`Comet: ${formatBytes(node.comet_cache_max_bytes)}`);
+		}
+		if (node.comet_shield_eligible === 'disabled') tags.push('Comet Shield: Off');
 		return tags;
 	}
 
@@ -1072,6 +1112,57 @@
 							hint="0 = inherit host / default (10 MiB)."
 							bind:value={cfgCacheMaxEntryBytes}
 						/>
+					</div>
+				</div>
+			</CollapsibleSection>
+
+			<!-- Media Cache (Comet) Disk Budget -->
+			<CollapsibleSection
+				title="Media Cache (Comet)"
+				subtitle="Configure per-node SSD cache quota, file ceiling, and peer origin-shield eligibility for Comet."
+				summary={cfgCometSummary}
+				bind:open={cfgCometOpen}
+			>
+				<div class="space-y-4">
+					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+						<div>
+							<label class="label" for="cfg-comet-enabled">Comet Media Cache</label>
+							<FilterableSelect
+								id="cfg-comet-enabled"
+								options={TRISTATE_CLUSTER_OPTIONS}
+								bind:value={cfgCometEnabled}
+							/>
+						</div>
+						<div>
+							<label class="label" for="cfg-comet-shield">Peer Origin-Shield Eligible</label>
+							<FilterableSelect
+								id="cfg-comet-shield"
+								options={TRISTATE_CLUSTER_OPTIONS}
+								bind:value={cfgCometShieldEligible}
+							/>
+							<p class="field-hint">Whether peer nodes may pull Comet misses from this node.</p>
+						</div>
+					</div>
+					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+						<ByteInput
+							id="cfg-comet-max-bytes"
+							label="Max Disk Cache Quota"
+							defaultUnit="GiB"
+							allowZeroDefault
+							hint="0 = inherit cluster default (or host env)."
+							bind:value={cfgCometMaxBytes}
+						/>
+						<div>
+							<label class="label" for="cfg-comet-max-files">Max Cached Files</label>
+							<input
+								id="cfg-comet-max-files"
+								type="number"
+								min="0"
+								class="input font-mono"
+								bind:value={cfgCometMaxFiles}
+							/>
+							<p class="field-hint">0 = unlimited (evict by disk quota &amp; TTL only).</p>
+						</div>
 					</div>
 				</div>
 			</CollapsibleSection>

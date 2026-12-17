@@ -110,7 +110,12 @@
 					icon: Zap,
 					matchPrefixes: ['/flares']
 				},
-				{ label: 'Object Storage (Quasar)', href: '/quasar', icon: Database }
+				{
+					label: 'Storage & Media Cache',
+					href: '/quasar',
+					icon: Database,
+					matchPrefixes: ['/comet']
+				}
 			]
 		},
 		{
@@ -186,6 +191,8 @@
 			{ label: 'Nameserver Groups', href: '/nameservers' },
 			{ label: 'Geo-Routing Policies', href: '/georouting', adminOnly: true },
 			{ label: 'Edge Functions (Flares)', href: '/flares' },
+			{ label: 'Object Storage (Quasar)', href: '/quasar' },
+			{ label: 'Media Cache (Comet)', href: '/comet' },
 			{ label: 'Static Hosting Deploy Keys', href: '/nebula/keys' },
 			{ label: 'Users & API Keys', href: '/users', adminOnly: true },
 			{ label: 'Audit Log', href: '/audit', adminOnly: true }
