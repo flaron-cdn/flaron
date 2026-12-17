@@ -88,6 +88,13 @@ func FlareConfigFromProto(p *pb.FlareConfig) *FlareConfig {
 		if p.Limits.PoolMax > 0 {
 			cfg.Limits.PoolMax = p.Limits.PoolMax
 		}
+		if len(p.Limits.FetchAllowedHosts) > 0 {
+			cfg.Limits.FetchAllowedHosts = make([]string, len(p.Limits.FetchAllowedHosts))
+			copy(cfg.Limits.FetchAllowedHosts, p.Limits.FetchAllowedHosts)
+		}
+		if p.Limits.FetchMaxResponseBytes > 0 {
+			cfg.Limits.FetchMaxResponseBytes = p.Limits.FetchMaxResponseBytes
+		}
 	}
 
 	return cfg

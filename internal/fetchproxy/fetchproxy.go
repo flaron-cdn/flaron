@@ -30,6 +30,52 @@ type KeyValidator interface {
 	ValidateKey(key string) bool
 }
 
+// KeyPolicy holds optional per-API-key fetch restrictions that further narrow
+// (never widen) the handler's cluster/node allowed hosts and max response size.
+type KeyPolicy struct {
+	AllowedHosts     []string
+	MaxResponseBytes int64
+}
+
+// PolicyKeyValidator is an optional extension of KeyValidator that returns
+// per-API-key fetch restrictions alongside key validity.
+type PolicyKeyValidator interface {
+	ValidateKeyWithPolicy(key string) (bool, KeyPolicy)
+}
+
+type keyAllowedCtxKeyType struct{}
+
+var keyAllowedCtxKey = keyAllowedCtxKeyType{}
+
+// ParseAllowedHosts normalizes a list of hostnames into a lookup set.
+func ParseAllowedHosts(hosts []string) map[string]struct{} {
+	if len(hosts) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(hosts))
+	for _, h := range hosts {
+		h = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+		if h != "" {
+			out[h] = struct{}{}
+		}
+	}
+	return out
+}
+
+func normalizeAllowedHostMap(in map[string]struct{}) map[string]struct{} {
+	if len(in) == 0 {
+		return map[string]struct{}{}
+	}
+	out := make(map[string]struct{}, len(in))
+	for h := range in {
+		norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+		if norm != "" {
+			out[norm] = struct{}{}
+		}
+	}
+	return out
+}
+
 // FetchRequest is the JSON body for a fetch proxy request.
 type FetchRequest struct {
 	URL string `json:"url"`
@@ -46,13 +92,15 @@ type Config struct {
 	MaxResponseBytes int64
 	Timeout          time.Duration
 	Logger           *slog.Logger
+	Disabled         bool // when true, starts disabled until SetEnabled(true)
 	DisableSSRFCheck bool // for testing only — allows connections to private IPs
 }
 
 // Handler serves authenticated URL fetch requests.
 type Handler struct {
 	validator        KeyValidator
-	allowedHosts     map[string]struct{}
+	enabled          atomic.Bool
+	allowedHosts     atomic.Pointer[map[string]struct{}]
 	maxResponseBytes atomic.Int64
 	client           *http.Client
 	logger           *slog.Logger
@@ -75,8 +123,16 @@ func NewHandler(cfg Config) *Handler {
 		transport.DialContext = safeDialer().DialContext
 	}
 
-	allowedHosts := cfg.AllowedHosts
-	client := &http.Client{
+	h := &Handler{
+		validator: cfg.Validator,
+		logger:    cfg.Logger,
+	}
+	h.enabled.Store(!cfg.Disabled)
+	normAllowed := normalizeAllowedHostMap(cfg.AllowedHosts)
+	h.allowedHosts.Store(&normAllowed)
+	h.maxResponseBytes.Store(cfg.MaxResponseBytes)
+
+	h.client = &http.Client{
 		Timeout:   cfg.Timeout,
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -89,22 +145,62 @@ func NewHandler(cfg Config) *Handler {
 			if req.URL.User != nil {
 				return fmt.Errorf("redirect with userinfo denied")
 			}
-			targetHost := strings.ToLower(req.URL.Hostname())
-			if targetHost == "" || !hostAllowed(allowedHosts, targetHost) {
+			targetHost := strings.TrimSuffix(strings.ToLower(req.URL.Hostname()), ".")
+			if targetHost == "" || !hostAllowedByPolicy(h.allowedHostsSnapshot(), keyAllowedFromContext(req.Context()), targetHost) {
 				return fmt.Errorf("redirect to disallowed host %q denied", targetHost)
 			}
 			return nil
 		},
 	}
 
-	h := &Handler{
-		validator:    cfg.Validator,
-		allowedHosts: cfg.AllowedHosts,
-		client:       client,
-		logger:       cfg.Logger,
-	}
-	h.maxResponseBytes.Store(cfg.MaxResponseBytes)
 	return h
+}
+
+// SetEnabled toggles the fetch proxy at runtime without restarting the node.
+func (h *Handler) SetEnabled(enabled bool) {
+	h.enabled.Store(enabled)
+}
+
+// Enabled reports whether the fetch proxy is currently enabled.
+func (h *Handler) Enabled() bool {
+	return h.enabled.Load()
+}
+
+// SetAllowedHosts hot-reloads the allowed upstream host list atomically.
+func (h *Handler) SetAllowedHosts(hosts []string) {
+	m := ParseAllowedHosts(hosts)
+	if m == nil {
+		m = map[string]struct{}{}
+	}
+	h.allowedHosts.Store(&m)
+}
+
+func (h *Handler) allowedHostsSnapshot() map[string]struct{} {
+	if p := h.allowedHosts.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func keyAllowedFromContext(ctx context.Context) map[string]struct{} {
+	if ctx == nil {
+		return nil
+	}
+	m, _ := ctx.Value(keyAllowedCtxKey).(map[string]struct{})
+	return m
+}
+
+// hostAllowedByPolicy requires hostname to pass the global/cluster allowlist
+// AND (when non-empty) the per-API-key allowlist so key policies can only
+// narrow, never widen, cluster/node ceilings.
+func hostAllowedByPolicy(globalAllowed, keyAllowed map[string]struct{}, hostname string) bool {
+	if !hostAllowed(globalAllowed, hostname) {
+		return false
+	}
+	if len(keyAllowed) > 0 && !hostAllowed(keyAllowed, hostname) {
+		return false
+	}
+	return true
 }
 
 // SetMaxResponseBytes updates the maximum fetch proxy response size live.
@@ -116,13 +212,31 @@ func (h *Handler) SetMaxResponseBytes(n int64) {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !h.enabled.Load() {
+		writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "fetch proxy disabled"})
+		return
+	}
+
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, errorResponse{Error: "POST required"})
 		return
 	}
 
 	apiKey := r.Header.Get("X-Proxy-Key")
-	if apiKey == "" || !h.validator.ValidateKey(apiKey) {
+	if apiKey == "" || h.validator == nil {
+		writeJSON(w, http.StatusUnauthorized, errorResponse{Error: "invalid or missing API key"})
+		return
+	}
+	var (
+		valid     bool
+		keyPolicy KeyPolicy
+	)
+	if pv, ok := h.validator.(PolicyKeyValidator); ok {
+		valid, keyPolicy = pv.ValidateKeyWithPolicy(apiKey)
+	} else {
+		valid = h.validator.ValidateKey(apiKey)
+	}
+	if !valid {
 		writeJSON(w, http.StatusUnauthorized, errorResponse{Error: "invalid or missing API key"})
 		return
 	}
@@ -161,18 +275,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hostname := strings.ToLower(parsed.Hostname())
-	if !hostAllowed(h.allowedHosts, hostname) {
+	hostname := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	keyAllowed := ParseAllowedHosts(keyPolicy.AllowedHosts)
+	if !hostAllowedByPolicy(h.allowedHostsSnapshot(), keyAllowed, hostname) {
 		writeJSON(w, http.StatusForbidden, errorResponse{
 			Error: fmt.Sprintf("domain not allowed: %s", hostname),
 		})
 		return
 	}
 
-	h.doFetch(w, r.Context(), req.URL)
+	maxBytes := h.maxResponseBytes.Load()
+	if keyPolicy.MaxResponseBytes > 0 && keyPolicy.MaxResponseBytes < maxBytes {
+		maxBytes = keyPolicy.MaxResponseBytes
+	}
+
+	ctx := r.Context()
+	if len(keyAllowed) > 0 {
+		ctx = context.WithValue(ctx, keyAllowedCtxKey, keyAllowed)
+	}
+	h.doFetch(w, ctx, req.URL, maxBytes)
 }
 
-func (h *Handler) doFetch(w http.ResponseWriter, ctx context.Context, fetchURL string) {
+func (h *Handler) doFetch(w http.ResponseWriter, ctx context.Context, fetchURL string, maxBytes int64) {
 	upstream, err := http.NewRequestWithContext(ctx, http.MethodGet, fetchURL, nil)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "failed to create request"})
@@ -195,7 +319,6 @@ func (h *Handler) doFetch(w http.ResponseWriter, ctx context.Context, fetchURL s
 	defer resp.Body.Close()
 
 	// Check Content-Length before reading body
-	maxBytes := h.maxResponseBytes.Load()
 	if cl := resp.Header.Get("Content-Length"); cl != "" {
 		if size, err := strconv.ParseInt(cl, 10, 64); err == nil && size > maxBytes {
 			writeJSON(w, http.StatusRequestEntityTooLarge, errorResponse{Error: "response too large"})

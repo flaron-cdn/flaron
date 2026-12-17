@@ -215,7 +215,7 @@ func defaultFlareConfig(cfg *fixtureConfig) *corona.FlareConfig {
 		if fc.Domain == "" {
 			fc.Domain = cfg.domain
 		}
-		if fc.Limits == (corona.ResourceLimits{}) {
+		if fc.Limits.IsZero() {
 			fc.Limits = defaultLimits()
 		}
 		if len(fc.Routes) == 0 {

@@ -150,6 +150,7 @@ type DomainWAFConfig struct {
 	Enabled       bool
 	ParanoiaLevel int
 	DetectionOnly bool
+	MaxBodyBytes  int64
 }
 
 // DomainConfigProvider retrieves WAF configuration for a given domain.
@@ -179,8 +180,10 @@ type GlobalConfig struct {
 	Configured           bool
 	GlobalEnabled        bool
 	DefaultParanoiaLevel int
+	DefaultMaxBodyBytes  int64
 	Exclusions           []Exclusion
 	CustomRules          []string
+	DomainCustomRules    map[string][]string
 }
 
 // Exclusion suppresses specific Coraza rule IDs either globally (Domain == "" or "*")
@@ -204,16 +207,17 @@ type Config struct {
 
 // Middleware is an HTTP middleware that applies WAF rules per domain.
 type Middleware struct {
-	mu           sync.RWMutex
-	buildMu      sync.Mutex
-	crsPath      string
-	bodyLimit    int64
-	noFilesLimit int64
-	globalCfg    GlobalConfig
-	engine       coraza.WAF
-	domainConfig DomainConfigProvider
-	auditLogger  AuditLogger
-	logger       *slog.Logger
+	mu            sync.RWMutex
+	buildMu       sync.Mutex
+	crsPath       string
+	bodyLimit     int64
+	noFilesLimit  int64
+	globalCfg     GlobalConfig
+	engine        coraza.WAF
+	domainEngines map[string]coraza.WAF
+	domainConfig  DomainConfigProvider
+	auditLogger   AuditLogger
+	logger        *slog.Logger
 }
 
 // NewMiddleware creates a WAF middleware with an initial Coraza engine.
@@ -242,27 +246,28 @@ func NewMiddleware(cfg Config) (*Middleware, error) {
 		globalCfg = *cfg.GlobalConfig
 	}
 
-	engine, err := buildEngine(cfg.CRSPath, bodyLimit, noFilesLimit, globalCfg)
+	engine, domainEngines, err := buildEngines(cfg.CRSPath, bodyLimit, noFilesLimit, globalCfg)
 	if err != nil {
 		return nil, fmt.Errorf("waf: build engine: %w", err)
 	}
 
 	return &Middleware{
-		crsPath:      cfg.CRSPath,
-		bodyLimit:    bodyLimit,
-		noFilesLimit: noFilesLimit,
-		globalCfg:    globalCfg,
-		engine:       engine,
-		domainConfig: cfg.DomainConfig,
-		auditLogger:  cfg.AuditLogger,
-		logger:       cfg.Logger,
+		crsPath:       cfg.CRSPath,
+		bodyLimit:     bodyLimit,
+		noFilesLimit:  noFilesLimit,
+		globalCfg:     globalCfg,
+		engine:        engine,
+		domainEngines: domainEngines,
+		domainConfig:  cfg.DomainConfig,
+		auditLogger:   cfg.AuditLogger,
+		logger:        cfg.Logger,
 	}, nil
 }
 
 // ApplyGlobalConfig compiles and atomically activates cluster-wide WAF settings
-// (master enable switch, default paranoia level, exclusions, and custom rules).
-// If compilation fails (e.g., invalid custom SecLang rule), the previous engine
-// remains active and the error is returned.
+// (master enable switch, default paranoia level, default body limit, exclusions,
+// global custom rules, and per-domain custom rules). If compilation fails, the
+// previous engine remains active and the error is returned.
 func (m *Middleware) ApplyGlobalConfig(cfg GlobalConfig) error {
 	m.buildMu.Lock()
 	defer m.buildMu.Unlock()
@@ -273,14 +278,24 @@ func (m *Middleware) ApplyGlobalConfig(cfg GlobalConfig) error {
 	noFilesLimit := m.noFilesLimit
 	m.mu.RUnlock()
 
-	engine, err := buildEngine(crsPath, bodyLimit, noFilesLimit, cfg)
+	if cfg.DefaultMaxBodyBytes > 0 {
+		bodyLimit = cfg.DefaultMaxBodyBytes
+		if noFilesLimit > bodyLimit {
+			noFilesLimit = bodyLimit
+		}
+	}
+
+	engine, domainEngines, err := buildEngines(crsPath, bodyLimit, noFilesLimit, cfg)
 	if err != nil {
 		return fmt.Errorf("waf: apply global config: %w", err)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.globalCfg = cfg
+	m.bodyLimit = bodyLimit
+	m.noFilesLimit = noFilesLimit
 	m.engine = engine
+	m.domainEngines = domainEngines
 	return nil
 }
 
@@ -308,7 +323,7 @@ func (m *Middleware) SetBodyLimits(bodyLimit, noFilesLimit int64) error {
 		return nil
 	}
 
-	engine, err := buildEngine(crsPath, bodyLimit, noFilesLimit, globalCfg)
+	engine, domainEngines, err := buildEngines(crsPath, bodyLimit, noFilesLimit, globalCfg)
 	if err != nil {
 		return fmt.Errorf("waf: update body limits: %w", err)
 	}
@@ -317,6 +332,7 @@ func (m *Middleware) SetBodyLimits(bodyLimit, noFilesLimit int64) error {
 	m.bodyLimit = bodyLimit
 	m.noFilesLimit = noFilesLimit
 	m.engine = engine
+	m.domainEngines = domainEngines
 	return nil
 }
 
@@ -332,13 +348,14 @@ func (m *Middleware) Reload() error {
 	globalCfg := m.globalCfg
 	m.mu.RUnlock()
 
-	engine, err := buildEngine(crsPath, bodyLimit, noFilesLimit, globalCfg)
+	engine, domainEngines, err := buildEngines(crsPath, bodyLimit, noFilesLimit, globalCfg)
 	if err != nil {
 		return fmt.Errorf("waf: rebuild engine: %w", err)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.engine = engine
+	m.domainEngines = domainEngines
 	return nil
 }
 
@@ -400,12 +417,27 @@ func (m *Middleware) lookupDomainConfig(host string) (DomainWAFConfig, bool) {
 // transaction (caller must defer ProcessLogging + Close AFTER next.ServeHTTP
 // so temp-file-backed bodies > SecRequestBodyInMemoryLimit remain readable)
 // and whether the request was blocked.
-func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host string, cfg DomainWAFConfig) (types.Transaction, bool) {
+func (m *Middleware) engineForHost(host string) (coraza.WAF, int64, int64) {
 	m.mu.RLock()
-	engine := m.engine
-	noFilesLimit := m.noFilesLimit
-	bodyLimit := m.bodyLimit
-	m.mu.RUnlock()
+	defer m.mu.RUnlock()
+	if len(m.domainEngines) > 0 {
+		if eng, ok := m.domainEngines[host]; ok && eng != nil {
+			return eng, m.bodyLimit, m.noFilesLimit
+		}
+		if idx := strings.IndexByte(host, '.'); idx > 0 {
+			parent := host[idx+1:]
+			if strings.Contains(parent, ".") {
+				if eng, ok := m.domainEngines["*."+parent]; ok && eng != nil {
+					return eng, m.bodyLimit, m.noFilesLimit
+				}
+			}
+		}
+	}
+	return m.engine, m.bodyLimit, m.noFilesLimit
+}
+
+func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host string, cfg DomainWAFConfig) (types.Transaction, bool) {
+	engine, bodyLimit, noFilesLimit := m.engineForHost(host)
 
 	tx := engine.NewTransaction()
 
@@ -446,10 +478,15 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 	if hasBody {
 		// Enforce effective inspection limit in Go before buffering into Coraza
 		// because Coraza v3 does not enforce SecRequestBodyNoFilesLimit natively.
+		// Per-domain WafMaxBodyBytes overrides cluster defaults when set (> 0).
 		effectiveLimit := bodyLimit
-		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-		if !strings.HasPrefix(ct, "multipart/form-data") && noFilesLimit > 0 && noFilesLimit < effectiveLimit {
-			effectiveLimit = noFilesLimit
+		if cfg.MaxBodyBytes > 0 {
+			effectiveLimit = cfg.MaxBodyBytes
+		} else {
+			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+			if !strings.HasPrefix(ct, "multipart/form-data") && noFilesLimit > 0 && noFilesLimit < effectiveLimit {
+				effectiveLimit = noFilesLimit
+			}
 		}
 		if effectiveLimit > 0 && r.ContentLength > effectiveLimit {
 			m.logger.Warn("request body exceeds WAF inspection limit",
@@ -649,6 +686,37 @@ func (m *Middleware) logMatchedRules(tx types.Transaction, domain, clientIP, uri
 			MatchedData: matchedData,
 		})
 	}
+}
+
+func buildEngines(crsPath string, bodyLimit, noFilesLimit int64, globalCfg GlobalConfig) (coraza.WAF, map[string]coraza.WAF, error) {
+	base, err := buildEngine(crsPath, bodyLimit, noFilesLimit, globalCfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(globalCfg.DomainCustomRules) == 0 {
+		return base, nil, nil
+	}
+	domainEngines := make(map[string]coraza.WAF, len(globalCfg.DomainCustomRules))
+	for dom, rules := range globalCfg.DomainCustomRules {
+		normDom := myhttp.NormalizeHost(dom)
+		if normDom == "" || len(rules) == 0 {
+			continue
+		}
+		if err := ValidateCustomRules(rules); err != nil {
+			return nil, nil, fmt.Errorf("domain %q: %w", normDom, err)
+		}
+		domCfg := globalCfg
+		combined := make([]string, 0, len(globalCfg.CustomRules)+len(rules))
+		combined = append(combined, globalCfg.CustomRules...)
+		combined = append(combined, rules...)
+		domCfg.CustomRules = combined
+		eng, err := buildEngine(crsPath, bodyLimit, noFilesLimit, domCfg)
+		if err != nil {
+			return nil, nil, fmt.Errorf("domain %q custom rules: %w", normDom, err)
+		}
+		domainEngines[normDom] = eng
+	}
+	return base, domainEngines, nil
 }
 
 func buildEngine(crsPath string, bodyLimit, noFilesLimit int64, globalCfg GlobalConfig) (coraza.WAF, error) {

@@ -1,4 +1,59 @@
-// Complete TypeScript contracts matching Flaron Admin REST API & SSE (#120)
+// Complete TypeScript contracts matching Flaron Admin REST API & SSE (#120, #322)
+
+export type TriState = '' | 'enabled' | 'disabled';
+export type OriginTLSVerifyMode = '' | 'strict' | 'permissive_warn' | 'insecure';
+export type OriginCATrustPolicy = '' | 'system_and_cluster' | 'pinned_only' | 'system_only';
+export type OriginHTTPProtocol = '' | 'auto' | 'http1' | 'http2';
+export type LogLevel = '' | 'debug' | 'info' | 'warn' | 'error';
+
+export interface SecurityHeadersConfig {
+	enabled?: TriState;
+	hsts_max_age_seconds?: number;
+	hsts_include_subdomains?: TriState;
+	hsts_preload?: TriState;
+	x_frame_options?: string;
+	referrer_policy?: string;
+	nosniff?: TriState;
+}
+
+export interface OriginTLSSummary {
+	default_mode: 'strict' | 'permissive_warn' | 'insecure' | string;
+	permissive_origins: string[];
+	insecure_origins: string[];
+	env_insecure_fallback: boolean;
+}
+
+export interface TrustedOriginCA {
+	id: string;
+	name: string;
+	pem: string;
+	subject: string;
+	issuer: string;
+	sha256_fingerprint: string;
+	not_before?: string;
+	not_after?: string;
+	added_at?: string;
+	added_by?: string;
+	pinned_origins?: string[];
+}
+
+export interface RejectedOriginCA {
+	sha256_fingerprint: string;
+	subject: string;
+	issuer: string;
+	is_ca: boolean;
+	not_before?: string;
+	not_after?: string;
+	pem: string;
+	origin_host: string;
+	sni: string;
+	error_reason: string;
+	mode: 'rejected' | 'permissive_warning' | string;
+	first_seen?: string;
+	last_seen?: string;
+	hit_count: number;
+	node_ids: string[];
+}
 
 export interface AuthMe {
 	username: string;
@@ -85,10 +140,15 @@ export interface DomainConfig {
 	waf_enabled?: boolean;
 	waf_paranoia_level?: number;
 	waf_detection_only?: boolean;
+	waf_max_body_bytes?: number;
+	waf_custom_rules?: string[];
 	cache_enabled?: boolean;
 	probe_inject?: boolean;
 	probe_inject_exclude_prefixes?: string[];
 	max_body_bytes?: number;
+	proxy_timeout_seconds?: number;
+	acme_staging?: TriState;
+	security_headers?: SecurityHeadersConfig | null;
 	ipv6_preferred?: boolean;
 	redirect_to?: string;
 	redirect_status?: number;
@@ -304,6 +364,18 @@ export interface OriginServer {
 	ipv4_addresses?: string[];
 	ipv6_addresses?: string[];
 	domains?: string[];
+	tls_verify_mode?: OriginTLSVerifyMode;
+	ca_trust_policy?: OriginCATrustPolicy;
+	trusted_ca_ids?: string[];
+	dial_timeout_seconds?: number;
+	tls_handshake_timeout_seconds?: number;
+	response_header_timeout_seconds?: number;
+	idle_conn_timeout_seconds?: number;
+	max_idle_conns_per_host?: number;
+	http_protocol?: OriginHTTPProtocol;
+	ipv6_preferred?: TriState;
+	max_body_bytes?: number;
+	health_check?: HealthCheckConfig | null;
 }
 
 // --- DNS, Nameservers & GeoRouting ---
@@ -318,6 +390,9 @@ export interface DNSZone {
 	min_ttl?: number;
 	nameservers?: string[];
 	nameserver_group?: string;
+	default_ttl?: number;
+	default_datacenter?: string;
+	geo_routing_override?: GeoRoutingConfig | null;
 }
 
 export interface GeoTarget {
@@ -394,6 +469,7 @@ export interface WAFExclusion {
 export interface WAFConfig {
 	global_enabled: boolean;
 	default_paranoia_level: number;
+	default_max_body_bytes?: number;
 	exclusions: WAFExclusion[];
 	custom_rules: string;
 }
@@ -441,6 +517,8 @@ export interface FlareResourceLimits {
 	max_response_bytes?: number;
 	max_log_bytes?: number;
 	max_headers?: number;
+	fetch_allowed_hosts?: string[];
+	fetch_max_response_bytes?: number;
 }
 
 export interface FlareRoute {
@@ -566,6 +644,15 @@ export interface EdgeNode {
 	joined_at?: string;
 	draining?: boolean;
 	healthy?: boolean;
+	cache_max_bytes?: number;
+	cache_max_entry_bytes?: number;
+	cache_enabled?: TriState;
+	log_level?: LogLevel;
+	ipv6_egress_capable?: TriState;
+	speed_probes_enabled?: TriState;
+	webrtc_probes_enabled?: TriState;
+	rum_collection_enabled?: TriState;
+	fetch_proxy_enabled?: TriState;
 }
 
 export interface AllowedPeer {
@@ -597,6 +684,14 @@ export interface GlobalSettings {
 	webrtc_session_timeout_seconds: number;
 	fetch_proxy_max_response_bytes: number;
 	acme_staging: boolean;
+	default_origin_tls_verify_mode?: OriginTLSVerifyMode;
+	admin_host?: string;
+	ns_domain?: string;
+	probe_host?: string;
+	fetch_proxy_allowed_hosts?: string[];
+	geodns_health_check_enabled?: TriState;
+	proxy_cache_enabled?: TriState;
+	probe_inject_enabled?: TriState;
 }
 
 export interface AdminUser {
@@ -618,6 +713,8 @@ export interface APIKey {
 	created_at?: string;
 	last_used?: string;
 	plaintext_key?: string;
+	fetch_allowed_hosts?: string[];
+	fetch_max_response_bytes?: number;
 }
 
 // --- Analytics, Security Telemetry & Mitigations ---

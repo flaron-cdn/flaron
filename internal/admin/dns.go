@@ -15,30 +15,36 @@ import (
 
 // ZoneResponse is the JSON representation of a DNS zone.
 type ZoneResponse struct {
-	Zone            string   `json:"zone"`
-	PrimaryNs       string   `json:"primary_ns,omitempty"`
-	AdminEmail      string   `json:"admin_email,omitempty"`
-	Serial          uint32   `json:"serial,omitempty"`
-	Refresh         uint32   `json:"refresh,omitempty"`
-	Retry           uint32   `json:"retry,omitempty"`
-	Expire          uint32   `json:"expire,omitempty"`
-	MinTTL          uint32   `json:"min_ttl,omitempty"`
-	Nameservers     []string `json:"nameservers,omitempty"`
-	NameserverGroup string   `json:"nameserver_group,omitempty"`
+	Zone               string              `json:"zone"`
+	PrimaryNs          string              `json:"primary_ns,omitempty"`
+	AdminEmail         string              `json:"admin_email,omitempty"`
+	Serial             uint32              `json:"serial,omitempty"`
+	Refresh            uint32              `json:"refresh,omitempty"`
+	Retry              uint32              `json:"retry,omitempty"`
+	Expire             uint32              `json:"expire,omitempty"`
+	MinTTL             uint32              `json:"min_ttl,omitempty"`
+	Nameservers        []string            `json:"nameservers,omitempty"`
+	NameserverGroup    string              `json:"nameserver_group,omitempty"`
+	DefaultTTL         uint32              `json:"default_ttl,omitempty"`
+	DefaultDatacenter  string              `json:"default_datacenter,omitempty"`
+	GeoRoutingOverride *GeoRoutingResponse `json:"geo_routing_override,omitempty"`
 }
 
 // ZoneRequest is the JSON input for creating a DNS zone.
 type ZoneRequest struct {
-	Zone            string   `json:"zone"`
-	PrimaryNs       string   `json:"primary_ns"`
-	AdminEmail      string   `json:"admin_email"`
-	Serial          uint32   `json:"serial"`
-	Refresh         uint32   `json:"refresh"`
-	Retry           uint32   `json:"retry"`
-	Expire          uint32   `json:"expire"`
-	MinTTL          uint32   `json:"min_ttl"`
-	Nameservers     []string `json:"nameservers"`
-	NameserverGroup string   `json:"nameserver_group"`
+	Zone               string             `json:"zone"`
+	PrimaryNs          string             `json:"primary_ns"`
+	AdminEmail         string             `json:"admin_email"`
+	Serial             uint32             `json:"serial"`
+	Refresh            uint32             `json:"refresh"`
+	Retry              uint32             `json:"retry"`
+	Expire             uint32             `json:"expire"`
+	MinTTL             uint32             `json:"min_ttl"`
+	Nameservers        []string           `json:"nameservers"`
+	NameserverGroup    string             `json:"nameserver_group"`
+	DefaultTTL         uint32             `json:"default_ttl,omitempty"`
+	DefaultDatacenter  string             `json:"default_datacenter,omitempty"`
+	GeoRoutingOverride *GeoRoutingRequest `json:"geo_routing_override,omitempty"`
 }
 
 // GeoTargetDTO represents a single datacenter target inside a DYNA record.
@@ -87,19 +93,63 @@ type RecordRequest struct {
 	OldRecord *RecordRequest `json:"old_record,omitempty"`
 }
 
-func zoneToResponse(z *pb.ZoneConfig) ZoneResponse {
-	return ZoneResponse{
-		Zone:            z.Zone,
-		PrimaryNs:       z.PrimaryNs,
-		AdminEmail:      z.AdminEmail,
-		Serial:          z.Serial,
-		Refresh:         z.Refresh,
-		Retry:           z.Retry,
-		Expire:          z.Expire,
-		MinTTL:          z.MinTtl,
-		Nameservers:     z.Nameservers,
-		NameserverGroup: z.NameserverGroup,
+func geoRoutingOverrideFromRequest(req *GeoRoutingRequest) (*pb.GeoRoutingConfig, error) {
+	if req == nil {
+		return nil, nil
 	}
+	defDC := strings.TrimSpace(req.DefaultDatacenter)
+	if defDC == "" && len(req.Rules) == 0 {
+		return nil, nil
+	}
+	cfg := &pb.GeoRoutingConfig{
+		DefaultDatacenter: defDC,
+	}
+	if len(req.Rules) > 0 {
+		cfg.Rules = make([]*pb.GeoRoutingRule, 0, len(req.Rules))
+		for i, rule := range req.Rules {
+			dc := strings.TrimSpace(rule.Datacenter)
+			if dc == "" {
+				return nil, fmt.Errorf("geo_routing_override.rules[%d]: datacenter is required", i)
+			}
+			cont := strings.ToUpper(strings.TrimSpace(rule.Continent))
+			if cont != "" && !validContinents[cont] {
+				return nil, fmt.Errorf("geo_routing_override.rules[%d]: invalid continent %q", i, rule.Continent)
+			}
+			cc := strings.ToUpper(strings.TrimSpace(rule.Country))
+			if cc != "" && !edgeCountryCodeRe.MatchString(cc) {
+				return nil, fmt.Errorf("geo_routing_override.rules[%d]: invalid country %q", i, rule.Country)
+			}
+			cfg.Rules = append(cfg.Rules, &pb.GeoRoutingRule{
+				Continent:  cont,
+				Country:    cc,
+				Datacenter: dc,
+				Priority:   rule.Priority,
+			})
+		}
+	}
+	return cfg, nil
+}
+
+func zoneToResponse(z *pb.ZoneConfig) ZoneResponse {
+	resp := ZoneResponse{
+		Zone:              z.Zone,
+		PrimaryNs:         z.PrimaryNs,
+		AdminEmail:        z.AdminEmail,
+		Serial:            z.Serial,
+		Refresh:           z.Refresh,
+		Retry:             z.Retry,
+		Expire:            z.Expire,
+		MinTTL:            z.MinTtl,
+		Nameservers:       z.Nameservers,
+		NameserverGroup:   z.NameserverGroup,
+		DefaultTTL:        z.DefaultTtl,
+		DefaultDatacenter: z.DefaultDatacenter,
+	}
+	if z.GeoRoutingOverride != nil && (z.GeoRoutingOverride.DefaultDatacenter != "" || len(z.GeoRoutingOverride.Rules) > 0) {
+		gr := geoRoutingToResponse(z.GeoRoutingOverride)
+		resp.GeoRoutingOverride = &gr
+	}
+	return resp
 }
 
 func recordToResponse(r *pb.DNSRecord) RecordResponse {
@@ -191,17 +241,26 @@ func (h *Handler) handleCreateZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	geoOverride, err := geoRoutingOverrideFromRequest(req.GeoRoutingOverride)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	zone := &pb.ZoneConfig{
-		Zone:            req.Zone,
-		PrimaryNs:       req.PrimaryNs,
-		AdminEmail:      req.AdminEmail,
-		Serial:          req.Serial,
-		Refresh:         req.Refresh,
-		Retry:           req.Retry,
-		Expire:          req.Expire,
-		MinTtl:          req.MinTTL,
-		Nameservers:     req.Nameservers,
-		NameserverGroup: req.NameserverGroup,
+		Zone:               req.Zone,
+		PrimaryNs:          req.PrimaryNs,
+		AdminEmail:         req.AdminEmail,
+		Serial:             req.Serial,
+		Refresh:            req.Refresh,
+		Retry:              req.Retry,
+		Expire:             req.Expire,
+		MinTtl:             req.MinTTL,
+		Nameservers:        req.Nameservers,
+		NameserverGroup:    req.NameserverGroup,
+		DefaultTtl:         req.DefaultTTL,
+		DefaultDatacenter:  strings.TrimSpace(req.DefaultDatacenter),
+		GeoRoutingOverride: geoOverride,
 	}
 
 	if zone.NameserverGroup != "" {
@@ -438,15 +497,18 @@ func (h *Handler) populateZoneDefaults(zone *pb.ZoneConfig) {
 
 // ZonePatchRequest supports partial updates to zone configuration.
 type ZonePatchRequest struct {
-	PrimaryNs       *string  `json:"primary_ns,omitempty"`
-	AdminEmail      *string  `json:"admin_email,omitempty"`
-	Serial          *uint32  `json:"serial,omitempty"`
-	Refresh         *uint32  `json:"refresh,omitempty"`
-	Retry           *uint32  `json:"retry,omitempty"`
-	Expire          *uint32  `json:"expire,omitempty"`
-	MinTTL          *uint32  `json:"min_ttl,omitempty"`
-	NameserverGroup *string  `json:"nameserver_group,omitempty"`
-	Nameservers     []string `json:"nameservers,omitempty"`
+	PrimaryNs          *string            `json:"primary_ns,omitempty"`
+	AdminEmail         *string            `json:"admin_email,omitempty"`
+	Serial             *uint32            `json:"serial,omitempty"`
+	Refresh            *uint32            `json:"refresh,omitempty"`
+	Retry              *uint32            `json:"retry,omitempty"`
+	Expire             *uint32            `json:"expire,omitempty"`
+	MinTTL             *uint32            `json:"min_ttl,omitempty"`
+	NameserverGroup    *string            `json:"nameserver_group,omitempty"`
+	Nameservers        []string           `json:"nameservers,omitempty"`
+	DefaultTTL         *uint32            `json:"default_ttl,omitempty"`
+	DefaultDatacenter  *string            `json:"default_datacenter,omitempty"`
+	GeoRoutingOverride *GeoRoutingRequest `json:"geo_routing_override,omitempty"`
 }
 
 func (h *Handler) handlePatchZone(w http.ResponseWriter, r *http.Request) {
@@ -467,12 +529,19 @@ func (h *Handler) handlePatchZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req ZonePatchRequest
 	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	var req ZonePatchRequest
+	if err := json.Unmarshal(rawBody, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	var rawFields map[string]json.RawMessage
+	_ = json.Unmarshal(rawBody, &rawFields)
 
 	updated := proto.Clone(existing).(*pb.ZoneConfig)
 	if req.Serial != nil {
@@ -498,6 +567,20 @@ func (h *Handler) handlePatchZone(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.MinTTL != nil {
 		updated.MinTtl = *req.MinTTL
+	}
+	if req.DefaultTTL != nil {
+		updated.DefaultTtl = *req.DefaultTTL
+	}
+	if req.DefaultDatacenter != nil {
+		updated.DefaultDatacenter = strings.TrimSpace(*req.DefaultDatacenter)
+	}
+	if _, hasGeoKey := rawFields["geo_routing_override"]; hasGeoKey {
+		geoOverride, err := geoRoutingOverrideFromRequest(req.GeoRoutingOverride)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		updated.GeoRoutingOverride = geoOverride
 	}
 	if err := h.applyNameserverPatch(updated, req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

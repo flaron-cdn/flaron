@@ -84,6 +84,14 @@ type MitigationsChangeFunc func()
 // origin CA issuers are added, deleted, or restored from a snapshot.
 type TrustedOriginCAsChangeFunc func()
 
+// OriginChangeFunc is called by the FSM whenever an OriginServer is created,
+// updated, deleted (origin == nil), or restored from a snapshot.
+type OriginChangeFunc func(name string, origin *pb.OriginServer)
+
+// EdgeNodeChangeFunc is called by the FSM whenever an EdgeNode record is
+// created, updated, or restored from a snapshot.
+type EdgeNodeChangeFunc func(node *pb.EdgeNode)
+
 type fsmCallbacks struct {
 	onAuroraChange              AuroraChangeFunc
 	onAuroraMapChange           AuroraMapChangeFunc
@@ -103,6 +111,8 @@ type fsmCallbacks struct {
 	onGlobalSettingsChange      GlobalSettingsChangeFunc
 	onMitigationsChange         MitigationsChangeFunc
 	onTrustedOriginCAsChange    TrustedOriginCAsChangeFunc
+	onOriginChange              OriginChangeFunc
+	onEdgeNodeChange            EdgeNodeChangeFunc
 }
 
 // FSM implements raft.FSM backed by a config.Store.
@@ -254,6 +264,20 @@ func (f *FSM) SetMitigationsChangeFunc(fn MitigationsChangeFunc) {
 func (f *FSM) SetTrustedOriginCAsChangeFunc(fn TrustedOriginCAsChangeFunc) {
 	f.cbMu.Lock()
 	f.cbs.onTrustedOriginCAsChange = fn
+	f.cbMu.Unlock()
+}
+
+// SetOriginChangeFunc sets a callback invoked whenever OriginServers change or restore.
+func (f *FSM) SetOriginChangeFunc(fn OriginChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onOriginChange = fn
+	f.cbMu.Unlock()
+}
+
+// SetEdgeNodeChangeFunc sets a callback invoked whenever EdgeNode configs change or restore.
+func (f *FSM) SetEdgeNodeChangeFunc(fn EdgeNodeChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onEdgeNodeChange = fn
 	f.cbMu.Unlock()
 }
 
@@ -465,6 +489,16 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	if cbs.onTrustedOriginCAsChange != nil {
 		cbs.onTrustedOriginCAsChange()
 	}
+	if cbs.onOriginChange != nil {
+		for _, o := range snap.Origins {
+			cbs.onOriginChange(o.Name, o)
+		}
+	}
+	if cbs.onEdgeNodeChange != nil {
+		for _, n := range snap.EdgeNodes {
+			cbs.onEdgeNodeChange(n)
+		}
+	}
 	f.logger.Info("restored snapshot", "raft_index", snap.RaftIndex, "domains", len(snap.Domains), "quasar_buckets", len(f.store.ListBuckets()))
 	return nil
 }
@@ -523,16 +557,23 @@ func (f *FSM) applyConfigUpdate(payload []byte) error {
 }
 
 func (f *FSM) applyOriginUpdate(payload []byte) error {
+	cbs := f.callbacks()
 	var o pb.OriginServer
 	if err := proto.Unmarshal(payload, &o); err != nil {
 		return fmt.Errorf("unmarshal origin server: %w", err)
 	}
-	if o.Address == "" {
+	if o.Address == "" && len(o.Ipv4Addresses) == 0 && len(o.Ipv6Addresses) == 0 {
 		f.store.DeleteOrigin(o.Name)
+		if cbs.onOriginChange != nil {
+			cbs.onOriginChange(o.Name, nil)
+		}
 		f.logger.Info("origin deleted", "name", o.Name)
 		return nil
 	}
 	f.store.SetOrigin(&o)
+	if cbs.onOriginChange != nil {
+		cbs.onOriginChange(o.Name, &o)
+	}
 	f.logger.Info("origin updated", "name", o.Name, "address", o.Address)
 	return nil
 }
@@ -692,6 +733,9 @@ func (f *FSM) applyNodeJoin(payload []byte) error {
 	f.store.SetEdgeNode(&n)
 	if cbs.onPeerAllowlistChange != nil {
 		cbs.onPeerAllowlistChange()
+	}
+	if cbs.onEdgeNodeChange != nil {
+		cbs.onEdgeNodeChange(&n)
 	}
 	f.logger.Info("node joined", "id", n.Id, "location", n.Location)
 	return nil

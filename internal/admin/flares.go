@@ -46,20 +46,22 @@ type flareRouteResp struct {
 }
 
 type flareLimitsResp struct {
-	MaxMemoryBytes     int64 `json:"max_memory_bytes,omitempty"`
-	MaxFuel            int64 `json:"max_fuel,omitempty"`
-	MaxDurationMS      int64 `json:"max_duration_ms,omitempty"`
-	MaxFetchRequests   int64 `json:"max_fetch_requests,omitempty"`
-	MaxTTLSecs         int64 `json:"max_ttl_secs,omitempty"`
-	MaxSparkWritesPer  int32 `json:"max_spark_writes_per,omitempty"`
-	MaxSparkReadsPer   int32 `json:"max_spark_reads_per,omitempty"`
-	MaxPlasmaWritesPer int32 `json:"max_plasma_writes_per,omitempty"`
-	MaxPlasmaReadsPer  int32 `json:"max_plasma_reads_per,omitempty"`
-	MaxKVValueBytes    int32 `json:"max_kv_value_bytes,omitempty"`
-	MaxSnowflakePer    int32 `json:"max_snowflake_per,omitempty"`
-	MaxConcurrent      int32 `json:"max_concurrent,omitempty"`
-	PoolMin            int32 `json:"pool_min,omitempty"`
-	PoolMax            int32 `json:"pool_max,omitempty"`
+	MaxMemoryBytes        int64    `json:"max_memory_bytes,omitempty"`
+	MaxFuel               int64    `json:"max_fuel,omitempty"`
+	MaxDurationMS         int64    `json:"max_duration_ms,omitempty"`
+	MaxFetchRequests      int64    `json:"max_fetch_requests,omitempty"`
+	MaxTTLSecs            int64    `json:"max_ttl_secs,omitempty"`
+	MaxSparkWritesPer     int32    `json:"max_spark_writes_per,omitempty"`
+	MaxSparkReadsPer      int32    `json:"max_spark_reads_per,omitempty"`
+	MaxPlasmaWritesPer    int32    `json:"max_plasma_writes_per,omitempty"`
+	MaxPlasmaReadsPer     int32    `json:"max_plasma_reads_per,omitempty"`
+	MaxKVValueBytes       int32    `json:"max_kv_value_bytes,omitempty"`
+	MaxSnowflakePer       int32    `json:"max_snowflake_per,omitempty"`
+	MaxConcurrent         int32    `json:"max_concurrent,omitempty"`
+	PoolMin               int32    `json:"pool_min,omitempty"`
+	PoolMax               int32    `json:"pool_max,omitempty"`
+	FetchAllowedHosts     []string `json:"fetch_allowed_hosts,omitempty"`
+	FetchMaxResponseBytes int64    `json:"fetch_max_response_bytes,omitempty"`
 }
 
 type flareDeployRequest struct {
@@ -88,20 +90,22 @@ type flareRouteReq struct {
 }
 
 type flareLimitsReq struct {
-	MaxMemoryBytes     int64 `json:"max_memory_bytes,omitempty"`
-	MaxFuel            int64 `json:"max_fuel,omitempty"`
-	MaxDurationMS      int64 `json:"max_duration_ms,omitempty"`
-	MaxFetchRequests   int64 `json:"max_fetch_requests,omitempty"`
-	MaxTTLSecs         int64 `json:"max_ttl_secs,omitempty"`
-	MaxSparkWritesPer  int32 `json:"max_spark_writes_per,omitempty"`
-	MaxSparkReadsPer   int32 `json:"max_spark_reads_per,omitempty"`
-	MaxPlasmaWritesPer int32 `json:"max_plasma_writes_per,omitempty"`
-	MaxPlasmaReadsPer  int32 `json:"max_plasma_reads_per,omitempty"`
-	MaxKVValueBytes    int32 `json:"max_kv_value_bytes,omitempty"`
-	MaxSnowflakePer    int32 `json:"max_snowflake_per,omitempty"`
-	MaxConcurrent      int32 `json:"max_concurrent,omitempty"`
-	PoolMin            int32 `json:"pool_min,omitempty"`
-	PoolMax            int32 `json:"pool_max,omitempty"`
+	MaxMemoryBytes        int64    `json:"max_memory_bytes,omitempty"`
+	MaxFuel               int64    `json:"max_fuel,omitempty"`
+	MaxDurationMS         int64    `json:"max_duration_ms,omitempty"`
+	MaxFetchRequests      int64    `json:"max_fetch_requests,omitempty"`
+	MaxTTLSecs            int64    `json:"max_ttl_secs,omitempty"`
+	MaxSparkWritesPer     int32    `json:"max_spark_writes_per,omitempty"`
+	MaxSparkReadsPer      int32    `json:"max_spark_reads_per,omitempty"`
+	MaxPlasmaWritesPer    int32    `json:"max_plasma_writes_per,omitempty"`
+	MaxPlasmaReadsPer     int32    `json:"max_plasma_reads_per,omitempty"`
+	MaxKVValueBytes       int32    `json:"max_kv_value_bytes,omitempty"`
+	MaxSnowflakePer       int32    `json:"max_snowflake_per,omitempty"`
+	MaxConcurrent         int32    `json:"max_concurrent,omitempty"`
+	PoolMin               int32    `json:"pool_min,omitempty"`
+	PoolMax               int32    `json:"pool_max,omitempty"`
+	FetchAllowedHosts     []string `json:"fetch_allowed_hosts,omitempty"`
+	FetchMaxResponseBytes int64    `json:"fetch_max_response_bytes,omitempty"`
 }
 
 func toFlareResponse(f *pb.FlareConfig) flareResponse {
@@ -130,20 +134,22 @@ func toFlareResponse(f *pb.FlareConfig) flareResponse {
 	}
 	if f.Limits != nil {
 		resp.Limits = &flareLimitsResp{
-			MaxMemoryBytes:     f.Limits.MaxMemoryBytes,
-			MaxFuel:            f.Limits.MaxFuel,
-			MaxDurationMS:      f.Limits.MaxDurationMs,
-			MaxFetchRequests:   f.Limits.MaxFetchRequests,
-			MaxTTLSecs:         f.Limits.MaxTtlSecs,
-			MaxSparkWritesPer:  f.Limits.MaxSparkWritesPer,
-			MaxSparkReadsPer:   f.Limits.MaxSparkReadsPer,
-			MaxPlasmaWritesPer: f.Limits.MaxPlasmaWritesPer,
-			MaxPlasmaReadsPer:  f.Limits.MaxPlasmaReadsPer,
-			MaxKVValueBytes:    f.Limits.MaxKvValueBytes,
-			MaxSnowflakePer:    f.Limits.MaxSnowflakePer,
-			MaxConcurrent:      f.Limits.MaxConcurrent,
-			PoolMin:            f.Limits.PoolMin,
-			PoolMax:            f.Limits.PoolMax,
+			MaxMemoryBytes:        f.Limits.MaxMemoryBytes,
+			MaxFuel:               f.Limits.MaxFuel,
+			MaxDurationMS:         f.Limits.MaxDurationMs,
+			MaxFetchRequests:      f.Limits.MaxFetchRequests,
+			MaxTTLSecs:            f.Limits.MaxTtlSecs,
+			MaxSparkWritesPer:     f.Limits.MaxSparkWritesPer,
+			MaxSparkReadsPer:      f.Limits.MaxSparkReadsPer,
+			MaxPlasmaWritesPer:    f.Limits.MaxPlasmaWritesPer,
+			MaxPlasmaReadsPer:     f.Limits.MaxPlasmaReadsPer,
+			MaxKVValueBytes:       f.Limits.MaxKvValueBytes,
+			MaxSnowflakePer:       f.Limits.MaxSnowflakePer,
+			MaxConcurrent:         f.Limits.MaxConcurrent,
+			PoolMin:               f.Limits.PoolMin,
+			PoolMax:               f.Limits.PoolMax,
+			FetchAllowedHosts:     f.Limits.FetchAllowedHosts,
+			FetchMaxResponseBytes: f.Limits.FetchMaxResponseBytes,
 		}
 	}
 	return resp
@@ -395,6 +401,16 @@ func validateFlareRequest(req *flareDeployRequest) error {
 			return fmt.Errorf("route %d: method is required", i)
 		}
 	}
+	if req.Limits != nil {
+		if req.Limits.FetchMaxResponseBytes < 0 {
+			return fmt.Errorf("limits.fetch_max_response_bytes must be >= 0")
+		}
+		hosts, err := sanitizeHostList(req.Limits.FetchAllowedHosts)
+		if err != nil {
+			return fmt.Errorf("limits.fetch_allowed_hosts: %w", err)
+		}
+		req.Limits.FetchAllowedHosts = hosts
+	}
 	return nil
 }
 
@@ -425,20 +441,22 @@ func buildFlareConfig(req *flareDeployRequest, wasmBytes []byte, checksum, deplo
 	}
 	if req.Limits != nil {
 		fc.Limits = &pb.FlareResourceLimits{
-			MaxMemoryBytes:     req.Limits.MaxMemoryBytes,
-			MaxFuel:            req.Limits.MaxFuel,
-			MaxDurationMs:      req.Limits.MaxDurationMS,
-			MaxFetchRequests:   req.Limits.MaxFetchRequests,
-			MaxTtlSecs:         req.Limits.MaxTTLSecs,
-			MaxSparkWritesPer:  req.Limits.MaxSparkWritesPer,
-			MaxSparkReadsPer:   req.Limits.MaxSparkReadsPer,
-			MaxPlasmaWritesPer: req.Limits.MaxPlasmaWritesPer,
-			MaxPlasmaReadsPer:  req.Limits.MaxPlasmaReadsPer,
-			MaxKvValueBytes:    req.Limits.MaxKVValueBytes,
-			MaxSnowflakePer:    req.Limits.MaxSnowflakePer,
-			MaxConcurrent:      req.Limits.MaxConcurrent,
-			PoolMin:            req.Limits.PoolMin,
-			PoolMax:            req.Limits.PoolMax,
+			MaxMemoryBytes:        req.Limits.MaxMemoryBytes,
+			MaxFuel:               req.Limits.MaxFuel,
+			MaxDurationMs:         req.Limits.MaxDurationMS,
+			MaxFetchRequests:      req.Limits.MaxFetchRequests,
+			MaxTtlSecs:            req.Limits.MaxTTLSecs,
+			MaxSparkWritesPer:     req.Limits.MaxSparkWritesPer,
+			MaxSparkReadsPer:      req.Limits.MaxSparkReadsPer,
+			MaxPlasmaWritesPer:    req.Limits.MaxPlasmaWritesPer,
+			MaxPlasmaReadsPer:     req.Limits.MaxPlasmaReadsPer,
+			MaxKvValueBytes:       req.Limits.MaxKVValueBytes,
+			MaxSnowflakePer:       req.Limits.MaxSnowflakePer,
+			MaxConcurrent:         req.Limits.MaxConcurrent,
+			PoolMin:               req.Limits.PoolMin,
+			PoolMax:               req.Limits.PoolMax,
+			FetchAllowedHosts:     req.Limits.FetchAllowedHosts,
+			FetchMaxResponseBytes: req.Limits.FetchMaxResponseBytes,
 		}
 	}
 	return fc

@@ -21,13 +21,15 @@ type APIKeyListReader interface {
 }
 
 type APIKeyResponse struct {
-	KeyID        string   `json:"key_id"`
-	Owner        string   `json:"owner"`
-	Scopes       []string `json:"scopes,omitempty"`
-	AllowedSites []string `json:"allowed_sites,omitempty"`
-	Description  string   `json:"description,omitempty"`
-	CreatedAt    string   `json:"created_at,omitempty"`
-	LastUsed     string   `json:"last_used,omitempty"`
+	KeyID                 string   `json:"key_id"`
+	Owner                 string   `json:"owner"`
+	Scopes                []string `json:"scopes,omitempty"`
+	AllowedSites          []string `json:"allowed_sites,omitempty"`
+	Description           string   `json:"description,omitempty"`
+	CreatedAt             string   `json:"created_at,omitempty"`
+	LastUsed              string   `json:"last_used,omitempty"`
+	FetchAllowedHosts     []string `json:"fetch_allowed_hosts,omitempty"`
+	FetchMaxResponseBytes int64    `json:"fetch_max_response_bytes,omitempty"`
 }
 
 type CreateAPIKeyResponse struct {
@@ -36,17 +38,21 @@ type CreateAPIKeyResponse struct {
 }
 
 type CreateAPIKeyRequest struct {
-	Description  string   `json:"description"`
-	Scopes       []string `json:"scopes"`
-	AllowedSites []string `json:"allowed_sites,omitempty"`
+	Description           string   `json:"description"`
+	Scopes                []string `json:"scopes"`
+	AllowedSites          []string `json:"allowed_sites,omitempty"`
+	FetchAllowedHosts     []string `json:"fetch_allowed_hosts,omitempty"`
+	FetchMaxResponseBytes int64    `json:"fetch_max_response_bytes,omitempty"`
 }
 
 func apiKeyToResponse(k *pb.APIKey) APIKeyResponse {
 	resp := APIKeyResponse{
-		KeyID:        k.KeyId,
-		Owner:        k.Owner,
-		AllowedSites: k.AllowedSites,
-		Description:  k.Description,
+		KeyID:                 k.KeyId,
+		Owner:                 k.Owner,
+		AllowedSites:          k.AllowedSites,
+		Description:           k.Description,
+		FetchAllowedHosts:     k.FetchAllowedHosts,
+		FetchMaxResponseBytes: k.FetchMaxResponseBytes,
 	}
 	if len(k.Scopes) > 0 {
 		resp.Scopes = make([]string, len(k.Scopes))
@@ -206,6 +212,20 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if req.FetchMaxResponseBytes < 0 {
+		writeError(w, http.StatusBadRequest, "fetch_max_response_bytes must be >= 0")
+		return
+	}
+	fetchAllowedHosts, err := sanitizeHostList(req.FetchAllowedHosts)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("fetch_allowed_hosts: %v", err))
+		return
+	}
+	if !info.IsAdmin() && (len(fetchAllowedHosts) > 0 || req.FetchMaxResponseBytes > 0) {
+		writeError(w, http.StatusForbidden, "admin role required to configure fetch proxy overrides on API keys")
+		return
+	}
+
 	keyIDBytes := make([]byte, 8)
 	if _, err := rand.Read(keyIDBytes); err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("generate key id: %v", err))
@@ -227,13 +247,15 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	apiKey := &pb.APIKey{
-		KeyId:        keyID,
-		KeyHash:      hash,
-		Owner:        info.Username,
-		Scopes:       scopes,
-		AllowedSites: allowedSites,
-		Description:  req.Description,
-		CreatedAt:    timestamppb.Now(),
+		KeyId:                 keyID,
+		KeyHash:               hash,
+		Owner:                 info.Username,
+		Scopes:                scopes,
+		AllowedSites:          allowedSites,
+		Description:           req.Description,
+		CreatedAt:             timestamppb.Now(),
+		FetchAllowedHosts:     fetchAllowedHosts,
+		FetchMaxResponseBytes: req.FetchMaxResponseBytes,
 	}
 
 	if err := h.propose(pb.EntryType_API_KEY_CHANGE, apiKey); err != nil {

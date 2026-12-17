@@ -3,7 +3,9 @@ package admin
 import (
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"strings"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"google.golang.org/protobuf/proto"
@@ -11,38 +13,54 @@ import (
 
 // SettingsRequest is the JSON input for updating global settings.
 type SettingsRequest struct {
-	AdminEmail                   string `json:"admin_email"`
-	DefaultTTL                   uint32 `json:"default_ttl"`
-	DefaultMaxBodyBytes          int64  `json:"default_max_body_bytes"`
-	ProxyTimeoutSeconds          int32  `json:"proxy_timeout_seconds"`
-	SessionTTLHours              int32  `json:"session_ttl_hours"`
-	AdminRateLimit               int32  `json:"admin_rate_limit"`
-	AuthLockoutThreshold         int32  `json:"auth_lockout_threshold"`
-	AuthLockoutMinutes           int32  `json:"auth_lockout_minutes"`
-	SpeedProbeIntervalSeconds    int32  `json:"speed_probe_interval_seconds"`
-	HealthCheckIntervalSeconds   int32  `json:"health_check_interval_seconds"`
-	MetricsRollupIntervalSeconds int32  `json:"metrics_rollup_interval_seconds"`
-	WebRTCSessionTimeoutSeconds  int32  `json:"webrtc_session_timeout_seconds"`
-	FetchProxyMaxResponseBytes   int64  `json:"fetch_proxy_max_response_bytes"`
-	AcmeStaging                  bool   `json:"acme_staging"`
+	AdminEmail                   string   `json:"admin_email"`
+	DefaultTTL                   uint32   `json:"default_ttl"`
+	DefaultMaxBodyBytes          int64    `json:"default_max_body_bytes"`
+	ProxyTimeoutSeconds          int32    `json:"proxy_timeout_seconds"`
+	SessionTTLHours              int32    `json:"session_ttl_hours"`
+	AdminRateLimit               int32    `json:"admin_rate_limit"`
+	AuthLockoutThreshold         int32    `json:"auth_lockout_threshold"`
+	AuthLockoutMinutes           int32    `json:"auth_lockout_minutes"`
+	SpeedProbeIntervalSeconds    int32    `json:"speed_probe_interval_seconds"`
+	HealthCheckIntervalSeconds   int32    `json:"health_check_interval_seconds"`
+	MetricsRollupIntervalSeconds int32    `json:"metrics_rollup_interval_seconds"`
+	WebRTCSessionTimeoutSeconds  int32    `json:"webrtc_session_timeout_seconds"`
+	FetchProxyMaxResponseBytes   int64    `json:"fetch_proxy_max_response_bytes"`
+	AcmeStaging                  bool     `json:"acme_staging"`
+	DefaultOriginTLSVerifyMode   string   `json:"default_origin_tls_verify_mode,omitempty"`
+	AdminHost                    string   `json:"admin_host,omitempty"`
+	NSDomain                     string   `json:"ns_domain,omitempty"`
+	ProbeHost                    string   `json:"probe_host,omitempty"`
+	FetchProxyAllowedHosts       []string `json:"fetch_proxy_allowed_hosts,omitempty"`
+	GeoDNSHealthCheckEnabled     string   `json:"geodns_health_check_enabled,omitempty"`
+	ProxyCacheEnabled            string   `json:"proxy_cache_enabled,omitempty"`
+	ProbeInjectEnabled           string   `json:"probe_inject_enabled,omitempty"`
 }
 
 // SettingsResponse is the JSON representation of global settings.
 type SettingsResponse struct {
-	AdminEmail                   string `json:"admin_email"`
-	DefaultTTL                   uint32 `json:"default_ttl"`
-	DefaultMaxBodyBytes          int64  `json:"default_max_body_bytes,omitempty"`
-	ProxyTimeoutSeconds          int32  `json:"proxy_timeout_seconds"`
-	SessionTTLHours              int32  `json:"session_ttl_hours"`
-	AdminRateLimit               int32  `json:"admin_rate_limit"`
-	AuthLockoutThreshold         int32  `json:"auth_lockout_threshold,omitempty"`
-	AuthLockoutMinutes           int32  `json:"auth_lockout_minutes,omitempty"`
-	SpeedProbeIntervalSeconds    int32  `json:"speed_probe_interval_seconds,omitempty"`
-	HealthCheckIntervalSeconds   int32  `json:"health_check_interval_seconds,omitempty"`
-	MetricsRollupIntervalSeconds int32  `json:"metrics_rollup_interval_seconds,omitempty"`
-	WebRTCSessionTimeoutSeconds  int32  `json:"webrtc_session_timeout_seconds,omitempty"`
-	FetchProxyMaxResponseBytes   int64  `json:"fetch_proxy_max_response_bytes,omitempty"`
-	AcmeStaging                  bool   `json:"acme_staging,omitempty"`
+	AdminEmail                   string   `json:"admin_email"`
+	DefaultTTL                   uint32   `json:"default_ttl"`
+	DefaultMaxBodyBytes          int64    `json:"default_max_body_bytes,omitempty"`
+	ProxyTimeoutSeconds          int32    `json:"proxy_timeout_seconds"`
+	SessionTTLHours              int32    `json:"session_ttl_hours"`
+	AdminRateLimit               int32    `json:"admin_rate_limit"`
+	AuthLockoutThreshold         int32    `json:"auth_lockout_threshold,omitempty"`
+	AuthLockoutMinutes           int32    `json:"auth_lockout_minutes,omitempty"`
+	SpeedProbeIntervalSeconds    int32    `json:"speed_probe_interval_seconds,omitempty"`
+	HealthCheckIntervalSeconds   int32    `json:"health_check_interval_seconds,omitempty"`
+	MetricsRollupIntervalSeconds int32    `json:"metrics_rollup_interval_seconds,omitempty"`
+	WebRTCSessionTimeoutSeconds  int32    `json:"webrtc_session_timeout_seconds,omitempty"`
+	FetchProxyMaxResponseBytes   int64    `json:"fetch_proxy_max_response_bytes,omitempty"`
+	AcmeStaging                  bool     `json:"acme_staging,omitempty"`
+	DefaultOriginTLSVerifyMode   string   `json:"default_origin_tls_verify_mode,omitempty"`
+	AdminHost                    string   `json:"admin_host,omitempty"`
+	NSDomain                     string   `json:"ns_domain,omitempty"`
+	ProbeHost                    string   `json:"probe_host,omitempty"`
+	FetchProxyAllowedHosts       []string `json:"fetch_proxy_allowed_hosts,omitempty"`
+	GeoDNSHealthCheckEnabled     string   `json:"geodns_health_check_enabled,omitempty"`
+	ProxyCacheEnabled            string   `json:"proxy_cache_enabled,omitempty"`
+	ProbeInjectEnabled           string   `json:"probe_inject_enabled,omitempty"`
 }
 
 func settingsToResponse(g *pb.GlobalSettings) SettingsResponse {
@@ -64,6 +82,14 @@ func settingsToResponse(g *pb.GlobalSettings) SettingsResponse {
 		WebRTCSessionTimeoutSeconds:  g.WebrtcSessionTimeoutSeconds,
 		FetchProxyMaxResponseBytes:   g.FetchProxyMaxResponseBytes,
 		AcmeStaging:                  g.AcmeStaging,
+		DefaultOriginTLSVerifyMode:   formatOriginTLSVerifyMode(g.DefaultOriginTlsVerifyMode),
+		AdminHost:                    g.AdminHost,
+		NSDomain:                     g.NsDomain,
+		ProbeHost:                    g.ProbeHost,
+		FetchProxyAllowedHosts:       g.FetchProxyAllowedHosts,
+		GeoDNSHealthCheckEnabled:     formatTriState(g.GeodnsHealthCheckEnabled),
+		ProxyCacheEnabled:            formatTriState(g.ProxyCacheEnabled),
+		ProbeInjectEnabled:           formatTriState(g.ProbeInjectEnabled),
 	}
 }
 
@@ -81,6 +107,51 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	defaultOriginTLS, err := parseOriginTLSVerifyMode(req.DefaultOriginTLSVerifyMode)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("default_origin_tls_verify_mode: %v", err))
+		return
+	}
+	geodnsHC, err := parseTriState(req.GeoDNSHealthCheckEnabled)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("geodns_health_check_enabled: %v", err))
+		return
+	}
+	proxyCache, err := parseTriState(req.ProxyCacheEnabled)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("proxy_cache_enabled: %v", err))
+		return
+	}
+	probeInject, err := parseTriState(req.ProbeInjectEnabled)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("probe_inject_enabled: %v", err))
+		return
+	}
+	fetchHosts, err := sanitizeHostList(req.FetchProxyAllowedHosts)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("fetch_proxy_allowed_hosts: %v", err))
+		return
+	}
+	adminHost := strings.ToLower(strings.TrimSpace(req.AdminHost))
+	nsDomain := strings.ToLower(strings.TrimSpace(req.NSDomain))
+	probeHost := strings.ToLower(strings.TrimSpace(req.ProbeHost))
+	for field, val := range map[string]string{
+		"admin_host": adminHost,
+		"ns_domain":  nsDomain,
+		"probe_host": probeHost,
+	} {
+		for _, ch := range val {
+			if ch <= 0x20 || ch == 0x7f {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("%s contains whitespace or control characters", field))
+				return
+			}
+		}
+	}
+	if req.DefaultMaxBodyBytes < 0 || req.ProxyTimeoutSeconds < 0 || req.FetchProxyMaxResponseBytes < 0 {
+		writeError(w, http.StatusBadRequest, "timeout and size limits must be >= 0")
 		return
 	}
 
@@ -106,6 +177,14 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		WebrtcSessionTimeoutSeconds:  req.WebRTCSessionTimeoutSeconds,
 		FetchProxyMaxResponseBytes:   req.FetchProxyMaxResponseBytes,
 		AcmeStaging:                  req.AcmeStaging,
+		DefaultOriginTlsVerifyMode:   defaultOriginTLS,
+		AdminHost:                    adminHost,
+		NsDomain:                     nsDomain,
+		ProbeHost:                    probeHost,
+		FetchProxyAllowedHosts:       fetchHosts,
+		GeodnsHealthCheckEnabled:     geodnsHC,
+		ProxyCacheEnabled:            proxyCache,
+		ProbeInjectEnabled:           probeInject,
 		SessionSigningKey:            signingKey,
 	}
 

@@ -3,6 +3,7 @@ package corona
 import (
 	"context"
 	"encoding/binary"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -145,7 +146,7 @@ func TestFlareConfigFromProto_NilLimits(t *testing.T) {
 	}
 	cfg := FlareConfigFromProto(p)
 	defaults := DefaultResourceLimits()
-	if cfg.Limits != defaults {
+	if !reflect.DeepEqual(cfg.Limits, defaults) {
 		t.Errorf("expected defaults when proto Limits is nil, got %+v", cfg.Limits)
 	}
 }

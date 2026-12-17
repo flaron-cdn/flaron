@@ -14,11 +14,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"golang.org/x/sync/singleflight"
 	"golang.org/x/time/rate"
 )
@@ -46,6 +48,9 @@ type OriginTarget struct {
 	TLS                bool
 	SNI                string
 	InsecureSkipVerify bool
+	TLSVerifyMode      pb.OriginTLSVerifyMode
+	CATrustPolicy      pb.OriginCATrustPolicy
+	TrustedCAIDs       []string
 }
 
 // OriginResolver resolves a request hostname to its configured OriginTarget.
@@ -75,11 +80,12 @@ type ipFailEntry struct {
 // using a bounded LRU+TTL positive/negative cache, singleflight coalescing, and per-IP
 // failed-verification throttling.
 type OriginVerifier struct {
-	resolver        OriginResolver
-	timeout         time.Duration
-	maxCacheEntries int
-	now             func() time.Time
-	httpClient      *http.Client // optional override for tests
+	resolver         OriginResolver
+	timeout          time.Duration
+	maxCacheEntries  int
+	now              func() time.Time
+	httpClient       *http.Client // optional override for tests
+	tlsConfigBuilder func(target OriginTarget, originHost, sni string) *tls.Config
 
 	mu    sync.Mutex
 	items map[string]*list.Element
@@ -104,6 +110,7 @@ type OriginVerifierConfig struct {
 	MaxCacheEntries    int
 	NowFunc            func() time.Time
 	HTTPClient         *http.Client
+	TLSConfigBuilder   func(target OriginTarget, originHost, sni string) *tls.Config
 	FailedVerifyPerMin float64
 	FailedVerifyBurst  int
 }
@@ -132,18 +139,33 @@ func NewOriginVerifier(cfg OriginVerifierConfig) *OriginVerifier {
 	}
 
 	return &OriginVerifier{
-		resolver:        cfg.Resolver,
-		timeout:         timeout,
-		maxCacheEntries: maxEntries,
-		now:             nowFn,
-		httpClient:      cfg.HTTPClient,
-		items:           make(map[string]*list.Element),
-		order:           list.New(),
-		failLimiters:    make(map[string]*ipFailEntry),
-		failLastSweep:   nowFn(),
-		failRate:        rate.Limit(failPerMin / 60.0),
-		failBurst:       failBurst,
-		transports:      make(map[string]*http.Transport),
+		resolver:         cfg.Resolver,
+		timeout:          timeout,
+		maxCacheEntries:  maxEntries,
+		now:              nowFn,
+		httpClient:       cfg.HTTPClient,
+		tlsConfigBuilder: cfg.TLSConfigBuilder,
+		items:            make(map[string]*list.Element),
+		order:            list.New(),
+		failLimiters:     make(map[string]*ipFailEntry),
+		failLastSweep:    nowFn(),
+		failRate:         rate.Limit(failPerMin / 60.0),
+		failBurst:        failBurst,
+		transports:       make(map[string]*http.Transport),
+	}
+}
+
+// ClearTransports flushes all cached upstream verification transports so
+// updated trusted origin CAs or per-origin TLS settings take effect immediately.
+func (v *OriginVerifier) ClearTransports() {
+	v.transportMu.Lock()
+	old := v.transports
+	v.transports = make(map[string]*http.Transport)
+	v.transportMu.Unlock()
+	for _, tr := range old {
+		if tr != nil {
+			tr.CloseIdleConnections()
+		}
 	}
 }
 
@@ -447,7 +469,10 @@ func (v *OriginVerifier) clientForTarget(target OriginTarget, fallbackSNI string
 		sni = fallbackSNI
 	}
 	sni = strings.TrimPrefix(strings.ToLower(sni), "*.")
-	key := fmt.Sprintf("%s|%t", sni, target.InsecureSkipVerify)
+	originHost := net.JoinHostPort(strings.Trim(target.Addr, "[]"), strconv.Itoa(int(target.Port)))
+	caIDs := append([]string(nil), target.TrustedCAIDs...)
+	sort.Strings(caIDs)
+	key := fmt.Sprintf("%s|%s|%t|%d|%d|%s", originHost, sni, target.InsecureSkipVerify, target.TLSVerifyMode, target.CATrustPolicy, strings.Join(caIDs, ","))
 
 	v.transportMu.RLock()
 	tr := v.transports[key]
@@ -457,7 +482,21 @@ func (v *OriginVerifier) clientForTarget(target OriginTarget, fallbackSNI string
 		v.transportMu.Lock()
 		tr = v.transports[key]
 		if tr == nil {
+			var tlsCfg *tls.Config
+			if v.tlsConfigBuilder != nil {
+				tlsCfg = v.tlsConfigBuilder(target, originHost, sni)
+			} else {
+				insecure := target.InsecureSkipVerify ||
+					target.TLSVerifyMode == pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_INSECURE ||
+					target.TLSVerifyMode == pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_PERMISSIVE_WARN
+				tlsCfg = &tls.Config{
+					MinVersion:         tls.VersionTLS12,
+					ServerName:         sni,
+					InsecureSkipVerify: insecure, //nolint:gosec // explicitly configured per origin
+				}
+			}
 			tr = &http.Transport{
+				Proxy: nil,
 				DialContext: (&net.Dialer{
 					Timeout:   v.timeout,
 					KeepAlive: 30 * time.Second,
@@ -465,11 +504,7 @@ func (v *OriginVerifier) clientForTarget(target OriginTarget, fallbackSNI string
 				MaxIdleConnsPerHost: 16,
 				IdleConnTimeout:     60 * time.Second,
 				ForceAttemptHTTP2:   true,
-				TLSClientConfig: &tls.Config{
-					MinVersion:         tls.VersionTLS12,
-					ServerName:         sni,
-					InsecureSkipVerify: target.InsecureSkipVerify,
-				},
+				TLSClientConfig:     tlsCfg,
 			}
 			v.transports[key] = tr
 		}

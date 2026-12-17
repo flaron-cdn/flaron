@@ -2,12 +2,14 @@ package admin
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"github.com/flaron-cdn/flaron/internal/waf"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -47,10 +49,15 @@ type DomainResponse struct {
 	WafEnabled                 bool                 `json:"waf_enabled,omitempty"`
 	WafParanoiaLevel           int32                `json:"waf_paranoia_level,omitempty"`
 	WafDetectionOnly           bool                 `json:"waf_detection_only,omitempty"`
+	WafMaxBodyBytes            int64                `json:"waf_max_body_bytes,omitempty"`
+	WafCustomRules             []string             `json:"waf_custom_rules,omitempty"`
 	CacheEnabled               bool                 `json:"cache_enabled,omitempty"`
 	ProbeInject                bool                 `json:"probe_inject,omitempty"`
 	ProbeInjectExcludePrefixes []string             `json:"probe_inject_exclude_prefixes,omitempty"`
 	MaxBodyBytes               int64                `json:"max_body_bytes,omitempty"`
+	ProxyTimeoutSeconds        int32                `json:"proxy_timeout_seconds,omitempty"`
+	AcmeStaging                string               `json:"acme_staging,omitempty"`
+	SecurityHeaders            *SecurityHeadersDTO  `json:"security_headers,omitempty"`
 	Ipv6Preferred              bool                 `json:"ipv6_preferred,omitempty"`
 	RedirectTo                 string               `json:"redirect_to,omitempty"`
 	RedirectStatus             int32                `json:"redirect_status,omitempty"`
@@ -88,10 +95,15 @@ type DomainRequest struct {
 	WafEnabled                 bool                `json:"waf_enabled"`
 	WafParanoiaLevel           int32               `json:"waf_paranoia_level"`
 	WafDetectionOnly           bool                `json:"waf_detection_only"`
+	WafMaxBodyBytes            int64               `json:"waf_max_body_bytes,omitempty"`
+	WafCustomRules             []string            `json:"waf_custom_rules,omitempty"`
 	CacheEnabled               bool                `json:"cache_enabled"`
 	ProbeInject                bool                `json:"probe_inject"`
 	ProbeInjectExcludePrefixes []string            `json:"probe_inject_exclude_prefixes"`
 	MaxBodyBytes               int64               `json:"max_body_bytes"`
+	ProxyTimeoutSeconds        int32               `json:"proxy_timeout_seconds,omitempty"`
+	AcmeStaging                string              `json:"acme_staging,omitempty"`
+	SecurityHeaders            *SecurityHeadersDTO `json:"security_headers,omitempty"`
 	Ipv6Preferred              bool                `json:"ipv6_preferred"`
 	RedirectTo                 string              `json:"redirect_to"`
 	RedirectStatus             int32               `json:"redirect_status"`
@@ -123,10 +135,15 @@ func (h *Handler) domainToResponse(d *pb.DomainConfig) DomainResponse {
 		WafEnabled:                 d.WafEnabled,
 		WafParanoiaLevel:           d.WafParanoiaLevel,
 		WafDetectionOnly:           d.WafDetectionOnly,
+		WafMaxBodyBytes:            d.WafMaxBodyBytes,
+		WafCustomRules:             d.WafCustomRules,
 		CacheEnabled:               d.CacheEnabled,
 		ProbeInject:                d.ProbeInject,
 		ProbeInjectExcludePrefixes: d.ProbeInjectExcludePrefixes,
 		MaxBodyBytes:               d.MaxBodyBytes,
+		ProxyTimeoutSeconds:        d.ProxyTimeoutSeconds,
+		AcmeStaging:                formatTriState(d.AcmeStaging),
+		SecurityHeaders:            securityHeadersToDTO(d.SecurityHeaders),
 		Ipv6Preferred:              d.Ipv6Preferred,
 		RedirectTo:                 d.RedirectTo,
 		RedirectStatus:             d.RedirectStatus,
@@ -213,7 +230,49 @@ func bucketBindingsFromDTO(in []BucketBindingDTO) []*pb.BucketBinding {
 	return out
 }
 
-func domainFromRequest(req *DomainRequest) *pb.DomainConfig {
+func validateDomainWAFCustomRules(rules []string) error {
+	if len(rules) == 0 {
+		return nil
+	}
+	if len(rules) > 256 {
+		return fmt.Errorf("waf_custom_rules cannot exceed 256 entries")
+	}
+	for i, rule := range rules {
+		if strings.ContainsRune(rule, 0) {
+			return fmt.Errorf("waf_custom_rules[%d] contains null byte", i)
+		}
+		if wafForbiddenRuleDirect.MatchString(rule) {
+			return fmt.Errorf("waf_custom_rules[%d] contains a forbidden filesystem or remote directive", i)
+		}
+	}
+	return waf.ValidateCustomRules(rules)
+}
+
+func domainFromRequest(req *DomainRequest) (*pb.DomainConfig, error) {
+	if req.WafParanoiaLevel < 0 || req.WafParanoiaLevel > 4 {
+		return nil, fmt.Errorf("waf_paranoia_level must be between 0 and 4")
+	}
+	if req.MaxBodyBytes < 0 {
+		return nil, fmt.Errorf("max_body_bytes must be >= 0")
+	}
+	if req.WafMaxBodyBytes < 0 {
+		return nil, fmt.Errorf("waf_max_body_bytes must be >= 0")
+	}
+	if req.ProxyTimeoutSeconds < 0 {
+		return nil, fmt.Errorf("proxy_timeout_seconds must be >= 0")
+	}
+	acmeStaging, err := parseTriState(req.AcmeStaging)
+	if err != nil {
+		return nil, fmt.Errorf("acme_staging: %w", err)
+	}
+	secHeaders, err := securityHeadersFromDTO(req.SecurityHeaders)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateDomainWAFCustomRules(req.WafCustomRules); err != nil {
+		return nil, err
+	}
+
 	d := &pb.DomainConfig{
 		Domain:                     req.Domain,
 		Origin:                     req.Origin,
@@ -221,10 +280,15 @@ func domainFromRequest(req *DomainRequest) *pb.DomainConfig {
 		WafEnabled:                 req.WafEnabled,
 		WafParanoiaLevel:           req.WafParanoiaLevel,
 		WafDetectionOnly:           req.WafDetectionOnly,
+		WafMaxBodyBytes:            req.WafMaxBodyBytes,
+		WafCustomRules:             req.WafCustomRules,
 		CacheEnabled:               req.CacheEnabled,
 		ProbeInject:                req.ProbeInject,
 		ProbeInjectExcludePrefixes: req.ProbeInjectExcludePrefixes,
 		MaxBodyBytes:               req.MaxBodyBytes,
+		ProxyTimeoutSeconds:        req.ProxyTimeoutSeconds,
+		AcmeStaging:                acmeStaging,
+		SecurityHeaders:            secHeaders,
 		Ipv6Preferred:              req.Ipv6Preferred,
 		RedirectTo:                 req.RedirectTo,
 		RedirectStatus:             req.RedirectStatus,
@@ -244,19 +308,18 @@ func domainFromRequest(req *DomainRequest) *pb.DomainConfig {
 	}
 
 	if req.HealthCheck != nil {
-		d.HealthCheck = &pb.HealthCheckConfig{
-			Path:             req.HealthCheck.Path,
-			IntervalSeconds:  req.HealthCheck.IntervalSeconds,
-			TimeoutSeconds:   req.HealthCheck.TimeoutSeconds,
-			FailureThreshold: req.HealthCheck.FailureThreshold,
+		hc, err := validateHealthCheckRequest(req.HealthCheck)
+		if err != nil {
+			return nil, err
 		}
+		d.HealthCheck = hc
 	}
 
 	if req.BucketBindings != nil {
 		d.BucketBindings = bucketBindingsFromDTO(req.BucketBindings)
 	}
 
-	return d
+	return d, nil
 }
 
 func (h *Handler) handleListDomains(w http.ResponseWriter, r *http.Request) {
@@ -330,6 +393,10 @@ func (h *Handler) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "admin role required to configure extra_ports")
 			return
 		}
+		if len(req.WafCustomRules) > 0 {
+			writeError(w, http.StatusForbidden, "admin role required to configure waf_custom_rules")
+			return
+		}
 		if req.Origin != "" {
 			if _, ok := h.store.GetOrigin(req.Origin); !ok {
 				writeError(w, http.StatusBadRequest, "origin must reference an existing named origin")
@@ -339,7 +406,11 @@ func (h *Handler) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := timestamppb.Now()
-	domain := domainFromRequest(&req)
+	domain, err := domainFromRequest(&req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	domain.CreatedAt = now
 	domain.UpdatedAt = now
 
@@ -395,6 +466,10 @@ func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "admin role required to modify extra_ports")
 			return
 		}
+		if req.WafCustomRules != nil && !stringSlicesEqual(req.WafCustomRules, existing.WafCustomRules) {
+			writeError(w, http.StatusForbidden, "admin role required to modify waf_custom_rules")
+			return
+		}
 		if req.Origin != "" && req.Origin != existing.Origin {
 			if _, ok := h.store.GetOrigin(req.Origin); !ok {
 				writeError(w, http.StatusBadRequest, "origin must reference an existing named origin")
@@ -403,7 +478,11 @@ func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	domain := domainFromRequest(&req)
+	domain, err := domainFromRequest(&req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	// Preserve sub-configs managed by dedicated endpoints
 	domain.Halo = existing.Halo
@@ -413,6 +492,9 @@ func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	if !info.IsAdmin() {
 		domain.ExtraPorts = existing.ExtraPorts
+	}
+	if req.WafCustomRules == nil || !info.IsAdmin() {
+		domain.WafCustomRules = existing.WafCustomRules
 	}
 	domain.Shield = existing.Shield
 	domain.CachePolicy = existing.CachePolicy

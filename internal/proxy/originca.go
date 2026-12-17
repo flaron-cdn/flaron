@@ -45,30 +45,47 @@ type RejectedOriginCA struct {
 	NodeID            string    `json:"node_id,omitempty"`
 }
 
+// OriginTLSOptions configures per-origin TLS verification and CA trust scoping.
+type OriginTLSOptions struct {
+	OriginHost    string
+	ServerName    string
+	VerifyMode    pb.OriginTLSVerifyMode
+	CATrustPolicy pb.OriginCATrustPolicy
+	TrustedCAIDs  []string
+}
+
 // OriginCATrustStore manages the combined system + cluster-trusted private
-// origin CA pool and a bounded LRU of observed untrusted/rejected origin certs.
+// origin CA pool, per-origin pinned CA pools, and a bounded LRU of observed
+// untrusted/rejected origin certs.
 type OriginCATrustStore struct {
 	nodeID string
 
-	mu         sync.RWMutex
-	pool       *x509.CertPool
-	trustedFPs map[string]struct{}
-	rejected   map[string]*RejectedOriginCA
-	onChanges  []func()
+	mu          sync.RWMutex
+	systemPool  *x509.CertPool
+	pool        *x509.CertPool
+	certsByID   map[string][]*x509.Certificate
+	pinnedPools map[string]*x509.CertPool
+	trustedFPs  map[string]struct{}
+	rejected    map[string]*RejectedOriginCA
+	onChanges   []func()
 }
 
 // NewOriginCATrustStore constructs an OriginCATrustStore initialized with the
 // host's system root CAs.
 func NewOriginCATrustStore(nodeID string) *OriginCATrustStore {
-	pool, err := x509.SystemCertPool()
-	if err != nil || pool == nil {
-		pool = x509.NewCertPool()
+	sysPool, err := x509.SystemCertPool()
+	if err != nil || sysPool == nil {
+		sysPool = x509.NewCertPool()
 	}
+	pool := sysPool.Clone()
 	return &OriginCATrustStore{
-		nodeID:     nodeID,
-		pool:       pool,
-		trustedFPs: make(map[string]struct{}),
-		rejected:   make(map[string]*RejectedOriginCA),
+		nodeID:      nodeID,
+		systemPool:  sysPool,
+		pool:        pool,
+		certsByID:   make(map[string][]*x509.Certificate),
+		pinnedPools: make(map[string]*x509.CertPool),
+		trustedFPs:  make(map[string]struct{}),
+		rejected:    make(map[string]*RejectedOriginCA),
 	}
 }
 
@@ -96,17 +113,21 @@ func (s *OriginCATrustStore) AddOnChange(fn func()) {
 }
 
 // Reload rebuilds the active root CA pool from SystemCertPool + Raft TrustedOriginCAs,
-// prunes any newly trusted fingerprints from the rejected cache, and triggers onChange.
+// rebuilds the per-ID certificate index for pinned origin pools, prunes any newly
+// trusted fingerprints from the rejected cache, and triggers onChange callbacks.
 func (s *OriginCATrustStore) Reload(cas []*pb.TrustedOriginCA) {
-	pool, err := x509.SystemCertPool()
-	if err != nil || pool == nil {
-		pool = x509.NewCertPool()
+	sysPool, err := x509.SystemCertPool()
+	if err != nil || sysPool == nil {
+		sysPool = x509.NewCertPool()
 	}
+	pool := sysPool.Clone()
+	certsByID := make(map[string][]*x509.Certificate, len(cas))
 	fps := make(map[string]struct{}, len(cas))
 	for _, ca := range cas {
 		if ca == nil || strings.TrimSpace(ca.Pem) == "" {
 			continue
 		}
+		var parsed []*x509.Certificate
 		rest := []byte(ca.Pem)
 		for len(rest) > 0 {
 			var block *pem.Block
@@ -122,8 +143,12 @@ func (s *OriginCATrustStore) Reload(cas []*pb.TrustedOriginCA) {
 				continue
 			}
 			pool.AddCert(cert)
+			parsed = append(parsed, cert)
 			fp := certSHA256Hex(cert)
 			fps[fp] = struct{}{}
+		}
+		if id := strings.TrimSpace(ca.Id); id != "" && len(parsed) > 0 {
+			certsByID[id] = parsed
 		}
 		if fp := strings.ToLower(strings.TrimSpace(ca.Sha256Fingerprint)); fp != "" {
 			fps[fp] = struct{}{}
@@ -131,7 +156,10 @@ func (s *OriginCATrustStore) Reload(cas []*pb.TrustedOriginCA) {
 	}
 
 	s.mu.Lock()
+	s.systemPool = sysPool
 	s.pool = pool
+	s.certsByID = certsByID
+	s.pinnedPools = make(map[string]*x509.CertPool)
 	s.trustedFPs = fps
 	for fp := range fps {
 		delete(s.rejected, fp)
@@ -147,11 +175,67 @@ func (s *OriginCATrustStore) Reload(cas []*pb.TrustedOriginCA) {
 	}
 }
 
-// RootCAs returns the current immutable *x509.CertPool snapshot.
+// RootCAs returns the current immutable *x509.CertPool snapshot (system + all cluster CAs).
 func (s *OriginCATrustStore) RootCAs() *x509.CertPool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.pool
+}
+
+// RootCAsForPolicy returns the *x509.CertPool matching the requested per-origin
+// CA trust policy and optional pinned CA IDs.
+func (s *OriginCATrustStore) RootCAsForPolicy(policy pb.OriginCATrustPolicy, trustedCAIDs []string) *x509.CertPool {
+	switch policy {
+	case pb.OriginCATrustPolicy_ORIGIN_CA_TRUST_SYSTEM_ONLY:
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.systemPool
+	case pb.OriginCATrustPolicy_ORIGIN_CA_TRUST_PINNED_ONLY:
+		key, sortedIDs := canonicalCAIDsKey(trustedCAIDs)
+		s.mu.RLock()
+		if cached, ok := s.pinnedPools[key]; ok {
+			s.mu.RUnlock()
+			return cached
+		}
+		s.mu.RUnlock()
+
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if cached, ok := s.pinnedPools[key]; ok {
+			return cached
+		}
+		pinned := x509.NewCertPool()
+		for _, id := range sortedIDs {
+			for _, cert := range s.certsByID[id] {
+				pinned.AddCert(cert)
+			}
+		}
+		s.pinnedPools[key] = pinned
+		return pinned
+	default:
+		return s.RootCAs()
+	}
+}
+
+func canonicalCAIDsKey(ids []string) (string, []string) {
+	if len(ids) == 0 {
+		return "", nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	clean := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		clean = append(clean, id)
+	}
+	sort.Strings(clean)
+	return strings.Join(clean, ","), clean
 }
 
 // ListRejected returns a snapshot of observed untrusted/rejected origin certs
@@ -192,11 +276,34 @@ func (s *OriginCATrustStore) ClearRejected(fingerprint string) {
 // with mode="permissive_warning" while allowing the handshake to succeed so
 // operators can trust observed private CAs before enforcing strict TLS.
 func (s *OriginCATrustStore) TLSConfig(originHost, serverName string, insecureSkipVerify bool) *tls.Config {
+	mode := pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_STRICT
+	if insecureSkipVerify {
+		mode = pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_PERMISSIVE_WARN
+	}
+	return s.TLSConfigForOrigin(OriginTLSOptions{
+		OriginHost:    originHost,
+		ServerName:    serverName,
+		VerifyMode:    mode,
+		CATrustPolicy: pb.OriginCATrustPolicy_ORIGIN_CA_TRUST_SYSTEM_AND_CLUSTER,
+	})
+}
+
+// TLSConfigForOrigin builds a *tls.Config enforcing per-origin TLS verification
+// mode (STRICT, PERMISSIVE_WARN, INSECURE) and CA trust scope (SYSTEM_AND_CLUSTER,
+// PINNED_ONLY, SYSTEM_ONLY).
+func (s *OriginCATrustStore) TLSConfigForOrigin(opts OriginTLSOptions) *tls.Config {
+	if opts.VerifyMode == pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_INSECURE {
+		return &tls.Config{
+			ServerName:         opts.ServerName,
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true, //nolint:gosec // explicitly configured per-origin INSECURE mode
+		}
+	}
 	return &tls.Config{
-		ServerName:         serverName,
+		ServerName:         opts.ServerName,
 		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: true, //nolint:gosec // strict X.509 verification is enforced in VerifyConnection when !insecureSkipVerify
-		VerifyConnection:   s.VerifyConnection(originHost, serverName, insecureSkipVerify),
+		InsecureSkipVerify: true, //nolint:gosec // strict X.509 verification is enforced in VerifyConnection
+		VerifyConnection:   s.VerifyConnectionWithOptions(opts),
 	}
 }
 
@@ -204,9 +311,25 @@ func (s *OriginCATrustStore) TLSConfig(originHost, serverName string, insecureSk
 // peer certificates against SystemCertPool + TrustedOriginCAs and captures
 // untrusted issuers/certs into the bounded LRU cache.
 func (s *OriginCATrustStore) VerifyConnection(originHost, sni string, insecureSkipVerify bool) func(tls.ConnectionState) error {
+	mode := pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_STRICT
+	if insecureSkipVerify {
+		mode = pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_PERMISSIVE_WARN
+	}
+	return s.VerifyConnectionWithOptions(OriginTLSOptions{
+		OriginHost:    originHost,
+		ServerName:    sni,
+		VerifyMode:    mode,
+		CATrustPolicy: pb.OriginCATrustPolicy_ORIGIN_CA_TRUST_SYSTEM_AND_CLUSTER,
+	})
+}
+
+// VerifyConnectionWithOptions returns a tls.Config.VerifyConnection callback
+// using the origin's configured CA trust policy, pinned CA IDs, and verify mode.
+func (s *OriginCATrustStore) VerifyConnectionWithOptions(cfg OriginTLSOptions) func(tls.ConnectionState) error {
+	permissive := cfg.VerifyMode == pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_PERMISSIVE_WARN
 	return func(cs tls.ConnectionState) error {
 		if len(cs.PeerCertificates) == 0 {
-			if insecureSkipVerify {
+			if permissive {
 				return nil
 			}
 			return errors.New("proxy: origin presented no TLS certificates")
@@ -218,19 +341,19 @@ func (s *OriginCATrustStore) VerifyConnection(originHost, sni string, insecureSk
 			intermediates.AddCert(ic)
 		}
 
-		verifyName := strings.TrimSpace(sni)
+		verifyName := strings.TrimSpace(cfg.ServerName)
 		if verifyName == "" {
 			verifyName = strings.TrimSpace(cs.ServerName)
 		}
-		if verifyName == "" && originHost != "" {
-			if h, _, err := net.SplitHostPort(originHost); err == nil {
+		if verifyName == "" && cfg.OriginHost != "" {
+			if h, _, err := net.SplitHostPort(cfg.OriginHost); err == nil {
 				verifyName = h
 			} else {
-				verifyName = originHost
+				verifyName = cfg.OriginHost
 			}
 		}
 
-		roots := s.RootCAs()
+		roots := s.RootCAsForPolicy(cfg.CATrustPolicy, cfg.TrustedCAIDs)
 		opts := x509.VerifyOptions{
 			DNSName:       verifyName,
 			Intermediates: intermediates,
@@ -247,12 +370,12 @@ func (s *OriginCATrustStore) VerifyConnection(originHost, sni string, insecureSk
 		// cert if no intermediate/root CA was sent) so the operator can trust it.
 		candidate := selectUntrustedCandidate(cs.PeerCertificates)
 		mode := OriginCAModeRejected
-		if insecureSkipVerify {
+		if permissive {
 			mode = OriginCAModePermissiveWarning
 		}
-		s.recordRejected(candidate, originHost, verifyName, verifyErr.Error(), mode)
+		s.recordRejected(candidate, cfg.OriginHost, verifyName, verifyErr.Error(), mode)
 
-		if insecureSkipVerify {
+		if permissive {
 			return nil
 		}
 		return verifyErr

@@ -4,9 +4,12 @@
 	import { api, ApiError, enc } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
-	import { splitLinesOrCommas } from '$lib/format';
+	import { joinLines, splitLinesOrCommas } from '$lib/format';
 	import {
 		Badge,
+		ByteInput,
+		CodeEditor,
+		CollapsibleSection,
 		DirtyGuard,
 		FilterableSelect,
 		ToggleSwitch,
@@ -23,8 +26,11 @@
 	let { domain, onSaved, onDirtyChange }: Props = $props();
 
 	let wafEnabled = $state(false);
-	let wafParanoia = $state('1');
+	let wafParanoia = $state('0');
 	let wafDetectOnly = $state(false);
+	let wafMaxBodyBytes = $state(0);
+	let wafCustomRulesText = $state('');
+	let customRulesOpen = $state(false);
 	let saving = $state(false);
 	let globalWaf = $state<WAFConfig | null>(null);
 	let initialSnap = $state('');
@@ -36,6 +42,11 @@
 	let addingExcl = $state(false);
 
 	const SENSITIVITY_OPTIONS: SelectOption[] = [
+		{
+			value: '0',
+			label: 'Inherit Cluster Default',
+			description: 'Uses the Global Firewall default sensitivity level'
+		},
 		{
 			value: '1',
 			label: 'Level 1 — Standard (Recommended)',
@@ -58,14 +69,29 @@
 		}
 	];
 
+	function parseCustomRulesLines(text: string): string[] {
+		return text
+			.split('\n')
+			.map((l) => l.trim())
+			.filter((l) => l.length > 0);
+	}
+
 	function snap(): string {
-		return JSON.stringify({ wafEnabled, wafParanoia: Number(wafParanoia), wafDetectOnly });
+		return JSON.stringify({
+			wafEnabled,
+			wafParanoia: Number(wafParanoia) || 0,
+			wafDetectOnly,
+			wafMaxBodyBytes: Number(wafMaxBodyBytes) || 0,
+			wafCustomRules: parseCustomRulesLines(wafCustomRulesText)
+		});
 	}
 
 	function hydrate(d: DomainConfig) {
 		wafEnabled = Boolean(d.waf_enabled);
-		wafParanoia = String(d.waf_paranoia_level || 1);
+		wafParanoia = String(d.waf_paranoia_level ?? 0);
 		wafDetectOnly = Boolean(d.waf_detection_only);
+		wafMaxBodyBytes = d.waf_max_body_bytes ?? 0;
+		wafCustomRulesText = joinLines(d.waf_custom_rules);
 		initialSnap = snap();
 	}
 
@@ -98,15 +124,22 @@
 		)
 	);
 
+	let customRulesCount = $derived(parseCustomRulesLines(wafCustomRulesText).length);
+
 	async function save() {
 		saving = true;
 		try {
-			const updated = await api.put<DomainConfig>(`/api/v1/domains/${enc(domain.domain)}`, {
+			const payload: Record<string, unknown> = {
 				...domain,
 				waf_enabled: wafEnabled,
-				waf_paranoia_level: Number(wafParanoia) || 1,
-				waf_detection_only: wafDetectOnly
-			});
+				waf_paranoia_level: Number(wafParanoia) || 0,
+				waf_detection_only: wafDetectOnly,
+				waf_max_body_bytes: Number(wafMaxBodyBytes) || 0
+			};
+			if (authStore.isAdmin) {
+				payload.waf_custom_rules = parseCustomRulesLines(wafCustomRulesText);
+			}
+			const updated = await api.put<DomainConfig>(`/api/v1/domains/${enc(domain.domain)}`, payload);
 			toastStore.success('Firewall (WAF) settings saved.');
 			onSaved(updated);
 			initialSnap = snap();
@@ -191,17 +224,59 @@
 				/>
 			</div>
 
-			<div class="max-w-md {!wafEnabled ? 'opacity-55' : ''}">
-				<label class="label" for="dwaf-paranoia">Sensitivity Level</label>
-				<FilterableSelect
-					id="dwaf-paranoia"
+			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 {!wafEnabled ? 'opacity-55' : ''}">
+				<div>
+					<label class="label" for="dwaf-paranoia">Sensitivity Level</label>
+					<FilterableSelect
+						id="dwaf-paranoia"
+						disabled={!wafEnabled}
+						bind:value={wafParanoia}
+						options={SENSITIVITY_OPTIONS}
+					/>
+					{#if wafParanoia === '0' && globalWaf}
+						<p class="field-hint">
+							Currently inheriting Global Firewall default: Level {globalWaf.default_paranoia_level || 1}.
+						</p>
+					{/if}
+				</div>
+
+				<ByteInput
+					id="dwaf-max-body"
+					label="WAF Request Body Inspection Cap"
+					bind:value={wafMaxBodyBytes}
+					defaultUnit="MiB"
 					disabled={!wafEnabled}
-					bind:value={wafParanoia}
-					options={SENSITIVITY_OPTIONS}
+					hint="0 inherits Global WAF default (independent of proxy upload limit)"
 				/>
 			</div>
 		</div>
 	</div>
+
+	<!-- Per-Domain Custom SecLang Rules (Admin-only) -->
+	{#if authStore.isAdmin}
+		<CollapsibleSection
+			title="Per-Domain Custom SecLang Rules (Expert)"
+			subtitle="Sandboxed Coraza SecRule directives scoped exclusively to {domain.domain}."
+			summary={customRulesCount > 0 ? `${customRulesCount} custom directive line${customRulesCount === 1 ? '' : 's'}` : 'None configured'}
+			disabled={!wafEnabled}
+			bind:open={customRulesOpen}
+		>
+			<div class="space-y-3">
+				<CodeEditor
+					id="dwaf-custom-rules"
+					label="Custom SecLang Rules (one directive per line)"
+					language="text"
+					rows={6}
+					maxBytes={65536}
+					placeholder={`# Example: block a custom path\nSecRule REQUEST_URI "@beginsWith /internal-debug" "id:100501,phase:1,deny,status:403"`}
+					bind:value={wafCustomRulesText}
+				/>
+				<p class="field-hint">
+					File-loading directives (<code class="font-mono">Include</code>, <code class="font-mono">@inspectFile</code>, <code class="font-mono">SecRemoteRules</code>) are blocked for security.
+				</p>
+			</div>
+		</CollapsibleSection>
+	{/if}
 
 	<!-- Global Firewall Policy & Matching Exclusions -->
 	<div class="card">
@@ -283,7 +358,7 @@
 					</p>
 				{:else}
 					<div class="space-y-2">
-						{#each matchingExclusions as ex}
+						{#each matchingExclusions as ex, idx (`${ex.domain}-${idx}`)}
 							<div
 								class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2"
 								style="background: var(--bg-raised); border-color: var(--border);"

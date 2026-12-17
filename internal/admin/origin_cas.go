@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"sort"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"google.golang.org/protobuf/proto"
 )
 
 // RejectedOriginCAEntry represents an observed untrusted or rejected origin
@@ -51,22 +53,32 @@ type OriginCAFanout interface {
 	ClearRejectedOriginCA(ctx context.Context, fingerprint string)
 }
 
+// OriginTLSSummary summarizes cluster-wide and per-origin TLS verification posture.
+type OriginTLSSummary struct {
+	DefaultMode         string   `json:"default_mode"`
+	PermissiveOrigins   []string `json:"permissive_origins"`
+	InsecureOrigins     []string `json:"insecure_origins"`
+	EnvInsecureFallback bool     `json:"env_insecure_fallback"`
+}
+
 type TrustedOriginCAResponse struct {
-	ID                string `json:"id"`
-	Name              string `json:"name"`
-	PEM               string `json:"pem"`
-	Subject           string `json:"subject"`
-	Issuer            string `json:"issuer"`
-	SHA256Fingerprint string `json:"sha256_fingerprint"`
-	NotBefore         string `json:"not_before,omitempty"`
-	NotAfter          string `json:"not_after,omitempty"`
-	AddedAt           string `json:"added_at,omitempty"`
-	AddedBy           string `json:"added_by,omitempty"`
+	ID                string   `json:"id"`
+	Name              string   `json:"name"`
+	PEM               string   `json:"pem"`
+	Subject           string   `json:"subject"`
+	Issuer            string   `json:"issuer"`
+	SHA256Fingerprint string   `json:"sha256_fingerprint"`
+	NotBefore         string   `json:"not_before,omitempty"`
+	NotAfter          string   `json:"not_after,omitempty"`
+	AddedAt           string   `json:"added_at,omitempty"`
+	AddedBy           string   `json:"added_by,omitempty"`
+	PinnedOrigins     []string `json:"pinned_origins,omitempty"`
 }
 
 type ListTrustedOriginCAsResponse struct {
 	TrustedCAs         []TrustedOriginCAResponse `json:"trusted_cas"`
 	InsecureSkipVerify bool                      `json:"insecure_skip_verify"`
+	OriginTLSSummary   *OriginTLSSummary         `json:"origin_tls_summary,omitempty"`
 }
 
 type CreateTrustedOriginCARequest struct {
@@ -78,10 +90,12 @@ type ListRejectedOriginCAsResponse struct {
 	Rejected           []RejectedOriginCAEntry `json:"rejected"`
 	InsecureSkipVerify bool                    `json:"insecure_skip_verify"`
 	PeerErrors         []OriginCAPeerError     `json:"peer_errors,omitempty"`
+	OriginTLSSummary   *OriginTLSSummary       `json:"origin_tls_summary,omitempty"`
 }
 
 type TrustRejectedOriginCARequest struct {
-	Name string `json:"name,omitempty"`
+	Name           string   `json:"name,omitempty"`
+	PinOriginNames []string `json:"pin_origin_names,omitempty"`
 }
 
 func trustedOriginCAToResponse(ca *pb.TrustedOriginCA) TrustedOriginCAResponse {
@@ -154,11 +168,51 @@ func (h *Handler) findTrustedCAByFingerprint(fp string) (*pb.TrustedOriginCA, bo
 	return nil, false
 }
 
+func (h *Handler) buildOriginTLSSummary() *OriginTLSSummary {
+	defaultMode := "strict"
+	if g := h.store.GetGlobalSettings(); g != nil && g.DefaultOriginTlsVerifyMode != pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_UNSPECIFIED {
+		defaultMode = formatOriginTLSVerifyMode(g.DefaultOriginTlsVerifyMode)
+	} else if h.originTLSInsecure {
+		defaultMode = "insecure"
+	}
+
+	permissive := make([]string, 0)
+	insecure := make([]string, 0)
+	for _, o := range h.store.ListOrigins() {
+		switch o.TlsVerifyMode {
+		case pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_PERMISSIVE_WARN:
+			permissive = append(permissive, o.Name)
+		case pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_INSECURE:
+			insecure = append(insecure, o.Name)
+		}
+	}
+	sort.Strings(permissive)
+	sort.Strings(insecure)
+
+	return &OriginTLSSummary{
+		DefaultMode:         defaultMode,
+		PermissiveOrigins:   permissive,
+		InsecureOrigins:     insecure,
+		EnvInsecureFallback: h.originTLSInsecure,
+	}
+}
+
 func (h *Handler) handleListOriginCAs(w http.ResponseWriter, r *http.Request) {
 	cas := h.store.ListTrustedOriginCAs()
+	pinnedByCA := make(map[string][]string)
+	for _, o := range h.store.ListOrigins() {
+		for _, caID := range o.TrustedCaIds {
+			pinnedByCA[caID] = append(pinnedByCA[caID], o.Name)
+		}
+	}
 	result := make([]TrustedOriginCAResponse, 0, len(cas))
 	for _, ca := range cas {
-		result = append(result, trustedOriginCAToResponse(ca))
+		item := trustedOriginCAToResponse(ca)
+		if origins := pinnedByCA[ca.GetId()]; len(origins) > 0 {
+			sort.Strings(origins)
+			item.PinnedOrigins = origins
+		}
+		result = append(result, item)
 	}
 	sort.Slice(result, func(i, j int) bool {
 		if result[i].Name != result[j].Name {
@@ -169,6 +223,7 @@ func (h *Handler) handleListOriginCAs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ListTrustedOriginCAsResponse{
 		TrustedCAs:         result,
 		InsecureSkipVerify: h.originTLSInsecure,
+		OriginTLSSummary:   h.buildOriginTLSSummary(),
 	})
 }
 
@@ -280,6 +335,7 @@ func (h *Handler) handleListRejectedOriginCAs(w http.ResponseWriter, r *http.Req
 		Rejected:           filtered,
 		InsecureSkipVerify: h.originTLSInsecure,
 		PeerErrors:         peerErrs,
+		OriginTLSSummary:   h.buildOriginTLSSummary(),
 	})
 }
 
@@ -343,6 +399,28 @@ func (h *Handler) handleTrustRejectedOriginCA(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	// Validate optional pin_origin_names before mutating Raft state.
+	var pinOrigins []*pb.OriginServer
+	if len(req.PinOriginNames) > 0 {
+		seen := make(map[string]struct{}, len(req.PinOriginNames))
+		for _, rawOrigin := range req.PinOriginNames {
+			originName := strings.TrimSpace(rawOrigin)
+			if originName == "" {
+				continue
+			}
+			if _, dup := seen[originName]; dup {
+				continue
+			}
+			origin, ok := h.store.GetOrigin(originName)
+			if !ok {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("pin_origin_names: origin %q not found", originName))
+				return
+			}
+			seen[originName] = struct{}{}
+			pinOrigins = append(pinOrigins, origin)
+		}
+	}
+
 	info, _ := GetAuthInfoFromRequest(r)
 	ca := &pb.TrustedOriginCA{
 		Id:                generateOriginCAID(),
@@ -363,5 +441,29 @@ func (h *Handler) handleTrustRejectedOriginCA(w http.ResponseWriter, r *http.Req
 	}
 	h.originCAFanout.ClearRejectedOriginCA(r.Context(), parsedFP)
 
-	writeJSON(w, http.StatusCreated, trustedOriginCAToResponse(ca))
+	var pinnedNames []string
+	for _, existingOrigin := range pinOrigins {
+		updated := proto.Clone(existingOrigin).(*pb.OriginServer)
+		alreadyPinned := false
+		for _, existingID := range updated.TrustedCaIds {
+			if existingID == ca.Id {
+				alreadyPinned = true
+				break
+			}
+		}
+		if !alreadyPinned {
+			updated.TrustedCaIds = append(updated.TrustedCaIds, ca.Id)
+		}
+		if err := h.propose(pb.EntryType_ORIGIN_UPDATE, updated); err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("pin CA to origin %q: %v", updated.Name, err))
+			return
+		}
+		pinnedNames = append(pinnedNames, updated.Name)
+	}
+
+	resp := trustedOriginCAToResponse(ca)
+	if len(pinnedNames) > 0 {
+		resp.PinnedOrigins = pinnedNames
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }

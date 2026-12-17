@@ -15,9 +15,11 @@
 	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
-	import { formatDateTime, formatRelativeTime } from '$lib/format';
+	import { formatBytes, formatDateTime, formatRelativeTime, splitLinesOrCommas } from '$lib/format';
 	import {
 		Badge,
+		ByteInput,
+		CollapsibleSection,
 		DataTable,
 		FilterableMultiSelect,
 		FilterableSelect,
@@ -85,8 +87,19 @@
 	let kDesc = $state('');
 	let kScopes = $state<string[]>(['read']);
 	let kAllowedSites = $state<string[]>([]);
+	let kFetchHostsText = $state('');
+	let kFetchMaxBytes = $state(0);
+	let kFetchOpen = $state(false);
 	let revealedKey = $state<APIKey | null>(null);
 	let copied = $state(false);
+
+	let kFetchSummary = $derived.by(() => {
+		const parts: string[] = [];
+		const hosts = splitLinesOrCommas(kFetchHostsText);
+		if (hosts.length > 0) parts.push(`${hosts.length} host(s)`);
+		if (kFetchMaxBytes > 0) parts.push(formatBytes(kFetchMaxBytes));
+		return parts.length > 0 ? parts.join(' · ') : 'Cluster defaults';
+	});
 
 	let adminTabs = $derived<SectionTabItem[]>(
 		authStore.isAdmin
@@ -238,6 +251,9 @@
 		kDesc = '';
 		kScopes = ['read'];
 		kAllowedSites = [];
+		kFetchHostsText = '';
+		kFetchMaxBytes = 0;
+		kFetchOpen = false;
 		keyModalOpen = true;
 	}
 
@@ -250,15 +266,21 @@
 		}
 		savingKey = true;
 		try {
+			const fetchHosts = splitLinesOrCommas(kFetchHostsText);
 			const created = await api.post<APIKey>('/api/v1/keys', {
 				description: kDesc.trim(),
 				scopes: kScopes,
-				allowed_sites: kScopes.includes('deploy_sites') ? kAllowedSites : []
+				allowed_sites: kScopes.includes('deploy_sites') ? kAllowedSites : [],
+				fetch_allowed_hosts: fetchHosts.length > 0 ? fetchHosts : undefined,
+				fetch_max_response_bytes: kFetchMaxBytes > 0 ? Math.max(0, Number(kFetchMaxBytes) || 0) : undefined
 			});
 			keyModalOpen = false;
 			kDesc = '';
 			kScopes = ['read'];
 			kAllowedSites = [];
+			kFetchHostsText = '';
+			kFetchMaxBytes = 0;
+			kFetchOpen = false;
 			revealedKey = created;
 			toastStore.success('API key generated.');
 			await loadAll();
@@ -492,6 +514,12 @@
 						{#each row.allowed_sites ?? [] as site, idx (`${site}-${idx}`)}
 							<Badge variant="neutral" mono>site:{site}</Badge>
 						{/each}
+						{#if row.fetch_allowed_hosts?.length}
+							<Badge variant="neutral" mono>fetch:{row.fetch_allowed_hosts.length} host(s)</Badge>
+						{/if}
+						{#if row.fetch_max_response_bytes && row.fetch_max_response_bytes > 0}
+							<Badge variant="neutral" mono>fetch≤{formatBytes(row.fetch_max_response_bytes)}</Badge>
+						{/if}
 					</div>
 				</td>
 				<td class="hidden px-4 py-3 text-xs md:table-cell" style="color: var(--text-muted);">
@@ -635,6 +663,35 @@
 				/>
 			</div>
 		{/if}
+
+		<CollapsibleSection
+			title="Fetch Proxy Restrictions (Optional)"
+			subtitle="Narrow allowed outbound fetch hosts or response size for this key (bounded by cluster & node ceilings)."
+			summary={kFetchSummary}
+			bind:open={kFetchOpen}
+		>
+			<div class="space-y-4">
+				<div>
+					<label class="label" for="k-fetch-hosts">Allowed Fetch Hosts</label>
+					<textarea
+						id="k-fetch-hosts"
+						rows="3"
+						class="textarea font-mono text-xs"
+						placeholder="api.example.com&#10;*.cdn.example.com"
+						bind:value={kFetchHostsText}
+					></textarea>
+					<p class="field-hint">One hostname or wildcard per line or comma-separated. Leave empty to inherit cluster policy.</p>
+				</div>
+				<ByteInput
+					id="k-fetch-max"
+					label="Max Fetch Response Size"
+					defaultUnit="MiB"
+					allowZeroDefault
+					hint="0 = inherit node & cluster ceiling."
+					bind:value={kFetchMaxBytes}
+				/>
+			</div>
+		</CollapsibleSection>
 	</form>
 	{#snippet footer()}
 		<button type="button" class="btn btn-secondary" onclick={() => (keyModalOpen = false)}>

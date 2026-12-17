@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	myhttp "github.com/flaron-cdn/flaron/internal/httputil"
 	"github.com/flaron-cdn/flaron/internal/pipeline"
 	"github.com/flaron-cdn/flaron/internal/routectx"
@@ -57,6 +58,17 @@ type DomainInfo struct {
 	OriginTLS                   bool
 	OriginSNI                   string
 	OriginTLSInsecureSkipVerify bool
+	OriginTLSVerifyMode         pb.OriginTLSVerifyMode
+	OriginCATrustPolicy         pb.OriginCATrustPolicy
+	OriginTrustedCAIDs          []string
+	OriginDialTimeout           time.Duration
+	OriginTLSHandshakeTimeout   time.Duration
+	OriginResponseHeaderTimeout time.Duration
+	OriginIdleConnTimeout       time.Duration
+	OriginMaxIdleConnsPerHost   int
+	OriginHTTPProtocol          pb.OriginHTTPProtocol
+	OriginMaxBodyBytes          int64
+	ProxyTimeout                time.Duration
 	Websocket                   bool
 	MaxBodyBytes                int64
 	IPv6Preferred               bool
@@ -64,6 +76,7 @@ type DomainInfo struct {
 	RedirectStatus              int
 	Wildcard                    bool
 	ExtraPorts                  []PortMapping
+	SecurityHeaders             *pb.SecurityHeadersConfig
 }
 
 type DomainStore interface {
@@ -78,6 +91,16 @@ type OriginInfo struct {
 	TLS                   bool
 	SNI                   string
 	TLSInsecureSkipVerify bool
+	TLSVerifyMode         pb.OriginTLSVerifyMode
+	CATrustPolicy         pb.OriginCATrustPolicy
+	TrustedCAIDs          []string
+	DialTimeout           time.Duration
+	TLSHandshakeTimeout   time.Duration
+	ResponseHeaderTimeout time.Duration
+	IdleConnTimeout       time.Duration
+	MaxIdleConnsPerHost   int
+	HTTPProtocol          pb.OriginHTTPProtocol
+	MaxBodyBytes          int64
 }
 
 // OriginResolver resolves a named origin to an OriginInfo. Used when an
@@ -98,12 +121,21 @@ type Config struct {
 	NodeID                      string
 	Logger                      *slog.Logger
 	OriginTLSInsecureSkipVerify bool
+	DefaultOriginTLSVerifyMode  pb.OriginTLSVerifyMode
 }
 
 type transportKey struct {
-	originHost         string
-	serverName         string
-	insecureSkipVerify bool
+	originHost            string
+	serverName            string
+	verifyMode            pb.OriginTLSVerifyMode
+	caTrustPolicy         pb.OriginCATrustPolicy
+	trustedCAIDsKey       string
+	dialTimeout           time.Duration
+	tlsHandshakeTimeout   time.Duration
+	responseHeaderTimeout time.Duration
+	idleConnTimeout       time.Duration
+	maxIdleConnsPerHost   int
+	httpProtocol          pb.OriginHTTPProtocol
 }
 
 type Server struct {
@@ -112,10 +144,12 @@ type Server struct {
 	certs                       CertProvider
 	originResolver              OriginResolver
 	originCATrust               *OriginCATrustStore
+	adminHostMu                 sync.RWMutex
 	adminHost                   string
 	nodeID                      string
 	logger                      *slog.Logger
 	originTLSInsecureSkipVerify bool
+	defaultOriginTLSVerifyMode  atomic.Int32
 	draining                    atomic.Bool
 	defaultMaxBodyBytes         atomic.Int64
 	proxyTimeoutNanos           atomic.Int64
@@ -147,6 +181,16 @@ func New(cfg Config) (*Server, error) {
 			KeepAlive: 30 * time.Second,
 		},
 	}
+
+	defaultMode := cfg.DefaultOriginTLSVerifyMode
+	if defaultMode == pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_UNSPECIFIED {
+		if cfg.OriginTLSInsecureSkipVerify {
+			defaultMode = pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_PERMISSIVE_WARN
+		} else {
+			defaultMode = pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_STRICT
+		}
+	}
+	s.defaultOriginTLSVerifyMode.Store(int32(defaultMode))
 
 	if s.originCATrust != nil {
 		s.originCATrust.AddOnChange(s.ClearTransports)
@@ -249,16 +293,52 @@ func (s *Server) SetProxyTimeout(d time.Duration) {
 	s.proxyTimeoutNanos.Store(int64(d))
 }
 
-func (s *Server) dialOriginContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	timeout := time.Duration(s.proxyTimeoutNanos.Load())
-	if timeout <= 0 {
-		timeout = defaultProxyTimeout
+// SetDefaultOriginTLSVerifyMode updates the cluster default origin TLS verify
+// mode and flushes cached upstream transports so the new policy takes effect immediately.
+func (s *Server) SetDefaultOriginTLSVerifyMode(mode pb.OriginTLSVerifyMode) {
+	if mode == pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_UNSPECIFIED {
+		if s.originTLSInsecureSkipVerify {
+			mode = pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_PERMISSIVE_WARN
+		} else {
+			mode = pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_STRICT
+		}
 	}
-	d := &net.Dialer{
-		Timeout:   timeout,
-		KeepAlive: 30 * time.Second,
+	prev := pb.OriginTLSVerifyMode(s.defaultOriginTLSVerifyMode.Swap(int32(mode)))
+	if prev != mode {
+		s.ClearTransports()
 	}
-	return d.DialContext(ctx, network, addr)
+}
+
+// SetAdminHost updates the admin hostname allowed on port-80 HTTP->HTTPS redirects.
+func (s *Server) SetAdminHost(host string) {
+	norm := myhttp.NormalizeHost(host)
+	s.adminHostMu.Lock()
+	s.adminHost = norm
+	s.adminHostMu.Unlock()
+}
+
+func (s *Server) getAdminHost() string {
+	s.adminHostMu.RLock()
+	h := s.adminHost
+	s.adminHostMu.RUnlock()
+	return h
+}
+
+func (s *Server) dialOriginContextWithTimeout(dialTimeout time.Duration) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		timeout := dialTimeout
+		if timeout <= 0 {
+			timeout = time.Duration(s.proxyTimeoutNanos.Load())
+		}
+		if timeout <= 0 {
+			timeout = defaultProxyTimeout
+		}
+		d := &net.Dialer{
+			Timeout:   timeout,
+			KeepAlive: 30 * time.Second,
+		}
+		return d.DialContext(ctx, network, addr)
+	}
 }
 
 func (s *Server) HTTPSHandler() http.Handler {
@@ -295,7 +375,11 @@ func (s *Server) HTTPSHandler() http.Handler {
 			return
 		}
 
+		// Body size inheritance: Domain -> Origin -> Cluster Default.
 		maxBody := domain.MaxBodyBytes
+		if maxBody <= 0 {
+			maxBody = domain.OriginMaxBodyBytes
+		}
 		if maxBody <= 0 {
 			maxBody = s.defaultMaxBodyBytes.Load()
 		}
@@ -444,7 +528,8 @@ func (s *Server) HTTPHandler() http.Handler {
 			http.Error(w, "Misdirected Request", http.StatusMisdirectedRequest)
 			return
 		}
-		if _, ok := s.lookupDomain(host); !ok && (s.adminHost == "" || !strings.EqualFold(host, s.adminHost)) {
+		adminHost := s.getAdminHost()
+		if _, ok := s.lookupDomain(host); !ok && (adminHost == "" || !strings.EqualFold(host, adminHost)) {
 			http.Error(w, "Misdirected Request", http.StatusMisdirectedRequest)
 			return
 		}
@@ -551,54 +636,132 @@ func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type upstreamTLSOpts struct {
-	serverName         string
-	insecureSkipVerify bool
+	serverName            string
+	verifyMode            pb.OriginTLSVerifyMode
+	caTrustPolicy         pb.OriginCATrustPolicy
+	trustedCAIDs          []string
+	dialTimeout           time.Duration
+	tlsHandshakeTimeout   time.Duration
+	responseHeaderTimeout time.Duration
+	idleConnTimeout       time.Duration
+	maxIdleConnsPerHost   int
+	httpProtocol          pb.OriginHTTPProtocol
 }
 
 func (s *Server) roundTrip(req *http.Request) (*http.Response, error) {
 	opts, _ := req.Context().Value(ctxKeyUpstreamTLS).(upstreamTLSOpts)
-	tr := s.transportForOrigin(req.URL, opts.serverName, opts.insecureSkipVerify)
+	tr := s.transportForOrigin(req.URL, opts)
 	return tr.RoundTrip(req)
 }
 
-func (s *Server) transportForOrigin(target *url.URL, serverName string, insecureSkipVerify bool) *http.Transport {
+func (s *Server) effectiveOriginTLSVerifyMode(mode pb.OriginTLSVerifyMode, legacyInsecure bool) pb.OriginTLSVerifyMode {
+	if mode != pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_UNSPECIFIED {
+		return mode
+	}
+	if legacyInsecure {
+		return pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_PERMISSIVE_WARN
+	}
+	def := pb.OriginTLSVerifyMode(s.defaultOriginTLSVerifyMode.Load())
+	if def != pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_UNSPECIFIED {
+		return def
+	}
+	return pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_STRICT
+}
+
+func (s *Server) transportForOrigin(target *url.URL, opts upstreamTLSOpts) *http.Transport {
 	isHTTPS := target != nil && strings.EqualFold(target.Scheme, "https")
 	originHost := ""
+	serverName := opts.serverName
+	verifyMode := opts.verifyMode
+	caTrustPolicy := opts.caTrustPolicy
+	caKey := ""
 	if !isHTTPS {
 		serverName = ""
-		insecureSkipVerify = false
-	} else if s.originCATrust != nil {
-		originHost = target.Host
+		verifyMode = pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_UNSPECIFIED
+		caTrustPolicy = pb.OriginCATrustPolicy_ORIGIN_CA_TRUST_UNSPECIFIED
+	} else {
+		verifyMode = s.effectiveOriginTLSVerifyMode(verifyMode, false)
+		if s.originCATrust != nil {
+			originHost = target.Host
+		}
+		caKey, _ = canonicalCAIDsKey(opts.trustedCAIDs)
 	}
+
+	tlsHandshakeTimeout := opts.tlsHandshakeTimeout
+	if tlsHandshakeTimeout <= 0 {
+		tlsHandshakeTimeout = 10 * time.Second
+	}
+	idleConnTimeout := opts.idleConnTimeout
+	if idleConnTimeout <= 0 {
+		idleConnTimeout = 90 * time.Second
+	}
+	maxIdlePerHost := opts.maxIdleConnsPerHost
+	if maxIdlePerHost <= 0 {
+		maxIdlePerHost = 16
+	}
+
 	key := transportKey{
-		originHost:         originHost,
-		serverName:         serverName,
-		insecureSkipVerify: insecureSkipVerify,
+		originHost:            originHost,
+		serverName:            serverName,
+		verifyMode:            verifyMode,
+		caTrustPolicy:         caTrustPolicy,
+		trustedCAIDsKey:       caKey,
+		dialTimeout:           opts.dialTimeout,
+		tlsHandshakeTimeout:   tlsHandshakeTimeout,
+		responseHeaderTimeout: opts.responseHeaderTimeout,
+		idleConnTimeout:       idleConnTimeout,
+		maxIdleConnsPerHost:   maxIdlePerHost,
+		httpProtocol:          opts.httpProtocol,
 	}
 	if cached, ok := s.transports.Load(key); ok {
 		return cached.(*http.Transport)
 	}
 
+	forceH2 := opts.httpProtocol != pb.OriginHTTPProtocol_ORIGIN_HTTP_1_1
 	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           s.dialOriginContext,
-		ForceAttemptHTTP2:     true,
+		Proxy:                 nil, // Never inherit ambient HTTP_PROXY env vars for edge-to-origin dials.
+		DialContext:           s.dialOriginContextWithTimeout(opts.dialTimeout),
+		ForceAttemptHTTP2:     forceH2,
 		MaxIdleConns:          128,
-		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
+		MaxIdleConnsPerHost:   maxIdlePerHost,
+		IdleConnTimeout:       idleConnTimeout,
+		TLSHandshakeTimeout:   tlsHandshakeTimeout,
+		ResponseHeaderTimeout: opts.responseHeaderTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+	if opts.httpProtocol == pb.OriginHTTPProtocol_ORIGIN_HTTP_1_1 {
+		tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+	}
 	if isHTTPS {
+		var tlsCfg *tls.Config
 		if s.originCATrust != nil {
-			tr.TLSClientConfig = s.originCATrust.TLSConfig(originHost, serverName, insecureSkipVerify)
-		} else if serverName != "" || insecureSkipVerify {
-			tr.TLSClientConfig = &tls.Config{
-				ServerName:         serverName,
-				InsecureSkipVerify: insecureSkipVerify, //nolint:gosec // explicitly configured per origin
-				MinVersion:         tls.VersionTLS12,
+			tlsCfg = s.originCATrust.TLSConfigForOrigin(OriginTLSOptions{
+				OriginHost:    originHost,
+				ServerName:    serverName,
+				VerifyMode:    verifyMode,
+				CATrustPolicy: caTrustPolicy,
+				TrustedCAIDs:  opts.trustedCAIDs,
+			})
+		} else {
+			insecure := verifyMode == pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_INSECURE ||
+				verifyMode == pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_PERMISSIVE_WARN
+			if serverName != "" || insecure {
+				tlsCfg = &tls.Config{
+					ServerName:         serverName,
+					InsecureSkipVerify: insecure, //nolint:gosec // explicitly configured per origin
+					MinVersion:         tls.VersionTLS12,
+				}
 			}
 		}
+		if opts.httpProtocol == pb.OriginHTTPProtocol_ORIGIN_HTTP_2 {
+			if tlsCfg == nil {
+				tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+			}
+			tlsCfg.NextProtos = []string{"h2"}
+		} else if opts.httpProtocol == pb.OriginHTTPProtocol_ORIGIN_HTTP_1_1 && tlsCfg != nil {
+			tlsCfg.NextProtos = []string{"http/1.1"}
+		}
+		tr.TLSClientConfig = tlsCfg
 	}
 
 	actual, _ := s.transports.LoadOrStore(key, tr)
@@ -724,19 +887,100 @@ func (s *Server) enrichGeoHeaders(r *http.Request, ip string) {
 // so this hook always runs last in PhaseResponseHeaders, overriding anything
 // else in the chain that tried to set the same headers.
 func SecurityHeadersHook() pipeline.Hook {
+	return SecurityHeadersHookWithStore(nil)
+}
+
+// SecurityHeadersHookWithStore returns the security headers pipeline hook with
+// optional per-domain SecurityHeadersConfig overrides looked up from store.
+func SecurityHeadersHookWithStore(store DomainStore) pipeline.Hook {
 	return pipeline.Hook{
 		Name:     "security_headers",
 		Owner:    "proxy",
 		Phase:    pipeline.PhaseResponseHeaders,
 		Priority: 99,
 		Fn: func(snap *pipeline.ResponseSnapshot) error {
-			h := snap.Headers()
-			h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
-			h.Set("X-Content-Type-Options", "nosniff")
-			h.Set("X-Frame-Options", "SAMEORIGIN")
-			h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+			var cfg *pb.SecurityHeadersConfig
+			if store != nil && snap.Request() != nil {
+				host := myhttp.NormalizeHost(snap.Request().Host)
+				if d, ok := lookupDomainInStore(store, host); ok && d != nil {
+					cfg = d.SecurityHeaders
+				}
+			}
+			applySecurityHeaders(snap.Headers(), cfg)
 			return nil
 		},
+	}
+}
+
+func lookupDomainInStore(store DomainStore, host string) (*DomainInfo, bool) {
+	if store == nil || host == "" {
+		return nil, false
+	}
+	if d, ok := store.LookupDomain(host); ok {
+		return d, true
+	}
+	if parts := strings.SplitN(host, ".", 2); len(parts) == 2 {
+		if d, ok := store.LookupDomain("*." + parts[1]); ok {
+			return d, true
+		}
+	}
+	return nil, false
+}
+
+func applySecurityHeaders(h http.Header, cfg *pb.SecurityHeadersConfig) {
+	if cfg != nil && cfg.Enabled == pb.TriState_TRI_STATE_DISABLED {
+		return
+	}
+
+	// Strict-Transport-Security
+	maxAge := int32(63072000)
+	includeSub := true
+	preload := true
+	if cfg != nil {
+		if cfg.HstsMaxAgeSeconds < 0 {
+			maxAge = -1
+		} else if cfg.HstsMaxAgeSeconds > 0 {
+			maxAge = cfg.HstsMaxAgeSeconds
+		}
+		if cfg.HstsIncludeSubdomains == pb.TriState_TRI_STATE_DISABLED {
+			includeSub = false
+		}
+		if cfg.HstsPreload == pb.TriState_TRI_STATE_DISABLED {
+			preload = false
+		}
+	}
+	if maxAge >= 0 {
+		hsts := fmt.Sprintf("max-age=%d", maxAge)
+		if includeSub {
+			hsts += "; includeSubDomains"
+		}
+		if preload {
+			hsts += "; preload"
+		}
+		h.Set("Strict-Transport-Security", hsts)
+	}
+
+	// X-Content-Type-Options
+	if cfg == nil || cfg.Nosniff != pb.TriState_TRI_STATE_DISABLED {
+		h.Set("X-Content-Type-Options", "nosniff")
+	}
+
+	// X-Frame-Options
+	xfo := "SAMEORIGIN"
+	if cfg != nil && strings.TrimSpace(cfg.XFrameOptions) != "" {
+		xfo = strings.TrimSpace(cfg.XFrameOptions)
+	}
+	if !strings.EqualFold(xfo, "NONE") {
+		h.Set("X-Frame-Options", xfo)
+	}
+
+	// Referrer-Policy
+	rp := "strict-origin-when-cross-origin"
+	if cfg != nil && strings.TrimSpace(cfg.ReferrerPolicy) != "" {
+		rp = strings.TrimSpace(cfg.ReferrerPolicy)
+	}
+	if !strings.EqualFold(rp, "NONE") {
+		h.Set("Referrer-Policy", rp)
 	}
 }
 
@@ -846,9 +1090,21 @@ func upstreamSNI(r *http.Request, domain *DomainInfo) string {
 func (s *Server) resolveProxyTarget(r *http.Request, domain *DomainInfo) (*url.URL, upstreamTLSOpts, bool) {
 	d := routectx.FromRequest(r)
 	if d == nil || !d.HasOrigin || d.OriginName == "" {
+		dialTimeout := domain.ProxyTimeout
+		if dialTimeout <= 0 {
+			dialTimeout = domain.OriginDialTimeout
+		}
 		return s.resolveDomainOrigin(r, domain), upstreamTLSOpts{
-			serverName:         upstreamSNI(r, domain),
-			insecureSkipVerify: domain.OriginTLSInsecureSkipVerify || s.originTLSInsecureSkipVerify,
+			serverName:            upstreamSNI(r, domain),
+			verifyMode:            s.effectiveOriginTLSVerifyMode(domain.OriginTLSVerifyMode, domain.OriginTLSInsecureSkipVerify),
+			caTrustPolicy:         domain.OriginCATrustPolicy,
+			trustedCAIDs:          domain.OriginTrustedCAIDs,
+			dialTimeout:           dialTimeout,
+			tlsHandshakeTimeout:   domain.OriginTLSHandshakeTimeout,
+			responseHeaderTimeout: domain.OriginResponseHeaderTimeout,
+			idleConnTimeout:       domain.OriginIdleConnTimeout,
+			maxIdleConnsPerHost:   domain.OriginMaxIdleConnsPerHost,
+			httpProtocol:          domain.OriginHTTPProtocol,
 		}, true
 	}
 	if s.originResolver == nil {
@@ -866,9 +1122,21 @@ func (s *Server) resolveProxyTarget(r *http.Request, domain *DomainInfo) (*url.U
 	if sni == "" {
 		sni = upstreamSNI(r, domain)
 	}
+	dialTimeout := domain.ProxyTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = info.DialTimeout
+	}
 	return originInfoURL(info), upstreamTLSOpts{
-		serverName:         sni,
-		insecureSkipVerify: info.TLSInsecureSkipVerify || s.originTLSInsecureSkipVerify,
+		serverName:            sni,
+		verifyMode:            s.effectiveOriginTLSVerifyMode(info.TLSVerifyMode, info.TLSInsecureSkipVerify),
+		caTrustPolicy:         info.CATrustPolicy,
+		trustedCAIDs:          info.TrustedCAIDs,
+		dialTimeout:           dialTimeout,
+		tlsHandshakeTimeout:   info.TLSHandshakeTimeout,
+		responseHeaderTimeout: info.ResponseHeaderTimeout,
+		idleConnTimeout:       info.IdleConnTimeout,
+		maxIdleConnsPerHost:   info.MaxIdleConnsPerHost,
+		httpProtocol:          info.HTTPProtocol,
 	}, true
 }
 

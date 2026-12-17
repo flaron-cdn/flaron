@@ -63,7 +63,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-var Version = "dev"
+var (
+	Version         = "dev"
+	processLogLevel = new(slog.LevelVar)
+	envLogLevel     = slog.LevelInfo
+)
 
 func main() {
 	if len(os.Args) < 2 {
@@ -138,17 +142,10 @@ Environment variables:
 }
 
 func setupLogger() *slog.Logger {
-	level := slog.LevelInfo
-	switch strings.ToLower(envOr("FLARON_LOG_LEVEL", "info")) {
-	case "debug":
-		level = slog.LevelDebug
-	case "warn":
-		level = slog.LevelWarn
-	case "error":
-		level = slog.LevelError
-	}
+	envLogLevel = parseLogLevel(envOr("FLARON_LOG_LEVEL", "info"), slog.LevelInfo)
+	processLogLevel.Set(envLogLevel)
 
-	opts := &slog.HandlerOptions{Level: level}
+	opts := &slog.HandlerOptions{Level: processLogLevel}
 
 	var handler slog.Handler
 	if envOr("FLARON_LOG_FORMAT", "json") == "text" {
@@ -762,8 +759,27 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	node.SyncPeerFilter()
 
 	syncAuroraStore(node, p.auroraStore, logger)
-	syncWAFConfig(node, p.wafMiddleware, logger)
-	syncHealthChecker(node, p.healthChecker, logger)
+	reloadWAF := syncWAFConfig(node, p.wafMiddleware, logger)
+	rebuildHC := func() {
+		rebuildHealthChecker(node.Store(), p.healthChecker, p.defaultOriginTLSMode, p.ipv6EgressCapable)
+	}
+	rebuildHC()
+	node.FSM().SetDomainConfigChangeFunc(func(domain string, _ *pb.DomainConfig) {
+		rebuildHC()
+		reloadWAF()
+		logger.Debug("synced health checks and WAF after domain change", "domain", domain)
+	})
+	node.FSM().SetOriginChangeFunc(func(name string, _ *pb.OriginServer) {
+		p.proxySrv.ClearTransports()
+		if p.shieldVerifier != nil {
+			p.shieldVerifier.ClearTransports()
+		}
+		if p.healthChecker != nil {
+			p.healthChecker.ClearTransports()
+		}
+		rebuildHC()
+		logger.Debug("cleared origin transports and synced health checks after origin change", "origin", name)
+	})
 	syncHaloStore(node, p.haloStore, logger)
 	syncShieldStore(node, p.shieldStore, p.cachePolicyStore, logger)
 	syncMitigations(node, p.mitigationStore, logger)
@@ -771,7 +787,14 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	syncFlareStore(node, p.coronaRuntime, p.flareStore, logger)
 	syncTrustedOriginCAs(node, p.originCATrust, logger)
 
-	dnsSrv := setupDNS(node, logger, geoReader, p.healthChecker)
+	envGeoDNSHealth := envOr("ENABLE_GEODNS_HEALTH_CHECK", "true") == "true"
+	geoDNSHealthEnabled := &atomic.Bool{}
+	initialGeoDNSHealth := envGeoDNSHealth
+	if gs := node.Store().GetGlobalSettings(); gs != nil {
+		initialGeoDNSHealth = resolveTriState(gs.GeodnsHealthCheckEnabled, envGeoDNSHealth)
+	}
+	geoDNSHealthEnabled.Store(initialGeoDNSHealth)
+	dnsSrv := setupDNS(node, logger, geoReader, p.healthChecker, geoDNSHealthEnabled)
 
 	acmeMgr, err := setupACME(node, logger, cs, nodeID, dataDir, clusterTLS)
 	if err != nil {
@@ -857,54 +880,74 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		return err
 	}
 
-	// Wire live GlobalSettings hot-reload across all 14 fields + signing key rotation.
+	adminSrv.finalize()
+
+	initialAdminHost := strings.TrimSpace(os.Getenv("FLARON_ADMIN_HOST"))
+	if gs := node.Store().GetGlobalSettings(); gs != nil && strings.TrimSpace(gs.AdminHost) != "" {
+		initialAdminHost = strings.TrimSpace(gs.AdminHost)
+	}
+	hr := &hostRouter{
+		adminHost:    initialAdminHost,
+		adminHandler: adminSrv.publicHandler,
+		proxyHandler: p.httpsServer.Handler,
+	}
+	p.httpsServer.Handler = hr
+	if initialAdminHost != "" {
+		logger.Info("admin UI host-routed on HTTPS", "admin_host", initialAdminHost)
+		ensureAdminHostCert(cs, initialAdminHost, logger)
+	}
+
+	// Wire live GlobalSettings and local EdgeNode hot-reload across all runtime components.
 	signingSecret := os.Getenv("FLARON_ADMIN_SECRET")
 	if signingSecret == "" {
 		signingSecret = secret
 	}
 	reloader := &runtimeReloader{
-		node:              node,
-		dataDir:           dataDir,
-		defaultSigningKey: deriveKey(signingSecret, "session"),
-		proxySrv:          p.proxySrv,
-		wafMW:             p.wafMiddleware,
-		healthChecker:     p.healthChecker,
-		analyticsEngine:   p.analyticsEngine,
-		acmeMgr:           acmeMgr,
-		adminAuth:         adminSrv.auth,
-		adminSession:      adminSrv.session,
-		adminMiddleware:   adminSrv.middleware,
-		optional:          optSvcs,
-		logger:            logger.With("component", "settings-reloader"),
+		node:                    node,
+		nodeID:                  nodeID,
+		dataDir:                 dataDir,
+		defaultSigningKey:       deriveKey(signingSecret, "session"),
+		certStore:               cs,
+		hostRouter:              hr,
+		proxySrv:                p.proxySrv,
+		wafMW:                   p.wafMiddleware,
+		healthChecker:           p.healthChecker,
+		shieldVerifier:          p.shieldVerifier,
+		responseCache:           p.responseCache,
+		probeInjector:           p.probeInjector,
+		analyticsEngine:         p.analyticsEngine,
+		acmeMgr:                 acmeMgr,
+		adminAuth:               adminSrv.auth,
+		adminSession:            adminSrv.session,
+		adminMiddleware:         adminSrv.middleware,
+		optional:                optSvcs,
+		geoDNSHealthEnabled:     geoDNSHealthEnabled,
+		defaultOriginTLSMode:    p.defaultOriginTLSMode,
+		ipv6EgressCapable:       p.ipv6EgressCapable,
+		logLevelVar:             processLogLevel,
+		envLogLevel:             envLogLevel,
+		envOriginTLSInsecure:    p.originTLSInsecure,
+		envCacheEnabled:         envOr("ENABLE_PROXY_CACHE", "true") == "true",
+		envCacheMaxBytes:        envInt64("FLARON_CACHE_MAX_BYTES", cache.DefaultConfig().MaxTotalSize),
+		envCacheMaxEntryBytes:   envInt64("FLARON_CACHE_MAX_ENTRY_BYTES", cache.DefaultConfig().MaxEntrySize),
+		envSpeedProbesEnabled:   envOr("ENABLE_SPEED_PROBES", "true") == "true",
+		envWebrtcProbesEnabled:  envOr("ENABLE_WEBRTC_PROBES", "true") == "true",
+		envRumCollectionEnabled: envOr("ENABLE_RUM_COLLECTION", "true") == "true",
+		envFetchProxyEnabled:    envOr("ENABLE_FETCH_PROXY", "true") == "true",
+		envProbeInjectEnabled:   envOr("ENABLE_PROBE_INJECT", "true") == "true",
+		envGeoDNSHealthEnabled:  envGeoDNSHealth,
+		rebuildHealthChecks:     rebuildHC,
+		logger:                  logger.With("component", "settings-reloader"),
 	}
 	reloader.Apply(node.Store().GetGlobalSettings())
-	node.FSM().SetGlobalSettingsChangeFunc(reloader.Apply)
-
-	adminSrv.finalize()
-
-	if adminHost := os.Getenv("FLARON_ADMIN_HOST"); adminHost != "" {
-		p.httpsServer.Handler = &hostRouter{
-			adminHost:    adminHost,
-			adminHandler: adminSrv.publicHandler,
-			proxyHandler: p.httpsServer.Handler,
-		}
-		logger.Info("admin UI host-routed on HTTPS", "admin_host", adminHost)
-
-		// Issue a self-signed cert for the admin hostname so TLS handshakes succeed.
-		if _, err := cs.Get(adminHost); err != nil {
-			selfSigned := acme.NewSelfSignedIssuer(365 * 24 * time.Hour)
-			bundle, issueErr := selfSigned.Issue(context.Background(), adminHost, nil)
-			if issueErr != nil {
-				logger.Warn("failed to issue self-signed cert for admin host", "host", adminHost, "error", issueErr)
-			} else {
-				if _, putErr := cs.Put(adminHost, bundle); putErr != nil {
-					logger.Warn("failed to store admin host cert", "host", adminHost, "error", putErr)
-				} else {
-					logger.Info("issued self-signed cert for admin host", "host", adminHost)
-				}
-			}
+	if localEdge, ok := node.Store().GetEdgeNode(nodeID); ok {
+		reloader.ApplyEdgeNode(localEdge)
+		if os.Getenv("FLARON_DRAIN_ON_START") == "true" {
+			p.proxySrv.SetDraining(true)
 		}
 	}
+	node.FSM().SetGlobalSettingsChangeFunc(reloader.Apply)
+	node.FSM().SetEdgeNodeChangeFunc(reloader.ApplyEdgeNode)
 
 	p.start(g, ctx, logger)
 	g.Go(func() error { return dnsSrv.Start(ctx) })
@@ -1137,10 +1180,8 @@ func attemptRegister(ctx context.Context, node *cluster.Node, client *http.Clien
 // directly via Raft. The leader stamps its own nodeID as the cert_cn since
 // there's no TLS peer cert to derive from on the in-process path.
 func registerViaApply(node *cluster.Node, req cluster.RegisterRequest) error {
-	if existing, ok := node.GetEdgeNode(req.NodeID); ok {
-		req = req.MergeExistingRegion(existing)
-	}
-	if err := node.RegisterEdgeNode(req.ToEdgeNode(req.NodeID)); err != nil {
+	existing, _ := node.GetEdgeNode(req.NodeID)
+	if err := node.RegisterEdgeNode(req.MergeExistingNodeConfig(existing, req.NodeID)); err != nil {
 		return fmt.Errorf("leader apply: %w", err)
 	}
 	return nil
@@ -1227,37 +1268,41 @@ func setupCerts(node *cluster.Node, logger *slog.Logger, secret, dataDir string,
 }
 
 type proxySetup struct {
-	httpsServer       *http.Server
-	httpServer        *http.Server
-	proxySrv          *proxy.Server
-	httpsAddr         string
-	httpAddr          string
-	tlsConfig         *tls.Config
-	healthChecker     *proxy.HealthChecker
-	analyticsEngine   *analytics.Engine
-	analyticsDB       *bolt.DB
-	wafMiddleware     *waf.Middleware
-	auroraStore       *aurora.Store
-	haloStore         *halo.Store
-	shieldStore       *shield.Store
-	shieldMW          *shield.Shield
-	mitigationStore   *shield.MitigationStore
-	clusterRL         *shield.ClusterRateCoordinator
-	asnReader         *analytics.ASNReader
-	responseCache     *cache.Cache
-	cachePolicyStore  *cache.PolicyStore
-	coronaRuntime     *corona.Runtime
-	flareStore        *corona.FlareStore
-	sparkStore        *spark.Store
-	plasmaStore       *plasma.Store
-	demuxDelegate     *cluster.DemuxDelegate
-	plasmaGossip      *cluster.Gossip
-	extraPorts        []int32
-	httpsHandler      http.Handler
-	originCATrust     *proxy.OriginCATrustStore
-	originTLSInsecure bool
-	nebulaPuller      *nebulaPullerHolder
-	nebulaHits        *nebula.HitCounter
+	httpsServer          *http.Server
+	httpServer           *http.Server
+	proxySrv             *proxy.Server
+	httpsAddr            string
+	httpAddr             string
+	tlsConfig            *tls.Config
+	healthChecker        *proxy.HealthChecker
+	analyticsEngine      *analytics.Engine
+	analyticsDB          *bolt.DB
+	wafMiddleware        *waf.Middleware
+	auroraStore          *aurora.Store
+	haloStore            *halo.Store
+	shieldStore          *shield.Store
+	shieldMW             *shield.Shield
+	shieldVerifier       *shield.OriginVerifier
+	mitigationStore      *shield.MitigationStore
+	clusterRL            *shield.ClusterRateCoordinator
+	asnReader            *analytics.ASNReader
+	responseCache        *cache.Cache
+	cachePolicyStore     *cache.PolicyStore
+	probeInjector        *dynamicProbeInjector
+	coronaRuntime        *corona.Runtime
+	flareStore           *corona.FlareStore
+	sparkStore           *spark.Store
+	plasmaStore          *plasma.Store
+	demuxDelegate        *cluster.DemuxDelegate
+	plasmaGossip         *cluster.Gossip
+	extraPorts           []int32
+	httpsHandler         http.Handler
+	originCATrust        *proxy.OriginCATrustStore
+	originTLSInsecure    bool
+	defaultOriginTLSMode *atomic.Int32
+	ipv6EgressCapable    *atomic.Bool
+	nebulaPuller         *nebulaPullerHolder
+	nebulaHits           *nebula.HitCounter
 }
 
 // nebulaPullerHolder bridges nebula.Middleware (built during setupProxy) to
@@ -1383,16 +1428,32 @@ func (p *proxySetup) startAnalytics(g *errgroup.Group, ctx context.Context, logg
 }
 
 func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, geoReader *dns.GeoReader, nodeID, dataDir, secret string, secretStore *secrets.Store, snowflakeGen *edgeops.SnowflakeGenerator, metricsCollector *metrics.Collector, nebulaStore *nebulastore.Store) (*proxySetup, error) {
+	globalSettings := node.Store().GetGlobalSettings()
+	localEdge, _ := node.Store().GetEdgeNode(nodeID)
+
 	originTLSInsecure := envOr("FLARON_ORIGIN_TLS_INSECURE", "false") == "true"
 	if originTLSInsecure {
-		logger.Warn("FLARON_ORIGIN_TLS_INSECURE=true: origin TLS verification is running in permissive warning mode — trust observed private CAs and disable for strict verification")
+		logger.Warn("FLARON_ORIGIN_TLS_INSECURE=true: origin TLS verification falls back to permissive warning mode when cluster default is unset — configure default_origin_tls_verify_mode in Settings or per-origin TLS policies")
 	}
+	defaultOriginTLSMode := &atomic.Int32{}
+	initialTLSMode := effectiveDefaultOriginTLSMode(globalSettings, originTLSInsecure)
+	defaultOriginTLSMode.Store(int32(initialTLSMode))
+
+	ipv6EgressCapable := &atomic.Bool{}
+	ipv6EgressCapable.Store(localEdge == nil || localEdge.Ipv6EgressCapable != pb.TriState_TRI_STATE_DISABLED)
+
 	originCATrust := proxy.NewOriginCATrustStore(nodeID)
 	domainStore := &proxyDomainStore{
 		store:                   node.Store(),
 		originTLSInsecureVerify: originTLSInsecure,
+		ipv6EgressCapable:       ipv6EgressCapable,
 	}
 	certProvider := &proxyCertProvider{store: cs}
+
+	initialAdminHost := strings.TrimSpace(os.Getenv("FLARON_ADMIN_HOST"))
+	if globalSettings != nil && strings.TrimSpace(globalSettings.AdminHost) != "" {
+		initialAdminHost = strings.TrimSpace(globalSettings.AdminHost)
+	}
 
 	var proxyGeo proxy.GeoResolver
 	if geoReader != nil {
@@ -1404,58 +1465,73 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		Certs:                       certProvider,
 		OriginResolver:              domainStore,
 		OriginCATrust:               originCATrust,
-		AdminHost:                   os.Getenv("FLARON_ADMIN_HOST"),
+		AdminHost:                   initialAdminHost,
 		NodeID:                      nodeID,
 		Logger:                      logger.With("component", "proxy"),
 		OriginTLSInsecureSkipVerify: originTLSInsecure,
+		DefaultOriginTLSVerifyMode:  initialTLSMode,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create proxy: %w", err)
 	}
-	if os.Getenv("FLARON_DRAIN_ON_START") == "true" {
+	if os.Getenv("FLARON_DRAIN_ON_START") == "true" || (localEdge != nil && localEdge.Draining) {
 		proxySrv.SetDraining(true)
 		logger.Info("node starting in draining mode (health.edge.internal will return 503)")
 	}
 
-	var wafMW *waf.Middleware
-	if envOr("ENABLE_WAF", "true") == "true" {
-		wafBodyLimit := envInt64("FLARON_WAF_MAX_BODY_BYTES", waf.DefaultRequestBodyLimit)
-		w, err := waf.NewMiddleware(waf.Config{
-			DomainConfig:     &storeWAFConfig{store: node.Store()},
-			AuditLogger:      &slogAuditLogger{logger: logger.With("component", "waf-audit")},
-			Logger:           logger.With("component", "waf"),
-			CRSPath:          os.Getenv("FLARON_CRS_PATH"),
-			RequestBodyLimit: wafBodyLimit,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("create waf middleware: %w", err)
-		}
-		wafMW = w
-		logger.Info("waf enabled", "max_body_bytes", wafBodyLimit)
+	// Always initialize WAF middleware so Raft WAFConfig can toggle global_enabled
+	// live without a process restart (ENABLE_WAF acts as fallback only when Raft
+	// WAFConfig has never been saved).
+	wafBodyLimit := envInt64("FLARON_WAF_MAX_BODY_BYTES", waf.DefaultRequestBodyLimit)
+	wafMW, err := waf.NewMiddleware(waf.Config{
+		DomainConfig:     &storeWAFConfig{store: node.Store()},
+		AuditLogger:      &slogAuditLogger{logger: logger.With("component", "waf-audit")},
+		Logger:           logger.With("component", "waf"),
+		CRSPath:          os.Getenv("FLARON_CRS_PATH"),
+		RequestBodyLimit: wafBodyLimit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create waf middleware: %w", err)
 	}
+	logger.Info("waf initialized", "default_max_body_bytes", wafBodyLimit)
 
+	// Always initialize edge cache so GlobalSettings.ProxyCacheEnabled and per-node
+	// EdgeNode cache controls can toggle and resize live without a process restart.
 	cachePolicyStore := cache.NewPolicyStore()
-	var responseCache *cache.Cache
-	var cacheChecker *storeCacheChecker
-	if envOr("ENABLE_PROXY_CACHE", "true") == "true" {
-		cacheCfg := cache.DefaultConfig()
-		if v := envInt64("FLARON_CACHE_MAX_BYTES", 0); v > 0 {
-			cacheCfg.MaxTotalSize = v
-		}
-		if v := envInt64("FLARON_CACHE_MAX_ENTRY_BYTES", 0); v > 0 {
-			cacheCfg.MaxEntrySize = v
-		}
-		responseCache = cache.New(cacheCfg)
-		responseCache.SetPolicyStore(cachePolicyStore)
-		responseCache.SetAuthChecker(func(r *http.Request) bool {
-			return shield.IsAuthenticated(r.Context())
-		})
-		cacheChecker = &storeCacheChecker{store: node.Store()}
-		logger.Info("proxy cache enabled",
-			"max_total_bytes", cacheCfg.MaxTotalSize,
-			"max_entry_bytes", cacheCfg.MaxEntrySize,
-		)
+	cacheCfg := cache.DefaultConfig()
+	if v := envInt64("FLARON_CACHE_MAX_BYTES", 0); v > 0 {
+		cacheCfg.MaxTotalSize = v
 	}
+	if v := envInt64("FLARON_CACHE_MAX_ENTRY_BYTES", 0); v > 0 {
+		cacheCfg.MaxEntrySize = v
+	}
+	if localEdge != nil {
+		if localEdge.CacheMaxBytes > 0 {
+			cacheCfg.MaxTotalSize = localEdge.CacheMaxBytes
+		}
+		if localEdge.CacheMaxEntryBytes > 0 {
+			cacheCfg.MaxEntrySize = localEdge.CacheMaxEntryBytes
+		}
+	}
+	responseCache := cache.New(cacheCfg)
+	cacheEnabled := envOr("ENABLE_PROXY_CACHE", "true") == "true"
+	if globalSettings != nil {
+		cacheEnabled = resolveTriState(globalSettings.ProxyCacheEnabled, cacheEnabled)
+	}
+	if localEdge != nil {
+		cacheEnabled = resolveTriState(localEdge.CacheEnabled, cacheEnabled)
+	}
+	responseCache.SetGlobalEnabled(cacheEnabled)
+	responseCache.SetPolicyStore(cachePolicyStore)
+	responseCache.SetAuthChecker(func(r *http.Request) bool {
+		return shield.IsAuthenticated(r.Context())
+	})
+	cacheChecker := &storeCacheChecker{store: node.Store()}
+	logger.Info("proxy cache initialized",
+		"enabled", cacheEnabled,
+		"max_total_bytes", cacheCfg.MaxTotalSize,
+		"max_entry_bytes", cacheCfg.MaxEntrySize,
+	)
 
 	asnReader := openASNReader(logger)
 	shieldStore := shield.NewStore()
@@ -1468,9 +1544,23 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		Resolver: &shieldOriginResolver{
 			store:                   node.Store(),
 			originTLSInsecureVerify: originTLSInsecure,
+			ipv6EgressCapable:       ipv6EgressCapable,
 		},
-		HTTPClient: newShieldOriginHTTPClient(originCATrust, originTLSInsecure, 3*time.Second),
+		TLSConfigBuilder: func(target shield.OriginTarget, originHost, sni string) *tls.Config {
+			mode := target.TLSVerifyMode
+			if mode == pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_UNSPECIFIED {
+				mode = pb.OriginTLSVerifyMode(defaultOriginTLSMode.Load())
+			}
+			return originCATrust.TLSConfigForOrigin(proxy.OriginTLSOptions{
+				OriginHost:    originHost,
+				ServerName:    sni,
+				VerifyMode:    mode,
+				CATrustPolicy: target.CATrustPolicy,
+				TrustedCAIDs:  target.TrustedCAIDs,
+			})
+		},
 	})
+	originCATrust.AddOnChange(shieldVerifier.ClearTransports)
 	shieldSecret := resolveShieldSecret(secret)
 	shieldMW := shield.New(shield.Config{
 		Store:               shieldStore,
@@ -1487,13 +1577,20 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		logger.Info("shield initialized with dedicated FLARON_SHIELD_SECRET")
 	}
 
-	var probeInjector *probe.Injector
-	if envOr("ENABLE_PROBE_INJECT", "true") == "true" {
-		probeInjector = probe.NewInjector(&storeProbeConfig{store: node.Store()}, os.Getenv("FLARON_PROBE_HOST"))
-		logger.Info("probe injection enabled")
+	probeEnabled := envOr("ENABLE_PROBE_INJECT", "true") == "true"
+	probeHost := strings.TrimSpace(os.Getenv("FLARON_PROBE_HOST"))
+	if globalSettings != nil {
+		probeEnabled = resolveTriState(globalSettings.ProbeInjectEnabled, probeEnabled)
+		if strings.TrimSpace(globalSettings.ProbeHost) != "" {
+			probeHost = strings.TrimSpace(globalSettings.ProbeHost)
+		}
 	}
+	probeInjector := newDynamicProbeInjector(&storeProbeConfig{store: node.Store()}, probeEnabled, probeHost)
+	logger.Info("probe injection initialized", "enabled", probeEnabled, "probe_host", probeHost)
 
 	healthChecker := proxy.NewHealthChecker(proxy.HealthCheckConfig{})
+	healthChecker.SetOriginCATrust(originCATrust)
+	originCATrust.AddOnChange(healthChecker.ClearTransports)
 
 	analyticsEngine := analytics.New(analytics.Config{
 		Logger: logger.With("component", "analytics"),
@@ -1582,15 +1679,17 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 	beamClient := beam.NewClient(beam.Config{})
 	edgeReg := &coronaEdgeRegistry{store: node.Store()}
 	coronaRT.SetHostAPIConfig(corona.HostAPIConfig{
-		BeamClient:    beamClient,
-		Secrets:       secretStore,
-		Snowflake:     snowflakeGen,
-		SparkStore:    sparkStore,
-		PlasmaStore:   plasmaStore,
-		EdgeRegistry:  edgeReg,
-		NodeID:        nodeID,
-		PullTLSConfig: nil, // uses system roots; cluster certs are publicly trusted
-		Logger:        logger.With("component", "corona-host"),
+		BeamClient:           beamClient,
+		BeamAllowedHosts:     func() []string { return effectiveFetchAllowedHosts(node.Store().GetGlobalSettings()) },
+		BeamMaxResponseBytes: func() int64 { return effectiveFetchMaxResponseBytes(node.Store().GetGlobalSettings()) },
+		Secrets:              secretStore,
+		Snowflake:            snowflakeGen,
+		SparkStore:           sparkStore,
+		PlasmaStore:          plasmaStore,
+		EdgeRegistry:         edgeReg,
+		NodeID:               nodeID,
+		PullTLSConfig:        nil, // uses system roots; cluster certs are publicly trusted
+		Logger:               logger.With("component", "corona-host"),
 	})
 
 	flareStore := corona.NewFlareStore()
@@ -1655,7 +1754,7 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 	// WebSocket bypass is wrapped OUTSIDE the pipeline so WS hijacks
 	// don't traverse the response router (which doesn't implement
 	// http.Hijacker for the body capture path).
-	httpsHandler := buildEdgePipelineFull(
+	httpsHandler := buildEdgePipelineWithStore(
 		analyticsEngine,
 		geoReader,
 		asnReader,
@@ -1667,7 +1766,8 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		responseCache,
 		cacheChecker,
 		nebulaMW,
-		probeInjector,
+		probeInjector.Wrap,
+		domainStore,
 		proxySrv.HTTPSHandler(),
 		logger.With("component", "pipeline"),
 	)
@@ -1689,35 +1789,39 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 			ReadTimeout:  5 * time.Second,
 			WriteTimeout: 5 * time.Second,
 		},
-		proxySrv:          proxySrv,
-		httpsAddr:         httpsAddr,
-		httpAddr:          httpAddr,
-		tlsConfig:         tlsCfg,
-		healthChecker:     healthChecker,
-		analyticsEngine:   analyticsEngine,
-		analyticsDB:       analyticsDB,
-		wafMiddleware:     wafMW,
-		auroraStore:       auroraStore,
-		haloStore:         haloStore,
-		shieldStore:       shieldStore,
-		shieldMW:          shieldMW,
-		mitigationStore:   mitigationStore,
-		clusterRL:         clusterRL,
-		asnReader:         asnReader,
-		responseCache:     responseCache,
-		cachePolicyStore:  cachePolicyStore,
-		coronaRuntime:     coronaRT,
-		flareStore:        flareStore,
-		sparkStore:        sparkStore,
-		plasmaStore:       plasmaStore,
-		demuxDelegate:     demuxDelegate,
-		plasmaGossip:      plasmaGossip,
-		extraPorts:        collectExtraPorts(node),
-		httpsHandler:      httpsHandler,
-		originCATrust:     originCATrust,
-		originTLSInsecure: originTLSInsecure,
-		nebulaPuller:      nebulaPuller,
-		nebulaHits:        nebulaHits,
+		proxySrv:             proxySrv,
+		httpsAddr:            httpsAddr,
+		httpAddr:             httpAddr,
+		tlsConfig:            tlsCfg,
+		healthChecker:        healthChecker,
+		analyticsEngine:      analyticsEngine,
+		analyticsDB:          analyticsDB,
+		wafMiddleware:        wafMW,
+		auroraStore:          auroraStore,
+		haloStore:            haloStore,
+		shieldStore:          shieldStore,
+		shieldMW:             shieldMW,
+		shieldVerifier:       shieldVerifier,
+		mitigationStore:      mitigationStore,
+		clusterRL:            clusterRL,
+		asnReader:            asnReader,
+		responseCache:        responseCache,
+		cachePolicyStore:     cachePolicyStore,
+		probeInjector:        probeInjector,
+		coronaRuntime:        coronaRT,
+		flareStore:           flareStore,
+		sparkStore:           sparkStore,
+		plasmaStore:          plasmaStore,
+		demuxDelegate:        demuxDelegate,
+		plasmaGossip:         plasmaGossip,
+		extraPorts:           collectExtraPorts(node),
+		httpsHandler:         httpsHandler,
+		originCATrust:        originCATrust,
+		originTLSInsecure:    originTLSInsecure,
+		defaultOriginTLSMode: defaultOriginTLSMode,
+		ipv6EgressCapable:    ipv6EgressCapable,
+		nebulaPuller:         nebulaPuller,
+		nebulaHits:           nebulaHits,
 	}, nil
 }
 
@@ -1802,6 +1906,46 @@ func buildEdgePipelineFull(
 	terminal http.Handler,
 	logger *slog.Logger,
 ) http.Handler {
+	var probeWrap func(http.Handler) http.Handler
+	if probeInjector != nil {
+		probeWrap = probeInjector.Wrap
+	}
+	return buildEdgePipelineWithStore(
+		analyticsEngine,
+		geoReader,
+		asnReader,
+		wafMW,
+		haloMW,
+		auroraMW,
+		coronaMW,
+		shieldMW,
+		responseCache,
+		cacheChecker,
+		nebulaMW,
+		probeWrap,
+		nil,
+		terminal,
+		logger,
+	)
+}
+
+func buildEdgePipelineWithStore(
+	analyticsEngine *analytics.Engine,
+	geoReader *dns.GeoReader,
+	asnReader *analytics.ASNReader,
+	wafMW *waf.Middleware,
+	haloMW *halo.Middleware,
+	auroraMW *aurora.Middleware,
+	coronaMW *corona.Middleware,
+	shieldMW *shield.Shield,
+	responseCache *cache.Cache,
+	cacheChecker cache.DomainCacheChecker,
+	nebulaMW *nebula.Middleware,
+	probeWrap func(http.Handler) http.Handler,
+	domainStore proxy.DomainStore,
+	terminal http.Handler,
+	logger *slog.Logger,
+) http.Handler {
 	pipelineStages := []pipeline.Stage{
 		{Name: "scrub_ingress", Wrap: proxy.ScrubIngressHeaders},
 		{Name: "trace_id", Wrap: proxy.TraceID},
@@ -1854,14 +1998,18 @@ func buildEdgePipelineFull(
 	if nebulaMW != nil {
 		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "nebula", Wrap: nebulaMW.Wrap})
 	}
-	if probeInjector != nil {
-		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "probe", Wrap: probeInjector.Wrap})
+	if probeWrap != nil {
+		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "probe", Wrap: probeWrap})
 	}
 
+	secHeadersHook := proxy.SecurityHeadersHook()
+	if domainStore != nil {
+		secHeadersHook = proxy.SecurityHeadersHookWithStore(domainStore)
+	}
 	chain := pipeline.New(
 		pipelineStages,
 		pipeline.WithLogger(logger),
-		pipeline.WithStaticHook(proxy.SecurityHeadersHook()),
+		pipeline.WithStaticHook(secHeadersHook),
 	)
 	return chain.Handler(terminal)
 }
@@ -2006,17 +2154,19 @@ func syncFlareStore(node *cluster.Node, rt *corona.Runtime, fStore *corona.Flare
 	logger.Info("flare store synced", "flares", len(node.Store().ListFlares()))
 }
 
-func setupDNS(node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader, healthChecker *proxy.HealthChecker) *dns.Server {
+func setupDNS(node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader, healthChecker *proxy.HealthChecker, geoDNSHealthEnabled *atomic.Bool) *dns.Server {
 	dnsAddr := envOr("FLARON_DNS_ADDR", "0.0.0.0:53")
 	var dnsGeo dns.GeoLookup
 	if geoReader != nil {
 		dnsGeo = geoReader
 	}
-	var dnsOpts []dns.HandlerOption
-	if envOr("ENABLE_GEODNS_HEALTH_CHECK", "true") == "true" {
-		dnsOpts = append(dnsOpts, dns.WithEdgeHealth(&dnsEdgeHealthAdapter{checker: healthChecker}))
-		logger.Info("geodns health checking enabled")
+	dnsOpts := []dns.HandlerOption{
+		dns.WithEdgeHealth(&dnsEdgeHealthAdapter{
+			checker: healthChecker,
+			enabled: geoDNSHealthEnabled,
+		}),
 	}
+	logger.Info("geodns health checking initialized", "enabled", geoDNSHealthEnabled == nil || geoDNSHealthEnabled.Load())
 	dnsHandler := dns.NewHandler(node.Store(), dnsGeo, logger.With("component", "dns"), dnsOpts...)
 	return dns.NewServer(dnsAddr, dnsHandler, logger.With("component", "dns"))
 }
@@ -2028,14 +2178,27 @@ func setupACME(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, nod
 	}
 	certDistributor := acme.NewHTTPDistributor(httpClient)
 
+	// Precedence: Raft GlobalSettings > environment variable fallback.
+	gs := node.Store().GetGlobalSettings()
+	email := ""
+	if gs != nil {
+		email = strings.TrimSpace(gs.AdminEmail)
+	}
+	if email == "" {
+		email = strings.TrimSpace(os.Getenv("FLARON_ACME_EMAIL"))
+	}
+	staging := os.Getenv("FLARON_ACME_STAGING") == "true"
+	if gs != nil {
+		staging = gs.AcmeStaging
+	}
+
 	var certIssuer acme.Issuer
-	if email := os.Getenv("FLARON_ACME_EMAIL"); email != "" {
+	if email != "" {
 		cp := acme.NewRaftChallengeProvider(
 			node,
 			acme.WithZoneResolver(&storeZoneResolver{store: node.Store()}),
 		)
 		provider := acme.NewLegoDNSProvider(cp)
-		staging := os.Getenv("FLARON_ACME_STAGING") == "true"
 		accountKeyPath := envOr("FLARON_ACME_ACCOUNT_KEY_PATH", filepath.Join(dataDir, "acme-account.key"))
 		issuer, err := acme.NewLegoIssuer(acme.LegoIssuerConfig{
 			Email:          email,
@@ -2051,7 +2214,7 @@ func setupACME(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, nod
 			} else {
 				logger.Info("ACME issuer configured (production)", "email", email)
 			}
-			certIssuer = issuer
+			certIssuer = newDomainRoutingACMEIssuer(node, dataDir, email, staging, issuer)
 		}
 	} else {
 		certIssuer = acme.NewSelfSignedIssuer(365 * 24 * time.Hour)
@@ -2246,7 +2409,11 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	adminSession := admin.NewSessionManager(signingKey, 4*time.Hour)
 
 	var adminOpts []admin.Option
-	if nsDomain := os.Getenv("FLARON_NS_DOMAIN"); nsDomain != "" {
+	nsDomain := strings.TrimSpace(os.Getenv("FLARON_NS_DOMAIN"))
+	if gs := node.Store().GetGlobalSettings(); gs != nil && strings.TrimSpace(gs.NsDomain) != "" {
+		nsDomain = strings.TrimSpace(gs.NsDomain)
+	}
+	if nsDomain != "" {
 		adminOpts = append(adminOpts, admin.WithDefaultNSDomain(nsDomain))
 	}
 	adminOpts = append(adminOpts, admin.WithCertCheckTrigger(acmeMgr.TriggerCheck))
@@ -2443,50 +2610,69 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 
 func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.ServeMux, adminAuth *admin.Service, node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader, metricsReg *prometheus.Registry, nodeID string) (*optionalServices, error) {
 	svcs := &optionalServices{}
+	gs := node.Store().GetGlobalSettings()
+	localEdge, _ := node.Store().GetEdgeNode(nodeID)
 
-	if envOr("ENABLE_SPEED_PROBES", "true") == "true" {
+	speedEnabled := envOr("ENABLE_SPEED_PROBES", "true") == "true"
+	if localEdge != nil {
+		speedEnabled = resolveTriState(localEdge.SpeedProbesEnabled, speedEnabled)
+	}
+	if speedEnabled || envOr("ENABLE_SPEED_PROBES", "true") == "true" {
+		speedGate := &atomic.Bool{}
+		speedGate.Store(speedEnabled)
 		speedRunner := speed.NewRunner(speed.Config{
 			EdgeLocation: nodeID,
 		})
 		svcs.speedRunner = speedRunner
+		svcs.speedGate = speedGate
 		g.Go(func() error {
 			speedRunner.Start(ctx)
 			return nil
 		})
-		mux.Handle("/speed/", speedRunner.ResultsHandler())
-		logger.Info("speed probes enabled")
+		mux.Handle("/speed/", gatedHTTPHandler(speedGate, speedRunner.ResultsHandler()))
+		logger.Info("speed probes initialized", "enabled", speedEnabled)
 	}
 
-	if envOr("ENABLE_RUM_COLLECTION", "true") == "true" {
-		var rumGeo rum.GeoResolver
-		if geoReader != nil {
-			rumGeo = &rumGeoAdapter{geo: geoReader}
-		}
-		rumHandler, rumErr := rum.NewHandler(rum.Config{
-			Geo:      rumGeo,
-			Recorder: &rumRecorderAdapter{},
-			EdgeID:   nodeID,
-			AllowedEdges: func(edge string) bool {
-				if edge == nodeID {
-					return true
-				}
-				_, ok := node.Store().GetEdgeNode(edge)
-				return ok
-			},
-			Registry:        metricsReg,
-			RateLimitPerIP:  60,
-			RateLimitWindow: time.Minute,
-			Logger:          logger.With("component", "rum"),
-		})
-		if rumErr != nil {
-			return nil, fmt.Errorf("create rum handler: %w", rumErr)
-		}
-		mux.Handle("POST /probe/report", rumHandler)
-		mux.Handle("OPTIONS /probe/report", rumHandler)
-		logger.Info("rum collection enabled")
+	rumEnabled := envOr("ENABLE_RUM_COLLECTION", "true") == "true"
+	if localEdge != nil {
+		rumEnabled = resolveTriState(localEdge.RumCollectionEnabled, rumEnabled)
 	}
+	var rumGeo rum.GeoResolver
+	if geoReader != nil {
+		rumGeo = &rumGeoAdapter{geo: geoReader}
+	}
+	rumHandler, rumErr := rum.NewHandler(rum.Config{
+		Geo:      rumGeo,
+		Recorder: &rumRecorderAdapter{},
+		EdgeID:   nodeID,
+		AllowedEdges: func(edge string) bool {
+			if edge == nodeID {
+				return true
+			}
+			_, ok := node.Store().GetEdgeNode(edge)
+			return ok
+		},
+		Registry:        metricsReg,
+		RateLimitPerIP:  60,
+		RateLimitWindow: time.Minute,
+		Logger:          logger.With("component", "rum"),
+	})
+	if rumErr != nil {
+		return nil, fmt.Errorf("create rum handler: %w", rumErr)
+	}
+	rumGate := &atomic.Bool{}
+	rumGate.Store(rumEnabled)
+	svcs.rumGate = rumGate
+	gatedRUM := gatedHTTPHandler(rumGate, rumHandler)
+	mux.Handle("POST /probe/report", gatedRUM)
+	mux.Handle("OPTIONS /probe/report", gatedRUM)
+	logger.Info("rum collection initialized", "enabled", rumEnabled)
 
-	if envOr("ENABLE_WEBRTC_PROBES", "true") == "true" {
+	webrtcEnabled := envOr("ENABLE_WEBRTC_PROBES", "true") == "true"
+	if localEdge != nil {
+		webrtcEnabled = resolveTriState(localEdge.WebrtcProbesEnabled, webrtcEnabled)
+	}
+	if webrtcEnabled || envOr("ENABLE_WEBRTC_PROBES", "true") == "true" {
 		webrtcPort := 10000
 		if v := os.Getenv("FLARON_WEBRTC_UDP_PORT"); v != "" {
 			if p, pErr := strconv.Atoi(v); pErr == nil {
@@ -2502,32 +2688,32 @@ func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.Ser
 		if webrtcErr != nil {
 			return nil, fmt.Errorf("create webrtc subsystem: %w", webrtcErr)
 		}
+		webrtcGate := &atomic.Bool{}
+		webrtcGate.Store(webrtcEnabled)
 		svcs.webrtcSub = webrtcSub
+		svcs.webrtcGate = webrtcGate
 		g.Go(func() error {
 			return webrtcSub.Start(ctx)
 		})
-		mux.Handle("/webrtc/probe", webrtcSub.SignalingHandler())
-		mux.Handle("/webrtc/health", webrtcSub.HealthHandler())
-		logger.Info("webrtc probes enabled", "udp_port", webrtcPort)
+		mux.Handle("/webrtc/probe", gatedHTTPHandler(webrtcGate, webrtcSub.SignalingHandler()))
+		mux.Handle("/webrtc/health", gatedHTTPHandler(webrtcGate, webrtcSub.HealthHandler()))
+		logger.Info("webrtc probes initialized", "udp_port", webrtcPort, "enabled", webrtcEnabled)
 	}
 
-	if envOr("ENABLE_FETCH_PROXY", "true") == "true" {
-		allowedHosts := make(map[string]struct{})
-		for _, h := range strings.Split(envOr("FLARON_FETCH_PROXY_ALLOWED_HOSTS", "*"), ",") {
-			h = strings.TrimSpace(h)
-			if h != "" {
-				allowedHosts[h] = struct{}{}
-			}
-		}
-		fetchHandler := fetchproxy.NewHandler(fetchproxy.Config{
-			Validator:    &fetchProxyKeyValidator{auth: adminAuth},
-			AllowedHosts: allowedHosts,
-			Logger:       logger.With("component", "fetchproxy"),
-		})
-		svcs.fetchHandler = fetchHandler
-		mux.Handle("POST /fetch", fetchHandler)
-		logger.Info("fetch proxy enabled")
+	fetchEnabled := envOr("ENABLE_FETCH_PROXY", "true") == "true"
+	if localEdge != nil {
+		fetchEnabled = resolveTriState(localEdge.FetchProxyEnabled, fetchEnabled)
 	}
+	fetchHandler := fetchproxy.NewHandler(fetchproxy.Config{
+		Validator:        &fetchProxyKeyValidator{auth: adminAuth, store: node.Store()},
+		AllowedHosts:     fetchproxy.ParseAllowedHosts(effectiveFetchAllowedHosts(gs)),
+		MaxResponseBytes: effectiveFetchMaxResponseBytes(gs),
+		Disabled:         !fetchEnabled,
+		Logger:           logger.With("component", "fetchproxy"),
+	})
+	svcs.fetchHandler = fetchHandler
+	mux.Handle("POST /fetch", fetchHandler)
+	logger.Info("fetch proxy initialized", "enabled", fetchEnabled)
 
 	return svcs, nil
 }

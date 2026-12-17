@@ -5,7 +5,9 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/flaron-cdn/flaron/internal/acme"
@@ -35,6 +37,30 @@ import (
 type proxyDomainStore struct {
 	store                   *config.Store
 	originTLSInsecureVerify bool
+	ipv6EgressCapable       *atomic.Bool
+}
+
+func (s *proxyDomainStore) canUseIPv6() bool {
+	if s.ipv6EgressCapable == nil {
+		return true
+	}
+	return s.ipv6EgressCapable.Load()
+}
+
+// resolveOriginPreferIPv6 resolves effective IPv6 preference across the node
+// capability gate, per-origin TriState override, and per-domain legacy boolean.
+func resolveOriginPreferIPv6(originPref pb.TriState, domainPref bool, nodeCapable bool) bool {
+	if !nodeCapable {
+		return false
+	}
+	switch originPref {
+	case pb.TriState_TRI_STATE_ENABLED:
+		return true
+	case pb.TriState_TRI_STATE_DISABLED:
+		return false
+	default:
+		return domainPref
+	}
 }
 
 func (s *proxyDomainStore) LookupDomain(host string) (*proxy.DomainInfo, bool) {
@@ -52,15 +78,29 @@ func (s *proxyDomainStore) LookupDomain(host string) (*proxy.DomainInfo, bool) {
 		Wildcard:                    dc.Wildcard,
 		Websocket:                   dc.Websocket,
 		OriginTLSInsecureSkipVerify: s.originTLSInsecureVerify,
+		ProxyTimeout:                time.Duration(dc.ProxyTimeoutSeconds) * time.Second,
+		SecurityHeaders:             dc.SecurityHeaders,
 	}
 
-	// Resolve the origin server address from the store
+	// Resolve the origin server address and per-origin transport settings from the store.
 	origin, originOk := s.store.GetOrigin(dc.Origin)
 	if originOk {
-		info.OriginAddr = selectOriginAddr(origin, dc.Ipv6Preferred)
+		preferV6 := resolveOriginPreferIPv6(origin.Ipv6Preferred, dc.Ipv6Preferred, s.canUseIPv6())
+		info.IPv6Preferred = preferV6
+		info.OriginAddr = selectOriginAddr(origin, preferV6)
 		info.OriginPort = origin.Port
 		info.OriginTLS = origin.Tls
 		info.OriginSNI = origin.SniHostname
+		info.OriginTLSVerifyMode = origin.TlsVerifyMode
+		info.OriginCATrustPolicy = origin.CaTrustPolicy
+		info.OriginTrustedCAIDs = append([]string(nil), origin.TrustedCaIds...)
+		info.OriginDialTimeout = time.Duration(origin.DialTimeoutSeconds) * time.Second
+		info.OriginTLSHandshakeTimeout = time.Duration(origin.TlsHandshakeTimeoutSeconds) * time.Second
+		info.OriginResponseHeaderTimeout = time.Duration(origin.ResponseHeaderTimeoutSeconds) * time.Second
+		info.OriginIdleConnTimeout = time.Duration(origin.IdleConnTimeoutSeconds) * time.Second
+		info.OriginMaxIdleConnsPerHost = int(origin.MaxIdleConnsPerHost)
+		info.OriginHTTPProtocol = origin.HttpProtocol
+		info.OriginMaxBodyBytes = origin.MaxBodyBytes
 	} else if dc.Origin != "" {
 		info.OriginAddr = dc.Origin
 		info.OriginPort = 80
@@ -85,12 +125,23 @@ func (s *proxyDomainStore) LookupOrigin(name string) (*proxy.OriginInfo, bool) {
 	if !ok {
 		return nil, false
 	}
+	preferV6 := resolveOriginPreferIPv6(origin.Ipv6Preferred, false, s.canUseIPv6())
 	return &proxy.OriginInfo{
-		Addr:                  selectOriginAddr(origin, false),
+		Addr:                  selectOriginAddr(origin, preferV6),
 		Port:                  origin.Port,
 		TLS:                   origin.Tls,
 		SNI:                   origin.SniHostname,
 		TLSInsecureSkipVerify: s.originTLSInsecureVerify,
+		TLSVerifyMode:         origin.TlsVerifyMode,
+		CATrustPolicy:         origin.CaTrustPolicy,
+		TrustedCAIDs:          append([]string(nil), origin.TrustedCaIds...),
+		DialTimeout:           time.Duration(origin.DialTimeoutSeconds) * time.Second,
+		TLSHandshakeTimeout:   time.Duration(origin.TlsHandshakeTimeoutSeconds) * time.Second,
+		ResponseHeaderTimeout: time.Duration(origin.ResponseHeaderTimeoutSeconds) * time.Second,
+		IdleConnTimeout:       time.Duration(origin.IdleConnTimeoutSeconds) * time.Second,
+		MaxIdleConnsPerHost:   int(origin.MaxIdleConnsPerHost),
+		HTTPProtocol:          origin.HttpProtocol,
+		MaxBodyBytes:          origin.MaxBodyBytes,
 	}, true
 }
 
@@ -166,9 +217,16 @@ func (h *healthCheckerUpstream) UpstreamStatuses() map[string]bool {
 // unhealthy, the edge IP for that datacenter is considered unhealthy.
 type dnsEdgeHealthAdapter struct {
 	checker *proxy.HealthChecker
+	enabled *atomic.Bool
 }
 
 func (d *dnsEdgeHealthAdapter) IsEdgeHealthy(ip string) bool {
+	if d.enabled != nil && !d.enabled.Load() {
+		return true
+	}
+	if d.checker == nil {
+		return true
+	}
 	return d.checker.IsHealthy(ip)
 }
 
@@ -224,33 +282,34 @@ func (c *certMetadataLister) ListCertMetaDomains() []string {
 
 // Compile-time interface assertions.
 var (
-	_ proxy.DomainStore         = (*proxyDomainStore)(nil)
-	_ proxy.OriginResolver      = (*proxyDomainStore)(nil)
-	_ proxy.CertProvider        = (*proxyCertProvider)(nil)
-	_ health.RaftChecker        = (*nodeRaftChecker)(nil)
-	_ health.CertChecker        = (*storeCertChecker)(nil)
-	_ health.UpstreamChecker    = (*healthCheckerUpstream)(nil)
-	_ waf.DomainConfigProvider  = (*storeWAFConfig)(nil)
-	_ waf.AuditLogger           = (*slogAuditLogger)(nil)
-	_ cache.DomainCacheChecker  = (*storeCacheChecker)(nil)
-	_ probe.ProbeConfig         = (*storeProbeConfig)(nil)
-	_ admin.RaftReader          = (*uiRaftReader)(nil)
-	_ admin.ClusterManager      = (*nodeClusterManager)(nil)
-	_ admin.ClusterInfoProvider = (*cluster.Node)(nil)
-	_ admin.CertRenewer         = (*acme.Manager)(nil)
-	_ admin.WAFReloader         = (*waf.Middleware)(nil)
-	_ admin.AnalyticsQuerier    = (*analytics.Engine)(nil)
-	_ proxy.GeoResolver         = (*proxyGeoAdapter)(nil)
-	_ rum.GeoResolver           = (*rumGeoAdapter)(nil)
-	_ rum.Recorder              = (*rumRecorderAdapter)(nil)
-	_ fetchproxy.KeyValidator   = (*fetchProxyKeyValidator)(nil)
-	_ acme.DomainLister         = (*storeDomainLister)(nil)
-	_ acme.ZoneResolver         = (*storeZoneResolver)(nil)
-	_ shield.OriginResolver     = (*shieldOriginResolver)(nil)
-	_ certimport.MetadataLister = (*certMetadataLister)(nil)
-	_ aurora.DomainResolver     = (*auroraDomainResolver)(nil)
-	_ aurora.GeoResolver        = (*auroraGeoAdapter)(nil)
-	_ corona.EdgeRegistry       = (*coronaEdgeRegistry)(nil)
+	_ proxy.DomainStore             = (*proxyDomainStore)(nil)
+	_ proxy.OriginResolver          = (*proxyDomainStore)(nil)
+	_ proxy.CertProvider            = (*proxyCertProvider)(nil)
+	_ health.RaftChecker            = (*nodeRaftChecker)(nil)
+	_ health.CertChecker            = (*storeCertChecker)(nil)
+	_ health.UpstreamChecker        = (*healthCheckerUpstream)(nil)
+	_ waf.DomainConfigProvider      = (*storeWAFConfig)(nil)
+	_ waf.AuditLogger               = (*slogAuditLogger)(nil)
+	_ cache.DomainCacheChecker      = (*storeCacheChecker)(nil)
+	_ probe.ProbeConfig             = (*storeProbeConfig)(nil)
+	_ admin.RaftReader              = (*uiRaftReader)(nil)
+	_ admin.ClusterManager          = (*nodeClusterManager)(nil)
+	_ admin.ClusterInfoProvider     = (*cluster.Node)(nil)
+	_ admin.CertRenewer             = (*acme.Manager)(nil)
+	_ admin.WAFReloader             = (*waf.Middleware)(nil)
+	_ admin.AnalyticsQuerier        = (*analytics.Engine)(nil)
+	_ proxy.GeoResolver             = (*proxyGeoAdapter)(nil)
+	_ rum.GeoResolver               = (*rumGeoAdapter)(nil)
+	_ rum.Recorder                  = (*rumRecorderAdapter)(nil)
+	_ fetchproxy.KeyValidator       = (*fetchProxyKeyValidator)(nil)
+	_ fetchproxy.PolicyKeyValidator = (*fetchProxyKeyValidator)(nil)
+	_ acme.DomainLister             = (*storeDomainLister)(nil)
+	_ acme.ZoneResolver             = (*storeZoneResolver)(nil)
+	_ shield.OriginResolver         = (*shieldOriginResolver)(nil)
+	_ certimport.MetadataLister     = (*certMetadataLister)(nil)
+	_ aurora.DomainResolver         = (*auroraDomainResolver)(nil)
+	_ aurora.GeoResolver            = (*auroraGeoAdapter)(nil)
+	_ corona.EdgeRegistry           = (*coronaEdgeRegistry)(nil)
 )
 
 // storeRenewalLockReader adapts config.Store to acme.RenewalLockReader.
@@ -289,6 +348,7 @@ func (s *storeWAFConfig) WAFConfigForDomain(domain string) (waf.DomainWAFConfig,
 		Enabled:       dc.WafEnabled,
 		ParanoiaLevel: int(dc.WafParanoiaLevel),
 		DetectionOnly: dc.WafDetectionOnly,
+		MaxBodyBytes:  dc.WafMaxBodyBytes,
 	}, true
 }
 
@@ -405,14 +465,78 @@ type rumRecorderAdapter struct{}
 
 func (a *rumRecorderAdapter) RecordRUM(string, string, string, float64, float64) {}
 
-// fetchProxyKeyValidator bridges admin.Service to fetchproxy.KeyValidator.
+// fetchProxyKeyValidator bridges admin.Service + config.Store to fetchproxy.PolicyKeyValidator.
 type fetchProxyKeyValidator struct {
-	auth *admin.Service
+	auth  *admin.Service
+	store *config.Store
 }
 
 func (v *fetchProxyKeyValidator) ValidateKey(key string) bool {
 	_, err := v.auth.VerifyAPIKey(key)
 	return err == nil
+}
+
+func (v *fetchProxyKeyValidator) ValidateKeyWithPolicy(key string) (bool, fetchproxy.KeyPolicy) {
+	info, err := v.auth.VerifyAPIKey(key)
+	if err != nil {
+		return false, fetchproxy.KeyPolicy{}
+	}
+	if v.store != nil && info.KeyID != "" {
+		if apiKey, ok := v.store.GetAPIKey(info.KeyID); ok {
+			return true, fetchproxy.KeyPolicy{
+				AllowedHosts:     append([]string(nil), apiKey.FetchAllowedHosts...),
+				MaxResponseBytes: apiKey.FetchMaxResponseBytes,
+			}
+		}
+	}
+	return true, fetchproxy.KeyPolicy{}
+}
+
+// dynamicProbeInjector allows hot-reloading GlobalSettings.ProbeInjectEnabled
+// and GlobalSettings.ProbeHost without restarting the HTTPS pipeline.
+type dynamicProbeInjector struct {
+	cfg     probe.ProbeConfig
+	enabled atomic.Bool
+	current atomic.Pointer[probe.Injector]
+}
+
+func newDynamicProbeInjector(cfg probe.ProbeConfig, enabled bool, probeHost string) *dynamicProbeInjector {
+	d := &dynamicProbeInjector{cfg: cfg}
+	d.enabled.Store(enabled)
+	d.current.Store(probe.NewInjector(cfg, probeHost))
+	return d
+}
+
+func (d *dynamicProbeInjector) Set(enabled bool, probeHost string) {
+	d.enabled.Store(enabled)
+	d.current.Store(probe.NewInjector(d.cfg, probeHost))
+}
+
+func (d *dynamicProbeInjector) Wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !d.enabled.Load() {
+			next.ServeHTTP(w, r)
+			return
+		}
+		inj := d.current.Load()
+		if inj == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		inj.Wrap(next).ServeHTTP(w, r)
+	})
+}
+
+// gatedHTTPHandler toggles an optional internal endpoint on/off live based on
+// per-node Raft feature overrides without restarting listeners.
+func gatedHTTPHandler(enabled *atomic.Bool, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if enabled != nil && !enabled.Load() {
+			http.Error(w, "service disabled on this edge node", http.StatusServiceUnavailable)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // auroraDomainResolver adapts config.Store to aurora.DomainResolver.
@@ -506,6 +630,14 @@ func (r *storeZoneResolver) HasZone(zone string) bool {
 type shieldOriginResolver struct {
 	store                   *config.Store
 	originTLSInsecureVerify bool
+	ipv6EgressCapable       *atomic.Bool
+}
+
+func (r *shieldOriginResolver) canUseIPv6() bool {
+	if r.ipv6EgressCapable == nil {
+		return true
+	}
+	return r.ipv6EgressCapable.Load()
 }
 
 func (r *shieldOriginResolver) ResolveOrigin(host string) (shield.OriginTarget, bool) {
@@ -525,12 +657,16 @@ func (r *shieldOriginResolver) ResolveOrigin(host string) (shield.OriginTarget, 
 		if sni == "" {
 			sni = strings.TrimPrefix(dc.Domain, "*.")
 		}
+		preferV6 := resolveOriginPreferIPv6(origin.Ipv6Preferred, dc.Ipv6Preferred, r.canUseIPv6())
 		return shield.OriginTarget{
-			Addr:               selectOriginAddr(origin, dc.Ipv6Preferred),
+			Addr:               selectOriginAddr(origin, preferV6),
 			Port:               origin.Port,
 			TLS:                origin.Tls,
 			SNI:                sni,
 			InsecureSkipVerify: r.originTLSInsecureVerify,
+			TLSVerifyMode:      origin.TlsVerifyMode,
+			CATrustPolicy:      origin.CaTrustPolicy,
+			TrustedCAIDs:       append([]string(nil), origin.TrustedCaIds...),
 		}, true
 	}
 

@@ -18,8 +18,12 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, domain *
 	scrubIncomingHeaders(r)
 	s.enrichGeoHeaders(r, clientIP(r))
 
-	target := s.resolveDomainOrigin(r, domain)
-	transport := s.transportForOrigin(target, upstreamSNI(r, domain), domain.OriginTLSInsecureSkipVerify || s.originTLSInsecureSkipVerify)
+	target, tlsOpts, ok := s.resolveProxyTarget(r, domain)
+	if !ok {
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
+		return
+	}
+	transport := s.transportForOrigin(target, tlsOpts)
 
 	wsProxy := &httputil.ReverseProxy{
 		Transport: transport,

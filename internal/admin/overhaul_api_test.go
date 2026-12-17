@@ -679,8 +679,8 @@ func TestEdges_NodeDrainAndCachePurgeFanout(t *testing.T) {
 		t.Errorf("network identity not preserved: %+v", updEdge)
 	}
 	entries := proposer.appliedEntries()
-	if len(entries) != 1 || entries[0].Type != pb.EntryType_NODE_JOIN {
-		t.Fatalf("expected 1 NODE_JOIN entry, got %+v", entries)
+	if len(entries) != 2 || entries[0].Type != pb.EntryType_NODE_JOIN || entries[1].Type != pb.EntryType_NODE_JOIN {
+		t.Fatalf("expected 2 NODE_JOIN entries (drain + update), got %+v", entries)
 	}
 
 	// Validation & RBAC on PUT /api/v1/edges/{id}
@@ -703,8 +703,8 @@ func TestEdges_NodeDrainAndCachePurgeFanout(t *testing.T) {
 		t.Fatalf("DELETE edge: status=%d body=%s", wDelEdge.Code, wDelEdge.Body.String())
 	}
 	entries = proposer.appliedEntries()
-	if len(entries) != 2 || entries[1].Type != pb.EntryType_NODE_LEAVE {
-		t.Fatalf("expected NODE_LEAVE as 2nd entry, got %+v", entries)
+	if len(entries) != 3 || entries[2].Type != pb.EntryType_NODE_LEAVE {
+		t.Fatalf("expected NODE_LEAVE as 3rd entry, got %+v", entries)
 	}
 
 	// POST /api/v1/domains/example.com/cache/purge fans out

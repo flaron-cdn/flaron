@@ -26,12 +26,23 @@ var (
 	edgeCountryCodeRe = regexp.MustCompile(`^[A-Z]{2}$`)
 )
 
-// UpdateEdgeRequest updates an edge node's display/geo region metadata while
-// preserving network identity (IPs, Raft address, cert CN, join time).
+// UpdateEdgeRequest updates an edge node's display/geo region metadata and
+// per-node runtime overrides while preserving network identity (IPs, Raft
+// address, cert CN, join time). Omitted (nil) fields are preserved unchanged.
 type UpdateEdgeRequest struct {
-	Location  *string `json:"location,omitempty"`
-	Continent *string `json:"continent,omitempty"`
-	Country   *string `json:"country,omitempty"`
+	Location             *string `json:"location,omitempty"`
+	Continent            *string `json:"continent,omitempty"`
+	Country              *string `json:"country,omitempty"`
+	Draining             *bool   `json:"draining,omitempty"`
+	CacheMaxBytes        *int64  `json:"cache_max_bytes,omitempty"`
+	CacheMaxEntryBytes   *int64  `json:"cache_max_entry_bytes,omitempty"`
+	CacheEnabled         *string `json:"cache_enabled,omitempty"`
+	LogLevel             *string `json:"log_level,omitempty"`
+	IPv6EgressCapable    *string `json:"ipv6_egress_capable,omitempty"`
+	SpeedProbesEnabled   *string `json:"speed_probes_enabled,omitempty"`
+	WebRTCProbesEnabled  *string `json:"webrtc_probes_enabled,omitempty"`
+	RUMCollectionEnabled *string `json:"rum_collection_enabled,omitempty"`
+	FetchProxyEnabled    *string `json:"fetch_proxy_enabled,omitempty"`
 }
 
 // NodeDrainController reads and toggles health-drain state for any cluster node
@@ -42,26 +53,45 @@ type NodeDrainController interface {
 }
 
 type EdgeResponse struct {
-	ID          string `json:"id"`
-	Location    string `json:"location,omitempty"`
-	PublicIP    string `json:"public_ip,omitempty"`
-	PublicIPv6  string `json:"public_ipv6,omitempty"`
-	RaftAddress string `json:"raft_address,omitempty"`
-	Continent   string `json:"continent,omitempty"`
-	Country     string `json:"country,omitempty"`
-	JoinedAt    string `json:"joined_at,omitempty"`
-	Draining    bool   `json:"draining,omitempty"`
+	ID                   string `json:"id"`
+	Location             string `json:"location,omitempty"`
+	PublicIP             string `json:"public_ip,omitempty"`
+	PublicIPv6           string `json:"public_ipv6,omitempty"`
+	RaftAddress          string `json:"raft_address,omitempty"`
+	Continent            string `json:"continent,omitempty"`
+	Country              string `json:"country,omitempty"`
+	JoinedAt             string `json:"joined_at,omitempty"`
+	Draining             bool   `json:"draining,omitempty"`
+	CacheMaxBytes        int64  `json:"cache_max_bytes,omitempty"`
+	CacheMaxEntryBytes   int64  `json:"cache_max_entry_bytes,omitempty"`
+	CacheEnabled         string `json:"cache_enabled,omitempty"`
+	LogLevel             string `json:"log_level,omitempty"`
+	IPv6EgressCapable    string `json:"ipv6_egress_capable,omitempty"`
+	SpeedProbesEnabled   string `json:"speed_probes_enabled,omitempty"`
+	WebRTCProbesEnabled  string `json:"webrtc_probes_enabled,omitempty"`
+	RUMCollectionEnabled string `json:"rum_collection_enabled,omitempty"`
+	FetchProxyEnabled    string `json:"fetch_proxy_enabled,omitempty"`
 }
 
 func (h *Handler) edgeToResponse(ctx context.Context, n *pb.EdgeNode) EdgeResponse {
 	resp := EdgeResponse{
-		ID:          n.Id,
-		Location:    n.Location,
-		PublicIP:    n.PublicIp,
-		PublicIPv6:  n.PublicIpv6,
-		RaftAddress: n.RaftAddress,
-		Continent:   n.Continent,
-		Country:     n.Country,
+		ID:                   n.Id,
+		Location:             n.Location,
+		PublicIP:             n.PublicIp,
+		PublicIPv6:           n.PublicIpv6,
+		RaftAddress:          n.RaftAddress,
+		Continent:            n.Continent,
+		Country:              n.Country,
+		Draining:             n.Draining,
+		CacheMaxBytes:        n.CacheMaxBytes,
+		CacheMaxEntryBytes:   n.CacheMaxEntryBytes,
+		CacheEnabled:         formatTriState(n.CacheEnabled),
+		LogLevel:             n.LogLevel,
+		IPv6EgressCapable:    formatTriState(n.Ipv6EgressCapable),
+		SpeedProbesEnabled:   formatTriState(n.SpeedProbesEnabled),
+		WebRTCProbesEnabled:  formatTriState(n.WebrtcProbesEnabled),
+		RUMCollectionEnabled: formatTriState(n.RumCollectionEnabled),
+		FetchProxyEnabled:    formatTriState(n.FetchProxyEnabled),
 	}
 	if n.JoinedAt != nil {
 		resp.JoinedAt = n.JoinedAt.AsTime().UTC().Format(time.RFC3339)
@@ -149,9 +179,89 @@ func (h *Handler) handleUpdateEdge(w http.ResponseWriter, r *http.Request) {
 		updated.Country = cc
 	}
 
+	if req.Draining != nil {
+		updated.Draining = *req.Draining
+	}
+	if req.CacheMaxBytes != nil {
+		if *req.CacheMaxBytes < 0 {
+			writeError(w, http.StatusBadRequest, "cache_max_bytes must be >= 0")
+			return
+		}
+		updated.CacheMaxBytes = *req.CacheMaxBytes
+	}
+	if req.CacheMaxEntryBytes != nil {
+		if *req.CacheMaxEntryBytes < 0 {
+			writeError(w, http.StatusBadRequest, "cache_max_entry_bytes must be >= 0")
+			return
+		}
+		updated.CacheMaxEntryBytes = *req.CacheMaxEntryBytes
+	}
+	if req.CacheEnabled != nil {
+		ts, err := parseTriState(*req.CacheEnabled)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("cache_enabled: %v", err))
+			return
+		}
+		updated.CacheEnabled = ts
+	}
+	if req.LogLevel != nil {
+		lvl, err := parseLogLevel(*req.LogLevel)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		updated.LogLevel = lvl
+	}
+	if req.IPv6EgressCapable != nil {
+		ts, err := parseTriState(*req.IPv6EgressCapable)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("ipv6_egress_capable: %v", err))
+			return
+		}
+		updated.Ipv6EgressCapable = ts
+	}
+	if req.SpeedProbesEnabled != nil {
+		ts, err := parseTriState(*req.SpeedProbesEnabled)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("speed_probes_enabled: %v", err))
+			return
+		}
+		updated.SpeedProbesEnabled = ts
+	}
+	if req.WebRTCProbesEnabled != nil {
+		ts, err := parseTriState(*req.WebRTCProbesEnabled)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("webrtc_probes_enabled: %v", err))
+			return
+		}
+		updated.WebrtcProbesEnabled = ts
+	}
+	if req.RUMCollectionEnabled != nil {
+		ts, err := parseTriState(*req.RUMCollectionEnabled)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("rum_collection_enabled: %v", err))
+			return
+		}
+		updated.RumCollectionEnabled = ts
+	}
+	if req.FetchProxyEnabled != nil {
+		ts, err := parseTriState(*req.FetchProxyEnabled)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("fetch_proxy_enabled: %v", err))
+			return
+		}
+		updated.FetchProxyEnabled = ts
+	}
+
 	if err := h.propose(pb.EntryType_NODE_JOIN, updated); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+
+	if req.Draining != nil && h.nodeDrainController != nil {
+		dCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		_ = h.nodeDrainController.SetNodeDrain(dCtx, id, *req.Draining)
+		cancel()
 	}
 
 	writeJSON(w, http.StatusOK, h.edgeToResponse(r.Context(), updated))
@@ -183,6 +293,10 @@ func (h *Handler) handleGetNodeDrain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.nodeDrainController == nil {
+		if n, ok := h.store.GetEdgeNode(id); ok {
+			writeJSON(w, http.StatusOK, map[string]any{"id": id, "draining": n.Draining})
+			return
+		}
 		writeError(w, http.StatusNotImplemented, "node drain controller is not configured")
 		return
 	}
@@ -196,6 +310,10 @@ func (h *Handler) handleGetNodeDrain(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleSetNodeDrain(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+
 	id := r.PathValue("id")
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "node id is required")
@@ -209,20 +327,35 @@ func (h *Handler) handleSetNodeDrain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	existing, hasNode := h.store.GetEdgeNode(id)
+	appliedLive := false
+
 	if h.nodeDrainController != nil {
 		if err := h.nodeDrainController.SetNodeDrain(r.Context(), id, req.Draining); err != nil {
 			writeError(w, http.StatusBadGateway, fmt.Sprintf("set drain state for %s: %v", id, err))
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"id": id, "draining": req.Draining})
-		return
-	}
-
-	if h.drainFunc != nil && (h.nodeID == "" || h.nodeID == id) {
+		appliedLive = true
+	} else if h.drainFunc != nil && (h.nodeID == "" || h.nodeID == id) {
 		h.drainFunc(req.Draining)
-		writeJSON(w, http.StatusOK, map[string]any{"id": id, "draining": req.Draining})
+		appliedLive = true
+	} else if !hasNode {
+		writeError(w, http.StatusNotImplemented, "node drain controller is not configured")
 		return
 	}
 
-	writeError(w, http.StatusNotImplemented, "node drain controller is not configured")
+	// Persist draining state in Raft so it survives edge node restarts.
+	if hasNode {
+		updated := proto.Clone(existing).(*pb.EdgeNode)
+		updated.Draining = req.Draining
+		if err := h.propose(pb.EntryType_NODE_JOIN, updated); err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("persist drain state for %s: %v", id, err))
+			return
+		}
+	} else if !appliedLive {
+		writeError(w, http.StatusNotImplemented, "node drain controller is not configured")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "draining": req.Draining})
 }

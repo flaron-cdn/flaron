@@ -5,18 +5,20 @@
 	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
+	import { joinLines, splitLinesOrCommas } from '$lib/format';
 	import {
 		Badge,
 		ByteInput,
 		CollapsibleSection,
 		DirtyGuard,
 		DurationInput,
+		FilterableSelect,
 		PageHeader,
 		SectionTabs,
 		ToggleSwitch
 	} from '$lib/components';
-	import type { SectionTabItem } from '$lib/components';
-	import type { GlobalSettings } from '$lib/types';
+	import type { SectionTabItem, SelectOption } from '$lib/components';
+	import type { GlobalSettings, OriginTLSVerifyMode, TriState } from '$lib/types';
 
 	const ADMIN_TABS: SectionTabItem[] = [
 		{ id: 'settings', label: 'Cluster Settings', href: '/settings' },
@@ -24,14 +26,44 @@
 		{ id: 'audit', label: 'Audit Log', href: '/audit' }
 	];
 
+	const ORIGIN_TLS_DEFAULT_OPTIONS: SelectOption[] = [
+		{
+			value: '',
+			label: 'System Default (Strict / Env Fallback)',
+			description: 'Strict X.509 verification unless a node carries legacy FLARON_ORIGIN_TLS_INSECURE=true.'
+		},
+		{
+			value: 'strict',
+			label: 'Strict (Recommended)',
+			description: 'Enforce X.509 + SNI verification globally across all origins (overrides host env fallback).'
+		},
+		{
+			value: 'permissive_warn',
+			label: 'Permissive (Log & Capture CAs)',
+			description: 'Allow untrusted origin certs globally while recording issuers under Trusted Origin CAs.'
+		},
+		{
+			value: 'insecure',
+			label: 'Insecure (Skip Verification — Dev Only)',
+			description: 'Disable origin TLS verification cluster-wide unless overridden per origin.'
+		}
+	];
+
+	const TRISTATE_OPTIONS: SelectOption[] = [
+		{ value: '', label: 'Default (Enabled / Host Fallback)', description: 'Enabled unless disabled via legacy host env' },
+		{ value: 'enabled', label: 'Enabled Cluster-Wide', description: 'Enabled across all edge nodes unless overridden per node' },
+		{ value: 'disabled', label: 'Disabled Cluster-Wide', description: 'Kill switch across all edge nodes' }
+	];
+
 	let loading = $state(true);
 	let saving = $state(false);
 	let rotating = $state(false);
+	let featuresOpen = $state(false);
 	let advancedOpen = $state(false);
 	let original = $state<GlobalSettings | null>(null);
 	let initialSnapshot = $state('');
 
-	// All 14 live GlobalSettings fields preserved 100%
+	// All 14 existing + 8 new GlobalSettings fields preserved 100%
 	let adminEmail = $state('');
 	let defaultTtl = $state(300);
 	let defaultMaxBodyBytes = $state(0);
@@ -46,6 +78,16 @@
 	let webrtcSessionTimeoutSeconds = $state(120);
 	let fetchProxyMaxResponseBytes = $state(0);
 	let acmeStaging = $state(false);
+
+	// New Cluster Granularity fields (#322)
+	let defaultOriginTlsVerifyMode = $state<string>('');
+	let adminHost = $state('');
+	let nsDomain = $state('');
+	let probeHost = $state('');
+	let fetchProxyAllowedHostsText = $state('');
+	let geodnsHealthCheckEnabled = $state<string>('');
+	let proxyCacheEnabled = $state<string>('');
+	let probeInjectEnabled = $state<string>('');
 
 	function buildPayload(): GlobalSettings {
 		return {
@@ -62,13 +104,32 @@
 			metrics_rollup_interval_seconds: Number(metricsRollupIntervalSeconds) || 60,
 			webrtc_session_timeout_seconds: Number(webrtcSessionTimeoutSeconds) || 120,
 			fetch_proxy_max_response_bytes: Math.max(0, Number(fetchProxyMaxResponseBytes) || 0),
-			acme_staging: acmeStaging
+			acme_staging: acmeStaging,
+			default_origin_tls_verify_mode: defaultOriginTlsVerifyMode as OriginTLSVerifyMode,
+			admin_host: adminHost.trim(),
+			ns_domain: nsDomain.trim(),
+			probe_host: probeHost.trim(),
+			fetch_proxy_allowed_hosts: splitLinesOrCommas(fetchProxyAllowedHostsText),
+			geodns_health_check_enabled: geodnsHealthCheckEnabled as TriState,
+			proxy_cache_enabled: proxyCacheEnabled as TriState,
+			probe_inject_enabled: probeInjectEnabled as TriState
 		};
 	}
 
 	let dirty = $derived(
 		initialSnapshot !== '' && JSON.stringify(buildPayload()) !== initialSnapshot
 	);
+
+	let featuresSummary = $derived.by(() => {
+		const parts: string[] = [];
+		const hosts = splitLinesOrCommas(fetchProxyAllowedHostsText);
+		if (hosts.length > 0) parts.push(`${hosts.length} fetch host(s)`);
+		if (probeHost.trim()) parts.push(`Probe: ${probeHost.trim()}`);
+		if (proxyCacheEnabled === 'disabled') parts.push('Cache Off');
+		if (geodnsHealthCheckEnabled === 'disabled') parts.push('GeoDNS HC Off');
+		if (probeInjectEnabled === 'disabled') parts.push('RUM Inject Off');
+		return parts.length > 0 ? parts.join(' · ') : 'All defaults active';
+	});
 
 	function applySettings(s: GlobalSettings) {
 		original = s;
@@ -86,6 +147,14 @@
 		webrtcSessionTimeoutSeconds = s.webrtc_session_timeout_seconds || 120;
 		fetchProxyMaxResponseBytes = s.fetch_proxy_max_response_bytes ?? 0;
 		acmeStaging = Boolean(s.acme_staging);
+		defaultOriginTlsVerifyMode = s.default_origin_tls_verify_mode ?? '';
+		adminHost = s.admin_host ?? '';
+		nsDomain = s.ns_domain ?? '';
+		probeHost = s.probe_host ?? '';
+		fetchProxyAllowedHostsText = joinLines(s.fetch_proxy_allowed_hosts);
+		geodnsHealthCheckEnabled = s.geodns_health_check_enabled ?? '';
+		proxyCacheEnabled = s.proxy_cache_enabled ?? '';
+		probeInjectEnabled = s.probe_inject_enabled ?? '';
 		initialSnapshot = JSON.stringify(buildPayload());
 	}
 
@@ -149,12 +218,17 @@
 <div class="space-y-6">
 	<PageHeader
 		title="Settings & Access"
-		subtitle="Cluster-wide proxy defaults, ACME certificate settings, and admin security policies."
+		subtitle="Cluster-wide defaults inherited by origins, sites, DNS zones, and edge nodes (overridable per entity)."
 	>
 		{#snippet badges()}
 			<Badge variant="neutral">Cluster-Wide</Badge>
 			{#if !loading && acmeStaging}
 				<Badge variant="warning" dot>ACME Staging Active</Badge>
+			{/if}
+			{#if !loading && defaultOriginTlsVerifyMode === 'insecure'}
+				<Badge variant="danger" dot>Origin TLS: Insecure</Badge>
+			{:else if !loading && defaultOriginTlsVerifyMode === 'permissive_warn'}
+				<Badge variant="warning" dot>Origin TLS: Permissive</Badge>
 			{/if}
 		{/snippet}
 		{#snippet actions()}
@@ -187,7 +261,7 @@
 			>
 				<AlertTriangle class="h-4 w-4 shrink-0" />
 				<span>
-					ACME Staging Mode is enabled. Newly issued TLS certificates will not be trusted by browsers — turn this off for production sites.
+					ACME Staging Mode is enabled cluster-wide. Newly issued TLS certificates will not be trusted by browsers — turn this off for production or test staging on a single site under Sites → Routing.
 				</span>
 			</div>
 		{/if}
@@ -212,7 +286,21 @@
 							disabled={!authStore.isAdmin}
 							bind:value={adminEmail}
 						/>
-						<p class="field-hint">Used for Let's Encrypt TLS certificate registration and renewal notices.</p>
+						<p class="field-hint">Used for Let's Encrypt TLS certificate registration and renewal notices (takes precedence over host env).</p>
+					</div>
+
+					<div>
+						<label class="label" for="s-origin-tls-mode">Default Origin TLS Verification</label>
+						<FilterableSelect
+							id="s-origin-tls-mode"
+							options={ORIGIN_TLS_DEFAULT_OPTIONS}
+							disabled={!authStore.isAdmin}
+							bind:value={defaultOriginTlsVerifyMode}
+						/>
+						<p class="field-hint">
+							Default policy for HTTPS backends. Individual origins can override this under
+							<a href="/origins" class="underline" style="color: var(--accent-text);">Backend Origins</a>.
+						</p>
 					</div>
 
 					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -234,20 +322,33 @@
 						/>
 					</div>
 
-					<ByteInput
-						id="s-max-body"
-						label="Default Max Request Body Size"
-						defaultUnit="MiB"
-						allowZeroDefault
-						hint="0 = unlimited unless overridden on a specific site."
-						disabled={!authStore.isAdmin}
-						bind:value={defaultMaxBodyBytes}
-					/>
+					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+						<div>
+							<label class="label" for="s-ns-domain">Default Nameserver Domain</label>
+							<input
+								id="s-ns-domain"
+								class="input font-mono"
+								placeholder="dns.example.com"
+								disabled={!authStore.isAdmin}
+								bind:value={nsDomain}
+							/>
+							<p class="field-hint">Generates default ns1..ns4.&lt;domain&gt; on new DNS zones.</p>
+						</div>
+						<ByteInput
+							id="s-max-body"
+							label="Default Max Request Body Size"
+							defaultUnit="MiB"
+							allowZeroDefault
+							hint="0 = unlimited (overridable per origin or site)."
+							disabled={!authStore.isAdmin}
+							bind:value={defaultMaxBodyBytes}
+						/>
+					</div>
 
 					<ToggleSwitch
 						id="s-acme-staging"
-						label="Use ACME Staging Directory"
-						description="Issue untrusted test certificates to avoid Let's Encrypt rate limits during staging."
+						label="Use ACME Staging Directory (Cluster Default)"
+						description="Issue untrusted test certificates by default. Individual sites can override this on their Routing tab."
 						tone="danger"
 						disabled={!authStore.isAdmin}
 						bind:checked={acmeStaging}
@@ -264,6 +365,18 @@
 					</h2>
 				</div>
 				<div class="card-body space-y-4">
+					<div>
+						<label class="label" for="s-admin-host">Admin UI Hostname</label>
+						<input
+							id="s-admin-host"
+							class="input font-mono"
+							placeholder="admin.example.com"
+							disabled={!authStore.isAdmin}
+							bind:value={adminHost}
+						/>
+						<p class="field-hint">Cluster-wide hostname serving this Admin UI across all edge nodes (replaces per-host env duplication).</p>
+					</div>
+
 					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 						<div>
 							<label class="label" for="s-session-ttl">Session Lifetime (hours)</label>
@@ -318,14 +431,95 @@
 			</div>
 		</div>
 
-		<!-- Advanced System Intervals & Fetch Proxy Limits -->
+		<!-- Edge Feature Defaults & Fetch Proxy Policy -->
 		<CollapsibleSection
-			title="Advanced System Intervals & Fetch Proxy Limits"
-			subtitle="Background health check cadence, speed probes, analytics rollup interval, WebRTC timeouts, and edge fetch ceiling."
+			title="Cluster Feature Defaults & Fetch Proxy"
+			subtitle="Cluster-wide kill switches for edge cache, GeoDNS health failover, RUM injection, probe hostname, and fetch proxy host allowlist."
+			summary={featuresSummary}
+			bind:open={featuresOpen}
+		>
+			<div class="space-y-4">
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+					<div>
+						<label class="label" for="s-proxy-cache">Edge Proxy Cache</label>
+						<FilterableSelect
+							id="s-proxy-cache"
+							options={TRISTATE_OPTIONS}
+							disabled={!authStore.isAdmin}
+							bind:value={proxyCacheEnabled}
+						/>
+						<p class="field-hint">Overridable per edge node under Edge Nodes.</p>
+					</div>
+					<div>
+						<label class="label" for="s-geodns-hc">GeoDNS Health-Aware Failover</label>
+						<FilterableSelect
+							id="s-geodns-hc"
+							options={TRISTATE_OPTIONS}
+							disabled={!authStore.isAdmin}
+							bind:value={geodnsHealthCheckEnabled}
+						/>
+						<p class="field-hint">Automatically route around unhealthy PoPs in DNS answers.</p>
+					</div>
+					<div>
+						<label class="label" for="s-probe-inject">Allow RUM Script Injection</label>
+						<FilterableSelect
+							id="s-probe-inject"
+							options={TRISTATE_OPTIONS}
+							disabled={!authStore.isAdmin}
+							bind:value={probeInjectEnabled}
+						/>
+						<p class="field-hint">Master cluster toggle for per-site RUM probe injection.</p>
+					</div>
+				</div>
+
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+					<div>
+						<label class="label" for="s-probe-host">RUM Probe Script Hostname</label>
+						<input
+							id="s-probe-host"
+							class="input font-mono"
+							placeholder="probe.example.com"
+							disabled={!authStore.isAdmin}
+							bind:value={probeHost}
+						/>
+						<p class="field-hint">Hostname serving the RUM beacon script injected into HTML responses.</p>
+					</div>
+					<ByteInput
+						id="s-fetch-max"
+						label="Fetch Proxy Max Response Size"
+						defaultUnit="MiB"
+						allowZeroDefault
+						hint="0 = default ceiling. API keys and Flares can further narrow this limit."
+						disabled={!authStore.isAdmin}
+						bind:value={fetchProxyMaxResponseBytes}
+					/>
+				</div>
+
+				<div>
+					<label class="label" for="s-fetch-hosts">Fetch Proxy Allowed Hosts</label>
+					<textarea
+						id="s-fetch-hosts"
+						rows="3"
+						class="textarea font-mono text-xs"
+						placeholder="api.example.com&#10;*.cdn.example.com"
+						disabled={!authStore.isAdmin}
+						bind:value={fetchProxyAllowedHostsText}
+					></textarea>
+					<p class="field-hint">
+						One hostname or wildcard pattern per line or comma-separated. Leave empty to fall back to host env; applied live across all edge nodes and redirect hops.
+					</p>
+				</div>
+			</div>
+		</CollapsibleSection>
+
+		<!-- Advanced System Intervals -->
+		<CollapsibleSection
+			title="Advanced System Intervals"
+			subtitle="Background health check cadence, speed probes, analytics rollup interval, and WebRTC timeouts."
 			summary="Health {healthCheckIntervalSeconds}s · Rollup {metricsRollupIntervalSeconds}s"
 			bind:open={advancedOpen}
 		>
-			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
 				<DurationInput
 					id="s-hc-int"
 					label="Health Check Interval"
@@ -358,16 +552,6 @@
 					disabled={!authStore.isAdmin}
 					bind:value={webrtcSessionTimeoutSeconds}
 				/>
-				<div class="sm:col-span-2">
-					<ByteInput
-						id="s-fetch-max"
-						label="Fetch Proxy Max Response Size"
-						defaultUnit="MiB"
-						allowZeroDefault
-						disabled={!authStore.isAdmin}
-						bind:value={fetchProxyMaxResponseBytes}
-					/>
-				</div>
 			</div>
 		</CollapsibleSection>
 

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/pipeline"
 )
 
@@ -320,7 +321,10 @@ func TestProxy_WildcardUpstreamTLSSNIAndHost(t *testing.T) {
 	}
 
 	// Ensure transport key uses TLS config with stripped SNI.
-	tr := srv.transportForOrigin(originURL(&DomainInfo{OriginTLS: true, OriginAddr: originAddr, OriginPort: originPort}), "example.com", true)
+	tr := srv.transportForOrigin(originURL(&DomainInfo{OriginTLS: true, OriginAddr: originAddr, OriginPort: originPort}), upstreamTLSOpts{
+		serverName: "example.com",
+		verifyMode: pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_PERMISSIVE_WARN,
+	})
 	if tr.TLSClientConfig == nil || tr.TLSClientConfig.ServerName != "example.com" || tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
 		t.Fatalf("unexpected transport TLSClientConfig: %+v", tr.TLSClientConfig)
 	}

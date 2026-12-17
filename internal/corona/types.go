@@ -58,19 +58,40 @@ type FlareRoute struct {
 
 // ResourceLimits configures per-flare execution constraints.
 type ResourceLimits struct {
-	MaxMemoryBytes     int64 // wazero memory pages cap; default 16MB, hard cap 128MB
-	MaxDurationMS      int64 // wall-clock timeout; default 50ms, hard cap 30000ms
-	MaxFetchRequests   int32 // beam fetches per invocation; default 5, max 20
-	MaxSparkWritesPer  int32 // spark writes per invocation; default 100
-	MaxSparkReadsPer   int32 // spark reads per invocation; default 100
-	MaxPlasmaWritesPer int32 // plasma writes per invocation; default 20
-	MaxPlasmaReadsPer  int32 // plasma reads per invocation; default 50
-	MaxKVValueBytes    int32 // max value size for KV ops; default 65536
-	MaxSnowflakePer    int32 // snowflake IDs per invocation; default 100
-	MaxTTLSecs         int32 // spark max TTL; default 86400, admin can raise to 604800
-	MaxConcurrent      int32 // concurrent executions; default 64, hard cap 128
-	PoolMin            int32 // min pooled instances; default 2
-	PoolMax            int32 // max pooled instances; default 32
+	MaxMemoryBytes        int64    // wazero memory pages cap; default 16MB, hard cap 128MB
+	MaxDurationMS         int64    // wall-clock timeout; default 50ms, hard cap 30000ms
+	MaxFetchRequests      int32    // beam fetches per invocation; default 5, max 20
+	MaxSparkWritesPer     int32    // spark writes per invocation; default 100
+	MaxSparkReadsPer      int32    // spark reads per invocation; default 100
+	MaxPlasmaWritesPer    int32    // plasma writes per invocation; default 20
+	MaxPlasmaReadsPer     int32    // plasma reads per invocation; default 50
+	MaxKVValueBytes       int32    // max value size for KV ops; default 65536
+	MaxSnowflakePer       int32    // snowflake IDs per invocation; default 100
+	MaxTTLSecs            int32    // spark max TTL; default 86400, admin can raise to 604800
+	MaxConcurrent         int32    // concurrent executions; default 64, hard cap 128
+	PoolMin               int32    // min pooled instances; default 2
+	PoolMax               int32    // max pooled instances; default 32
+	FetchAllowedHosts     []string // optional per-flare outbound fetch host allowlist (narrows cluster ceiling)
+	FetchMaxResponseBytes int64    // optional per-flare outbound fetch max response bytes (narrows node/cluster ceiling)
+}
+
+// IsZero reports whether every field in l is unset (zero/empty).
+func (l ResourceLimits) IsZero() bool {
+	return l.MaxMemoryBytes == 0 &&
+		l.MaxDurationMS == 0 &&
+		l.MaxFetchRequests == 0 &&
+		l.MaxSparkWritesPer == 0 &&
+		l.MaxSparkReadsPer == 0 &&
+		l.MaxPlasmaWritesPer == 0 &&
+		l.MaxPlasmaReadsPer == 0 &&
+		l.MaxKVValueBytes == 0 &&
+		l.MaxSnowflakePer == 0 &&
+		l.MaxTTLSecs == 0 &&
+		l.MaxConcurrent == 0 &&
+		l.PoolMin == 0 &&
+		l.PoolMax == 0 &&
+		len(l.FetchAllowedHosts) == 0 &&
+		l.FetchMaxResponseBytes == 0
 }
 
 // DefaultResourceLimits returns the default limits per the design doc.
