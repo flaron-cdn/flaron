@@ -125,9 +125,9 @@ Flaron exists so individuals, communities, non-profits, and small businesses can
 
 | Use Case | License |
 | :--- | :--- |
-| **Copying, forking, non-production use, PRs, personal use, communities, non-profits, education, OSS, & small businesses** | **Free** (base BSL 1.1 + honor-system Additional Use Grant — no keys or telemetry) |
+| **Copying, forking, non-production use, PRs, personal use, communities, non-profits, education, OSS, & small businesses** *(incl. indie web devs, small agencies/studios, & small MSPs hosting client sites)* | **Free** (base BSL 1.1 + honor-system Additional Use Grant — no keys or telemetry) |
 | **Evaluation (any org size, any purpose)** | **Free for 90 days** from first use |
-| **Commercial product embedding/distribution, hosted/managed CDN offerings, or enterprise production (> 90 days)** | **Commercial license** (`licensing@flaron.dev`) |
+| **Standalone/competing hosted CDN offerings, commercial product embedding, or mid/large enterprise production (> 90 days)** | **Commercial license** (`licensing@flaron.dev`) |
 | **Flare client SDKs** (`flare-rs`, `flare-go`, `flare-as`, `flare-zig`, `flare-c`, `flare-cpp`) | **MIT** (unrestricted) |
 
 Read the plain-English breakdown in **[LICENSING.md](LICENSING.md)** (and the legally binding text in [LICENSE](LICENSE)).
