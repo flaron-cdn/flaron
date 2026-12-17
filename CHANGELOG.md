@@ -1,26 +1,33 @@
 # Changelog
 
-All notable changes to Flaron are recorded in this file.
+All notable changes to Flaron are documented in this file.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [Unreleased]
+
+### Added
+- **Analytics & Reports Redesign**: Daily-salted HMAC HyperLogLog unique visitors (zero raw IP PII on disk, mathematically deduplicated across PoPs), single-pass `:4648` Edge Node Utilisation per-PoP summaries, bounded top-50 per-domain traffic/bandwidth/cache/error stats, 24-bin log2 latency histograms (p50/p95/p99), `X-Comet-Status` & RAM/Comet bytes-saved tracking, TLS version & continent breakdowns, gzip-compressed bbolt storage, `GET /api/v1/analytics/report`, CSV/JSON export (`GET /api/v1/analytics/export`), and redesigned `/analytics` UI with `DonutChart`.
+- **3-Layer Edge Sovereignty & Jurisdiction Policies**: Declarative `ALLOW` / `DENY` / `UNRESTRICTED` policies matching `EdgeNode` countries, continents, or IDs with reusable `SovereigntyPolicyGroup` templates and Zone → Group → Domain inheritance. Enforced across GeoDNS steering, HTTP `451` / TLS handshake rejection, Comet/RAM/Nebula cache isolation & active purge, and **Strict TLS Private Key Residency** (compliant-peer delegated ACME issuance, mTLS-CN pull guard, and active key scrub).
+- **Advanced Authoritative DNS Suite**: Full 16-record-type support (`A`, `AAAA`, `CNAME`, `ALIAS` apex flattening, `DYNA`, `POOL`, `CAA`, `HTTPS`, `SVCB`, `MX`, `TXT`, `SRV`, `NS`, `PTR`, `TLSA`, `SSHFP`), health-checked Failover/Weighted/Geo-Proximity `DNSPool`s, online DNSSEC (ECDSA P-256 / Ed25519 + Compact NSEC3 + DS publishing & key rollover), Secondary AXFR/IXFR + NOTIFY sync, Outbound AXFR with TSIG, Subzone Forwarding, configurable DNS RRL, and Scoped DDNS / ACME DNS-01 tokens (HTTP + RFC 2136 TSIG).
+- **Comet Disk Media Cache**: 3-tier pull-through disk-backed media cache (`Local Sharded SSD + bbolt → HRW Peer-Shield :4648 mTLS → Ordered Origin/Quasar S3 Pool`) with native HTTP `Range` (`206`), tee-streaming on miss, negative caching, upstream origin auth secret (`X-Comet-Origin-Secret`), native CORS, and per-node disk quotas.
+- **6-Tier Configuration Granularity Redesign**: Moved operational knobs out of `flaron.env` into live Raft inheritance (`Domain → Origin → Node → Zone → Cluster Default → Env Fallback`)—including per-origin TLS verification mode (`strict` / `permissive_warn` / `insecure`), pinned private CAs, upstream timeouts, HTTP/2 toggle, origin health checks, persisted node drain, live log level (`slog.LevelVar`), and per-node cache/probe controls.
+- **Trusted Private Origin CAs**: Passive observation of untrusted origin issuers fleet-wide + 1-click Raft trust and per-origin CA pinning.
+- **Shield Bot Protection & Security Center**: Declarative Shield engine (JS PoW challenges, JA4 TLS fingerprinting, headless browser scoring, logged-in origin auth bypass, cluster-synced rate limits, dynamic mitigations, Under Attack Mode) and fleet-wide Security Center UI.
+- **Embedded SvelteKit 5 Admin UI**: Complete UI overhaul with calm progressive disclosure, searchable `FilterableSelect` comboboxes, live SSE updates, `⌘K` command palette, and guided 3-step peer onboarding.
+- **Cluster Peer IP Allowlist**: Raft-replicated `AllowedPeer` table enforcing 0-byte silent drops on `:4647`, `:4648`, and `:4649`.
+- **Edge Compute & Storage**: Aurora Rules & Lookup Tables, Corona WASM Flares, Spark local KV, Plasma CRDT Gossip KV (`:4649`), Halo gateway auth, Nebula static hosting, and Quasar object storage.
+- **Documentation & OpenAPI 3.1**: Complete plain-English docs overhaul, `LICENSING.md`, machine-verified `docs/openapi.yaml`, synthetic UI screenshots, and custom architectural infographics.
+
+### Fixed
+- Auto-tier selection in `GET /api/v1/analytics` no longer forces 1-minute buckets on `24h`/`7d` ranges when `tier` is omitted.
+- Wildcard TLS SNI preservation with bounded LRU cache and unified wildcard middleware fallback.
+- Cache singleflight deadlock prevention on canceled leader requests.
+- RFC 1034/1035/2308/4592/7871 DNS parity (TXT chunking, CNAME chasing, wildcards, apex NS, NXDOMAIN SOA, single-DC DYNA + ECS).
+- Full security hardening pass across TLS, CSP, header scrubbing, SSRF guards, CSRF, and RBAC.
 
 ## [1.1.4] - 2026-04-05
 
 ### Fixed
-
-- **Edge node self-registration now works on followers.** In v1.1.3, nodes attempted to register themselves by calling `raft.Apply(NODE_JOIN)` once at startup. That call returns `ErrNotLeader` on followers, was not retried, and left the edge node absent from the cluster registry and DNS. v1.1.4 replaces the single-shot Apply with a retry loop that tries the Raft leader fast-path first, falls back to an HTTPS POST to the leader's internal registration endpoint when this node is a follower, and retries forever with 1s → 30s exponential backoff plus ±10% jitter until the process exits or registration succeeds.
+- Edge nodes now reliably self-register in Raft after `flaron join` and `flaron serve`.
 
 ### Added
-
-- **`POST /internal/cluster/register`** endpoint on every node, served over mTLS on the internal HTTP listener (port 4648). The leader validates the peer certificate, checks for node-ID/CN conflicts against the existing edge-node registry, and applies a `NODE_JOIN` entry via Raft. Followers reply with a 307 redirect to the current leader's internal address.
-- **`EdgeNode.cert_cn`** protobuf field (field 9). Records the TLS peer CN (with `.flaron.internal` suffix stripped) that was used to register each edge node. A re-registration that presents a different cert CN for an existing node ID is rejected with HTTP 409 `node_id_cn_conflict`, preventing one node's certificate from seizing another node's identity.
-- **mTLS CN binding on registration.** The leader strips the `.flaron.internal` suffix from the peer certificate CN and validates that it matches the `node_id` in the request body. A mismatch is rejected with HTTP 403 `cn_node_id_mismatch`.
-- **`FLARON_PUBLIC_IP` is now required for edge-node self-registration.** If unset, the node starts and serves traffic normally, but logs `FLARON_PUBLIC_IP not set, edge node will not appear in DNS` and skips self-registration. `FLARON_PUBLIC_IPV6` remains optional.
-- **Per-field size caps on the registration payload:** `node_id` ≤ 64 bytes, IP fields ≤ 45 bytes (IPv4-mapped IPv6 length), other text fields ≤ 128 bytes. The request body is capped at 4 KiB and the follower-side response read is capped at 64 KiB. All fields are `TrimSpace`'d and IP fields are validated with `net.ParseIP`.
-- **Operator visibility.** Startup emits a WARN when internal TLS is absent, explaining why `/internal/cluster/register` will return 403 `client_certificate_required` to all callers. Each registration retry logs a WARN with `{attempt, backoff, error}` fields.
-
-### Migration Notes
-
-- **Every edge node must set `FLARON_PUBLIC_IP`.** Without it, the node will not register itself and will not appear in GeoDNS responses. Add it to `/etc/flaron/flaron.env` and restart the service.
-- **No action required for the `cert_cn` field.** Existing EdgeNode entries with an empty `cert_cn` are treated as legacy and accept any re-registration; once re-registered, they are locked to the registering cert CN.
-- **No schema migration.** The new protobuf field is additive; older snapshots load without modification.
+- `FLARON_PUBLIC_IP`, `FLARON_PUBLIC_IPV6`, `FLARON_LOCATION`, `FLARON_CONTINENT`, and `FLARON_COUNTRY` bootstrap variables for edge-node registration.
