@@ -66,20 +66,31 @@
 		}
 	});
 
+	function bucketIdOf(bk: QuasarBucket): string {
+		return (bk.id ?? bk.bucket_id ?? '').trim();
+	}
+
 	let bucketOptions = $derived<SelectOption[]>(
-		buckets.map((bk) => ({
-			value: bk.bucket_id,
-			label: bk.name ? `${bk.name} (${bk.bucket_id})` : bk.bucket_id,
-			description: bk.backend_type ? `Backend: ${bk.backend_type}` : undefined
-		}))
+		buckets
+			.map((bk) => {
+				const id = bucketIdOf(bk);
+				const backend = bk.backend || bk.backend_type;
+				return {
+					value: id,
+					label: bk.name ? `${bk.name} (${id})` : id,
+					description: backend ? `Backend: ${backend}` : undefined
+				};
+			})
+			.filter((opt) => opt.value !== '')
 	);
 
 	function addBinding() {
+		const firstId = buckets.length > 0 ? bucketIdOf(buckets[0]) : '';
 		bindings = [
 			...bindings,
 			{
 				logical_name: '',
-				bucket_id: buckets[0]?.bucket_id ?? '',
+				bucket_id: firstId,
 				capabilities: { can_read: true, can_write: false, can_list: true, can_delete: false },
 				quota_bytes: 0,
 				max_object_size_bytes: 0

@@ -1021,7 +1021,7 @@ func TestHandler_DYNA_EdgeNodes_WithAllowedEdges(t *testing.T) {
 	}
 }
 
-func TestHandler_DYNA_AllowedEdges_AllFilteredFallsBackToAll(t *testing.T) {
+func TestHandler_DYNA_AllowedEdges_FailClosedWhenNoneMatch(t *testing.T) {
 	store := config.NewStore()
 	store.SetDNSZone(&pb.ZoneConfig{
 		Zone:      "example.org",
@@ -1040,7 +1040,7 @@ func TestHandler_DYNA_AllowedEdges_AllFilteredFallsBackToAll(t *testing.T) {
 		}},
 	})
 
-	// allowed_edges references edges that don't exist in targets
+	// allowed_edges references edges that don't exist in targets — must fail closed (MED-10).
 	store.SetDomain(&pb.DomainConfig{
 		Domain:       "pix.example.org",
 		AllowedEdges: []string{"edge-nonexistent"},
@@ -1057,8 +1057,8 @@ func TestHandler_DYNA_AllowedEdges_AllFilteredFallsBackToAll(t *testing.T) {
 			aCount++
 		}
 	}
-	if aCount != 2 {
-		t.Fatalf("expected 2 A records (fallback to all when all filtered), got %d", aCount)
+	if aCount != 0 {
+		t.Fatalf("expected 0 A records (fail-closed when allowed_edges matches no targets), got %d", aCount)
 	}
 }
 

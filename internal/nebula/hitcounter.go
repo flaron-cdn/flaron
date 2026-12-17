@@ -21,15 +21,19 @@ type hitKey struct {
 }
 
 // rollupInterval is the period between Plasma flushes.
-const rollupInterval = 10 * time.Second
+const (
+	rollupInterval       = 10 * time.Second
+	maxHitCounterEntries = 10_000
+)
 
 // HitCounter records per-path request counts and periodically rolls
-// them up to Plasma. The hot path is lock-free: sync.Map.Load on the
-// fast path, LoadOrStore on first-seen, atomic.Int64.Add always.
+// them up to Plasma. Bounded in cardinality and prunes zeroed entries on rollup.
 type HitCounter struct {
-	counts sync.Map // hitKey -> *atomic.Int64
-	plasma PlasmaIncrementer
-	logger *slog.Logger
+	counts     sync.Map // hitKey -> *atomic.Int64
+	entryCount atomic.Int64
+	maxEntries int64
+	plasma     PlasmaIncrementer
+	logger     *slog.Logger
 }
 
 // NewHitCounter creates a counter that flushes to plasma.
@@ -38,16 +42,24 @@ func NewHitCounter(plasma PlasmaIncrementer, logger *slog.Logger) *HitCounter {
 		logger = slog.Default()
 	}
 	return &HitCounter{
-		plasma: plasma,
-		logger: logger,
+		maxEntries: maxHitCounterEntries,
+		plasma:     plasma,
+		logger:     logger,
 	}
 }
 
-// Record increments the counter for siteID/path. Lock-free hot path.
+// Record increments the counter for siteID/path. Bounded in cardinality.
 func (h *HitCounter) Record(siteID, path string) {
 	key := hitKey{siteID: siteID, path: path}
 	if v, ok := h.counts.Load(key); ok {
 		v.(*atomic.Int64).Add(1)
+		return
+	}
+	limit := h.maxEntries
+	if limit <= 0 {
+		limit = maxHitCounterEntries
+	}
+	if h.entryCount.Load() >= limit {
 		return
 	}
 	counter := new(atomic.Int64)
@@ -55,6 +67,7 @@ func (h *HitCounter) Record(siteID, path string) {
 	if loaded {
 		actual.(*atomic.Int64).Add(1)
 	} else {
+		h.entryCount.Add(1)
 		counter.Add(1)
 	}
 }
@@ -85,6 +98,10 @@ func (h *HitCounter) rollup() {
 		counter := v.(*atomic.Int64)
 		count := counter.Swap(0)
 		if count <= 0 {
+			// Prune idle zero-count entries so map size stays bounded.
+			if h.counts.CompareAndDelete(key, counter) {
+				h.entryCount.Add(-1)
+			}
 			return true
 		}
 

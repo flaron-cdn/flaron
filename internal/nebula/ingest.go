@@ -75,13 +75,30 @@ func IngestTarball(body io.Reader, blobStore *nebulastore.Store, opts IngestOpti
 	}
 	opts = opts.withDefaults()
 
-	tr := tar.NewReader(body)
+	const maxSkippedHeaders = 4096
+
+	// Bound total wire bytes read from the tar stream to prevent header-flood DoS.
+	maxWireBytes := opts.MaxTarballSize*2 + (16 << 20)
+	tr := tar.NewReader(io.LimitReader(body, maxWireBytes))
 
 	var (
-		files      []*pb.NebulaFile
-		totalBytes int64
-		dedupBytes int64
+		files          []*pb.NebulaFile
+		writtenHashes  []string
+		totalBytes     int64
+		dedupBytes     int64
+		skippedHeaders int
 	)
+
+	// Roll back any newly written blobs if ingestion fails partway through
+	// so failed uploads never leave permanent orphaned blobs on disk.
+	committed := false
+	defer func() {
+		if !committed {
+			for _, h := range writtenHashes {
+				_ = blobStore.Delete(h)
+			}
+		}
+	}()
 
 	for {
 		hdr, err := tr.Next()
@@ -93,6 +110,10 @@ func IngestTarball(body io.Reader, blobStore *nebulastore.Store, opts IngestOpti
 		}
 
 		if hdr.Typeflag != tar.TypeReg {
+			skippedHeaders++
+			if skippedHeaders > maxSkippedHeaders {
+				return nil, ErrTooManyFiles
+			}
 			continue
 		}
 
@@ -153,6 +174,8 @@ func IngestTarball(body io.Reader, blobStore *nebulastore.Store, opts IngestOpti
 			} else {
 				return nil, fmt.Errorf("storing blob %s: %w", contentHash, putErr)
 			}
+		} else {
+			writtenHashes = append(writtenHashes, contentHash)
 		}
 
 		contentType, contentEncoding := detectContentTypeAndEncoding(reqPath, headCapture.buf)
@@ -174,6 +197,7 @@ func IngestTarball(body io.Reader, blobStore *nebulastore.Store, opts IngestOpti
 	nebulastore.SortFiles(files)
 	manifestHash := nebulastore.ComputeManifestHash(files)
 
+	committed = true
 	return &IngestResult{
 		Files:             files,
 		ManifestHash:      manifestHash,

@@ -77,7 +77,7 @@ func registerWsConnID(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, []byte(ic.WsConnID), "ws_conn_id")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, []byte(ic.WsConnID), "ws_conn_id")
 		}), []api.ValueType{}, []api.ValueType{api.ValueTypeI64}).
 		Export("ws_conn_id")
 }
@@ -92,7 +92,7 @@ func registerWsEventType(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, []byte(ic.WsEventType), "ws_event_type")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, []byte(ic.WsEventType), "ws_event_type")
 		}), []api.ValueType{}, []api.ValueType{api.ValueTypeI64}).
 		Export("ws_event_type")
 }
@@ -107,7 +107,7 @@ func registerWsEventData(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, ic.WsEventData, "ws_event_data")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, ic.WsEventData, "ws_event_data")
 		}), []api.ValueType{}, []api.ValueType{api.ValueTypeI64}).
 		Export("ws_event_data")
 }

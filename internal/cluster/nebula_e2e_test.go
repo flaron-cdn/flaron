@@ -75,8 +75,10 @@ func TestNebulaE2E_FullLifecycle(t *testing.T) {
 	errorPageBody := []byte("<html>custom 404</html>")
 	errorPageHash := e2eBlobHash(errorPageBody)
 
-	// Seed error page blob on follower directly (it's config-level, not
-	// part of a deployment manifest).
+	// Seed error page blob on leader (so it replicates as part of v2) and follower.
+	if _, err := tc.SeedBlob(leader.LocalID(), errorPageBody); err != nil {
+		t.Fatalf("seed error page blob on leader: %v", err)
+	}
 	if err := follower.store.PutBytes(errorPageHash, errorPageBody); err != nil {
 		t.Fatalf("seed error page blob: %v", err)
 	}
@@ -207,6 +209,7 @@ func TestNebulaE2E_FullLifecycle(t *testing.T) {
 		Files: []*pb.NebulaFile{
 			{RequestPath: "/index.html", ContentHash: v2IndexHash, ContentType: "text/html", Size: int64(len(v2Index))},
 			{RequestPath: "/app.js", ContentHash: v2AppHash, ContentType: "application/javascript", Size: int64(len(v2App))},
+			{RequestPath: "/404.html", ContentHash: errorPageHash, ContentType: "text/html", Size: int64(len(errorPageBody))},
 		},
 	}
 
@@ -351,8 +354,8 @@ func TestNebulaE2E_FullLifecycle(t *testing.T) {
 	if dep.ManifestHash != v2Manifest {
 		t.Fatalf("idempotent rerun changed manifest: got %s, want %s", dep.ManifestHash, v2Manifest)
 	}
-	if len(dep.Files) != 2 {
-		t.Fatalf("idempotent rerun changed file count: got %d, want 2", len(dep.Files))
+	if len(dep.Files) != len(v2Deployment.Files) {
+		t.Fatalf("idempotent rerun changed file count: got %d, want %d", len(dep.Files), len(v2Deployment.Files))
 	}
 
 	// Serving should still work.

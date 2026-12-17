@@ -976,7 +976,7 @@ func TestWriteToGuest_EmptyData(t *testing.T) {
 	}
 	defer mod.Close(ctx)
 
-	ptr, size, err := ic.writeToGuest(mod, nil)
+	ptr, size, err := ic.writeToGuest(ctx, mod, nil)
 	if err != nil {
 		t.Fatalf("writeToGuest empty: %v", err)
 	}

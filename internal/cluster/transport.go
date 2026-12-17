@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -20,9 +22,10 @@ type TLSConfig struct {
 
 // tlsStreamLayer implements raft.StreamLayer over mutual TLS.
 type tlsStreamLayer struct {
-	listener  net.Listener
-	tlsConfig *tls.Config
-	advertise net.Addr
+	listener      net.Listener
+	tlsConfig     *tls.Config
+	advertise     net.Addr
+	peerCNChecker atomic.Pointer[func(string) bool]
 }
 
 func newTLSStreamLayer(bindAddr string, tlsCfg *tls.Config, filter *PeerFilter) (*tlsStreamLayer, error) {
@@ -36,12 +39,65 @@ func newTLSStreamLayer(bindAddr string, tlsCfg *tls.Config, filter *PeerFilter) 
 		// are silently closed at Accept() with zero TLS handshake bytes sent.
 		ln = filter.WrapListener(rawLn, "raft")
 	}
-	tlsLn := tls.NewListener(ln, tlsCfg)
-	return &tlsStreamLayer{
-		listener:  tlsLn,
-		tlsConfig: tlsCfg,
+
+	layer := &tlsStreamLayer{
 		advertise: rawLn.Addr(),
-	}, nil
+	}
+
+	serverTLS := tlsCfg.Clone()
+	baseVerify := serverTLS.VerifyConnection
+	serverTLS.VerifyConnection = func(cs tls.ConnectionState) error {
+		if baseVerify != nil {
+			if err := baseVerify(cs); err != nil {
+				return err
+			}
+		}
+		if len(cs.PeerCertificates) == 0 {
+			return fmt.Errorf("raft mTLS: peer certificate required")
+		}
+		cn := StripFlaronCN(cs.PeerCertificates[0].Subject.CommonName)
+		if !isValidClusterPeerCN(cn) {
+			return fmt.Errorf("raft mTLS: invalid peer certificate CN %q", cs.PeerCertificates[0].Subject.CommonName)
+		}
+		if fnPtr := layer.peerCNChecker.Load(); fnPtr != nil && *fnPtr != nil {
+			if !(*fnPtr)(cn) {
+				return fmt.Errorf("raft mTLS: peer CN %q is not an active cluster member", cn)
+			}
+		}
+		return nil
+	}
+
+	layer.tlsConfig = tlsCfg.Clone()
+	layer.listener = tls.NewListener(ln, serverTLS)
+	return layer, nil
+}
+
+// SetPeerCNChecker registers a callback checked on every incoming Raft mTLS
+// handshake after CA chain validation to enforce active cluster membership.
+func (t *tlsStreamLayer) SetPeerCNChecker(fn func(string) bool) {
+	if t == nil {
+		return
+	}
+	if fn == nil {
+		t.peerCNChecker.Store(nil)
+		return
+	}
+	t.peerCNChecker.Store(&fn)
+}
+
+func isValidClusterPeerCN(cn string) bool {
+	if cn == "" || len(cn) > maxNodeIDLen || strings.Contains(cn, "*") {
+		return false
+	}
+	for i := 0; i < len(cn); i++ {
+		c := cn[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // plainStreamLayer implements raft.StreamLayer over plaintext TCP with optional PeerFilter.
@@ -130,5 +186,15 @@ func LoadTLSConfig(cfg TLSConfig) (*tls.Config, error) {
 		ClientCAs:    caPool,
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		MinVersion:   tls.VersionTLS13,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return fmt.Errorf("cluster mTLS: peer certificate required")
+			}
+			cn := StripFlaronCN(cs.PeerCertificates[0].Subject.CommonName)
+			if !isValidClusterPeerCN(cn) {
+				return fmt.Errorf("cluster mTLS: invalid peer certificate CN %q", cs.PeerCertificates[0].Subject.CommonName)
+			}
+			return nil
+		},
 	}, nil
 }

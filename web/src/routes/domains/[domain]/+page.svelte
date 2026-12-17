@@ -60,12 +60,12 @@
 		if (!name) return;
 		loading = true;
 		notFound = false;
-		const [domRes, origRes, edgeRes, certRes, shieldRes, zoneRes] = await Promise.allSettled([
+		certInfo = null;
+		shieldInfo = null;
+		const [domRes, origRes, edgeRes, zoneRes] = await Promise.allSettled([
 			api.get<DomainConfig>(`/api/v1/domains/${enc(name)}`),
 			api.get<OriginServer[]>('/api/v1/origins'),
 			api.get<EdgeNode[]>('/api/v1/edges'),
-			api.get<CertInfo>(`/api/v1/certs/${enc(name)}`),
-			api.get<ShieldConfig>(`/api/v1/domains/${enc(name)}/shield`),
 			api.get<DNSZone[]>('/api/v1/dns/zones')
 		]);
 		if (domRes.status === 'fulfilled') {
@@ -82,9 +82,39 @@
 		}
 		if (origRes.status === 'fulfilled') origins = Array.isArray(origRes.value) ? origRes.value : [];
 		if (edgeRes.status === 'fulfilled') edges = Array.isArray(edgeRes.value) ? edgeRes.value : [];
-		if (certRes.status === 'fulfilled') certInfo = certRes.value;
-		if (shieldRes.status === 'fulfilled') shieldInfo = shieldRes.value;
 		if (zoneRes.status === 'fulfilled') dnsZones = Array.isArray(zoneRes.value) ? zoneRes.value : [];
+
+		// Only fetch optional per-domain cert / shield details when present to avoid spurious 404 console errors
+		if (domain) {
+			const optionalReqs: Promise<void>[] = [];
+			if (domain.has_cert) {
+				optionalReqs.push(
+					api
+						.get<CertInfo>(`/api/v1/certs/${enc(name)}`)
+						.then((c) => {
+							certInfo = c;
+						})
+						.catch(() => {
+							certInfo = null;
+						})
+				);
+			}
+			if (domain.shield_enabled) {
+				optionalReqs.push(
+					api
+						.get<ShieldConfig>(`/api/v1/domains/${enc(name)}/shield`)
+						.then((s) => {
+							shieldInfo = s;
+						})
+						.catch(() => {
+							shieldInfo = null;
+						})
+				);
+			}
+			if (optionalReqs.length > 0) {
+				await Promise.allSettled(optionalReqs);
+			}
+		}
 		loading = false;
 	}
 

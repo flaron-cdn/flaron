@@ -24,8 +24,8 @@ func TestStore_WildcardFallback_RFC6125(t *testing.T) {
 	if _, err := s.Put("special.example.com", exactBundle); err != nil {
 		t.Fatalf("Put exact: %v", err)
 	}
-	if _, err := s.Put("*.com", tldWildcard); err != nil {
-		t.Fatalf("Put tld wildcard: %v", err)
+	if _, err := s.Put("*.com", tldWildcard); err == nil {
+		t.Fatal("expected Put tld wildcard (*.com) to be rejected")
 	}
 
 	t.Run("single label subdomain matches wildcard", func(t *testing.T) {

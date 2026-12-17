@@ -52,8 +52,8 @@ func TestSelfSignedIssuer_Issue(t *testing.T) {
 		t.Fatal("cert expires too soon")
 	}
 
-	if !cert.IsCA {
-		t.Fatal("self-signed cert should be CA")
+	if cert.IsCA {
+		t.Fatal("self-signed fallback leaf cert must have IsCA=false")
 	}
 }
 

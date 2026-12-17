@@ -89,14 +89,17 @@ func NewMiddleware(cfg MiddlewareConfig) *Middleware {
 }
 
 // pullTimeout is the deadline for a cold-miss peer pull.
-const pullTimeout = 10 * time.Second
+const (
+	pullTimeout       = 10 * time.Second
+	maxErrorPageBytes = 1 << 20 // 1 MiB cap on custom error page reads
+)
 
 // Wrap returns an http.Handler that serves Nebula static assets when
 // Aurora dispatches to nebula://, and registers error page body hooks
 // when the site has custom error pages configured.
 func (m *Middleware) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		domain := myhttp.StripPort(r.Host)
+		domain := strings.TrimSuffix(strings.ToLower(myhttp.StripPort(r.Host)), ".")
 
 		domCfg, ok := m.config.GetDomain(domain)
 		if !ok || domCfg.Nebula == nil || !domCfg.Nebula.Enabled {
@@ -126,16 +129,41 @@ func (m *Middleware) Wrap(next http.Handler) http.Handler {
 		}
 
 		dir := routectx.FromRequest(r)
-		if dir == nil || dir.NebulaPath == "" {
+		if dir != nil {
+			if dir.NebulaPath == "" {
+				// Explicit Aurora directive to origin:// or flare:// — pass through.
+				next.ServeHTTP(w, r)
+				return
+			}
+			if state != nil {
+				state.MarkCurrent("nebula")
+			}
+			m.serveBlob(w, r, domain, dir.NebulaPath, nebCfg)
+			return
+		}
+
+		// No Aurora directive: serve directly when the domain has an active
+		// Nebula deployment (standalone serves all non-bypassed paths with SPA
+		// fallback / 404; overlay serves matching static files and falls through
+		// to origin on miss).
+		dep, hasDep := m.config.GetNebulaDeployment(domain)
+		if !hasDep || len(dep.Files) == 0 {
 			next.ServeHTTP(w, r)
 			return
+		}
+
+		if nebCfg.OverlayMode {
+			if m.lookupFile(domain, dep, cleanedPath) == nil {
+				next.ServeHTTP(w, r)
+				return
+			}
 		}
 
 		if state != nil {
 			state.MarkCurrent("nebula")
 		}
 
-		m.serveBlob(w, r, domain, dir.NebulaPath, nebCfg)
+		m.serveBlob(w, r, domain, cleanedPath, nebCfg)
 	})
 }
 
@@ -214,7 +242,13 @@ func (m *Middleware) serveBlob(
 	http.ServeContent(w, r, "", time.Time{}, rs)
 
 	if m.hits != nil {
-		m.hits.Record(domain, nebulaPath)
+		// Record hits against the resolved manifest RequestPath (never raw missing
+		// SPA-fallback paths) to prevent unauthenticated HitCounter/Plasma OOM.
+		hitPath := file.RequestPath
+		if hitPath == "" {
+			hitPath = nebulaPath
+		}
+		m.hits.Record(domain, hitPath)
 	}
 }
 
@@ -246,6 +280,28 @@ func (m *Middleware) registerErrorPageHook(
 				return nil
 			}
 
+			if !isValidHexHash(hash) {
+				capturedLogger.Warn("nebula: invalid error page blob hash",
+					"domain", domain, "status", status, "hash", hash)
+				return nil
+			}
+			// If the site has a deployment manifest, verify the error page hash
+			// belongs to this site to prevent cross-site blob disclosure.
+			if dep, hasDep := m.config.GetNebulaDeployment(domain); hasDep && len(dep.Files) > 0 {
+				owned := false
+				for _, f := range dep.Files {
+					if f.ContentHash == hash {
+						owned = true
+						break
+					}
+				}
+				if !owned {
+					capturedLogger.Warn("nebula: error page hash not owned by site deployment",
+						"domain", domain, "status", status, "hash", hash)
+					return nil
+				}
+			}
+
 			rc, _, openErr := capturedBlobs.Open(hash)
 			if openErr != nil && capturedPuller != nil {
 				pullCtx, cancel := context.WithTimeout(context.Background(), pullTimeout)
@@ -262,10 +318,15 @@ func (m *Middleware) registerErrorPageHook(
 			}
 			defer func() { _ = rc.Close() }()
 
-			body, readErr := io.ReadAll(rc)
+			body, readErr := io.ReadAll(io.LimitReader(rc, maxErrorPageBytes+1))
 			if readErr != nil {
 				capturedLogger.Warn("nebula: error page read failed",
 					"domain", domain, "status", status, "error", readErr)
+				return nil
+			}
+			if len(body) > maxErrorPageBytes {
+				capturedLogger.Warn("nebula: error page exceeds 1 MiB cap",
+					"domain", domain, "status", status, "hash", hash)
 				return nil
 			}
 
@@ -288,10 +349,23 @@ func (m *Middleware) registerErrorPageHook(
 	}
 }
 
+func isValidHexHash(h string) bool {
+	if len(h) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := h[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // lookupFile returns the NebulaFile for path within dep. It maintains a
 // per-domain cache keyed by manifest hash so repeated lookups within the
 // same deployment are O(1) after the first build.
-func (m *Middleware) lookupFile(domain string, dep *pb.NebulaDeployment, path string) *pb.NebulaFile {
+func (m *Middleware) lookupFile(domain string, dep *pb.NebulaDeployment, reqPath string) *pb.NebulaFile {
 	m.mu.RLock()
 	idx := m.indices[domain]
 	m.mu.RUnlock()
@@ -310,5 +384,10 @@ func (m *Middleware) lookupFile(domain string, dep *pb.NebulaDeployment, path st
 		m.mu.Unlock()
 	}
 
-	return idx.files[path]
+	if f := idx.files[reqPath]; f != nil {
+		return f
+	}
+	// Resolve directory index ("/" -> "/index.html", "/docs" or "/docs/" -> "/docs/index.html").
+	idxPath := strings.TrimSuffix(reqPath, "/") + "/index.html"
+	return idx.files[idxPath]
 }

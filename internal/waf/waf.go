@@ -1,11 +1,14 @@
 package waf
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,7 +31,119 @@ const (
 	// DefaultRequestBodyNoFilesLimit caps non-multipart request bodies
 	// inspected by Coraza (1 MiB by default).
 	DefaultRequestBodyNoFilesLimit = 1 << 20 // 1 MiB
+
+	// internalWAFPLHeader is an internal-only synthetic header injected solely
+	// into Coraza transactions (never copied from client headers or forwarded
+	// to origins) so per-domain ParanoiaLevel drives CRS tx.blocking_paranoia_level.
+	internalWAFPLHeader = "X-Flaron-Internal-Waf-Pl"
 )
+
+// emptyFS is a read-only fs.FS with zero files, used to sandbox Coraza engines
+// that do not load an external CRS directory so no host filesystem paths can be opened.
+type emptyFS struct{}
+
+func (emptyFS) Open(name string) (fs.File, error) {
+	return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+}
+
+var allowedSecLangDirectives = map[string]struct{}{
+	"secrule":                  {},
+	"secruleremovebyid":        {},
+	"secruleremovebytag":       {},
+	"secruleremovebymsg":       {},
+	"secruleupdateactionbyid":  {},
+	"secruleupdatetargetbyid":  {},
+	"secruleupdatetargetbytag": {},
+	"secaction":                {},
+	"secmarker":                {},
+}
+
+var forbiddenSecLangSubstrings = []string{
+	"@inspectfile",
+	"@pmfromfile",
+	"@ipmatchfromfile",
+	"@geolookup",
+	"ctl:ruleengine",
+	"ctl:auditengine",
+	"ctl:auditlogparts",
+	"ctl:debugloglevel",
+}
+
+// ValidateCustomRules verifies that every user-supplied SecLang custom rule
+// uses only allowlisted safe rule directives and contains no filesystem,
+// command-execution, remote-rule, or engine-disabling operators/actions.
+func ValidateCustomRules(rules []string) error {
+	for idx, raw := range rules {
+		// Rejoin backslash-continued lines before checking directive tokens.
+		logicalLines := splitLogicalSecLangLines(raw)
+		for _, line := range logicalLines {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			fields := strings.Fields(trimmed)
+			if len(fields) == 0 {
+				continue
+			}
+			directive := strings.ToLower(fields[0])
+			if _, ok := allowedSecLangDirectives[directive]; !ok {
+				return fmt.Errorf("custom rule #%d: forbidden SecLang directive %q", idx+1, fields[0])
+			}
+			lower := strings.ToLower(trimmed)
+			for _, bad := range forbiddenSecLangSubstrings {
+				if strings.Contains(lower, bad) {
+					return fmt.Errorf("custom rule #%d: forbidden SecLang operator/control %q", idx+1, bad)
+				}
+			}
+			if hasExecAction(lower) {
+				return fmt.Errorf("custom rule #%d: forbidden SecLang action \"exec\"", idx+1)
+			}
+		}
+	}
+	return nil
+}
+
+func splitLogicalSecLangLines(raw string) []string {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	rawLines := strings.Split(raw, "\n")
+	var out []string
+	var buf strings.Builder
+	for _, l := range rawLines {
+		trimmedRight := strings.TrimRight(l, " \t")
+		if strings.HasSuffix(trimmedRight, "\\") {
+			buf.WriteString(strings.TrimSuffix(trimmedRight, "\\"))
+			buf.WriteByte(' ')
+			continue
+		}
+		buf.WriteString(l)
+		out = append(out, buf.String())
+		buf.Reset()
+	}
+	if buf.Len() > 0 {
+		out = append(out, buf.String())
+	}
+	return out
+}
+
+func hasExecAction(lower string) bool {
+	// Detect exec:/... action preceded by delimiter (", ', comma, or whitespace).
+	idx := 0
+	for {
+		pos := strings.Index(lower[idx:], "exec:")
+		if pos < 0 {
+			return false
+		}
+		abs := idx + pos
+		if abs == 0 {
+			return true
+		}
+		prev := lower[abs-1]
+		if prev == ',' || prev == '"' || prev == '\'' || prev == ' ' || prev == '\t' {
+			return true
+		}
+		idx = abs + len("exec:")
+	}
+}
 
 // DomainWAFConfig holds per-domain WAF settings stored in the Raft cluster.
 type DomainWAFConfig struct {
@@ -90,6 +205,7 @@ type Config struct {
 // Middleware is an HTTP middleware that applies WAF rules per domain.
 type Middleware struct {
 	mu           sync.RWMutex
+	buildMu      sync.Mutex
 	crsPath      string
 	bodyLimit    int64
 	noFilesLimit int64
@@ -148,6 +264,9 @@ func NewMiddleware(cfg Config) (*Middleware, error) {
 // If compilation fails (e.g., invalid custom SecLang rule), the previous engine
 // remains active and the error is returned.
 func (m *Middleware) ApplyGlobalConfig(cfg GlobalConfig) error {
+	m.buildMu.Lock()
+	defer m.buildMu.Unlock()
+
 	m.mu.RLock()
 	crsPath := m.crsPath
 	bodyLimit := m.bodyLimit
@@ -177,6 +296,9 @@ func (m *Middleware) SetBodyLimits(bodyLimit, noFilesLimit int64) error {
 		noFilesLimit = bodyLimit
 	}
 
+	m.buildMu.Lock()
+	defer m.buildMu.Unlock()
+
 	m.mu.RLock()
 	crsPath := m.crsPath
 	globalCfg := m.globalCfg
@@ -200,6 +322,9 @@ func (m *Middleware) SetBodyLimits(bodyLimit, noFilesLimit int64) error {
 
 // Reload rebuilds the WAF engine atomically using the current global config and limits.
 func (m *Middleware) Reload() error {
+	m.buildMu.Lock()
+	defer m.buildMu.Unlock()
+
 	m.mu.RLock()
 	crsPath := m.crsPath
 	bodyLimit := m.bodyLimit
@@ -232,7 +357,7 @@ func (m *Middleware) Wrap(next http.Handler) http.Handler {
 			return
 		}
 
-		host := myhttp.StripPort(r.Host)
+		host := myhttp.NormalizeHost(r.Host)
 
 		domainCfg, ok := m.lookupDomainConfig(host)
 		if !ok || !domainCfg.Enabled {
@@ -241,11 +366,6 @@ func (m *Middleware) Wrap(next http.Handler) http.Handler {
 		}
 		if domainCfg.ParanoiaLevel <= 0 && globalCfg.DefaultParanoiaLevel > 0 {
 			domainCfg.ParanoiaLevel = globalCfg.DefaultParanoiaLevel
-		}
-
-		if myhttp.IsWebSocketUpgrade(r) {
-			next.ServeHTTP(w, r)
-			return
 		}
 
 		tx, blocked := m.inspectRequest(w, r, host, domainCfg)
@@ -283,6 +403,8 @@ func (m *Middleware) lookupDomainConfig(host string) (DomainWAFConfig, bool) {
 func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host string, cfg DomainWAFConfig) (types.Transaction, bool) {
 	m.mu.RLock()
 	engine := m.engine
+	noFilesLimit := m.noFilesLimit
+	bodyLimit := m.bodyLimit
 	m.mu.RUnlock()
 
 	tx := engine.NewTransaction()
@@ -291,22 +413,25 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 	tx.ProcessConnection(clientIP, clientPort, host, 443)
 	tx.ProcessURI(r.URL.RequestURI(), r.Method, r.Proto)
 
-	// ProcessURI does not populate ARGS — add query params explicitly
-	for k, vs := range r.URL.Query() {
-		for _, v := range vs {
-			tx.AddGetRequestArgument(k, v)
-		}
-	}
+	// ProcessURI does not populate ARGS — add query params explicitly,
+	// including semicolon-separated params that Go's url.ParseQuery ignores.
+	addQueryArguments(tx, r.URL.RawQuery)
 
 	for k, vs := range r.Header {
+		if strings.EqualFold(k, internalWAFPLHeader) {
+			continue
+		}
 		for _, v := range vs {
 			tx.AddRequestHeader(k, v)
 		}
 	}
 	tx.AddRequestHeader("Host", r.Host)
+	if cfg.ParanoiaLevel >= 1 && cfg.ParanoiaLevel <= 4 {
+		tx.AddRequestHeader(internalWAFPLHeader, strconv.Itoa(cfg.ParanoiaLevel))
+	}
 
 	if it := tx.ProcessRequestHeaders(); it != nil {
-		m.logMatchedRules(tx, host, clientIP, r.URL.RequestURI(), cfg.DetectionOnly)
+		m.logMatchedRules(tx, host, clientIP, r.URL.RequestURI(), cfg.DetectionOnly, it.RuleID)
 		if !cfg.DetectionOnly {
 			analytics.MarkWAFBlockedWithRule(r, firstMatchedRuleID(tx, it.RuleID))
 			w.WriteHeader(it.Status)
@@ -314,15 +439,50 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 		}
 	}
 
-	hasBody := r.Body != nil && r.Body != http.NoBody
+	// WebSocket upgrades are GET handshakes without a request body; skip body
+	// buffering while still running ProcessRequestBody so phase-2 URI/query/header
+	// rules (e.g. SQLi/XSS) inspect the opening handshake.
+	hasBody := !myhttp.IsWebSocketUpgrade(r) && r.Body != nil && r.Body != http.NoBody
 	if hasBody {
-		it, _, err := tx.ReadRequestBodyFrom(r.Body)
+		// Enforce effective inspection limit in Go before buffering into Coraza
+		// because Coraza v3 does not enforce SecRequestBodyNoFilesLimit natively.
+		effectiveLimit := bodyLimit
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if !strings.HasPrefix(ct, "multipart/form-data") && noFilesLimit > 0 && noFilesLimit < effectiveLimit {
+			effectiveLimit = noFilesLimit
+		}
+		if effectiveLimit > 0 && r.ContentLength > effectiveLimit {
+			m.logger.Warn("request body exceeds WAF inspection limit",
+				"host", host, "content_length", r.ContentLength, "limit", effectiveLimit)
+			if !cfg.DetectionOnly {
+				analytics.MarkWAFBlockedWithRule(r, "body_limit")
+				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+				return tx, true
+			}
+		}
+
+		bodyReader := io.Reader(r.Body)
+		if effectiveLimit > 0 {
+			bodyReader = &limitCheckReader{r: r.Body, max: effectiveLimit}
+		}
+
+		it, _, err := tx.ReadRequestBodyFrom(bodyReader)
 		if err != nil {
-			m.logger.Warn("failed to write request body to WAF",
+			m.logger.Warn("failed to read request body into WAF",
 				"host", host, "error", err)
+			if !cfg.DetectionOnly {
+				analytics.MarkWAFBlockedWithRule(r, "body_read_error")
+				var maxBytesErr *http.MaxBytesError
+				if errors.Is(err, errBodyLimitExceeded) || errors.As(err, &maxBytesErr) {
+					http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+				} else {
+					http.Error(w, "Bad Request", http.StatusBadRequest)
+				}
+				return tx, true
+			}
 		}
 		if it != nil {
-			m.logMatchedRules(tx, host, clientIP, r.URL.RequestURI(), cfg.DetectionOnly)
+			m.logMatchedRules(tx, host, clientIP, r.URL.RequestURI(), cfg.DetectionOnly, it.RuleID)
 			if !cfg.DetectionOnly {
 				analytics.MarkWAFBlockedWithRule(r, firstMatchedRuleID(tx, it.RuleID))
 				w.WriteHeader(it.Status)
@@ -331,8 +491,18 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 		}
 	}
 
-	if it, err := tx.ProcessRequestBody(); err == nil && it != nil {
-		m.logMatchedRules(tx, host, clientIP, r.URL.RequestURI(), cfg.DetectionOnly)
+	it, err := tx.ProcessRequestBody()
+	if err != nil {
+		m.logger.Warn("failed to process request body in WAF",
+			"host", host, "error", err)
+		if !cfg.DetectionOnly {
+			analytics.MarkWAFBlockedWithRule(r, "body_process_error")
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return tx, true
+		}
+	}
+	if it != nil {
+		m.logMatchedRules(tx, host, clientIP, r.URL.RequestURI(), cfg.DetectionOnly, it.RuleID)
 		if !cfg.DetectionOnly {
 			analytics.MarkWAFBlockedWithRule(r, firstMatchedRuleID(tx, it.RuleID))
 			w.WriteHeader(it.Status)
@@ -350,25 +520,111 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 	return tx, false
 }
 
-func firstMatchedRuleID(tx types.Transaction, fallback int) string {
-	for _, mr := range tx.MatchedRules() {
-		if mr.Disruptive() && mr.Rule() != nil && mr.Rule().ID() > 0 {
-			return strconv.Itoa(mr.Rule().ID())
+var errBodyLimitExceeded = errors.New("waf: request body exceeds inspection limit")
+
+type limitCheckReader struct {
+	r    io.Reader
+	max  int64
+	read int64
+}
+
+func (l *limitCheckReader) Read(p []byte) (int, error) {
+	if l.read >= l.max {
+		var probe [1]byte
+		n, err := l.r.Read(probe[:])
+		if n > 0 {
+			return 0, errBodyLimitExceeded
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	remain := l.max - l.read
+	if int64(len(p)) > remain {
+		p = p[:remain]
+	}
+	n, err := l.r.Read(p)
+	l.read += int64(n)
+	return n, err
+}
+
+func addQueryArguments(tx types.Transaction, rawQuery string) {
+	if rawQuery == "" {
+		return
+	}
+	// Split on both '&' and ';' so Go's url.ParseQuery dropping ';'-containing
+	// segments cannot hide payloads from Coraza ARGS inspection.
+	for _, part := range strings.FieldsFunc(rawQuery, func(r rune) bool { return r == '&' || r == ';' }) {
+		if part == "" {
+			continue
+		}
+		rawKey, rawVal, _ := strings.Cut(part, "=")
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil {
+			key = rawKey
+		}
+		val, err := url.QueryUnescape(rawVal)
+		if err != nil {
+			val = rawVal
+		}
+		tx.AddGetRequestArgument(key, val)
+	}
+}
+
+// isInternalSetupRuleID reports whether id belongs to Flaron's internal
+// non-blocking plumbing rules (body processors 200001-200003, .well-known
+// 200010, paranoia level setup 200011-200015, per-domain exclusions 200100+).
+func isInternalSetupRuleID(id int) bool {
+	return id >= 200000 && id < 201000
+}
+
+// isNonBlockingHelperRule returns true for internal setup rules and silent
+// pass/nolog helper rules (e.g. CRS initialization rules) that must not be
+// attributed as the blocking WAF rule ID in audit logs or security analytics.
+func isNonBlockingHelperRule(mr types.MatchedRule, interruptRuleID int) bool {
+	if mr == nil || mr.Rule() == nil {
+		return true
+	}
+	id := mr.Rule().ID()
+	if id <= 0 || isInternalSetupRuleID(id) {
+		return true
+	}
+	if id == interruptRuleID {
+		return false
+	}
+	if mr.Message() == "" {
+		raw := strings.ToLower(mr.Rule().Raw())
+		if strings.Contains(raw, "pass") &&
+			!strings.Contains(raw, "deny") &&
+			!strings.Contains(raw, "drop") &&
+			!strings.Contains(raw, "block") {
+			return true
 		}
 	}
-	if fallback > 0 {
+	return false
+}
+
+func firstMatchedRuleID(tx types.Transaction, fallback int) string {
+	for _, mr := range tx.MatchedRules() {
+		if !mr.Disruptive() || isNonBlockingHelperRule(mr, fallback) {
+			continue
+		}
+		return strconv.Itoa(mr.Rule().ID())
+	}
+	if fallback > 0 && !isInternalSetupRuleID(fallback) {
 		return strconv.Itoa(fallback)
 	}
 	return ""
 }
 
-func (m *Middleware) logMatchedRules(tx types.Transaction, domain, clientIP, uri string, detectionOnly bool) {
+func (m *Middleware) logMatchedRules(tx types.Transaction, domain, clientIP, uri string, detectionOnly bool, interruptRuleID int) {
 	if m.auditLogger == nil {
 		return
 	}
 
 	for _, mr := range tx.MatchedRules() {
-		if !mr.Disruptive() {
+		if !mr.Disruptive() || isNonBlockingHelperRule(mr, interruptRuleID) {
 			continue
 		}
 		rule := mr.Rule()
@@ -396,10 +652,14 @@ func (m *Middleware) logMatchedRules(tx types.Transaction, domain, clientIP, uri
 }
 
 func buildEngine(crsPath string, bodyLimit, noFilesLimit int64, globalCfg GlobalConfig) (coraza.WAF, error) {
+	if err := ValidateCustomRules(globalCfg.CustomRules); err != nil {
+		return nil, err
+	}
 	preGlobal, postGlobal := buildGlobalDirectives(globalCfg)
 
 	if crsPath == "" {
 		cfg := coraza.NewWAFConfig().
+			WithRootFS(emptyFS{}).
 			WithDirectives(coreDirectives(bodyLimit, noFilesLimit))
 		if preGlobal != "" {
 			cfg = cfg.WithDirectives(preGlobal)
@@ -416,12 +676,14 @@ func buildEngine(crsPath string, bodyLimit, noFilesLimit int64, globalCfg Global
 	}
 
 	if !info.IsDir() {
+		crsDir := filepath.Dir(crsPath)
 		cfg := coraza.NewWAFConfig().
+			WithRootFS(os.DirFS(crsDir)).
 			WithDirectives(crsPreDirectives())
 		if preGlobal != "" {
 			cfg = cfg.WithDirectives(preGlobal)
 		}
-		cfg = cfg.WithDirectivesFromFile(crsPath).
+		cfg = cfg.WithDirectivesFromFile(filepath.Base(crsPath)).
 			WithDirectives(crsPostDirectives(bodyLimit, noFilesLimit))
 		if postGlobal != "" {
 			cfg = cfg.WithDirectives(postGlobal)
@@ -437,6 +699,7 @@ func buildEngine(crsPath string, bodyLimit, noFilesLimit int64, globalCfg Global
 	if len(files) == 0 {
 		slog.Warn("no .conf files in CRS directory, using inline rules", "path", crsPath)
 		cfg := coraza.NewWAFConfig().
+			WithRootFS(emptyFS{}).
 			WithDirectives(coreDirectives(bodyLimit, noFilesLimit))
 		if preGlobal != "" {
 			cfg = cfg.WithDirectives(preGlobal)
@@ -448,12 +711,14 @@ func buildEngine(crsPath string, bodyLimit, noFilesLimit int64, globalCfg Global
 	}
 
 	sort.Strings(files)
-	cfg := coraza.NewWAFConfig().WithDirectives(crsPreDirectives())
+	cfg := coraza.NewWAFConfig().
+		WithRootFS(os.DirFS(crsPath)).
+		WithDirectives(crsPreDirectives())
 	if preGlobal != "" {
 		cfg = cfg.WithDirectives(preGlobal)
 	}
 	for _, f := range files {
-		cfg = cfg.WithDirectivesFromFile(f)
+		cfg = cfg.WithDirectivesFromFile(filepath.Base(f))
 	}
 	cfg = cfg.WithDirectives(crsPostDirectives(bodyLimit, noFilesLimit))
 	if postGlobal != "" {
@@ -474,6 +739,15 @@ func buildGlobalDirectives(globalCfg GlobalConfig) (pre, post string) {
 		preLines = append(preLines, fmt.Sprintf(
 			`SecAction "id:200011,phase:1,nolog,pass,setvar:tx.blocking_paranoia_level=%d,setvar:tx.detection_paranoia_level=%d"`,
 			pl, pl,
+		))
+	}
+
+	// Per-domain paranoia level override (driven by internal-only transaction
+	// header populated from DomainWAFConfig.ParanoiaLevel).
+	for pl := 1; pl <= 4; pl++ {
+		preLines = append(preLines, fmt.Sprintf(
+			`SecRule REQUEST_HEADERS:%s "@streq %d" "id:%d,phase:1,nolog,pass,setvar:tx.blocking_paranoia_level=%d,setvar:tx.detection_paranoia_level=%d"`,
+			internalWAFPLHeader, pl, 200011+pl, pl, pl,
 		))
 	}
 
@@ -541,6 +815,7 @@ func crsPostDirectives(bodyLimit, noFilesLimit int64) string {
 	return strings.Join([]string{
 		fmt.Sprintf("SecRequestBodyLimit %d", bodyLimit),
 		fmt.Sprintf("SecRequestBodyNoFilesLimit %d", noFilesLimit),
+		"SecRequestBodyLimitAction Reject",
 	}, "\n")
 }
 
@@ -553,8 +828,9 @@ func coreDirectives(bodyLimit, noFilesLimit int64) string {
 		"SecRequestBodyLimitAction Reject",
 		"SecResponseBodyAccess Off",
 		"",
-		`SecRule REQUEST_HEADERS:Content-Type "application/json" "id:200001,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"`,
+		`SecRule REQUEST_HEADERS:Content-Type "@rx (?:application/json|\+json)" "id:200001,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"`,
 		`SecRule REQUEST_HEADERS:Content-Type "^multipart/form-data" "id:200002,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=MULTIPART"`,
+		`SecRule REQUEST_HEADERS:Content-Type "@rx (?:text/xml|application/xml|\+xml)" "id:200003,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=XML"`,
 		`SecRule REQUEST_URI "@beginsWith /.well-known/" "id:200010,phase:1,pass,nolog,ctl:ruleRemoveById=920350"`,
 		"",
 		`SecRule ARGS|REQUEST_URI|REQUEST_BODY "@rx (?i)(?:union\s+(?:all\s+)?select|;\s*(?:drop|alter|delete|insert|update)\s+|'\s*or\s+[\d']+\s*=\s*[\d']+)" "id:942100,phase:2,deny,status:403,log,severity:CRITICAL,msg:'SQL Injection Attack Detected'"`,

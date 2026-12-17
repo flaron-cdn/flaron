@@ -312,6 +312,32 @@ func (h *Handler) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Prevent overwriting existing domains via POST (which would wipe admin-managed
+	// Halo/Shield/Nebula/CachePolicy sub-configs) (CRIT-09).
+	if _, exists := h.store.GetDomain(req.Domain); exists {
+		writeError(w, http.StatusConflict, "domain already exists")
+		return
+	}
+
+	// Restrict admin-only routing primitives for non-admin operators (CRIT-09):
+	// no arbitrary bucket_bindings, no extra_ports, and no raw-IP/unknown origin SSRF.
+	if !info.IsAdmin() {
+		if len(req.BucketBindings) > 0 {
+			writeError(w, http.StatusForbidden, "admin role required to configure bucket_bindings")
+			return
+		}
+		if len(req.ExtraPorts) > 0 {
+			writeError(w, http.StatusForbidden, "admin role required to configure extra_ports")
+			return
+		}
+		if req.Origin != "" {
+			if _, ok := h.store.GetOrigin(req.Origin); !ok {
+				writeError(w, http.StatusBadRequest, "origin must reference an existing named origin")
+				return
+			}
+		}
+	}
+
 	now := timestamppb.Now()
 	domain := domainFromRequest(&req)
 	domain.CreatedAt = now
@@ -322,7 +348,7 @@ func (h *Handler) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.autoCreateDYNA(req.Domain)
+	h.autoCreateDYNA(req.Domain, info)
 
 	if h.certCheckTrigger != nil {
 		h.certCheckTrigger()
@@ -358,13 +384,35 @@ func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	}
 
 	req.Domain = domainName
+
+	// Restrict admin-only routing primitives for non-admin operators (CRIT-09).
+	if !info.IsAdmin() {
+		if req.BucketBindings != nil {
+			writeError(w, http.StatusForbidden, "admin role required to modify bucket_bindings")
+			return
+		}
+		if len(req.ExtraPorts) > 0 {
+			writeError(w, http.StatusForbidden, "admin role required to modify extra_ports")
+			return
+		}
+		if req.Origin != "" && req.Origin != existing.Origin {
+			if _, ok := h.store.GetOrigin(req.Origin); !ok {
+				writeError(w, http.StatusBadRequest, "origin must reference an existing named origin")
+				return
+			}
+		}
+	}
+
 	domain := domainFromRequest(&req)
 
 	// Preserve sub-configs managed by dedicated endpoints
 	domain.Halo = existing.Halo
 	domain.Nebula = existing.Nebula
-	if req.BucketBindings == nil {
+	if req.BucketBindings == nil || !info.IsAdmin() {
 		domain.BucketBindings = existing.BucketBindings
+	}
+	if !info.IsAdmin() {
+		domain.ExtraPorts = existing.ExtraPorts
 	}
 	domain.Shield = existing.Shield
 	domain.CachePolicy = existing.CachePolicy
@@ -469,6 +517,20 @@ func (h *Handler) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Prevent non-admin operators from deleting domains with admin-managed security
+	// controls (then recreating them without Halo/Shield/Nebula/CachePolicy) (CRIT-09).
+	if !info.IsAdmin() {
+		if existing, ok := h.store.GetDomain(domainName); ok {
+			if existing.GetHalo().GetEnabled() ||
+				existing.GetShield().GetEnabled() ||
+				existing.GetNebula().GetEnabled() ||
+				existing.GetCachePolicy() != nil {
+				writeError(w, http.StatusForbidden, "admin role required to delete domains with active security or storage policies")
+				return
+			}
+		}
+	}
+
 	if err := h.propose(pb.EntryType_DOMAIN_DELETE, &pb.DomainConfig{Domain: domainName}); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -477,7 +539,7 @@ func (h *Handler) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
-func (h *Handler) autoCreateDYNA(domain string) {
+func (h *Handler) autoCreateDYNA(domain string, info AuthInfo) {
 	h.logger.Debug("autoCreateDYNA called", "domain", domain)
 
 	zones := h.store.ListDNSZones()
@@ -499,6 +561,11 @@ func (h *Handler) autoCreateDYNA(domain string) {
 	}
 	if matchedZone == "" || subdomain == "" {
 		h.logger.Debug("no matching zone for domain", "domain", domain, "zones", len(zones))
+		return
+	}
+	// Verify operator has access to the parent DNS zone before proposing a DYNA record (LOW-08).
+	if !info.IsAdmin() && !info.CanAccessDomain(matchedZone) {
+		h.logger.Debug("caller lacks access to parent DNS zone, skipping auto-DYNA", "domain", domain, "zone", matchedZone)
 		return
 	}
 

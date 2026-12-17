@@ -23,6 +23,26 @@ func buildCacheKey(host, requestURI, acceptEncodingNorm, acceptClass string) str
 	return host + "|" + requestURI + "|" + acceptEncodingNorm + "|" + acceptClass
 }
 
+// buildFullCacheKey extends buildCacheKey with an optional normalized Origin
+// component so Vary: Origin responses stay isolated per origin without changing
+// the key format for same-origin / non-CORS requests.
+func buildFullCacheKey(hostPort, requestURI, acceptEncodingNorm, acceptClass, originNorm string) string {
+	base := buildCacheKey(hostPort, requestURI, acceptEncodingNorm, acceptClass)
+	if originNorm == "" {
+		return base
+	}
+	return base + "|" + originNorm
+}
+
+// normalizeOriginHeader canonicalizes an Origin request header for cache keying.
+func normalizeOriginHeader(origin string) string {
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
+		return ""
+	}
+	return strings.ToLower(origin)
+}
+
 // normalizeAcceptEncoding reduces the Accept-Encoding header to either "gzip"
 // or "identity", respecting quality values (e.g. "gzip;q=0" -> "identity").
 func normalizeAcceptEncoding(header string) string {
@@ -113,14 +133,21 @@ func parseMediaOrTokenQ(item string) (string, float64) {
 	return token, q
 }
 
-// hasUncacheableVary returns true if the response Vary header contains "*",
-// "Cookie", or "Authorization" (case-insensitive, across all Vary headers).
+// hasUncacheableVary returns true if the response Vary header contains any
+// header not represented in our cache key (allowlist: Accept-Encoding, Accept,
+// Origin). Rejects "*", "Cookie", "Authorization", "Accept-Language", "RSC",
+// and any other unkeyed request header across all Vary header lines.
 func hasUncacheableVary(h http.Header) bool {
 	for _, val := range h.Values("Vary") {
 		for _, tok := range strings.Split(val, ",") {
 			tok = strings.ToLower(strings.TrimSpace(tok))
+			if tok == "" {
+				continue
+			}
 			switch tok {
-			case "*", "cookie", "authorization":
+			case "accept-encoding", "accept", "origin":
+				// Keyed in buildFullCacheKey.
+			default:
 				return true
 			}
 		}
@@ -201,6 +228,39 @@ type cacheDirective struct {
 	hasSWR     bool
 }
 
+// parseCacheControlValues combines all Cache-Control header lines fail-closed:
+// boolean restrictions (no-store, no-cache, private) are ORed and repeated
+// max-age/s-maxage/stale-while-revalidate directives take the smallest value.
+func parseCacheControlValues(headers []string) cacheDirective {
+	var d cacheDirective
+	for _, hdr := range headers {
+		cur := parseCacheControl(hdr)
+		d.public = d.public || cur.public
+		d.noStore = d.noStore || cur.noStore
+		d.noCache = d.noCache || cur.noCache
+		d.private = d.private || cur.private
+		if cur.hasMaxAge {
+			if !d.hasMaxAge || cur.maxAge < d.maxAge {
+				d.maxAge = cur.maxAge
+				d.hasMaxAge = true
+			}
+		}
+		if cur.hasSMaxAge {
+			if !d.hasSMaxAge || cur.sMaxAge < d.sMaxAge {
+				d.sMaxAge = cur.sMaxAge
+				d.hasSMaxAge = true
+			}
+		}
+		if cur.hasSWR {
+			if !d.hasSWR || cur.swr < d.swr {
+				d.swr = cur.swr
+				d.hasSWR = true
+			}
+		}
+	}
+	return d
+}
+
 func parseCacheControl(header string) cacheDirective {
 	var d cacheDirective
 	for _, part := range strings.Split(header, ",") {
@@ -216,18 +276,24 @@ func parseCacheControl(header string) cacheDirective {
 			d.private = true
 		case strings.HasPrefix(part, "max-age="):
 			if v, ok := parseDirectiveInt(strings.TrimPrefix(part, "max-age=")); ok {
-				d.maxAge = v
-				d.hasMaxAge = true
+				if !d.hasMaxAge || v < d.maxAge {
+					d.maxAge = v
+					d.hasMaxAge = true
+				}
 			}
 		case strings.HasPrefix(part, "s-maxage="):
 			if v, ok := parseDirectiveInt(strings.TrimPrefix(part, "s-maxage=")); ok {
-				d.sMaxAge = v
-				d.hasSMaxAge = true
+				if !d.hasSMaxAge || v < d.sMaxAge {
+					d.sMaxAge = v
+					d.hasSMaxAge = true
+				}
 			}
 		case strings.HasPrefix(part, "stale-while-revalidate="):
 			if v, ok := parseDirectiveInt(strings.TrimPrefix(part, "stale-while-revalidate=")); ok {
-				d.swr = v
-				d.hasSWR = true
+				if !d.hasSWR || v < d.swr {
+					d.swr = v
+					d.hasSWR = true
+				}
 			}
 		}
 	}

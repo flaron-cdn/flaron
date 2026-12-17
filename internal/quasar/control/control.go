@@ -8,6 +8,7 @@ package control
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -199,6 +200,10 @@ func (s *Service) HandleCreateBucket(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "id, name and backend_type are required")
 		return
 	}
+	if err := backend.ValidateBucketID(req.ID); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if _, exists := s.configStore.GetBucket(req.ID); exists {
 		writeJSONError(w, http.StatusConflict, "bucket already exists")
 		return
@@ -293,6 +298,9 @@ func (s *Service) HandleListObjects(w http.ResponseWriter, r *http.Request) {
 		if n, err := parseInt(l); err == nil && n > 0 {
 			limit = n
 		}
+	}
+	if limit > 1000 {
+		limit = 1000
 	}
 
 	b, err := s.dispatcher.ForBucket(r.Context(), bucketID)
@@ -537,8 +545,8 @@ func (s *Service) buildBucketConfig(req *createBucketRequest) (*pb.BucketConfig,
 			},
 		}
 	case "webdav":
-		if req.URL == "" {
-			return nil, errors.New("url is required for webdav backend")
+		if err := backend.ValidateBackendURL(req.URL); err != nil {
+			return nil, fmt.Errorf("webdav url: %w", err)
 		}
 		cred, err := s.encryptCredential(req.AccessKeyID, req.Secret, req.KEKHint, nil)
 		if err != nil {
@@ -548,8 +556,11 @@ func (s *Service) buildBucketConfig(req *createBucketRequest) (*pb.BucketConfig,
 			Webdav: &pb.WebDAVBackend{Url: req.URL, Credential: cred},
 		}
 	case "s3":
-		if req.Endpoint == "" || req.BucketName == "" {
-			return nil, errors.New("endpoint and bucket are required for s3 backend")
+		if err := backend.ValidateBackendURL(req.Endpoint); err != nil {
+			return nil, fmt.Errorf("s3 endpoint: %w", err)
+		}
+		if err := backend.ValidateS3BucketName(req.BucketName); err != nil {
+			return nil, err
 		}
 		cred, err := s.encryptCredential(req.AccessKeyID, req.Secret, req.KEKHint, nil)
 		if err != nil {
@@ -636,8 +647,8 @@ func (s *Service) buildUpdatedBucketConfig(existing *pb.BucketConfig, req *updat
 		if req.URL != "" {
 			url = req.URL
 		}
-		if url == "" {
-			return nil, errors.New("url is required for webdav backend")
+		if err := backend.ValidateBackendURL(url); err != nil {
+			return nil, fmt.Errorf("webdav url: %w", err)
 		}
 		accessKey := ""
 		kekHint := ""
@@ -678,8 +689,11 @@ func (s *Service) buildUpdatedBucketConfig(existing *pb.BucketConfig, req *updat
 		if req.BucketName != "" {
 			bucketName = req.BucketName
 		}
-		if endpoint == "" || bucketName == "" {
-			return nil, errors.New("endpoint and bucket are required for s3 backend")
+		if err := backend.ValidateBackendURL(endpoint); err != nil {
+			return nil, fmt.Errorf("s3 endpoint: %w", err)
+		}
+		if err := backend.ValidateS3BucketName(bucketName); err != nil {
+			return nil, err
 		}
 		region := prevRegion
 		if req.Region != "" {

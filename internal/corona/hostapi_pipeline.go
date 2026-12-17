@@ -120,7 +120,7 @@ func registerResponseHookOp(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				stack[0] = api.EncodeI32(hookErrHeaderName)
 				return
 			}
-			if strings.HasPrefix(strings.ToLower(headerName), strings.ToLower(hookFlaronPrefix)) {
+			if isReservedHeaderName(headerName) {
 				stack[0] = api.EncodeI32(hookErrFlareReserve)
 				return
 			}
@@ -382,6 +382,13 @@ func isValidHeaderName(s string) bool {
 		}
 	}
 	return true
+}
+
+// isReservedHeaderName reports whether s uses an edge-reserved header prefix
+// (X-Flaron-* or X-Halo-*) that guest flares must not forge.
+func isReservedHeaderName(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.HasPrefix(lower, "x-flaron-") || strings.HasPrefix(lower, "x-halo-")
 }
 
 // isValidHeaderValue rejects any byte that would let a flare smuggle a CRLF

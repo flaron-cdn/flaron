@@ -23,13 +23,28 @@ var randReader io.Reader = rand.Reader
 func TraceID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get(traceIDHeader)
-		if id == "" {
+		if !isValidTraceID(id) {
 			id = generateTraceID()
 			r.Header.Set(traceIDHeader, id)
 		}
 		w.Header().Set(traceIDHeader, id)
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isValidTraceID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func generateTraceID() string {

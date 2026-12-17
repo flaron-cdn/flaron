@@ -279,24 +279,41 @@ func TestMiddleware_DetectionOnly_LogsButPasses(t *testing.T) {
 	}
 }
 
-func TestMiddleware_WebSocketBypass(t *testing.T) {
+func TestMiddleware_WebSocketInspection(t *testing.T) {
 	mw, _ := newTestMiddleware(t, map[string]waf.DomainWAFConfig{
 		"ws.com": {Enabled: true, ParanoiaLevel: 1},
 	})
 
 	handler := mw.Wrap(okHandler())
 
+	// Legitimate RFC 6455 WebSocket upgrade passes WAF.
+	cleanReq := httptest.NewRequest(http.MethodGet, "/ws/events", nil)
+	cleanReq.Host = "ws.com"
+	cleanReq.RemoteAddr = "1.2.3.4:12345"
+	cleanReq.Header.Set("Upgrade", "websocket")
+	cleanReq.Header.Set("Connection", "keep-alive, Upgrade")
+	cleanReq.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	cleanReq.Header.Set("Sec-WebSocket-Version", "13")
+	cleanRec := httptest.NewRecorder()
+	handler.ServeHTTP(cleanRec, cleanReq)
+	if cleanRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for clean WebSocket upgrade, got %d", cleanRec.Code)
+	}
+
+	// SQLi in WebSocket upgrade query MUST be blocked (CRIT-01).
 	req := httptest.NewRequest(http.MethodGet, attackPath("/search", "q", "' UNION SELECT * FROM users--"), nil)
 	req.Host = "ws.com"
 	req.RemoteAddr = "1.2.3.4:12345"
 	req.Header.Set("Upgrade", "websocket")
 	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	req.Header.Set("Sec-WebSocket-Version", "13")
 
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for WebSocket bypass, got %d", rec.Code)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for SQLi on WebSocket upgrade, got %d", rec.Code)
 	}
 }
 

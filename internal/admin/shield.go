@@ -43,8 +43,6 @@ var allowedShieldAssetContentTypes = map[string]bool{
 	"font/woff":                true,
 	"font/ttf":                 true,
 	"font/otf":                 true,
-	"application/font-woff":    true,
-	"application/font-woff2":   true,
 	"application/octet-stream": false,
 	"text/html":                false,
 	"application/javascript":   false,
@@ -52,7 +50,15 @@ var allowedShieldAssetContentTypes = map[string]bool{
 	"application/xhtml+xml":    false,
 }
 
-var shieldAssetNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+var (
+	shieldAssetNameRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	previewThemeManager = shield.MustNewThemeManager()
+)
+
+const (
+	maxShieldRateLimitTiers = 32
+	maxShieldRegexLength    = 256
+)
 
 type ShieldAssetMeta struct {
 	ContentType string `json:"content_type"`
@@ -626,8 +632,17 @@ func buildShieldRateLimitProto(in *ShieldRateLimitDTO) (*pb.ShieldRateLimitConfi
 		return nil, err
 	}
 
+	if len(in.Tiers) > maxShieldRateLimitTiers {
+		return nil, fmt.Errorf("rate_limit tiers cannot exceed %d entries", maxShieldRateLimitTiers)
+	}
 	tiers := make([]*pb.RateLimitTier, 0, len(in.Tiers))
 	for i, t := range in.Tiers {
+		if len(t.PathRegex) > maxShieldRegexLength {
+			return nil, fmt.Errorf("rate_limit tier %d: path_regex exceeds %d characters", i, maxShieldRegexLength)
+		}
+		if len(t.QueryRegex) > maxShieldRegexLength {
+			return nil, fmt.Errorf("rate_limit tier %d: query_regex exceeds %d characters", i, maxShieldRegexLength)
+		}
 		if t.PathRegex != "" {
 			if _, err := regexp.Compile(t.PathRegex); err != nil {
 				return nil, fmt.Errorf("rate_limit tier %d: invalid path_regex: %w", i, err)
@@ -1106,19 +1121,18 @@ func (h *Handler) handlePreviewShield(w http.ResponseWriter, r *http.Request) {
 	}
 
 	themeCfg := shieldThemeToRuntime(pbTheme)
-	tm := shield.MustNewThemeManager()
 	rec := httptest.NewRecorder()
 	previewClientCfg := shield.ClientShieldConfig{
 		VerifyEndpoint:          "/_edge/verify-session",
 		MakeChallengeEndpoint:   "/_edge/shield/make-challenge",
-		VerifyChallengeEndpoint: "/_edge/shield/verify-challenge",
+		VerifyChallengeEndpoint: "/_edge/shield/verify",
 		LoginURL:                pbTheme.GetLoginUrl(),
 	}
 	var renderErr error
 	if kind == "429" {
-		renderErr = tm.RenderRateLimit(rec, themeCfg, "preview-trace-0001", "/", 15, previewClientCfg)
+		renderErr = previewThemeManager.RenderRateLimit(rec, themeCfg, "preview-trace-0001", "/", 15, previewClientCfg)
 	} else {
-		renderErr = tm.RenderChallenge(rec, http.StatusTeapot, themeCfg, "preview-trace-0001", "/", previewClientCfg)
+		renderErr = previewThemeManager.RenderChallenge(rec, http.StatusTeapot, themeCfg, "preview-trace-0001", "/", previewClientCfg)
 	}
 	if renderErr != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("render preview: %v", renderErr))
@@ -1211,14 +1225,27 @@ func validateSafeThemeURL(field, raw string) error {
 	if s == "" {
 		return nil
 	}
-	if strings.ContainsAny(s, "\r\n\x00") {
-		return fmt.Errorf("%s contains invalid control characters", field)
+	for _, ch := range s {
+		if ch < 0x20 || ch == 0x7f {
+			return fmt.Errorf("%s contains invalid control characters", field)
+		}
 	}
-	lower := strings.ToLower(s)
-	if strings.HasPrefix(lower, "javascript:") || strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "vbscript:") {
-		return fmt.Errorf("%s uses disallowed URI scheme", field)
+	if strings.HasPrefix(s, "/") {
+		if strings.HasPrefix(s, "//") || strings.HasPrefix(s, `/\`) {
+			return fmt.Errorf("%s must not be a protocol-relative URL", field)
+		}
+		return nil
 	}
-	return nil
+	u, err := url.Parse(s)
+	if err != nil {
+		return fmt.Errorf("%s is not a valid URL", field)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https", "http", "mailto":
+		return nil
+	default:
+		return fmt.Errorf("%s uses disallowed URI scheme %q (allowed: https, http, mailto, or relative /path)", field, u.Scheme)
+	}
 }
 
 func validatePathPrefixList(field string, paths []string) error {

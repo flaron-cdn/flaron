@@ -3,6 +3,7 @@ package shield
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -51,9 +52,20 @@ type HeadlessAssessment struct {
 }
 
 // EvaluateHeadlessSignals computes a deterministic 0–100 headless browser score.
+// Omitting signals entirely (sig == nil) is scored at defaultHeadlessThreshold
+// so automated solvers cannot bypass headless checks by stripping the field.
 func EvaluateHeadlessSignals(sig *ClientPoWSignals, ua string) HeadlessAssessment {
+	return EvaluateHeadlessSignalsWithElapsed(sig, ua, 0, -1)
+}
+
+// EvaluateHeadlessSignalsWithElapsed computes the headless score while also
+// incorporating server-side elapsed solve time (now - challenge issuedAt).
+func EvaluateHeadlessSignalsWithElapsed(sig *ClientPoWSignals, ua string, solvedDiff uint8, serverElapsedMs int64) HeadlessAssessment {
 	if sig == nil {
-		return HeadlessAssessment{}
+		return HeadlessAssessment{
+			Score:   defaultHeadlessThreshold,
+			Signals: []string{"missing_signals"},
+		}
 	}
 
 	var score int
@@ -104,6 +116,9 @@ func EvaluateHeadlessSignals(sig *ClientPoWSignals, ua string) HeadlessAssessmen
 	// Extremely fast PoW solve (>5 MH/s in <15ms) indicates native/non-JS solver.
 	if sig.SolveMs > 0 && sig.SolveMs < 15 && sig.HashRate > 5_000_000 {
 		add(20, "anomalous_hash_rate")
+	} else if solvedDiff >= 18 && serverElapsedMs >= 0 && serverElapsedMs < 15 {
+		// Server-measured impossibly fast solve for >= 2^18 expected hashes.
+		add(20, "anomalous_server_solve_time")
 	}
 
 	if score > 100 {
@@ -214,7 +229,7 @@ func (t *ClearanceReplayTracker) RecordAndCheck(cookieValue, ip, asn string, now
 			}
 		}
 		if len(t.entries) >= t.maxEntries {
-			t.entries = make(map[string]*cookieUsage)
+			evictOldestCookieUsage(t.entries, t.maxEntries/10+1)
 		}
 		t.lastSweep = now
 	}
@@ -285,7 +300,7 @@ func (s *ClientSuspicionTracker) Mark(key string, powBonus uint8, strictRL bool,
 			}
 		}
 		if len(s.entries) >= s.maxEntries {
-			s.entries = make(map[string]suspicionEntry)
+			evictOldestSuspicion(s.entries, s.maxEntries/10+1)
 		}
 		s.lastSweep = now
 	}
@@ -299,6 +314,48 @@ func (s *ClientSuspicionTracker) Mark(key string, powBonus uint8, strictRL bool,
 	}
 	cur.expiresAt = now.Add(ttl)
 	s.entries[key] = cur
+}
+
+func evictOldestCookieUsage(entries map[string]*cookieUsage, count int) {
+	if count <= 0 || len(entries) == 0 {
+		return
+	}
+	type kv struct {
+		k string
+		t time.Time
+	}
+	all := make([]kv, 0, len(entries))
+	for k, u := range entries {
+		all = append(all, kv{k: k, t: u.lastSeen})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].t.Before(all[j].t) })
+	if count > len(all) {
+		count = len(all)
+	}
+	for i := 0; i < count; i++ {
+		delete(entries, all[i].k)
+	}
+}
+
+func evictOldestSuspicion(entries map[string]suspicionEntry, count int) {
+	if count <= 0 || len(entries) == 0 {
+		return
+	}
+	type kv struct {
+		k string
+		t time.Time
+	}
+	all := make([]kv, 0, len(entries))
+	for k, e := range entries {
+		all = append(all, kv{k: k, t: e.expiresAt})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].t.Before(all[j].t) })
+	if count > len(all) {
+		count = len(all)
+	}
+	for i := 0; i < count; i++ {
+		delete(entries, all[i].k)
+	}
 }
 
 func (s *ClientSuspicionTracker) Get(key string, now time.Time) (powBonus uint8, strictRL bool) {

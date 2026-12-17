@@ -15,8 +15,16 @@
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { daysUntil, formatDateTime, splitLinesOrCommas } from '$lib/format';
-	import { Badge, CodeEditor, DataTable, Modal, PageHeader, StatCard } from '$lib/components';
-	import type { ColumnDef, FacetChip } from '$lib/components';
+	import {
+		Badge,
+		CodeEditor,
+		DataTable,
+		Modal,
+		PageHeader,
+		SectionTabs,
+		StatCard
+	} from '$lib/components';
+	import type { ColumnDef, FacetChip, SectionTabItem } from '$lib/components';
 
 	interface CertRow extends Record<string, unknown> {
 		domain: string;
@@ -41,9 +49,24 @@
 
 	let certs = $state<CertRow[]>([]);
 	let locks = $state<RenewalLockItem[]>([]);
+	let rejectedOriginCACount = $state(0);
 	let selectedDomains = $state<string[]>([]);
 	let loading = $state(true);
 	let busy = $state(false);
+
+	let certTabs = $derived<SectionTabItem[]>([
+		{ id: 'certs', label: 'Site Certificates', href: '/certs' },
+		...(authStore.isAdmin
+			? [
+					{
+						id: 'origin-cas',
+						label: 'Trusted Origin CAs',
+						href: '/certs/origin-cas',
+						badge: rejectedOriginCACount > 0 ? rejectedOriginCACount : undefined
+					}
+				]
+			: [])
+	]);
 
 	// Upload PEM modal
 	let uploadOpen = $state(false);
@@ -79,12 +102,18 @@
 	async function loadAll() {
 		loading = true;
 		try {
-			const [certList, lockList] = await Promise.all([
+			const [certList, lockList, rejectedResp] = await Promise.all([
 				api.get<CertRow[]>('/api/v1/certs'),
-				api.get<RenewalLockItem[]>('/api/v1/certs/locks').catch(() => [] as RenewalLockItem[])
+				api.get<RenewalLockItem[]>('/api/v1/certs/locks').catch(() => [] as RenewalLockItem[]),
+				authStore.isAdmin
+					? api
+							.get<{ rejected?: unknown[] }>('/api/v1/origin-cas/rejected')
+							.catch(() => ({ rejected: [] }))
+					: Promise.resolve({ rejected: [] })
 			]);
 			certs = certList ?? [];
 			locks = lockList ?? [];
+			rejectedOriginCACount = rejectedResp?.rejected?.length ?? 0;
 		} catch (err) {
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to load certificates');
 		} finally {
@@ -272,6 +301,10 @@
 			{/if}
 		{/snippet}
 	</PageHeader>
+
+	{#if certTabs.length > 1}
+		<SectionTabs tabs={certTabs} activeId="certs" ariaLabel="Certificate sections" />
+	{/if}
 
 	{#if !loading && (expiredCerts.length > 0 || expiringCerts.length > 0)}
 		<div

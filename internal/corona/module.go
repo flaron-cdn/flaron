@@ -39,16 +39,22 @@ func (cf *CompiledFlare) Invoke(ctx context.Context, req *http.Request, invCtx *
 		return nil, fmt.Errorf("corona: flare %q is closed", cf.config.Name)
 	}
 
-	// Per-flare concurrency check
+	// Per-flare concurrency check — released inline unless ownership is handed
+	// off to PipelineState.AddCleanup for drain-time hooks.
 	select {
 	case cf.sem <- struct{}{}:
-		defer func() { <-cf.sem }()
 	default:
 		return nil, ErrConcurrencyLimit
 	}
 
 	cf.active.Add(1)
-	defer cf.active.Add(-1)
+	semHeld := true
+	defer func() {
+		if semHeld {
+			<-cf.sem
+			cf.active.Add(-1)
+		}
+	}()
 
 	// Panic isolation — defence in depth beyond wazero's trap handling
 	defer func() {
@@ -99,11 +105,16 @@ func (cf *CompiledFlare) Invoke(ctx context.Context, req *http.Request, invCtx *
 		// re-enter the same instance during PhaseResponseHeaders /
 		// PhaseResponseDone drain. The cleanup runs after drain finishes.
 		cleanupDeferred = true
+		semHeld = false
 		capturedInst := inst
 		capturedCancel := cancel
 		flareName := cf.config.Name
 		logger := cf.logger
 		invCtx.PipelineState.AddCleanup(func() {
+			defer func() {
+				<-cf.sem
+				cf.active.Add(-1)
+			}()
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer closeCancel()
 			if closeErr := capturedInst.mod.Close(closeCtx); closeErr != nil {
@@ -147,16 +158,22 @@ func (cf *CompiledFlare) DispatchTransform(ctx context.Context, req *http.Reques
 		return fmt.Errorf("corona: transform dispatch requires an active pipeline state")
 	}
 
-	// Per-flare concurrency check — mirrors Invoke.
+	// Per-flare concurrency check — held through drain-time hook execution
+	// via PipelineState.AddCleanup so MaxConcurrent is enforced end-to-end.
 	select {
 	case cf.sem <- struct{}{}:
-		defer func() { <-cf.sem }()
 	default:
 		return ErrConcurrencyLimit
 	}
 
 	cf.active.Add(1)
-	defer cf.active.Add(-1)
+	semHeld := true
+	defer func() {
+		if semHeld {
+			<-cf.sem
+			cf.active.Add(-1)
+		}
+	}()
 
 	// Panic isolation — defence in depth beyond wazero's trap handling.
 	defer func() {
@@ -260,9 +277,14 @@ func (cf *CompiledFlare) DispatchTransform(ctx context.Context, req *http.Reques
 	// guaranteed to be after PhaseResponseBody and therefore after the
 	// hook has had its chance to run.
 	cleanupDeferred = true
+	semHeld = false
 	capturedInst := inst
 	capturedCancel := cancel
 	invCtx.PipelineState.AddCleanup(func() {
+		defer func() {
+			<-cf.sem
+			cf.active.Add(-1)
+		}()
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer closeCancel()
 		if closeErr := capturedInst.mod.Close(closeCtx); closeErr != nil {

@@ -380,6 +380,7 @@ func TestDNS_GetZone_SOATimers_MultiRecordAndDYNA(t *testing.T) {
 
 	store.SetDNSZone(&pb.ZoneConfig{
 		Zone:            "example.com",
+		PrimaryNs:       "ns1.example.com.",
 		NameserverGroup: "default",
 		Serial:          2026010101,
 		Refresh:         3600,

@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 
 	bolt "go.etcd.io/bbolt"
@@ -48,6 +49,7 @@ type LocalStore struct {
 	blobsDir string
 	tmpDir   string
 	logger   *slog.Logger
+	blobMu   sync.RWMutex // RLock during Put/PutReplicated, Lock during Delete unlink check
 }
 
 // New creates a LocalStore rooted at dataDir. Creates blobs/ and tmp/
@@ -82,7 +84,10 @@ func (s *LocalStore) Put(ctx context.Context, bucketID, key string, body io.Read
 		return nil, err
 	}
 
-	contentHash, written, err := s.writeBlob(body, size)
+	s.blobMu.RLock()
+	defer s.blobMu.RUnlock()
+
+	contentHash, written, err := s.writeBlobChecked(body, size, "")
 	if err != nil {
 		return nil, err
 	}
@@ -134,6 +139,9 @@ func (s *LocalStore) Get(ctx context.Context, bucketID, key string) (io.ReadClos
 	if err != nil {
 		return nil, nil, err
 	}
+	if !isValidContentHash(meta.ContentHash) {
+		return nil, nil, fmt.Errorf("quasar store: invalid content hash %q", meta.ContentHash)
+	}
 	blobPath := s.blobPath(meta.ContentHash)
 	f, err := os.Open(blobPath)
 	if err != nil {
@@ -177,14 +185,18 @@ func (s *LocalStore) Head(ctx context.Context, bucketID, key string) (*pb.Object
 	return meta, nil
 }
 
-// Delete removes object metadata from the index and attempts to remove the blob file.
-// Blob removal is best-effort; orphaned blobs are reclaimed by the Phase 3 GC.
+// Delete removes object metadata from the index and removes the backing blob file
+// only when no remaining object in any bucket still references its content hash.
 // Returns ErrNotFound if the object does not exist.
 func (s *LocalStore) Delete(ctx context.Context, bucketID, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	s.blobMu.Lock()
+	defer s.blobMu.Unlock()
+
 	var contentHash string
+	var stillReferenced bool
 	if err := s.db.Update(func(tx *bolt.Tx) error {
 		top := tx.Bucket(objectsBucket)
 		if top == nil {
@@ -201,11 +213,34 @@ func (s *LocalStore) Delete(ctx context.Context, bucketID, key string) error {
 		if m, err := pb.UnmarshalObjectMetadata(v); err == nil {
 			contentHash = m.ContentHash
 		}
-		return sub.Delete([]byte(key))
+		if err := sub.Delete([]byte(key)); err != nil {
+			return err
+		}
+		if isValidContentHash(contentHash) {
+			_ = top.ForEach(func(bName, bVal []byte) error {
+				if stillReferenced || bVal != nil {
+					return nil
+				}
+				other := top.Bucket(bName)
+				if other == nil {
+					return nil
+				}
+				return other.ForEach(func(_, mv []byte) error {
+					if stillReferenced {
+						return nil
+					}
+					if m, err := pb.UnmarshalObjectMetadata(mv); err == nil && m.ContentHash == contentHash {
+						stillReferenced = true
+					}
+					return nil
+				})
+			})
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
-	if contentHash != "" {
+	if isValidContentHash(contentHash) && !stillReferenced {
 		blobPath := s.blobPath(contentHash)
 		if err := os.Remove(blobPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			s.logger.Warn("quasar store: failed to remove blob", slog.String("path", blobPath), slog.Any("err", err))
@@ -277,11 +312,10 @@ func (s *LocalStore) List(ctx context.Context, bucketID, prefix, cursor string, 
 	return results, nextCursor, nil
 }
 
-// writeBlob streams body to a temp file, computes its SHA-256, validates size if > 0,
-// then atomically renames to the final content-addressed path. Returns the hex content
-// hash and byte count written. If an identical blob already exists the temp file is
-// discarded (content-addressed deduplication).
-func (s *LocalStore) writeBlob(body io.Reader, expectedSize int64) (contentHash string, written int64, err error) {
+// writeBlobChecked streams body to a temp file, computes its SHA-256, validates
+// size (when expectedSize > 0) and content hash (when expectedHash != "") BEFORE
+// renaming into the content-addressed blobs directory.
+func (s *LocalStore) writeBlobChecked(body io.Reader, expectedSize int64, expectedHash string) (contentHash string, written int64, err error) {
 	tmpName, err := randomTempName()
 	if err != nil {
 		return "", 0, fmt.Errorf("quasar store: random temp name: %w", err)
@@ -302,8 +336,13 @@ func (s *LocalStore) writeBlob(body io.Reader, expectedSize int64) (contentHash 
 		}
 	}()
 
+	src := body
+	if expectedSize > 0 {
+		src = io.LimitReader(body, expectedSize+1)
+	}
+
 	hasher := sha256.New()
-	written, err = io.Copy(io.MultiWriter(tmpFile, hasher), body)
+	written, err = io.Copy(io.MultiWriter(tmpFile, hasher), src)
 	if err != nil {
 		if isDiskFull(err) {
 			return "", 0, ErrInsufficientStorage
@@ -317,6 +356,10 @@ func (s *LocalStore) writeBlob(body io.Reader, expectedSize int64) (contentHash 
 	}
 
 	contentHash = hex.EncodeToString(hasher.Sum(nil))
+	if expectedHash != "" && contentHash != expectedHash {
+		err = fmt.Errorf("%w: expected %s got %s", ErrHashMismatch, expectedHash, contentHash)
+		return "", 0, err
+	}
 	finalPath := s.blobPath(contentHash)
 
 	if err = os.MkdirAll(filepath.Dir(finalPath), 0o700); err != nil {
@@ -373,11 +416,25 @@ func isDiskFull(err error) bool {
 	return errors.Is(err, syscall.ENOSPC)
 }
 
+// isValidContentHash verifies contentHash is a 64-character lowercase SHA-256 hex digest.
+func isValidContentHash(contentHash string) bool {
+	if len(contentHash) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := contentHash[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // OpenBlob opens the blob for the given content hash for streaming.
 // Caller must close the returned ReadCloser.
 // Returns ErrNotFound if the blob does not exist on disk.
 func (s *LocalStore) OpenBlob(contentHash string) (io.ReadCloser, error) {
-	if len(contentHash) < 4 {
+	if !isValidContentHash(contentHash) {
 		return nil, fmt.Errorf("quasar store: invalid content hash %q", contentHash)
 	}
 	f, err := os.Open(s.blobPath(contentHash))
@@ -392,7 +449,7 @@ func (s *LocalStore) OpenBlob(contentHash string) (io.ReadCloser, error) {
 
 // HasBlob reports whether the blob for the given content hash exists on disk.
 func (s *LocalStore) HasBlob(contentHash string) bool {
-	if len(contentHash) < 4 {
+	if !isValidContentHash(contentHash) {
 		return false
 	}
 	_, err := os.Stat(s.blobPath(contentHash))
@@ -400,7 +457,8 @@ func (s *LocalStore) HasBlob(contentHash string) bool {
 }
 
 // PutReplicated stores a blob received from a peer, preserving the source
-// metadata timestamps. Verifies the SHA-256 of received bytes against meta.ContentHash.
+// metadata timestamps. Verifies the SHA-256 of received bytes against meta.ContentHash
+// before renaming into the blobs directory.
 func (s *LocalStore) PutReplicated(ctx context.Context, meta *pb.ObjectMetadata, body io.Reader) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -408,12 +466,14 @@ func (s *LocalStore) PutReplicated(ctx context.Context, meta *pb.ObjectMetadata,
 	if meta == nil {
 		return errors.New("quasar store: nil metadata")
 	}
-	contentHash, _, err := s.writeBlob(body, meta.Size)
-	if err != nil {
-		return err
+	if !isValidContentHash(meta.ContentHash) {
+		return fmt.Errorf("quasar store: invalid content hash %q", meta.ContentHash)
 	}
-	if contentHash != meta.ContentHash {
-		return fmt.Errorf("%w: expected %s got %s", ErrHashMismatch, meta.ContentHash, contentHash)
+	s.blobMu.RLock()
+	defer s.blobMu.RUnlock()
+
+	if _, _, err := s.writeBlobChecked(body, meta.Size, meta.ContentHash); err != nil {
+		return err
 	}
 	return s.db.Update(func(tx *bolt.Tx) error {
 		top, err := tx.CreateBucketIfNotExists(objectsBucket)

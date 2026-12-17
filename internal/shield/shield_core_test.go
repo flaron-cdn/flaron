@@ -194,7 +194,7 @@ func TestClassifierPriorityAndExemptions(t *testing.T) {
 		{"well-known", "GET", "/.well-known/acme-challenge/abc", "GPTBot/1.0", "", false, true, true},
 		{"static-asset", "GET", "/assets/app.woff2", "Mozilla/5.0", "", false, true, true},
 		{"allow-prefix", "GET", "/federation/inbox", "curl/8.0", "", false, true, true},
-		{"accept-exempt", "GET", "/u/alice", "RemoteServer/1.0", "application/activity+json", false, true, true},
+		{"accept-exempt", "GET", "/u/alice", "RemoteServer/1.0", "application/activity+json", false, false, true},
 		{"allow-ua", "GET", "/post/1", "GoodSearchBot/1.0", "text/html", false, true, true},
 		{"ai-scraper-on-robots", "GET", "/robots.txt", "Mozilla/5.0 (compatible; GPTBot/1.0)", "", true, false, false},
 		{"ai-scraper-on-rss", "GET", "/c/news.rss", "ClaudeBot/1.0", "", true, false, false},

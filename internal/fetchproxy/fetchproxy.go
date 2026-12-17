@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -74,12 +75,23 @@ func NewHandler(cfg Config) *Handler {
 		transport.DialContext = safeDialer().DialContext
 	}
 
+	allowedHosts := cfg.AllowedHosts
 	client := &http.Client{
 		Timeout:   cfg.Timeout,
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= maxRedirects {
 				return fmt.Errorf("too many redirects")
+			}
+			if req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+				return fmt.Errorf("redirect to unsupported scheme denied")
+			}
+			if req.URL.User != nil {
+				return fmt.Errorf("redirect with userinfo denied")
+			}
+			targetHost := strings.ToLower(req.URL.Hostname())
+			if targetHost == "" || !hostAllowed(allowedHosts, targetHost) {
+				return fmt.Errorf("redirect to disallowed host %q denied", targetHost)
 			}
 			return nil
 		},
@@ -141,6 +153,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorResponse{
 			Error: fmt.Sprintf("unsupported scheme: %s", parsed.Scheme),
 		})
+		return
+	}
+
+	if parsed.User != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "userinfo in URL not allowed"})
 		return
 	}
 
@@ -208,6 +225,43 @@ func (h *Handler) doFetch(w http.ResponseWriter, ctx context.Context, fetchURL s
 	_, _ = w.Write(respBody)
 }
 
+var blockedSSRFPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT / cloud IMDS
+	netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+	netip.MustParsePrefix("224.0.0.0/4"),     // IPv4 multicast
+	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved & broadcast
+	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 NAT64 well-known
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 NAT64 local-use
+	netip.MustParsePrefix("100::/64"),        // RFC 6666 discard-only
+	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 documentation
+	netip.MustParsePrefix("ff00::/8"),        // IPv6 multicast
+}
+
+// isBlockedSSRFAddr reports whether an IP address belongs to a non-global,
+// internal, CGNAT, NAT64, multicast, or special-purpose network.
+func isBlockedSSRFAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	for _, p := range blockedSSRFPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 func safeDialer() *net.Dialer {
 	return &net.Dialer{
 		Timeout: 10 * time.Second,
@@ -216,12 +270,12 @@ func safeDialer() *net.Dialer {
 			if err != nil {
 				return fmt.Errorf("invalid address: %w", err)
 			}
-			ip := net.ParseIP(host)
-			if ip == nil {
+			addr, err := netip.ParseAddr(host)
+			if err != nil {
 				return fmt.Errorf("invalid IP: %s", host)
 			}
-			if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-				return fmt.Errorf("request to private network denied")
+			if isBlockedSSRFAddr(addr) {
+				return fmt.Errorf("request to private or reserved network denied")
 			}
 			return nil
 		},

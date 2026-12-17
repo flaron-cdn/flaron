@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/pipeline"
@@ -24,9 +25,30 @@ type HookCallback struct {
 }
 
 const (
-	maxRequestBodySize = 10 << 20 // 10MB max request body read
-	guestBaseOffset    = 4096     // start writing guest data after first page
+	maxRequestBodySize  = 10 << 20 // 10MB max request body read
+	guestBaseOffset     = 4096     // start writing guest data after first page
+	maxStdioBufferBytes = 64 << 10 // 64 KiB cap on captured WASM stdout/stderr
 )
+
+// cappedBuffer caps captured WASM stdout/stderr to prevent host heap OOM.
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if c.max > 0 {
+		rem := c.max - c.buf.Len()
+		if rem > 0 {
+			if len(p) > rem {
+				_, _ = c.buf.Write(p[:rem])
+			} else {
+				_, _ = c.buf.Write(p)
+			}
+		}
+	}
+	return len(p), nil
+}
 
 // InvocationContext holds per-invocation state shared between host functions.
 // Each HTTP request gets its own InvocationContext — never shared between goroutines.
@@ -72,6 +94,7 @@ type InvocationContext struct {
 	PlasmaWriteCount int32
 	PlasmaReadCount  int32
 	SnowflakeCount   int32
+	StorageOpCount   int32
 	LogCount         int32
 	// HookCount tracks register_response_hook calls per invocation,
 	// including any nested registrations made from within a hook body.
@@ -130,9 +153,9 @@ type InvocationContext struct {
 	WsSend      func([]byte) error
 	WsClose     func(int) error
 
-	// Captured stdout/stderr from Wasm
-	stdout *bytes.Buffer
-	stderr *bytes.Buffer
+	// Captured stdout/stderr from Wasm (bounded)
+	stdout io.Writer
+	stderr io.Writer
 
 	// Guest memory tracking for data exchange
 	guestAllocPtr uint32
@@ -152,17 +175,7 @@ func NewInvocationContext(r *http.Request, cfg *FlareConfig) (*InvocationContext
 		}
 	}
 
-	headers := r.Header.Clone()
-	if !cfg.RequiresRawAuth {
-		headers.Del("Authorization")
-		headers.Del("Cookie")
-		// Strip Aurora-injected auth-derived headers
-		for name := range headers {
-			if len(name) > 9 && name[:9] == "X-Flaron-" {
-				headers.Del(name)
-			}
-		}
-	}
+	headers := sanitizeRequestHeaders(r.Header, cfg)
 
 	return &InvocationContext{
 		Method:      r.Method,
@@ -172,9 +185,29 @@ func NewInvocationContext(r *http.Request, cfg *FlareConfig) (*InvocationContext
 		FlareConfig: cfg,
 		RespStatus:  200,
 		RespHeaders: make(map[string]string),
-		stdout:      &bytes.Buffer{},
-		stderr:      &bytes.Buffer{},
+		stdout:      &cappedBuffer{max: maxStdioBufferBytes},
+		stderr:      &cappedBuffer{max: maxStdioBufferBytes},
 	}, nil
+}
+
+// sanitizeRequestHeaders clones request headers and strips raw auth/edge
+// headers unless the flare explicitly requests raw auth access.
+func sanitizeRequestHeaders(src http.Header, cfg *FlareConfig) http.Header {
+	headers := src.Clone()
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	if cfg == nil || !cfg.RequiresRawAuth {
+		headers.Del("Authorization")
+		headers.Del("Cookie")
+		for name := range headers {
+			lower := strings.ToLower(name)
+			if strings.HasPrefix(lower, "x-flaron-") || strings.HasPrefix(lower, "x-halo-") {
+				headers.Del(name)
+			}
+		}
+	}
+	return headers
 }
 
 // writeRequestToGuest marshals request data into the guest module's linear memory.
@@ -215,9 +248,10 @@ func (ic *InvocationContext) readResponseFromGuest(mod api.Module, results []uin
 	}, nil
 }
 
-// writeToGuest allocates memory in the guest and writes data.
+// writeToGuest allocates memory in the guest and writes data, honoring ctx
+// cancellation so guest alloc cannot outlive MaxDurationMS.
 // Returns (ptr, len) in the guest's address space.
-func (ic *InvocationContext) writeToGuest(mod api.Module, data []byte) (uint32, uint32, error) {
+func (ic *InvocationContext) writeToGuest(ctx context.Context, mod api.Module, data []byte) (uint32, uint32, error) {
 	mem := mod.Memory()
 	if mem == nil {
 		return 0, 0, fmt.Errorf("corona: module has no memory export")
@@ -228,9 +262,13 @@ func (ic *InvocationContext) writeToGuest(mod api.Module, data []byte) (uint32, 
 		return 0, 0, nil
 	}
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	allocFn := mod.ExportedFunction("alloc")
 	if allocFn != nil {
-		results, err := allocFn.Call(context.Background(), uint64(size))
+		results, err := allocFn.Call(ctx, uint64(size))
 		if err != nil {
 			return 0, 0, fmt.Errorf("corona: guest alloc(%d) failed: %w", size, err)
 		}

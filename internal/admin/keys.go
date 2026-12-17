@@ -150,11 +150,57 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Prevent scoped API keys from horizontally minting scopes or site access
+	// they do not themselves possess (MED-01).
+	if info.KeyID != "" && !info.HasScope(pb.APIKeyScope_SCOPE_ADMIN) {
+		if len(scopes) == 0 {
+			writeError(w, http.StatusBadRequest, "scopes are required when creating a key via API key")
+			return
+		}
+		for _, s := range scopes {
+			if !info.HasScope(s) {
+				writeError(w, http.StatusForbidden, fmt.Sprintf("cannot mint scope %q not held by caller key", scopeToString(s)))
+				return
+			}
+		}
+	}
+
 	allowedSites := trimStrings(req.AllowedSites)
+	hasDeployScope := false
+	for _, s := range scopes {
+		if s == pb.APIKeyScope_SCOPE_DEPLOY_SITES {
+			hasDeployScope = true
+			break
+		}
+	}
 	if !info.IsAdmin() {
+		if hasDeployScope && len(allowedSites) == 0 {
+			writeError(w, http.StatusBadRequest, "allowed_sites is required for non-admin deploy_sites keys")
+			return
+		}
 		for _, site := range allowedSites {
+			if site == "*" {
+				writeError(w, http.StatusForbidden, "only admins can grant wildcard site access")
+				return
+			}
 			if !info.CanAccessDomain(site) {
 				writeError(w, http.StatusForbidden, fmt.Sprintf("access denied for site %q", site))
+				return
+			}
+		}
+	}
+	if info.KeyID != "" && !info.HasScope(pb.APIKeyScope_SCOPE_ADMIN) && len(info.AllowedSites) > 0 {
+		if len(allowedSites) == 0 {
+			writeError(w, http.StatusForbidden, "cannot widen allowed_sites beyond caller key restrictions")
+			return
+		}
+		callerSites := make(map[string]struct{}, len(info.AllowedSites))
+		for _, s := range info.AllowedSites {
+			callerSites[s] = struct{}{}
+		}
+		for _, site := range allowedSites {
+			if _, ok := callerSites[site]; !ok {
+				writeError(w, http.StatusForbidden, fmt.Sprintf("caller key is not authorized for site %q", site))
 				return
 			}
 		}
@@ -217,6 +263,11 @@ func (h *Handler) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
 	info, _ := GetAuthInfoFromRequest(r)
 	if !info.IsAdmin() && apiKey.Owner != info.Username {
 		writeError(w, http.StatusForbidden, "can only revoke your own keys")
+		return
+	}
+	// A non-admin scoped API key may only revoke itself, not sibling/higher-privilege keys (MED-01).
+	if info.KeyID != "" && !info.HasScope(pb.APIKeyScope_SCOPE_ADMIN) && keyID != info.KeyID {
+		writeError(w, http.StatusForbidden, "scoped api keys may only revoke themselves")
 		return
 	}
 

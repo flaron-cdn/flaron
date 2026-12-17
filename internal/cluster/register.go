@@ -222,21 +222,43 @@ func validateFieldLengths(req *RegisterRequest) string {
 	return ""
 }
 
-// validateIPFields ensures public_ip parses as an IP literal and public_ipv6
-// (when non-empty) parses as an IPv6 address. DNS handlers consume these as
-// DYNA A/AAAA records, so garbage in → garbage out at the DNS layer. Returns
-// a short error code on violation, or "" when the IPs are well-formed.
+// validateIPFields ensures public_ip parses as an IP literal (non-unspecified,
+// non-multicast), public_ipv6 (when non-empty) parses as an IPv6 address, and
+// raft_address (when non-empty) is a valid ip:port literal (rejecting DNS
+// hostnames that could poison PeerFilter allowlists).
 func validateIPFields(req *RegisterRequest) string {
-	if net.ParseIP(req.PublicIP) == nil {
+	ip4 := net.ParseIP(req.PublicIP)
+	if ip4 == nil || ip4.IsUnspecified() || ip4.IsMulticast() {
 		return "invalid_public_ip"
 	}
 	if req.PublicIPv6 != "" {
-		ip := net.ParseIP(req.PublicIPv6)
-		if ip == nil || ip.To4() != nil {
+		ip6 := net.ParseIP(req.PublicIPv6)
+		if ip6 == nil || ip6.To4() != nil || ip6.IsUnspecified() || ip6.IsMulticast() {
 			return "invalid_public_ipv6"
 		}
 	}
+	if req.RaftAddress != "" {
+		if !isValidIPPortLiteral(req.RaftAddress) {
+			return "invalid_raft_address"
+		}
+	}
 	return ""
+}
+
+func isValidIPPortLiteral(addr string) bool {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	port, err := net.LookupPort("tcp", portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return false
+	}
+	return true
 }
 
 // redirectToLeader 307-redirects the caller to the leader's internal HTTP

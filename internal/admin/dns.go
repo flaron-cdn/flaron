@@ -504,6 +504,16 @@ func (h *Handler) handlePatchZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Guard against the FSM zone-deletion sentinel (PrimaryNs=="" && Serial==0 && len(Nameservers)==0) (HIGH-01).
+	if updated.Serial == 0 {
+		writeError(w, http.StatusBadRequest, "serial must be >= 1")
+		return
+	}
+	if strings.TrimSpace(updated.PrimaryNs) == "" && len(updated.Nameservers) == 0 {
+		writeError(w, http.StatusBadRequest, "primary_ns or nameservers must be non-empty")
+		return
+	}
+
 	if err := h.propose(pb.EntryType_DNS_ZONE_CHANGE, updated); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

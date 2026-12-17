@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -13,6 +14,16 @@ import (
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 )
+
+// PasswordFingerprint computes a compact non-reversible fingerprint of a user's
+// bcrypt password hash so changing a password immediately revokes existing sessions.
+func PasswordFingerprint(passwordHash []byte) string {
+	if len(passwordHash) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(passwordHash)
+	return hex.EncodeToString(sum[:8])
+}
 
 // SessionCookieName is the name of the session cookie.
 const SessionCookieName = "__Host-session"
@@ -25,11 +36,12 @@ type SessionManager struct {
 }
 
 type sessionPayload struct {
-	Username       string      `json:"u"`
-	Role           pb.UserRole `json:"r"`
-	AllowedDomains []string    `json:"d,omitempty"`
-	IssuedAt       int64       `json:"iat"`
-	ExpiresAt      int64       `json:"exp"`
+	Username            string      `json:"u"`
+	Role                pb.UserRole `json:"r"`
+	AllowedDomains      []string    `json:"d,omitempty"`
+	PasswordFingerprint string      `json:"pf,omitempty"`
+	IssuedAt            int64       `json:"iat"`
+	ExpiresAt           int64       `json:"exp"`
 }
 
 func NewSessionManager(signingKey []byte, ttl time.Duration) *SessionManager {
@@ -72,11 +84,12 @@ func (sm *SessionManager) Create(info AuthInfo) (*http.Cookie, error) {
 
 	now := time.Now()
 	payload := sessionPayload{
-		Username:       info.Username,
-		Role:           info.Role,
-		AllowedDomains: info.AllowedDomains,
-		IssuedAt:       now.UnixMilli(),
-		ExpiresAt:      now.Add(ttl).UnixMilli(),
+		Username:            info.Username,
+		Role:                info.Role,
+		AllowedDomains:      info.AllowedDomains,
+		PasswordFingerprint: info.PasswordFingerprint,
+		IssuedAt:            now.UnixMilli(),
+		ExpiresAt:           now.Add(ttl).UnixMilli(),
 	}
 
 	data, err := json.Marshal(payload)
@@ -138,9 +151,10 @@ func (sm *SessionManager) Verify(value string) (AuthInfo, error) {
 	}
 
 	return AuthInfo{
-		Username:       payload.Username,
-		Role:           payload.Role,
-		AllowedDomains: payload.AllowedDomains,
+		Username:            payload.Username,
+		Role:                payload.Role,
+		AllowedDomains:      payload.AllowedDomains,
+		PasswordFingerprint: payload.PasswordFingerprint,
 	}, nil
 }
 

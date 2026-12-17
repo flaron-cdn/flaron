@@ -145,6 +145,10 @@ func (s *Shield) handleVerifySession(w http.ResponseWriter, r *http.Request, hos
 		writeShieldJSON(w, http.StatusBadRequest, verifySessionResponse{Authenticated: false, Error: "token_required"})
 		return
 	}
+	if strings.ContainsAny(token, ";\r\n\x00") {
+		writeShieldJSON(w, http.StatusBadRequest, verifySessionResponse{Authenticated: false, Error: "invalid_token"})
+		return
+	}
 
 	candidates := selectSessionRules(cfg.Auth.Rules, strings.TrimSpace(req.Rule))
 	if len(candidates) == 0 {
@@ -214,6 +218,9 @@ func selectSessionRules(rules []AuthVerifierRule, ruleName string) []AuthVerifie
 	if ruleName != "" {
 		for _, r := range rules {
 			if r.Name == ruleName {
+				if r.CredentialPlacement == PlacementForwardCookies {
+					return nil
+				}
 				return []AuthVerifierRule{r}
 			}
 		}
@@ -239,12 +246,21 @@ func selectSessionRules(rules []AuthVerifierRule, ruleName string) []AuthVerifie
 }
 
 func isSameOriginRequest(r *http.Request, host string) bool {
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" {
+		return false
+	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return true
 	}
 	u, err := url.Parse(origin)
 	if err != nil {
+		return false
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return false
+	}
+	if r.TLS != nil && u.Scheme != "https" {
 		return false
 	}
 	return strings.EqualFold(u.Hostname(), strings.ToLower(host))

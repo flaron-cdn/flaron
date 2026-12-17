@@ -42,9 +42,9 @@ func TestHTTPDistributor_PushAndPull(t *testing.T) {
 	client := server.Client()
 	dist := acme.NewHTTPDistributor(client)
 
-	bundle := &certstore.CertBundle{
-		CertPEM: []byte("-----BEGIN CERTIFICATE-----\ntest-cert\n-----END CERTIFICATE-----\n"),
-		KeyPEM:  []byte("-----BEGIN EC PRIVATE KEY-----\ntest-key\n-----END EC PRIVATE KEY-----\n"),
+	bundle, err := acme.NewSelfSignedIssuer(24*time.Hour).Issue(context.Background(), "push-test.com", nil)
+	if err != nil {
+		t.Fatalf("issue test bundle: %v", err)
 	}
 
 	ctx := context.Background()
@@ -104,13 +104,26 @@ func TestHTTPDistributor_PushOverwrite(t *testing.T) {
 	dist := acme.NewHTTPDistributor(server.Client())
 	ctx := context.Background()
 
-	bundle1 := &certstore.CertBundle{CertPEM: []byte("cert1"), KeyPEM: []byte("key1")}
-	bundle2 := &certstore.CertBundle{CertPEM: []byte("cert2"), KeyPEM: []byte("key2")}
+	bundle1, err := acme.NewSelfSignedIssuer(24*time.Hour).Issue(ctx, "overwrite.com", nil)
+	if err != nil {
+		t.Fatalf("issue bundle1: %v", err)
+	}
+	bundle2, err := acme.NewSelfSignedIssuer(48*time.Hour).Issue(ctx, "overwrite.com", nil)
+	if err != nil {
+		t.Fatalf("issue bundle2: %v", err)
+	}
 
-	_ = dist.PushCert(ctx, server.URL, "overwrite.com", bundle1)
-	_ = dist.PushCert(ctx, server.URL, "overwrite.com", bundle2)
+	if err := dist.PushCert(ctx, server.URL, "overwrite.com", bundle1); err != nil {
+		t.Fatalf("push bundle1: %v", err)
+	}
+	if err := dist.PushCert(ctx, server.URL, "overwrite.com", bundle2); err != nil {
+		t.Fatalf("push bundle2: %v", err)
+	}
 
-	got, _ := store.Get("overwrite.com")
+	got, err := store.Get("overwrite.com")
+	if err != nil {
+		t.Fatalf("get overwrite.com: %v", err)
+	}
 	if !bytes.Equal(got.CertPEM, bundle2.CertPEM) {
 		t.Fatal("expected second cert after overwrite")
 	}
@@ -121,11 +134,13 @@ func TestCertHandler_FingerprintEndpoint(t *testing.T) {
 	key := make([]byte, 32)
 	store, _ := certstore.NewStore(dir, key)
 
-	bundle := &certstore.CertBundle{
-		CertPEM: []byte("test-cert-pem"),
-		KeyPEM:  []byte("test-key-pem"),
+	bundle, err := acme.NewSelfSignedIssuer(24*time.Hour).Issue(context.Background(), "fp.com", nil)
+	if err != nil {
+		t.Fatalf("issue fp.com: %v", err)
 	}
-	_, _ = store.Put("fp.com", bundle)
+	if _, err := store.Put("fp.com", bundle); err != nil {
+		t.Fatalf("put fp.com: %v", err)
+	}
 
 	handler := acme.NewCertHandler(store)
 	server := httptest.NewTLSServer(handler)
@@ -206,9 +221,9 @@ func TestHTTPDistributor_BareHostPort(t *testing.T) {
 
 	dist := acme.NewHTTPDistributor(server.Client())
 
-	bundle := &certstore.CertBundle{
-		CertPEM: []byte("-----BEGIN CERTIFICATE-----\nbare-host-test\n-----END CERTIFICATE-----\n"),
-		KeyPEM:  []byte("-----BEGIN EC PRIVATE KEY-----\nbare-key\n-----END EC PRIVATE KEY-----\n"),
+	bundle, err := acme.NewSelfSignedIssuer(24*time.Hour).Issue(context.Background(), "bare.com", nil)
+	if err != nil {
+		t.Fatalf("issue bare.com: %v", err)
 	}
 
 	// Extract bare host:port from server URL — this is what raftPeerLister returns.
@@ -329,9 +344,9 @@ func TestHTTPDistributor_mTLS(t *testing.T) {
 	}
 	dist := acme.NewHTTPDistributor(client)
 
-	bundle := &certstore.CertBundle{
-		CertPEM: []byte("-----BEGIN CERTIFICATE-----\nmtls-cert\n-----END CERTIFICATE-----\n"),
-		KeyPEM:  []byte("-----BEGIN EC PRIVATE KEY-----\nmtls-key\n-----END EC PRIVATE KEY-----\n"),
+	bundle, err := acme.NewSelfSignedIssuer(24*time.Hour).Issue(context.Background(), "mtls.example.com", nil)
+	if err != nil {
+		t.Fatalf("issue mtls.example.com: %v", err)
 	}
 
 	ctx := context.Background()
@@ -386,5 +401,34 @@ func TestHTTPDistributor_mTLS_RejectsNoClientCert(t *testing.T) {
 	err := dist.PushCert(context.Background(), server.URL, "rejected.com", bundle)
 	if err == nil {
 		t.Fatal("expected mTLS rejection when no client cert provided")
+	}
+}
+
+func TestCertHandler_RejectsInvalidAndMismatchedBundles(t *testing.T) {
+	dir := t.TempDir()
+	key := make([]byte, 32)
+	store, _ := certstore.NewStore(dir, key)
+	handler := acme.NewCertHandler(store)
+	server := httptest.NewTLSServer(handler)
+	defer server.Close()
+
+	dist := acme.NewHTTPDistributor(server.Client())
+	ctx := context.Background()
+
+	// Garbage PEM rejected.
+	if err := dist.PushCert(ctx, server.URL, "bad.example.com", &certstore.CertBundle{
+		CertPEM: []byte("not-a-cert"),
+		KeyPEM:  []byte("not-a-key"),
+	}); err == nil {
+		t.Fatal("expected invalid PEM push to fail")
+	}
+
+	// Mismatched domain SAN rejected.
+	wrongDomainBundle, err := acme.NewSelfSignedIssuer(24*time.Hour).Issue(ctx, "other.example.com", nil)
+	if err != nil {
+		t.Fatalf("issue: %v", err)
+	}
+	if err := dist.PushCert(ctx, server.URL, "target.example.com", wrongDomainBundle); err == nil {
+		t.Fatal("expected mismatched-domain cert push to fail")
 	}
 }

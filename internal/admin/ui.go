@@ -7,12 +7,20 @@ import (
 	"fmt"
 	"io/fs"
 	"mime"
+	"net"
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+)
+
+const (
+	loginRateLimitPerMin = 20
+	loginRateLimitMaxIPs = 4096
+	maxSSEConnsPerUser   = 8
 )
 
 //go:embed all:dist
@@ -63,6 +71,11 @@ type UIServer struct {
 	startTime       time.Time
 	spaFS           fs.FS
 	indexHTML       []byte
+
+	loginMu    sync.Mutex
+	loginRates map[string]*rateBucket
+	sseMu      sync.Mutex
+	sseConns   map[string]int
 }
 
 // NewUIServer creates a UIServer backed by the embedded SvelteKit build in dist/.
@@ -92,6 +105,8 @@ func NewUIServer(cfg UIServerConfig) (*UIServer, error) {
 		startTime:       cfg.StartTime,
 		spaFS:           sub,
 		indexHTML:       indexHTML,
+		loginRates:      make(map[string]*rateBucket),
+		sseConns:        make(map[string]int),
 	}, nil
 }
 
@@ -119,9 +134,57 @@ func (s *UIServer) requireSession(next http.Handler) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		if s.auth != nil {
+			validated, vErr := s.auth.ValidateSession(info)
+			if vErr != nil {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			info = validated
+		}
 		ctx := SetAuthInfo(r.Context(), info)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func (s *UIServer) allowLoginIP(remoteAddr string) bool {
+	ip := remoteAddr
+	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		ip = host
+	}
+	if ip == "" {
+		ip = "unknown"
+	}
+
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+
+	now := time.Now()
+	for k, b := range s.loginRates {
+		if now.Sub(b.windowAt) >= time.Minute {
+			delete(s.loginRates, k)
+		}
+	}
+	b, ok := s.loginRates[ip]
+	if !ok {
+		if len(s.loginRates) >= loginRateLimitMaxIPs {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, v := range s.loginRates {
+				if oldestKey == "" || v.windowAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = v.windowAt
+				}
+			}
+			if oldestKey != "" {
+				delete(s.loginRates, oldestKey)
+			}
+		}
+		s.loginRates[ip] = &rateBucket{count: 1, windowAt: now}
+		return true
+	}
+	b.count++
+	return b.count <= loginRateLimitPerMin
 }
 
 func wantsJSON(r *http.Request) bool {
@@ -141,9 +204,21 @@ func (s *UIServer) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	var username, password string
 	isJSON := wantsJSON(r)
 
+	if !s.allowLoginIP(r.RemoteAddr) {
+		w.Header().Set("Retry-After", "60")
+		if isJSON {
+			writeError(w, http.StatusTooManyRequests, "too many login attempts; try again later")
+			return
+		}
+		http.Error(w, "too many login attempts; try again later", http.StatusTooManyRequests)
+		return
+	}
+
+	if r.Body != nil && r.Body != http.NoBody {
+		r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	}
 	if strings.Contains(r.Header.Get("Content-Type"), "application/json") {
 		var req loginJSONRequest
-		r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid json")
 			return
@@ -193,6 +268,17 @@ func (s *UIServer) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *UIServer) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Body != nil && r.Body != http.NoBody {
+		r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	}
+	if r.Header.Get("X-Flaron-Admin") != "1" {
+		if wantsJSON(r) {
+			writeError(w, http.StatusForbidden, "X-Flaron-Admin: 1 header required")
+			return
+		}
+		http.Error(w, "X-Flaron-Admin: 1 header required", http.StatusForbidden)
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    "",
@@ -279,7 +365,7 @@ type sseClusterPayload struct {
 	Nodes             []sseNodePayload `json:"nodes"`
 }
 
-func (s *UIServer) buildSSEClusterPayload(ctx context.Context) sseClusterPayload {
+func (s *UIServer) buildSSEClusterPayload(ctx context.Context, info AuthInfo) sseClusterPayload {
 	state := ""
 	leaderID := ""
 	nodeID := ""
@@ -303,21 +389,34 @@ func (s *UIServer) buildSSEClusterPayload(ctx context.Context) sseClusterPayload
 		uptimeSeconds = int64(time.Since(s.startTime).Seconds())
 	}
 
-	domains := s.store.ListDomains()
-	zones := s.store.ListDNSZones()
+	isAdmin := info.IsAdmin()
+	allDomains := s.store.ListDomains()
+	allZones := s.store.ListDNSZones()
 	edgeNodes := s.store.ListEdgeNodes()
 
+	domainCount := 0
 	certCount := 0
 	expiringCount := 0
 	now := time.Now()
 	soon := now.Add(14 * 24 * time.Hour)
-	for _, d := range domains {
+	for _, d := range allDomains {
+		if !isAdmin && !info.CanAccessDomain(d.Domain) {
+			continue
+		}
+		domainCount++
 		if meta, ok := s.store.GetCertMeta(d.Domain); ok {
 			certCount++
 			if meta.NotAfter != nil && meta.NotAfter.AsTime().Before(soon) {
 				expiringCount++
 			}
 		}
+	}
+	zoneCount := 0
+	for _, z := range allZones {
+		if !isAdmin && !info.CanAccessDomain(z.Zone) {
+			continue
+		}
+		zoneCount++
 	}
 
 	nodes := make([]sseNodePayload, 0, len(edgeNodes))
@@ -331,26 +430,29 @@ func (s *UIServer) buildSSEClusterPayload(ctx context.Context) sseClusterPayload
 			joined = n.JoinedAt.AsTime().UTC().Format(time.RFC3339)
 		}
 		draining := false
-		if s.drainController != nil {
+		if isAdmin && s.drainController != nil {
 			dCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 			if dr, err := s.drainController.GetNodeDrain(dCtx, n.Id); err == nil {
 				draining = dr
 			}
 			cancel()
 		}
-		nodes = append(nodes, sseNodePayload{
-			ID:          n.Id,
-			Location:    n.Location,
-			PublicIP:    n.PublicIp,
-			PublicIPv6:  n.PublicIpv6,
-			RaftAddress: n.RaftAddress,
-			Continent:   n.Continent,
-			Country:     n.Country,
-			RaftRole:    role,
-			JoinedAt:    joined,
-			Draining:    draining,
-			Healthy:     !draining,
-		})
+		nodeItem := sseNodePayload{
+			ID:        n.Id,
+			Location:  n.Location,
+			Continent: n.Continent,
+			Country:   n.Country,
+			RaftRole:  role,
+			JoinedAt:  joined,
+			Draining:  draining,
+			Healthy:   !draining,
+		}
+		if isAdmin {
+			nodeItem.PublicIP = n.PublicIp
+			nodeItem.PublicIPv6 = n.PublicIpv6
+			nodeItem.RaftAddress = n.RaftAddress
+		}
+		nodes = append(nodes, nodeItem)
 	}
 
 	return sseClusterPayload{
@@ -362,11 +464,31 @@ func (s *UIServer) buildSSEClusterPayload(ctx context.Context) sseClusterPayload
 		RaftIndex:         s.store.RaftIndex(),
 		VoterCount:        voters,
 		UptimeSeconds:     uptimeSeconds,
-		DomainCount:       len(domains),
-		ZoneCount:         len(zones),
+		DomainCount:       domainCount,
+		ZoneCount:         zoneCount,
 		CertCount:         certCount,
 		ExpiringCertCount: expiringCount,
 		Nodes:             nodes,
+	}
+}
+
+func (s *UIServer) acquireSSEConn(username string) bool {
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	if s.sseConns[username] >= maxSSEConnsPerUser {
+		return false
+	}
+	s.sseConns[username]++
+	return true
+}
+
+func (s *UIServer) releaseSSEConn(username string) {
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	if s.sseConns[username] <= 1 {
+		delete(s.sseConns, username)
+	} else {
+		s.sseConns[username]--
 	}
 }
 
@@ -377,13 +499,20 @@ func (s *UIServer) handleSSECluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	info, _ := GetAuthInfoFromRequest(r)
+	if !s.acquireSSEConn(info.Username) {
+		http.Error(w, "too many concurrent event streams", http.StatusTooManyRequests)
+		return
+	}
+	defer s.releaseSSEConn(info.Username)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	sendSnapshot := func() {
-		payload := s.buildSSEClusterPayload(r.Context())
+		payload := s.buildSSEClusterPayload(r.Context(), info)
 		data, err := json.Marshal(payload)
 		if err != nil {
 			return

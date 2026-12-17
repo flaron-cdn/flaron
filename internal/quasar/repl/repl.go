@@ -166,17 +166,39 @@ func (c *Coordinator) NotifyPeers(ctx context.Context, meta BlobMeta) {
 	}
 }
 
+func isValidBlobHash(h string) bool {
+	if len(h) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := h[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Coordinator) executePull(ctx context.Context, task pullTask) error {
+	if !isValidBlobHash(task.meta.ContentHash) {
+		return fmt.Errorf("quasar repl: invalid content hash %q", task.meta.ContentHash)
+	}
 	if c.store.HasBlob(task.meta.ContentHash) {
 		return nil
 	}
+	knownPeers := c.peers.PeerAddresses()
 	if task.meta.SourceAddr != "" && task.meta.SourceAddr != c.localAddr {
-		if err := c.fetchAndStore(ctx, task.meta.SourceAddr, task.meta); err == nil {
-			return nil
+		for _, peer := range knownPeers {
+			if peer == task.meta.SourceAddr {
+				if err := c.fetchAndStore(ctx, task.meta.SourceAddr, task.meta); err == nil {
+					return nil
+				}
+				break
+			}
 		}
 	}
-	for _, addr := range c.peers.PeerAddresses() {
-		if addr == c.localAddr {
+	for _, addr := range knownPeers {
+		if addr == c.localAddr || addr == task.meta.SourceAddr {
 			continue
 		}
 		if err := c.fetchAndStore(ctx, addr, task.meta); err == nil {

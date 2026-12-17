@@ -13,7 +13,7 @@ type hostRouter struct {
 }
 
 func (h *hostRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h.adminHost != "" && myhttp.StripPort(r.Host) == h.adminHost {
+	if h.adminHost != "" && myhttp.NormalizeHost(r.Host) == myhttp.NormalizeHost(h.adminHost) {
 		h.adminHandler.ServeHTTP(w, r)
 		return
 	}

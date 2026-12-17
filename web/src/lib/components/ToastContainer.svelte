@@ -11,7 +11,7 @@
 </script>
 
 <div
-	class="pointer-events-none fixed bottom-4 right-4 z-[600] flex max-w-sm flex-col gap-2 sm:w-96"
+	class="pointer-events-none fixed bottom-4 left-1/2 z-[600] flex w-full max-w-md -translate-x-1/2 flex-col gap-2 px-4"
 	role="region"
 	aria-label="Notifications"
 	aria-live="polite"

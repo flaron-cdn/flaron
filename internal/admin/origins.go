@@ -54,10 +54,27 @@ func originToResponse(o *pb.OriginServer) OriginResponse {
 }
 
 func (h *Handler) handleListOrigins(w http.ResponseWriter, r *http.Request) {
+	info, _ := GetAuthInfoFromRequest(r)
 	origins := h.store.ListOrigins()
 	result := make([]OriginResponse, 0, len(origins))
+	if info.IsAdmin() {
+		for _, o := range origins {
+			result = append(result, originToResponse(o))
+		}
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
+	// Non-admin operators only see origins referenced by their permitted domains (HIGH-02).
+	allowedOrigins := make(map[string]struct{})
+	for _, d := range h.store.ListDomains() {
+		if info.CanAccessDomain(d.Domain) && d.Origin != "" {
+			allowedOrigins[d.Origin] = struct{}{}
+		}
+	}
 	for _, o := range origins {
-		result = append(result, originToResponse(o))
+		if _, ok := allowedOrigins[o.Name]; ok {
+			result = append(result, originToResponse(o))
+		}
 	}
 	writeJSON(w, http.StatusOK, result)
 }
@@ -101,6 +118,7 @@ func (h *Handler) handleCreateOrigin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleGetOrigin(w http.ResponseWriter, r *http.Request) {
+	info, _ := GetAuthInfoFromRequest(r)
 	name := r.PathValue("name")
 	origin, ok := h.store.GetOrigin(name)
 	if !ok {
@@ -109,6 +127,14 @@ func (h *Handler) handleGetOrigin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	domains := h.domainsUsingOrigin(name)
+	if !info.IsAdmin() {
+		filtered := info.FilterDomains(domains)
+		if len(filtered) == 0 {
+			writeError(w, http.StatusNotFound, "origin not found")
+			return
+		}
+		domains = filtered
+	}
 	writeJSON(w, http.StatusOK, OriginDetailResponse{
 		Name:          origin.Name,
 		Address:       origin.Address,

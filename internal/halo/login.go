@@ -18,11 +18,13 @@ import (
 )
 
 const (
-	csrfCookieName  = "__Host-halo-csrf"
-	csrfFormField   = "_csrf"
-	rateLimitWindow = 15 * time.Minute
-	rateLimitMax    = 5
-	bcryptMinCost   = 12
+	csrfCookieName      = "__Host-halo-csrf"
+	csrfFormField       = "_csrf"
+	rateLimitWindow     = 15 * time.Minute
+	rateLimitMax        = 5
+	maxRateLimitEntries = 10000
+	maxLoginBodyBytes   = 16 * 1024
+	bcryptMinCost       = 12
 )
 
 // dummyHash is a pre-computed bcrypt hash used for timing-safe comparison
@@ -67,7 +69,6 @@ func (rl *rateLimiter) check(key string, now time.Time) bool {
 
 	e, ok := rl.entries[key]
 	if !ok || now.Sub(e.windowAt) > rateLimitWindow {
-		rl.entries[key] = &rateLimitEntry{count: 0, windowAt: now}
 		return false
 	}
 	return e.count >= rateLimitMax
@@ -77,6 +78,27 @@ func (rl *rateLimiter) check(key string, now time.Time) bool {
 func (rl *rateLimiter) record(key string, now time.Time) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
+
+	if len(rl.entries) >= maxRateLimitEntries {
+		for k, e := range rl.entries {
+			if now.Sub(e.windowAt) > rateLimitWindow {
+				delete(rl.entries, k)
+			}
+		}
+		if len(rl.entries) >= maxRateLimitEntries {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, e := range rl.entries {
+				if oldestKey == "" || e.windowAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = e.windowAt
+				}
+			}
+			if oldestKey != "" {
+				delete(rl.entries, oldestKey)
+			}
+		}
+	}
 
 	e, ok := rl.entries[key]
 	if !ok || now.Sub(e.windowAt) > rateLimitWindow {
@@ -98,6 +120,7 @@ func (m *Middleware) handleLogin(w http.ResponseWriter, r *http.Request, domain 
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		loginError(w, domain, "", http.StatusBadRequest)
 		return
@@ -179,17 +202,25 @@ func isValidNextURL(next string) bool {
 	if next == "" {
 		return false
 	}
+	for i := 0; i < len(next); i++ {
+		if next[i] < 0x20 || next[i] == 0x7f {
+			return false
+		}
+	}
+	if strings.Contains(next, "\\") {
+		return false
+	}
+	if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") {
+		return false
+	}
 	u, err := url.Parse(next)
 	if err != nil {
 		return false
 	}
-	if u.Host != "" {
+	if u.Scheme != "" || u.Host != "" {
 		return false
 	}
 	if !strings.HasPrefix(u.Path, "/") {
-		return false
-	}
-	if strings.HasPrefix(next, "//") {
 		return false
 	}
 	return true
@@ -228,6 +259,9 @@ func serveLoginForm(w http.ResponseWriter, domain, nextURL string, status int, e
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 	w.WriteHeader(status)
 	_, _ = fmt.Fprintf(w, loginFormTemplate, html.EscapeString(domain), csrf, errorHTML, html.EscapeString(nextURL))
 }

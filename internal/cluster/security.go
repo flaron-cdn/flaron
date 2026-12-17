@@ -87,11 +87,12 @@ const rateLimiterPruneThreshold = 4096
 // in memory by the pruning threshold, and safe for concurrent use. It is
 // not distributed: each node enforces its own quota.
 type IPRateLimiter struct {
-	mu      sync.Mutex
-	buckets map[string]*ipBucket
-	limit   int
-	window  time.Duration
-	now     func() time.Time
+	mu        sync.Mutex
+	buckets   map[string]*ipBucket
+	limit     int
+	window    time.Duration
+	now       func() time.Time
+	lastPrune time.Time
 }
 
 type ipBucket struct {
@@ -123,12 +124,24 @@ func (l *IPRateLimiter) Allow(ip string) bool {
 	defer l.mu.Unlock()
 
 	now := l.now()
-	if len(l.buckets) > rateLimiterPruneThreshold {
+	if len(l.buckets) >= rateLimiterPruneThreshold && now.Sub(l.lastPrune) >= l.window/2 {
 		l.pruneLocked(now)
+		l.lastPrune = now
 	}
 
 	b, ok := l.buckets[ip]
 	if !ok || now.After(b.expires) {
+		if !ok && len(l.buckets) >= rateLimiterPruneThreshold {
+			// Hard cap reached under active flood — evict expired entries once
+			// if not recently swept, otherwise fail closed to bound heap size.
+			if now.Sub(l.lastPrune) > 0 {
+				l.pruneLocked(now)
+				l.lastPrune = now
+			}
+			if len(l.buckets) >= rateLimiterPruneThreshold {
+				return false
+			}
+		}
 		l.buckets[ip] = &ipBucket{count: 1, expires: now.Add(l.window)}
 		return true
 	}
@@ -224,8 +237,14 @@ func JoinAuditMiddleware(next http.Handler, auditor JoinAuditor) http.Handler {
 		}
 
 		if r.Body != nil && r.Method == http.MethodPost {
-			body, err := io.ReadAll(io.LimitReader(r.Body, maxJoinAuditBodyBytes))
+			body, err := io.ReadAll(io.LimitReader(r.Body, maxJoinAuditBodyBytes+1))
 			_ = r.Body.Close()
+			if err == nil && len(body) > maxJoinAuditBodyBytes {
+				entry.Outcome = "rejected:body_too_large"
+				auditor.RecordJoin(entry)
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			if err == nil {
 				var parsed JoinRequest
 				if jsonErr := json.Unmarshal(body, &parsed); jsonErr == nil {

@@ -281,6 +281,15 @@ func TestMiddleware_RateLimit(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 for rate-limited request, got %d", rec.Code)
 	}
+
+	// GET /api/v1/me is exempt from rate limiting even when the user's bucket is full (BUG-06)
+	meReq := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+	meReq.AddCookie(cookie)
+	meRec := httptest.NewRecorder()
+	handler.ServeHTTP(meRec, meReq)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for exempt GET /api/v1/me, got %d", meRec.Code)
+	}
 }
 
 func TestMiddleware_RateLimit_PerUser(t *testing.T) {

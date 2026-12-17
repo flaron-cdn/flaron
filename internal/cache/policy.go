@@ -25,10 +25,44 @@ var DefaultBypassPathPrefixes = []string{
 // user session. Requests carrying any of these cookies must never cache or be
 // served cached dynamic HTML/JSON responses.
 var authCookieNames = map[string]bool{
-	"jwt":                true,
-	"remember_token":     true,
-	"session":            true,
-	"__host-flaron-auth": true,
+	"jwt":                              true,
+	"remember_token":                   true,
+	"session":                          true,
+	"sessionid":                        true,
+	"session_id":                       true,
+	"sid":                              true,
+	"phpsessid":                        true,
+	"jsessionid":                       true,
+	"connect.sid":                      true,
+	"asp.net_sessionid":                true,
+	"aspsessionid":                     true,
+	"csrftoken":                        true,
+	"csrf_token":                       true,
+	"next-auth.session-token":          true,
+	"__secure-next-auth.session-token": true,
+	"rack.session":                     true,
+	"_rails_session":                   true,
+	"laravel_session":                  true,
+	"django_session":                   true,
+	"auth_token":                       true,
+	"access_token":                     true,
+	"refresh_token":                    true,
+	"id_token":                         true,
+	"__host-session":                   true,
+	"__host-flaron-auth":               true,
+	"__host-flaron-halo":               true,
+}
+
+// authCookieSubstrings catch common framework/app session and auth cookie names
+// (e.g. wordpress_logged_in_*, authjs.session-token) while explicitly excluding
+// Flaron's own PoW clearance cookie (__host-flaron-clearance).
+var authCookieSubstrings = []string{
+	"sess",
+	"auth",
+	"token",
+	"jwt",
+	"login",
+	"logged_in",
 }
 
 // AuthChecker reports whether a request is authenticated (for example,
@@ -101,7 +135,7 @@ func NewPolicyStore() *PolicyStore {
 }
 
 func normalizeDomainKey(domain string) string {
-	return strings.ToLower(strings.TrimSpace(myhttp.StripPort(domain)))
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(myhttp.StripPort(domain))), ".")
 }
 
 // Get returns the Policy for a domain. Zero-lock read.
@@ -157,8 +191,17 @@ func (s *PolicyStore) Delete(domain string) {
 	s.Set(domain, nil)
 }
 
+// cleanRequestPath canonicalizes backslashes, strips semicolon path/matrix
+// parameters (e.g. /auth;v=1/profile -> /auth/profile), and cleans dot-segments.
 func cleanRequestPath(reqPath string) string {
-	cleaned := path.Clean(reqPath)
+	s := strings.ReplaceAll(reqPath, "\\", "/")
+	segs := strings.Split(s, "/")
+	for i, seg := range segs {
+		if idx := strings.IndexByte(seg, ';'); idx >= 0 {
+			segs[i] = seg[:idx]
+		}
+	}
+	cleaned := path.Clean(strings.Join(segs, "/"))
 	if !strings.HasPrefix(cleaned, "/") {
 		cleaned = "/" + cleaned
 	}
@@ -198,10 +241,12 @@ func matchesAnyPrefix(rawPath, cleanPath string, prefixes []string) bool {
 }
 
 func matchSinglePrefix(reqPath, prefix string) bool {
-	if strings.HasSuffix(prefix, "/") {
-		return strings.HasPrefix(reqPath, prefix) || reqPath+"/" == prefix
+	rp := strings.ToLower(reqPath)
+	p := strings.ToLower(prefix)
+	if strings.HasSuffix(p, "/") {
+		return strings.HasPrefix(rp, p) || rp+"/" == p
 	}
-	return reqPath == prefix || strings.HasPrefix(reqPath, prefix+"/") || strings.HasPrefix(reqPath, prefix)
+	return rp == p || strings.HasPrefix(rp, p+"/") || strings.HasPrefix(rp, p)
 }
 
 // matchPathRule returns the longest-prefix matching PathRule, or nil if none match.
@@ -231,14 +276,23 @@ func hasAuthorizationHeader(r *http.Request) bool {
 	return false
 }
 
-// hasAuthCookie reports whether the request carries any built-in auth cookie
-// (jwt, remember_token, session, __Host-flaron-auth) or any additional
-// domain-configured AuthCookieNames.
+// hasAuthCookie reports whether the request carries any built-in auth/session
+// cookie or any additional domain-configured AuthCookieNames.
+// Flaron's own PoW clearance cookie (__Host-flaron-clearance) is never treated
+// as user authentication.
 func hasAuthCookie(r *http.Request, policy *Policy) bool {
 	for _, c := range r.Cookies() {
 		name := strings.ToLower(strings.TrimSpace(c.Name))
+		if name == "" || name == "__host-flaron-clearance" {
+			continue
+		}
 		if authCookieNames[name] {
 			return true
+		}
+		for _, sub := range authCookieSubstrings {
+			if strings.Contains(name, sub) {
+				return true
+			}
 		}
 		if policy != nil {
 			for _, extra := range policy.AuthCookieNames {

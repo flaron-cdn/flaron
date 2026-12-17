@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"os"
@@ -76,9 +77,22 @@ func NewStore(dir string, encryptionKey []byte) (*Store, error) {
 	return s, nil
 }
 
-// Put stores a cert bundle, encrypting it to disk and caching in memory.
+// Put stores a cert bundle, encrypting it to disk atomically and caching in memory.
+// Validates domain syntax (RFC 1035 hostname or single-label *. wildcard) and,
+// when the bundle contains a valid X.509 key pair, verifies leaf SAN/hostname match.
 // Returns the SHA-256 fingerprint.
 func (s *Store) Put(domain string, bundle *CertBundle) ([]byte, error) {
+	if bundle == nil {
+		return nil, fmt.Errorf("certstore: nil bundle")
+	}
+	normDomain, err := ValidateDomain(domain)
+	if err != nil {
+		return nil, err
+	}
+	if err := VerifyBundleForDomain(normDomain, bundle); err != nil {
+		return nil, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -94,18 +108,18 @@ func (s *Store) Put(domain string, bundle *CertBundle) ([]byte, error) {
 		return nil, fmt.Errorf("encrypt key: %w", err)
 	}
 
-	safeName := safeDomainName(domain)
+	safeName := safeDomainName(normDomain)
 	certPath := filepath.Join(s.dir, safeName+".cert.enc")
 	keyPath := filepath.Join(s.dir, safeName+".key.enc")
 
-	if err := os.WriteFile(certPath, encCert, 0o600); err != nil {
+	if err := writeFileAtomic(certPath, encCert, 0o600); err != nil {
 		return nil, fmt.Errorf("write cert: %w", err)
 	}
-	if err := os.WriteFile(keyPath, encKey, 0o600); err != nil {
+	if err := writeFileAtomic(keyPath, encKey, 0o600); err != nil {
 		return nil, fmt.Errorf("write key: %w", err)
 	}
 
-	s.certs[domain] = bundle
+	s.certs[normDomain] = bundle
 	return bundle.Fingerprint(), nil
 }
 
@@ -213,12 +227,18 @@ func (s *Store) LoadFromDisk() error {
 
 // Delete removes a cert from both memory and disk.
 func (s *Store) Delete(domain string) error {
+	normDomain, err := ValidateDomain(domain)
+	if err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	delete(s.certs, normDomain)
 	delete(s.certs, domain)
 
-	safeName := safeDomainName(domain)
+	safeName := safeDomainName(normDomain)
 	_ = os.Remove(filepath.Join(s.dir, safeName+".cert.enc"))
 	_ = os.Remove(filepath.Join(s.dir, safeName+".key.enc"))
 	return nil
@@ -272,7 +292,120 @@ func (s *Store) decrypt(ciphertext []byte) ([]byte, error) {
 	return plaintext, nil
 }
 
-// safeDomainName converts a domain to a safe filename (replace dots and wildcards).
+// ValidateDomain validates and normalizes an RFC 1035/1123 domain name or
+// single-label leading wildcard ("*.example.com"), rejecting path separators,
+// underscores (which would collide with safeDomainName's "." -> "_" encoding),
+// control characters, and malformed labels.
+func ValidateDomain(domain string) (string, error) {
+	norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if norm == "" || len(norm) > 253 {
+		return "", fmt.Errorf("certstore: invalid domain %q", domain)
+	}
+	if strings.ContainsAny(norm, "/\\_\x00 \t\r\n") || strings.Contains(norm, "..") {
+		return "", fmt.Errorf("certstore: invalid domain characters %q", domain)
+	}
+	check := norm
+	isWildcard := false
+	if strings.HasPrefix(check, "*.") {
+		isWildcard = true
+		check = check[2:]
+		if !strings.Contains(check, ".") {
+			return "", fmt.Errorf("certstore: wildcard domain %q must have at least two base labels", domain)
+		}
+	}
+	if strings.ContainsRune(check, '*') {
+		return "", fmt.Errorf("certstore: invalid wildcard placement in %q", domain)
+	}
+	labels := strings.Split(check, ".")
+	if !isWildcard && len(labels) < 1 {
+		return "", fmt.Errorf("certstore: invalid domain %q", domain)
+	}
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return "", fmt.Errorf("certstore: invalid label in domain %q", domain)
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return "", fmt.Errorf("certstore: label cannot start or end with hyphen in %q", domain)
+		}
+		for i := 0; i < len(lbl); i++ {
+			c := lbl[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return "", fmt.Errorf("certstore: invalid character %q in domain %q", c, domain)
+			}
+		}
+	}
+	return norm, nil
+}
+
+// VerifyBundleForDomain parses bundle's X.509 key pair and verifies that the
+// leaf certificate covers domain (exact or single-label wildcard).
+func VerifyBundleForDomain(domain string, bundle *CertBundle) error {
+	if bundle == nil || len(bundle.CertPEM) == 0 || len(bundle.KeyPEM) == 0 {
+		return fmt.Errorf("certstore: empty certificate or key PEM")
+	}
+	tlsCert, err := bundle.TLSCertificate()
+	if err != nil {
+		return fmt.Errorf("certstore: invalid certificate/key pair: %w", err)
+	}
+	leaf := tlsCert.Leaf
+	if leaf == nil && len(tlsCert.Certificate) > 0 {
+		leaf, err = x509.ParseCertificate(tlsCert.Certificate[0])
+		if err != nil {
+			return fmt.Errorf("certstore: parse leaf certificate: %w", err)
+		}
+	}
+	if leaf == nil {
+		return fmt.Errorf("certstore: missing leaf certificate")
+	}
+	verifyHost := domain
+	if strings.HasPrefix(domain, "*.") {
+		verifyHost = "wildcard-check." + strings.TrimPrefix(domain, "*.")
+	}
+	if err := leaf.VerifyHostname(verifyHost); err != nil {
+		return fmt.Errorf("certstore: certificate does not match domain %q: %w", domain, err)
+	}
+	return nil
+}
+
+func writeFileAtomic(target string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, ".certtmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// safeDomainName converts a validated domain to a safe filename (replace dots and wildcards).
+// Because ValidateDomain rejects underscores, slashes, and backslashes, this mapping is
+// collision-free and safe against path traversal while remaining backward-compatible with
+// existing on-disk encrypted certificates.
 func safeDomainName(domain string) string {
 	s := strings.ReplaceAll(domain, "*", "_wildcard_")
 	return strings.ReplaceAll(s, ".", "_")

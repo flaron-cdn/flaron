@@ -188,6 +188,9 @@ func (h *Handler) handleGetUserLockout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleUnlockUser(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
 	username := r.PathValue("username")
 	if _, ok := h.store.GetUser(username); !ok {
 		writeError(w, http.StatusNotFound, "user not found")
@@ -343,6 +346,16 @@ func (h *Handler) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	if err := h.propose(pb.EntryType_USER_DELETE, &pb.User{Username: username}); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+
+	// Revoke all API keys owned by the deleted user so they cannot be inherited if
+	// the username is ever recreated (HIGH-03).
+	for _, k := range h.store.ListAPIKeys() {
+		if k.Owner == username {
+			if err := h.propose(pb.EntryType_API_KEY_CHANGE, &pb.APIKey{KeyId: k.KeyId}); err != nil {
+				h.logger.Warn("failed to revoke api key for deleted user", "user", username, "key_id", k.KeyId, "error", err)
+			}
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})

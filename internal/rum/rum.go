@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,9 +22,14 @@ var (
 )
 
 const (
-	maxRequestBody = 64 << 10 // 64KB
-	ipHashSalt     = "flaron-rum-salt-2026"
-	maxLimiterSize = 10000
+	maxRequestBody      = 64 << 10 // 64KB
+	ipHashSalt          = "flaron-rum-salt-2026"
+	maxLimiterSize      = 10000
+	maxResultsPerReport = 32
+	maxFallbackEdges    = 64
+	maxUniqueIPsPerKey  = 100000
+	maxLatencyMs        = 60000.0
+	maxThroughputMbps   = 100000.0
 )
 
 // GeoResolver resolves an IP to country and city.
@@ -53,6 +60,7 @@ type Config struct {
 	Geo             GeoResolver
 	Recorder        Recorder
 	EdgeID          string
+	AllowedEdges    func(edge string) bool
 	Registry        prometheus.Registerer
 	RateLimitPerIP  int
 	RateLimitWindow time.Duration
@@ -66,10 +74,11 @@ type locationKey struct {
 
 // Handler handles RUM beacon collection at POST /probe/report.
 type Handler struct {
-	geo      GeoResolver
-	recorder Recorder
-	edgeID   string
-	logger   *slog.Logger
+	geo          GeoResolver
+	recorder     Recorder
+	edgeID       string
+	allowedEdges func(edge string) bool
+	logger       *slog.Logger
 
 	latency     *prometheus.HistogramVec
 	throughput  *prometheus.HistogramVec
@@ -79,6 +88,7 @@ type Handler struct {
 	limiter *ipRateLimiter
 
 	mu             sync.Mutex
+	seenEdges      map[string]struct{}
 	uniqueIPs      map[locationKey]map[string]struct{}
 	uniqueResetAt  time.Time
 	uniqueResetTTL time.Duration
@@ -122,12 +132,14 @@ func NewHandler(cfg Config) (*Handler, error) {
 		geo:            cfg.Geo,
 		recorder:       cfg.Recorder,
 		edgeID:         cfg.EdgeID,
+		allowedEdges:   cfg.AllowedEdges,
 		logger:         cfg.Logger,
 		latency:        latency,
 		throughput:     throughput,
 		uniqueUsers:    uniqueUsers,
 		reports:        reports,
 		limiter:        newIPRateLimiter(cfg.RateLimitPerIP, cfg.RateLimitWindow),
+		seenEdges:      make(map[string]struct{}),
 		uniqueIPs:      make(map[locationKey]map[string]struct{}),
 		uniqueResetAt:  time.Now().Add(time.Hour),
 		uniqueResetTTL: time.Hour,
@@ -161,6 +173,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(report.Results) > maxResultsPerReport {
+		http.Error(w, "too many results", http.StatusBadRequest)
+		return
+	}
+
 	ip := net.ParseIP(clientIP)
 	country, city := "XX", "Unknown"
 	if ip != nil && h.geo != nil {
@@ -173,21 +190,38 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !result.Success {
 			continue
 		}
+		edge := strings.TrimSpace(result.Edge)
+		if !h.isAllowedEdge(edge) {
+			continue
+		}
 
-		labels := prometheus.Labels{"edge": result.Edge, "country": country}
+		latValid := !math.IsNaN(result.LatencyMs) && !math.IsInf(result.LatencyMs, 0) &&
+			result.LatencyMs > 0 && result.LatencyMs <= maxLatencyMs
+		tpValid := !math.IsNaN(result.ThroughputMbps) && !math.IsInf(result.ThroughputMbps, 0) &&
+			result.ThroughputMbps > 0 && result.ThroughputMbps <= maxThroughputMbps
 
-		if result.LatencyMs > 0 {
+		labels := prometheus.Labels{"edge": edge, "country": country}
+
+		if latValid {
 			h.latency.With(labels).Observe(result.LatencyMs)
 		}
-		if result.ThroughputMbps > 0 {
+		if tpValid {
 			h.throughput.With(labels).Observe(result.ThroughputMbps)
 		}
 
-		key := locationKey{edge: result.Edge, country: country}
+		key := locationKey{edge: edge, country: country}
 		h.trackUniqueUser(key, hashed)
 
-		if h.recorder != nil {
-			h.recorder.RecordRUM(result.Edge, country, city, result.LatencyMs, result.ThroughputMbps)
+		if h.recorder != nil && (latValid || tpValid) {
+			lat := 0.0
+			if latValid {
+				lat = result.LatencyMs
+			}
+			tp := 0.0
+			if tpValid {
+				tp = result.ThroughputMbps
+			}
+			h.recorder.RecordRUM(edge, country, city, lat, tp)
 		}
 	}
 
@@ -198,6 +232,42 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
 }
 
+func (h *Handler) isAllowedEdge(edge string) bool {
+	if !isValidEdgeLabel(edge) {
+		return false
+	}
+	if h.allowedEdges != nil {
+		return h.allowedEdges(edge)
+	}
+	// Fallback bound when no cluster AllowedEdges validator is configured so
+	// arbitrary untrusted labels cannot cause unbounded Prometheus cardinality.
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.seenEdges[edge]; ok {
+		return true
+	}
+	if len(h.seenEdges) >= maxFallbackEdges {
+		return false
+	}
+	h.seenEdges[edge] = struct{}{}
+	return true
+}
+
+func isValidEdgeLabel(edge string) bool {
+	if edge == "" || len(edge) > 64 {
+		return false
+	}
+	for i := 0; i < len(edge); i++ {
+		c := edge[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (h *Handler) trackUniqueUser(key locationKey, hashed string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -205,6 +275,7 @@ func (h *Handler) trackUniqueUser(key locationKey, hashed string) {
 	now := time.Now()
 	if now.After(h.uniqueResetAt) {
 		h.uniqueIPs = make(map[locationKey]map[string]struct{})
+		h.uniqueUsers.Reset()
 		h.uniqueResetAt = now.Add(h.uniqueResetTTL)
 	}
 
@@ -214,7 +285,9 @@ func (h *Handler) trackUniqueUser(key locationKey, hashed string) {
 		h.uniqueIPs[key] = ips
 	}
 
-	ips[hashed] = struct{}{}
+	if _, exists := ips[hashed]; !exists && len(ips) < maxUniqueIPsPerKey {
+		ips[hashed] = struct{}{}
+	}
 	h.uniqueUsers.With(prometheus.Labels{"edge": key.edge, "country": key.country}).Set(float64(len(ips)))
 }
 
@@ -255,10 +328,11 @@ func (h *Handler) UniqueIPCount(fn func(int)) {
 
 // ipRateLimiter enforces a per-IP request limit within a fixed time window.
 type ipRateLimiter struct {
-	mu       sync.Mutex
-	counters map[string]*rateBucket
-	limit    int
-	window   time.Duration
+	mu        sync.Mutex
+	counters  map[string]*rateBucket
+	limit     int
+	window    time.Duration
+	lastSweep time.Time
 }
 
 type rateBucket struct {
@@ -278,13 +352,19 @@ func (l *ipRateLimiter) allow(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if len(l.counters) > maxLimiterSize {
-		l.sweep()
+	now := time.Now()
+	if len(l.counters) >= maxLimiterSize && now.Sub(l.lastSweep) >= l.window/2 {
+		l.sweep(now)
+		l.lastSweep = now
 	}
 
-	now := time.Now()
 	b, ok := l.counters[ip]
 	if !ok || now.After(b.expires) {
+		if !ok && len(l.counters) >= maxLimiterSize {
+			// Hard cap reached under active flood; reject new untracked IPs
+			// rather than allowing unbounded heap growth or O(N) scans per request.
+			return false
+		}
 		l.counters[ip] = &rateBucket{count: 1, expires: now.Add(l.window)}
 		return true
 	}
@@ -292,8 +372,7 @@ func (l *ipRateLimiter) allow(ip string) bool {
 	return b.count <= l.limit
 }
 
-func (l *ipRateLimiter) sweep() {
-	now := time.Now()
+func (l *ipRateLimiter) sweep(now time.Time) {
 	for ip, b := range l.counters {
 		if now.After(b.expires) {
 			delete(l.counters, ip)

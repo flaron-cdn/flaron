@@ -106,10 +106,12 @@ func isSafeRedirectURL(u string) bool {
 	if u == "" {
 		return false
 	}
-	// Header injection guard: CR, LF, or NUL in the Location header allows
-	// response splitting.
-	if strings.ContainsAny(u, "\r\n\x00") {
-		return false
+	// Header injection guard: any ASCII control char (< 0x20 or 0x7f) in the
+	// Location header allows response splitting or header corruption.
+	for i := 0; i < len(u); i++ {
+		if u[i] < 0x20 || u[i] == 0x7f {
+			return false
+		}
 	}
 	// Protocol-relative URL guard: "//evil.com/foo" is a cross-origin
 	// redirect in browsers. Also reject backslash variants that some
@@ -121,11 +123,11 @@ func isSafeRedirectURL(u string) bool {
 	if err != nil {
 		return false
 	}
-	// If a scheme is present it must be http or https. Absolute URLs with
-	// other schemes (javascript:, data:, file:) are rejected.
+	// If a scheme is present it must be http or https with a non-empty host.
+	// Absolute URLs with other schemes (javascript:, data:, file:) are rejected.
 	if parsed.Scheme != "" {
 		s := strings.ToLower(parsed.Scheme)
-		if s != "http" && s != "https" {
+		if s != "http" && s != "https" || parsed.Host == "" {
 			return false
 		}
 	}
@@ -224,15 +226,24 @@ func dispatchStorageTarget(w http.ResponseWriter, r *http.Request, rest string, 
 			http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 			return
 		}
-		if binding.MaxObjectSizeBytes > 0 && r.ContentLength > int64(binding.MaxObjectSizeBytes) {
-			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
-			return
+		body := r.Body
+		if binding.MaxObjectSizeBytes > 0 {
+			if r.ContentLength > int64(binding.MaxObjectSizeBytes) {
+				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			body = http.MaxBytesReader(w, r.Body, int64(binding.MaxObjectSizeBytes))
 		}
 		ct := r.Header.Get("Content-Type")
 		if ct == "" {
 			ct = "application/octet-stream"
 		}
-		if _, err := be.Put(r.Context(), objectPath, r.Body, r.ContentLength, ct); err != nil {
+		if _, err := be.Put(r.Context(), objectPath, body, r.ContentLength, ct); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			logRouteError(logger, "storage: put failed", objectPath, err)
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
