@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"testing"
+
+	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 )
 
 func TestSanitizeRequestHeaders_RequiresRawAuth(t *testing.T) {
@@ -94,4 +96,46 @@ func TestStorageOpBudget(t *testing.T) {
 		t.Fatal("expected op beyond cap to be rate-limited")
 	}
 	_ = context.Background()
+}
+
+func TestBeamFetchPolicy_FlareNarrowsClusterCeiling(t *testing.T) {
+	// Cluster ceiling allows example.com; flare narrows to api.example.com.
+	limits := ResourceLimits{
+		FetchAllowedHosts:     []string{"api.example.com"},
+		FetchMaxResponseBytes: 4096,
+	}
+	ceiling := []string{"example.com"}
+
+	if err := checkBeamFetchPolicy("https://api.example.com/v1", limits, ceiling); err != nil {
+		t.Fatalf("expected api.example.com allowed: %v", err)
+	}
+	if err := checkBeamFetchPolicy("https://www.example.com/v1", limits, ceiling); err == nil {
+		t.Fatal("expected www.example.com rejected by flare FetchAllowedHosts")
+	}
+	// Flare trying to widen via "*" must still be blocked by cluster ceiling.
+	wideLimits := ResourceLimits{FetchAllowedHosts: []string{"*"}}
+	if err := checkBeamFetchPolicy("https://other.invalid/v1", wideLimits, ceiling); err == nil {
+		t.Fatal("flare '*' must not widen cluster ceiling")
+	}
+
+	// Effective max response bytes takes the tightest ceiling.
+	if got := effectiveBeamMaxResponseBytes(4096, 65536); got != 4096 {
+		t.Fatalf("effectiveBeamMaxResponseBytes(4096, 65536) = %d, want 4096", got)
+	}
+	if got := effectiveBeamMaxResponseBytes(10<<20, 65536); got != 65536 {
+		t.Fatalf("flare must not widen above cluster ceiling: got %d, want 65536", got)
+	}
+
+	// Proto conversion preserves FetchAllowedHosts & FetchMaxResponseBytes.
+	cfg := FlareConfigFromProto(&pb.FlareConfig{
+		Name:   "test",
+		Domain: "example.com",
+		Limits: &pb.FlareResourceLimits{
+			FetchAllowedHosts:     []string{"api.example.com"},
+			FetchMaxResponseBytes: 8192,
+		},
+	})
+	if len(cfg.Limits.FetchAllowedHosts) != 1 || cfg.Limits.FetchAllowedHosts[0] != "api.example.com" || cfg.Limits.FetchMaxResponseBytes != 8192 {
+		t.Fatalf("FlareConfigFromProto did not copy fetch limits: %+v", cfg.Limits)
+	}
 }

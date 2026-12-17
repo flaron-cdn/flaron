@@ -12,7 +12,8 @@
 		Info,
 		Copy,
 		Check,
-		Upload
+		Upload,
+		Settings
 	} from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
@@ -23,13 +24,15 @@
 		Badge,
 		CodeEditor,
 		DataTable,
+		FilterableMultiSelect,
 		Modal,
 		PageHeader,
 		SectionTabs,
 		SlideOver,
 		StatCard
 	} from '$lib/components';
-	import type { ColumnDef, FacetChip, SectionTabItem } from '$lib/components';
+	import type { ColumnDef, FacetChip, SectionTabItem, SelectOption } from '$lib/components';
+	import type { OriginServer } from '$lib/types';
 
 	interface TrustedOriginCA {
 		id: string;
@@ -42,6 +45,7 @@
 		not_after?: string;
 		added_at?: string;
 		added_by?: string;
+		pinned_origins?: string[];
 	}
 
 	interface RejectedOriginCA {
@@ -62,6 +66,13 @@
 		node_ids?: string[];
 	}
 
+	interface OriginTLSSummary {
+		default_mode: 'strict' | 'permissive_warn' | 'insecure' | string;
+		permissive_origins: string[];
+		insecure_origins: string[];
+		env_insecure_fallback: boolean;
+	}
+
 	interface PeerError {
 		node_id: string;
 		error: string;
@@ -72,10 +83,16 @@
 
 	let trustedCAs = $state<TrustedRow[]>([]);
 	let rejectedCAs = $state<RejectedRow[]>([]);
+	let origins = $state<OriginServer[]>([]);
+	let tlsSummary = $state<OriginTLSSummary>({
+		default_mode: 'strict',
+		permissive_origins: [],
+		insecure_origins: [],
+		env_insecure_fallback: false
+	});
 	let insecureSkipVerify = $state(false);
 	let peerErrors = $state<PeerError[]>([]);
 	let loading = $state(true);
-	let trustingFp = $state<string | null>(null);
 
 	// Add CA modal
 	let addOpen = $state(false);
@@ -84,7 +101,14 @@
 	let addError = $state('');
 	let saving = $state(false);
 
-	// Inspect PEM SlideOver (works for both trusted & observed rejected issuers)
+	// Trust Observed Issuer modal (with optional per-origin pinning)
+	let trustTarget = $state<RejectedRow | null>(null);
+	let trustName = $state('');
+	let trustPinOrigins = $state<string[]>([]);
+	let trustError = $state('');
+	let trusting = $state(false);
+
+	// Inspect PEM SlideOver
 	let inspectedTrusted = $state<TrustedRow | null>(null);
 	let inspectedRejected = $state<RejectedRow | null>(null);
 	let copiedField = $state<string>('');
@@ -99,24 +123,70 @@
 		}
 	]);
 
+	let originOptions = $derived<SelectOption[]>(
+		origins
+			.filter((o) => o.tls)
+			.map((o) => ({
+				value: o.name,
+				label: o.name,
+				description: `${o.address}:${o.port || 443}${o.sni_hostname ? ` · SNI ${o.sni_hostname}` : ''}`,
+				badge:
+					o.tls_verify_mode === 'permissive_warn'
+						? 'Permissive'
+						: o.tls_verify_mode === 'insecure'
+							? 'Insecure'
+							: undefined
+			}))
+	);
+
 	let totalUntrustedHits = $derived(
 		rejectedCAs.reduce((sum, item) => sum + (Number(item.hit_count) || 0), 0)
+	);
+
+	let defaultModeLabel = $derived.by(() => {
+		if (tlsSummary.default_mode === 'insecure') return 'Insecure';
+		if (tlsSummary.default_mode === 'permissive_warn') return 'Permissive';
+		return 'Strict';
+	});
+
+	let defaultModeTone = $derived<'success' | 'warning' | 'danger'>(
+		tlsSummary.default_mode === 'insecure'
+			? 'danger'
+			: tlsSummary.default_mode === 'permissive_warn'
+				? 'warning'
+				: 'success'
+	);
+
+	let hasNonStrictPosture = $derived(
+		tlsSummary.default_mode !== 'strict' ||
+			tlsSummary.permissive_origins.length > 0 ||
+			tlsSummary.insecure_origins.length > 0 ||
+			tlsSummary.env_insecure_fallback
 	);
 
 	async function loadAll() {
 		loading = true;
 		try {
-			const [trustedResp, rejectedResp] = await Promise.all([
-				api.get<{ trusted_cas?: TrustedOriginCA[]; insecure_skip_verify?: boolean }>(
-					'/api/v1/origin-cas'
-				),
+			const [trustedResp, rejectedResp, originList] = await Promise.all([
+				api.get<{
+					trusted_cas?: TrustedOriginCA[];
+					insecure_skip_verify?: boolean;
+					origin_tls_summary?: OriginTLSSummary;
+				}>('/api/v1/origin-cas'),
 				api
 					.get<{
 						rejected?: RejectedOriginCA[];
 						insecure_skip_verify?: boolean;
+						origin_tls_summary?: OriginTLSSummary;
 						peer_errors?: PeerError[];
 					}>('/api/v1/origin-cas/rejected')
-					.catch(() => ({ rejected: [], insecure_skip_verify: false, peer_errors: [] }))
+					.catch(() => ({
+						rejected: [],
+						insecure_skip_verify: false,
+						origin_tls_summary: undefined,
+						peer_errors: []
+					})),
+				api.get<OriginServer[]>('/api/v1/origins').catch(() => [] as OriginServer[])
 			]);
 
 			trustedCAs = (trustedResp?.trusted_cas ?? []).map((ca, idx) => ({
@@ -127,9 +197,26 @@
 				...rej,
 				_rowKey: `${rej.sha256_fingerprint}|${rej.origin_host || ''}|${idx}`
 			}));
+			origins = originList ?? [];
 			insecureSkipVerify = Boolean(
 				trustedResp?.insecure_skip_verify || rejectedResp?.insecure_skip_verify
 			);
+			const summary = trustedResp?.origin_tls_summary ?? rejectedResp?.origin_tls_summary;
+			if (summary) {
+				tlsSummary = {
+					default_mode: summary.default_mode || 'strict',
+					permissive_origins: summary.permissive_origins ?? [],
+					insecure_origins: summary.insecure_origins ?? [],
+					env_insecure_fallback: Boolean(summary.env_insecure_fallback)
+				};
+			} else {
+				tlsSummary = {
+					default_mode: insecureSkipVerify ? 'permissive_warn' : 'strict',
+					permissive_origins: [],
+					insecure_origins: [],
+					env_insecure_fallback: insecureSkipVerify
+				};
+			}
 			peerErrors = rejectedResp?.peer_errors ?? [];
 		} catch (err) {
 			toastStore.error(
@@ -149,6 +236,15 @@
 		addPem = '';
 		addError = '';
 		addOpen = true;
+	}
+
+	function openTrustModal(rej: RejectedRow) {
+		trustTarget = rej;
+		trustName = rej.subject || rej.sni || rej.origin_host || 'Observed Private CA';
+		// Pre-select matching origin if host matches cleanly? Leave empty by default for 1-click cluster trust,
+		// while making per-origin pinning 1 click away!
+		trustPinOrigins = [];
+		trustError = '';
 	}
 
 	async function handlePemFileUpload(e: Event) {
@@ -193,30 +289,36 @@
 		}
 	}
 
-	async function handleTrustObserved(rej: RejectedRow) {
-		const defaultLabel = rej.subject || rej.sni || rej.origin_host || 'Observed Private CA';
-		const ok = await confirmStore.ask({
-			title: `Trust observed origin issuer?`,
-			message: `Add "${defaultLabel}" (SHA-256: ${rej.sha256_fingerprint.slice(0, 20)}…) to the cluster Trusted Origin CA pool. All edge nodes will immediately trust HTTPS origins signed by this certificate.`,
-			confirmLabel: 'Trust Issuer'
-		});
-		if (!ok) return;
-
-		trustingFp = rej.sha256_fingerprint;
+	async function handleTrustSubmit(e: SubmitEvent) {
+		e.preventDefault();
+		if (!trustTarget) return;
+		trustError = '';
+		trusting = true;
 		try {
-			await api.post(
-				`/api/v1/origin-cas/rejected/${enc(rej.sha256_fingerprint)}/trust`,
-				{ name: defaultLabel }
+			const label = trustName.trim() || trustTarget.subject || trustTarget.origin_host || 'Observed Private CA';
+			const payload: { name: string; pin_origin_names?: string[] } = { name: label };
+			if (trustPinOrigins.length > 0) {
+				payload.pin_origin_names = trustPinOrigins;
+			}
+			const created = await api.post<TrustedOriginCA>(
+				`/api/v1/origin-cas/rejected/${enc(trustTarget.sha256_fingerprint)}/trust`,
+				payload
 			);
-			toastStore.success(`Trusted issuer "${defaultLabel}" across the fleet.`);
-			if (inspectedRejected?.sha256_fingerprint === rej.sha256_fingerprint) {
+			const pinnedCount = created?.pinned_origins?.length ?? trustPinOrigins.length;
+			toastStore.success(
+				pinnedCount > 0
+					? `Trusted issuer "${label}" and pinned it to ${pinnedCount} origin(s).`
+					: `Trusted issuer "${label}" across the fleet.`
+			);
+			if (inspectedRejected?.sha256_fingerprint === trustTarget.sha256_fingerprint) {
 				inspectedRejected = null;
 			}
+			trustTarget = null;
 			await loadAll();
 		} catch (err) {
-			toastStore.error(err instanceof ApiError ? err.message : 'Failed to trust issuer');
+			trustError = err instanceof ApiError ? err.message : 'Failed to trust issuer';
 		} finally {
-			trustingFp = null;
+			trusting = false;
 		}
 	}
 
@@ -292,12 +394,18 @@
 <div class="space-y-6">
 	<PageHeader
 		title="TLS Certificates"
-		subtitle="Manage trusted private Certificate Authorities for HTTPS origins and review untrusted issuers observed across edge nodes."
+		subtitle="Manage trusted private Certificate Authorities for HTTPS origins, pin CAs to specific backends, and review untrusted issuers."
 	>
 		{#snippet badges()}
-			<Badge variant={insecureSkipVerify ? 'warning' : 'success'} dot>
-				{insecureSkipVerify ? 'Origin TLS: Permissive' : 'Origin TLS: Strict'}
+			<Badge variant={defaultModeTone} dot>
+				Cluster Default: {defaultModeLabel}
 			</Badge>
+			{#if tlsSummary.permissive_origins.length > 0}
+				<Badge variant="warning">{tlsSummary.permissive_origins.length} Permissive Origin(s)</Badge>
+			{/if}
+			{#if tlsSummary.insecure_origins.length > 0}
+				<Badge variant="danger">{tlsSummary.insecure_origins.length} Insecure Origin(s)</Badge>
+			{/if}
 		{/snippet}
 		{#snippet actions()}
 			<button type="button" class="btn btn-secondary" disabled={loading} onclick={loadAll}>
@@ -315,24 +423,68 @@
 
 	<SectionTabs tabs={certTabs} activeId="origin-cas" ariaLabel="Certificate sections" />
 
-	{#if insecureSkipVerify}
+	<!-- Origin TLS Posture Summary Banner -->
+	{#if hasNonStrictPosture}
 		<div
-			class="flex items-start gap-3 rounded-xl border px-4 py-3 text-xs leading-relaxed"
-			style="background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);"
+			class="space-y-2.5 rounded-xl border px-4 py-3 text-xs leading-relaxed"
+			style={tlsSummary.default_mode === 'insecure' || tlsSummary.insecure_origins.length > 0
+				? 'background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);'
+				: 'background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);'}
 			role="status"
 		>
-			<Info class="mt-0.5 h-4 w-4 shrink-0" />
-			<div>
-				<div class="font-semibold">
-					Permissive Origin TLS Mode Active (<code>FLARON_ORIGIN_TLS_INSECURE=true</code>)
+			<div class="flex flex-wrap items-start justify-between gap-2">
+				<div class="flex items-start gap-2.5">
+					<Info class="mt-0.5 h-4 w-4 shrink-0" />
+					<div>
+						<div class="font-semibold">
+							Origin TLS Verification Posture: Cluster Default is {defaultModeLabel}
+							{#if tlsSummary.env_insecure_fallback}
+								<span class="font-normal opacity-90">(inherited from host <code>FLARON_ORIGIN_TLS_INSECURE=true</code> fallback)</span>
+							{/if}
+						</div>
+						<p class="mt-0.5 opacity-90">
+							Set <strong>Default Origin TLS Verification</strong> to <strong>Strict</strong> in
+							<a href="/settings" class="underline font-semibold">Cluster Settings</a> to enforce verification globally, and override individual backends on their
+							<a href="/origins" class="underline font-semibold">Backend Origin</a> page with zero node restarts.
+						</p>
+					</div>
 				</div>
-				<p class="mt-0.5 opacity-90">
-					Edge nodes are currently allowing untrusted origin certificates while passively capturing
-					their issuers below as <strong>Permissive Warnings</strong>. For zero-downtime hardening:
-					review the observed issuers below, click <strong>Trust Issuer</strong> on each legitimate
-					private CA, and then set <code>FLARON_ORIGIN_TLS_INSECURE=false</code> across your fleet.
-				</p>
+				{#if authStore.isAdmin}
+					<a href="/settings" class="btn btn-sm btn-secondary shrink-0">
+						<Settings class="h-3.5 w-3.5" />
+						Cluster Default
+					</a>
+				{/if}
 			</div>
+
+			{#if tlsSummary.permissive_origins.length > 0 || tlsSummary.insecure_origins.length > 0}
+				<div class="flex flex-wrap items-center gap-2 border-t pt-2" style="border-color: currentColor; opacity: 0.95;">
+					{#if tlsSummary.permissive_origins.length > 0}
+						<span class="font-semibold">Permissive origins:</span>
+						{#each tlsSummary.permissive_origins as name, idx (`perm-${name}-${idx}`)}
+							<a
+								href="/origins/{enc(name)}"
+								class="inline-flex items-center rounded border px-2 py-0.5 font-mono text-[11px] font-semibold hover:underline"
+								style="border-color: currentColor;"
+							>
+								{name}
+							</a>
+						{/each}
+					{/if}
+					{#if tlsSummary.insecure_origins.length > 0}
+						<span class="font-semibold">Insecure origins:</span>
+						{#each tlsSummary.insecure_origins as name, idx (`insec-${name}-${idx}`)}
+							<a
+								href="/origins/{enc(name)}"
+								class="inline-flex items-center rounded border px-2 py-0.5 font-mono text-[11px] font-semibold hover:underline"
+								style="border-color: currentColor;"
+							>
+								{name}
+							</a>
+						{/each}
+					{/if}
+				</div>
+			{/if}
 		</div>
 	{/if}
 
@@ -357,7 +509,7 @@
 		<StatCard
 			label="Observed Untrusted"
 			value={rejectedCAs.length}
-			tone={rejectedCAs.length > 0 ? (insecureSkipVerify ? 'warning' : 'danger') : 'default'}
+			tone={rejectedCAs.length > 0 ? (tlsSummary.default_mode === 'strict' ? 'danger' : 'warning') : 'default'}
 		>
 			{#snippet icon()}<ShieldAlert class="h-4 w-4" />{/snippet}
 		</StatCard>
@@ -367,10 +519,12 @@
 			sub="Across reporting edge nodes"
 		/>
 		<StatCard
-			label="Origin TLS Policy"
-			value={insecureSkipVerify ? 'Permissive' : 'Strict'}
-			sub={insecureSkipVerify ? 'Capturing warnings only' : 'Verifying all HTTPS origins'}
-			tone={insecureSkipVerify ? 'warning' : 'success'}
+			label="Cluster Default Policy"
+			value={defaultModeLabel}
+			sub={tlsSummary.permissive_origins.length + tlsSummary.insecure_origins.length > 0
+				? `${tlsSummary.permissive_origins.length} permissive · ${tlsSummary.insecure_origins.length} insecure`
+				: 'Overridable per origin'}
+			tone={defaultModeTone}
 		/>
 	</div>
 
@@ -470,11 +624,10 @@
 							<button
 								type="button"
 								class="btn btn-sm btn-primary"
-								disabled={trustingFp === row.sha256_fingerprint}
-								onclick={() => handleTrustObserved(row)}
+								onclick={() => openTrustModal(row)}
 							>
 								<CheckCircle2 class="h-3.5 w-3.5" />
-								{trustingFp === row.sha256_fingerprint ? 'Trusting…' : 'Trust Issuer'}
+								Trust Issuer
 							</button>
 						{/if}
 					</div>
@@ -490,7 +643,7 @@
 				Trusted Private Origin CAs ({trustedCAs.length})
 			</h2>
 			<p class="text-xs" style="color: var(--text-muted);">
-				Appended to every edge node's system root pool when verifying upstream HTTPS origin certificates.
+				Trusted by default across origins using System + Cluster CAs, or pinned exclusively to individual origins under Backend Origins.
 			</p>
 		</div>
 
@@ -571,11 +724,91 @@
 	</div>
 </div>
 
+<!-- Trust Observed Issuer Modal (with optional Per-Origin Pinning) -->
+<Modal
+	open={Boolean(trustTarget)}
+	title="Trust Observed Origin Issuer"
+	subtitle={trustTarget ? `${trustTarget.origin_host}${trustTarget.sni ? ` (SNI: ${trustTarget.sni})` : ''}` : ''}
+	size="md"
+	onClose={() => (trustTarget = null)}
+>
+	{#if trustTarget}
+		<form id="trust-observed-ca-form" class="space-y-4" onsubmit={handleTrustSubmit}>
+			{#if trustError}
+				<div
+					class="rounded-lg border px-3 py-2 text-xs"
+					style="background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);"
+					role="alert"
+				>
+					{trustError}
+				</div>
+			{/if}
+
+			<div
+				class="space-y-1 rounded-lg border p-3 text-xs"
+				style="border-color: var(--border); background: var(--bg-raised);"
+			>
+				<div class="font-medium">{trustTarget.subject || 'Unknown Subject'}</div>
+				<div class="font-mono text-[11px]" style="color: var(--text-muted);">
+					SHA-256: {trustTarget.sha256_fingerprint}
+				</div>
+			</div>
+
+			<div>
+				<label class="label" for="trust-ca-name">Friendly Name</label>
+				<input
+					id="trust-ca-name"
+					class="input"
+					placeholder="Internal Backend CA"
+					bind:value={trustName}
+				/>
+			</div>
+
+			<div>
+				<label class="label" for="trust-pin-origins">Pin to Specific Origin(s) (Optional)</label>
+				<FilterableMultiSelect
+					id="trust-pin-origins"
+					mono
+					placeholder="Leave empty to trust cluster-wide…"
+					options={originOptions}
+					bind:selected={trustPinOrigins}
+				/>
+				<p class="field-hint">
+					{#if trustPinOrigins.length === 0}
+						<strong>Cluster-wide:</strong> trusted by all HTTPS origins using the default System + Cluster CAs policy.
+					{:else}
+						<strong>Pinned ({trustPinOrigins.length}):</strong> switches selected origin(s) to <em>Pinned Private CAs Only</em> and attaches this CA exclusively to them.
+					{/if}
+				</p>
+			</div>
+		</form>
+	{/if}
+
+	{#snippet footer()}
+		<button type="button" class="btn btn-secondary" onclick={() => (trustTarget = null)}>
+			Cancel
+		</button>
+		<button
+			type="submit"
+			form="trust-observed-ca-form"
+			class="btn btn-primary"
+			disabled={trusting}
+		>
+			<CheckCircle2 class="h-4 w-4" />
+			{trusting
+				? 'Trusting…'
+				: trustPinOrigins.length > 0
+					? `Trust & Pin to ${trustPinOrigins.length} Origin${trustPinOrigins.length === 1 ? '' : 's'}`
+					: 'Trust Issuer Cluster-Wide'}
+		</button>
+	{/snippet}
+</Modal>
+
 <!-- Add Private CA Modal -->
 <Modal
 	open={addOpen}
 	title="Add Private Origin CA"
-	subtitle="Paste or upload an X.509 PEM certificate (private root CA, intermediate CA, or self-signed origin cert) to trust across all edge nodes."
+	subtitle="Paste or upload an X.509 PEM certificate (private root CA, intermediate CA, or self-signed origin cert) to trust across edge nodes."
 	size="lg"
 	onClose={() => (addOpen = false)}
 >
@@ -627,7 +860,7 @@
 			Cancel
 		</button>
 		<button type="submit" form="add-origin-ca-form" class="btn btn-primary" disabled={saving}>
-			{saving ? 'Adding…' : 'Trust CA Cluster-Wide'}
+			{saving ? 'Adding…' : 'Add Private CA'}
 		</button>
 	{/snippet}
 </Modal>
@@ -735,11 +968,10 @@
 			<button
 				type="button"
 				class="btn btn-primary"
-				disabled={trustingFp === inspectedRejected.sha256_fingerprint}
-				onclick={() => inspectedRejected && handleTrustObserved(inspectedRejected)}
+				onclick={() => inspectedRejected && openTrustModal(inspectedRejected)}
 			>
 				<CheckCircle2 class="h-4 w-4" />
-				Trust This Issuer
+				Trust This Issuer…
 			</button>
 		{:else if inspectedTrusted && authStore.isAdmin}
 			<button

@@ -34,16 +34,18 @@ type EdgeRegistry interface {
 
 // HostAPIConfig configures the host functions available to Wasm modules.
 type HostAPIConfig struct {
-	BeamClient       beam.Fetcher
-	Secrets          secrets.Reader
-	Snowflake        *edgeops.SnowflakeGenerator
-	SparkStore       *spark.Store
-	PlasmaStore      *plasma.Store
-	EdgeRegistry     EdgeRegistry
-	NodeID           string
-	PullTLSConfig    *tls.Config
-	Logger           *slog.Logger
-	QuasarDispatcher *backend.Dispatcher
+	BeamClient           beam.Fetcher
+	BeamAllowedHosts     func() []string // optional live node/cluster host allowlist ceiling
+	BeamMaxResponseBytes func() int64    // optional live node/cluster max response size ceiling
+	Secrets              secrets.Reader
+	Snowflake            *edgeops.SnowflakeGenerator
+	SparkStore           *spark.Store
+	PlasmaStore          *plasma.Store
+	EdgeRegistry         EdgeRegistry
+	NodeID               string
+	PullTLSConfig        *tls.Config
+	Logger               *slog.Logger
+	QuasarDispatcher     *backend.Dispatcher
 }
 
 // RegisterHostAPI registers all flaron/v1 host functions on the wazero runtime.
@@ -393,6 +395,58 @@ func validateBeamFetchURL(rawURL string) error {
 	return nil
 }
 
+// beamHostAllowed checks whether hostname matches any entry in allowed
+// (supporting "*", exact match, or subdomain match ".entry").
+func beamHostAllowed(allowed []string, hostname string) bool {
+	hostname = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(hostname)), ".")
+	if hostname == "" {
+		return false
+	}
+	for _, entry := range allowed {
+		entry = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(entry)), ".")
+		if entry == "" {
+			continue
+		}
+		if entry == "*" || hostname == entry || strings.HasSuffix(hostname, "."+entry) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkBeamFetchPolicy enforces optional node/cluster and per-flare outbound
+// fetch host allowlists so a flare can only narrow (never widen) ceilings.
+func checkBeamFetchPolicy(rawURL string, limits ResourceLimits, ceilingHosts []string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("invalid url")
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if len(ceilingHosts) > 0 && !beamHostAllowed(ceilingHosts, host) {
+		return fmt.Errorf("host %q not permitted by cluster fetch policy", host)
+	}
+	if len(limits.FetchAllowedHosts) > 0 && !beamHostAllowed(limits.FetchAllowedHosts, host) {
+		return fmt.Errorf("host %q not permitted by flare fetch_allowed_hosts", host)
+	}
+	return nil
+}
+
+// effectiveBeamMaxResponseBytes computes the tightest positive response size
+// ceiling across the node/cluster cap, the beam default cap, and the per-flare
+// FetchMaxResponseBytes override (so a flare can never widen above the ceiling).
+func effectiveBeamMaxResponseBytes(flareMax, ceilingMax int64) int64 {
+	capBytes := int64(beam.DefaultMaxResponseBody)
+	if ceilingMax > 0 && ceilingMax < capBytes {
+		capBytes = ceilingMax
+	} else if ceilingMax > capBytes {
+		capBytes = ceilingMax
+	}
+	if flareMax > 0 && flareMax < capBytes {
+		return flareMax
+	}
+	return capBytes
+}
+
 func registerBeamFetch(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 	b.NewFunctionBuilder().
 		WithGoModuleFunction(api.GoModuleFunc(func(ctx context.Context, mod api.Module, stack []uint64) {
@@ -457,10 +511,39 @@ func registerBeamFetch(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
+			var ceilingHosts []string
+			if cfg.BeamAllowedHosts != nil {
+				ceilingHosts = cfg.BeamAllowedHosts()
+			}
+			var limits ResourceLimits
+			if ic.FlareConfig != nil {
+				limits = ic.FlareConfig.Limits
+			}
+			if err := checkBeamFetchPolicy(string(urlBytes), limits, ceilingHosts); err != nil {
+				cfg.Logger.Warn("corona: beam_fetch policy denied",
+					"flare", flareNameOf(ic), "url", string(urlBytes), "reason", err)
+				writeErrorToGuest(ctx, mod, ic, "fetch host not allowed")
+				stack[0] = 0
+				return
+			}
+
 			result, err := cfg.BeamClient.Fetch(ctx, string(urlBytes), opts)
 			if err != nil {
 				cfg.Logger.Warn("corona: beam fetch failed", "url", string(urlBytes), "error", err)
 				writeErrorToGuest(ctx, mod, ic, err.Error())
+				stack[0] = 0
+				return
+			}
+
+			var ceilingMaxResp int64
+			if cfg.BeamMaxResponseBytes != nil {
+				ceilingMaxResp = cfg.BeamMaxResponseBytes()
+			}
+			maxResp := effectiveBeamMaxResponseBytes(limits.FetchMaxResponseBytes, ceilingMaxResp)
+			if maxResp > 0 && int64(len(result.Body)) > maxResp {
+				cfg.Logger.Warn("corona: beam_fetch response exceeds max bytes",
+					"flare", flareNameOf(ic), "bytes", len(result.Body), "limit", maxResp)
+				writeErrorToGuest(ctx, mod, ic, "fetch response too large")
 				stack[0] = 0
 				return
 			}

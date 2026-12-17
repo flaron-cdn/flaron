@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { Server, Plus, Lock, Unlock, Trash2, ExternalLink } from 'lucide-svelte';
+	import { Server, Plus, Lock, Unlock, Trash2, ExternalLink, AlertTriangle, Shield } from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
@@ -10,15 +10,51 @@
 		Badge,
 		CollapsibleSection,
 		DataTable,
+		FilterableSelect,
 		Modal,
 		PageHeader,
 		StatCard,
 		ToggleSwitch
 	} from '$lib/components';
-	import type { ColumnDef, FacetChip } from '$lib/components';
+	import type { ColumnDef, FacetChip, SelectOption } from '$lib/components';
 	import type { OriginServer } from '$lib/types';
 
 	type OriginRow = OriginServer & Record<string, unknown>;
+
+	const TLS_VERIFY_OPTIONS: SelectOption[] = [
+		{
+			value: '',
+			label: 'Inherit Cluster Default',
+			description: 'Uses the Default Origin TLS Verification policy from Cluster Settings.'
+		},
+		{
+			value: 'strict',
+			label: 'Strict (Recommended)',
+			description: 'Verify full X.509 certificate chain and SNI; reject untrusted certificates.'
+		},
+		{
+			value: 'permissive_warn',
+			label: 'Permissive (Log & Capture CAs)',
+			description: 'Allow untrusted origin certs while recording issuers under Trusted Origin CAs.'
+		},
+		{
+			value: 'insecure',
+			label: 'Insecure (Skip Verification — Dev Only)',
+			description: 'Disable TLS certificate verification silently for this origin.'
+		}
+	];
+
+	const HTTP_PROTOCOL_OPTIONS: SelectOption[] = [
+		{ value: 'auto', label: 'Auto (Prefer HTTP/2)', description: 'Negotiate HTTP/2 over ALPN with HTTP/1.1 fallback' },
+		{ value: 'http1', label: 'HTTP/1.1 Only', description: 'Force HTTP/1.1 for backends with broken HTTP/2 support' },
+		{ value: 'http2', label: 'HTTP/2 Only', description: 'Require HTTP/2 upstream connections' }
+	];
+
+	const IPV6_PREF_OPTIONS: SelectOption[] = [
+		{ value: '', label: 'Inherit Default', description: 'Follow default dual-stack / site routing preference' },
+		{ value: 'enabled', label: 'Prefer IPv6', description: 'Dial IPv6 first when the edge node has IPv6 egress' },
+		{ value: 'disabled', label: 'Prefer IPv4', description: 'Prefer IPv4 even if IPv6 addresses are available' }
+	];
 
 	let origins = $state<OriginRow[]>([]);
 	let loading = $state(true);
@@ -32,6 +68,9 @@
 	let newAddress = $state('');
 	let newPort = $state(443);
 	let newTls = $state(true);
+	let newTlsVerifyMode = $state('');
+	let newHttpProtocol = $state('auto');
+	let newIpv6Preferred = $state('');
 	let newSni = $state('');
 	let newIPv4 = $state('');
 	let newIPv6 = $state('');
@@ -57,6 +96,9 @@
 		newAddress = '';
 		newPort = 443;
 		newTls = true;
+		newTlsVerifyMode = '';
+		newHttpProtocol = 'auto';
+		newIpv6Preferred = '';
 		newSni = '';
 		newIPv4 = '';
 		newIPv6 = '';
@@ -90,6 +132,9 @@
 				address,
 				port: Number(newPort) || (newTls ? 443 : 80),
 				tls: newTls,
+				tls_verify_mode: newTls ? newTlsVerifyMode : '',
+				http_protocol: newHttpProtocol === 'auto' ? '' : newHttpProtocol,
+				ipv6_preferred: newIpv6Preferred,
 				sni_hostname: newSni.trim() || undefined,
 				ipv4_addresses: splitLinesOrCommas(newIPv4),
 				ipv6_addresses: splitLinesOrCommas(newIPv6)
@@ -127,7 +172,7 @@
 	const columns: ColumnDef<OriginRow>[] = [
 		{ key: 'name', label: 'Origin Name', sortable: true },
 		{ key: 'address', label: 'Server Address', sortable: true },
-		{ key: 'tls', label: 'Transport', sortable: true, sortValue: (r) => (r.tls ? 1 : 0) },
+		{ key: 'tls', label: 'Transport & TLS', sortable: true, sortValue: (r) => (r.tls ? 1 : 0) },
 		{
 			key: 'ips',
 			label: 'Static IP Pool',
@@ -140,6 +185,18 @@
 	const facets: FacetChip<OriginRow>[] = [
 		{ id: 'tls', label: 'HTTPS / TLS', predicate: (r) => Boolean(r.tls) },
 		{ id: 'plain', label: 'Plain HTTP', predicate: (r) => !r.tls },
+		{
+			id: 'non_strict',
+			label: 'Non-Strict TLS',
+			predicate: (r) =>
+				Boolean(r.tls) &&
+				(r.tls_verify_mode === 'permissive_warn' || r.tls_verify_mode === 'insecure')
+		},
+		{
+			id: 'pinned_ca',
+			label: 'Pinned CAs',
+			predicate: (r) => Boolean(r.tls) && (r.ca_trust_policy === 'pinned_only' || (r.trusted_ca_ids?.length ?? 0) > 0)
+		},
 		{
 			id: 'pinned',
 			label: 'Pinned IP Pool',
@@ -155,6 +212,9 @@
 
 	let advancedSummary = $derived.by(() => {
 		const parts: string[] = [];
+		if (newHttpProtocol && newHttpProtocol !== 'auto') parts.push(newHttpProtocol.toUpperCase());
+		if (newIpv6Preferred === 'enabled') parts.push('Prefer IPv6');
+		if (newIpv6Preferred === 'disabled') parts.push('Prefer IPv4');
 		if (newSni.trim()) parts.push(`SNI: ${newSni.trim()}`);
 		const v4 = splitLinesOrCommas(newIPv4).length;
 		const v6 = splitLinesOrCommas(newIPv6).length;
@@ -199,12 +259,15 @@
 		{facets}
 		rowKey={(r) => r.name}
 		defaultSort="name"
-		searchPlaceholder="Filter origins by name, host, SNI, or IP…"
+		searchPlaceholder="Filter origins by name, host, SNI, TLS mode, or IP…"
 		searchText={(r) =>
 			[
 				r.name,
 				r.address,
 				r.sni_hostname ?? '',
+				r.tls_verify_mode ?? '',
+				r.ca_trust_policy ?? '',
+				r.http_protocol ?? '',
 				...(r.ipv4_addresses ?? []),
 				...(r.ipv6_addresses ?? [])
 			].join(' ')}
@@ -241,11 +304,31 @@
 							<Lock class="h-3 w-3" />
 							HTTPS
 						</Badge>
+						{#if row.tls_verify_mode === 'insecure'}
+							<Badge variant="danger" dot>Insecure TLS</Badge>
+						{:else if row.tls_verify_mode === 'permissive_warn'}
+							<Badge variant="warning" dot>Permissive TLS</Badge>
+						{:else if row.tls_verify_mode === 'strict'}
+							<Badge variant="neutral">Strict</Badge>
+						{/if}
+						{#if row.ca_trust_policy === 'pinned_only'}
+							<Badge variant="primary">
+								<Shield class="h-3 w-3" />
+								Pinned ({row.trusted_ca_ids?.length ?? 0})
+							</Badge>
+						{:else if row.ca_trust_policy === 'system_only'}
+							<Badge variant="neutral">System CAs Only</Badge>
+						{/if}
 					{:else}
 						<Badge variant="neutral">
 							<Unlock class="h-3 w-3" />
 							HTTP
 						</Badge>
+					{/if}
+					{#if row.http_protocol === 'http1'}
+						<Badge variant="neutral" mono>HTTP/1.1</Badge>
+					{:else if row.http_protocol === 'http2'}
+						<Badge variant="neutral" mono>HTTP/2</Badge>
 					{/if}
 					{#if row.sni_hostname}
 						<Badge variant="neutral" mono>SNI: {row.sni_hostname}</Badge>
@@ -355,13 +438,61 @@
 			</div>
 		</div>
 
+		{#if newTls}
+			<div>
+				<label class="label" for="origin-tls-verify">TLS Certificate Verification</label>
+				<FilterableSelect
+					id="origin-tls-verify"
+					options={TLS_VERIFY_OPTIONS}
+					bind:value={newTlsVerifyMode}
+				/>
+				{#if newTlsVerifyMode === 'insecure' || newTlsVerifyMode === 'permissive_warn'}
+					<div
+						class="mt-2 flex items-start gap-2 rounded-lg border px-3 py-2 text-xs"
+						style={newTlsVerifyMode === 'insecure'
+							? 'background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);'
+							: 'background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);'}
+						role="status"
+					>
+						<AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+						<span>
+							{#if newTlsVerifyMode === 'insecure'}
+								Certificate verification is skipped for this origin. Use only for private development backends or switch to Trusted Origin CAs.
+							{:else}
+								Untrusted certificates will be allowed temporarily and recorded under TLS Certificates → Trusted Origin CAs for 1-click trust.
+							{/if}
+						</span>
+					</div>
+				{/if}
+			</div>
+		{/if}
+
 		<CollapsibleSection
-			title="Advanced Networking (SNI & Static IP Pools)"
-			subtitle="Override TLS SNI verification or pin static IPv4/IPv6 addresses to skip origin DNS lookups."
+			title="Advanced Networking (Protocol, IPv6, SNI & Static IPs)"
+			subtitle="Fine-tune HTTP protocol, IPv6 preference, TLS SNI override, or pinned static IP addresses."
 			summary={advancedSummary}
 			bind:open={advancedOpen}
 		>
 			<div class="space-y-4">
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+					<div>
+						<label class="label" for="origin-proto">HTTP Protocol</label>
+						<FilterableSelect
+							id="origin-proto"
+							options={HTTP_PROTOCOL_OPTIONS}
+							bind:value={newHttpProtocol}
+						/>
+					</div>
+					<div>
+						<label class="label" for="origin-ipv6-pref">IPv6 Preference</label>
+						<FilterableSelect
+							id="origin-ipv6-pref"
+							options={IPV6_PREF_OPTIONS}
+							bind:value={newIpv6Preferred}
+						/>
+					</div>
+				</div>
+
 				<div>
 					<label class="label" for="origin-sni">TLS SNI Hostname Override</label>
 					<input

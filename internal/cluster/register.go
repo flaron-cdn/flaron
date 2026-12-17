@@ -90,6 +90,29 @@ func (r RegisterRequest) MergeExistingRegion(existing *pb.EdgeNode) RegisterRequ
 	return r
 }
 
+// MergeExistingNodeConfig constructs the final *pb.EdgeNode for Raft apply
+// by preserving ALL admin-managed per-node Raft settings (draining, cache
+// limits/toggle, log level, IPv6 egress, probe/RUM/fetch-proxy toggles,
+// joined_at) and reconciling Location/Continent/Country via MergeExistingRegion.
+func (r RegisterRequest) MergeExistingNodeConfig(existing *pb.EdgeNode, certCN string) *pb.EdgeNode {
+	merged := r.MergeExistingRegion(existing)
+	out := merged.ToEdgeNode(certCN)
+	if existing != nil {
+		out.JoinedAt = existing.JoinedAt
+		out.Draining = existing.Draining
+		out.CacheMaxBytes = existing.CacheMaxBytes
+		out.CacheMaxEntryBytes = existing.CacheMaxEntryBytes
+		out.CacheEnabled = existing.CacheEnabled
+		out.LogLevel = existing.LogLevel
+		out.Ipv6EgressCapable = existing.Ipv6EgressCapable
+		out.SpeedProbesEnabled = existing.SpeedProbesEnabled
+		out.WebrtcProbesEnabled = existing.WebrtcProbesEnabled
+		out.RumCollectionEnabled = existing.RumCollectionEnabled
+		out.FetchProxyEnabled = existing.FetchProxyEnabled
+	}
+	return out
+}
+
 // ToEdgeNode builds a *pb.EdgeNode from a RegisterRequest, stamping the given
 // cert CN into the CertCn field. Used by both the HTTP leader path and the
 // in-process fast-path so the EdgeNode shape stays consistent.
@@ -306,15 +329,16 @@ func (h *RegisterHandler) applyRegistration(w http.ResponseWriter, req RegisterR
 	// or an entry with a matching cert_cn may be re-registered. A mismatching
 	// cert_cn is a conflict — a different cert is trying to seize an existing
 	// node_id.
+	var existingNode *pb.EdgeNode
 	if existing, ok := h.node.GetEdgeNode(req.NodeID); ok {
 		if existing.CertCn != "" && existing.CertCn != peerCN {
 			writeRegisterError(w, http.StatusConflict, "node_id_cn_conflict")
 			return
 		}
-		req = req.MergeExistingRegion(existing)
+		existingNode = existing
 	}
 
-	if err := h.node.RegisterEdgeNode(req.ToEdgeNode(peerCN)); err != nil {
+	if err := h.node.RegisterEdgeNode(req.MergeExistingNodeConfig(existingNode, peerCN)); err != nil {
 		// Log the full error for operators, return a generic code to the
 		// client so we don't leak raft/bolt internals on the wire.
 		h.logger.Error("register edge node apply failed",

@@ -3,7 +3,13 @@
 	import { Plus, Trash2, Save } from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { toastStore } from '$lib/toast.svelte';
-	import { formatBytes, formatDateTime, joinLines, splitLinesOrCommas } from '$lib/format';
+	import {
+		formatBytes,
+		formatDateTime,
+		formatNodeRegion,
+		joinLines,
+		splitLinesOrCommas
+	} from '$lib/format';
 	import {
 		Badge,
 		ByteInput,
@@ -15,7 +21,14 @@
 		ToggleSwitch,
 		type SelectOption
 	} from '$lib/components';
-	import type { DomainConfig, EdgeNode, ExtraPort, OriginServer } from '$lib/types';
+	import type {
+		DomainConfig,
+		EdgeNode,
+		ExtraPort,
+		OriginServer,
+		SecurityHeadersConfig,
+		TriState
+	} from '$lib/types';
 
 	interface Props {
 		domain: DomainConfig;
@@ -30,6 +43,7 @@
 	let saving = $state(false);
 	let error = $state('');
 	let advancedOpen = $state(false);
+	let secHeadersOpen = $state(false);
 
 	let isRedirect = $state(false);
 	let origin = $state('');
@@ -41,12 +55,23 @@
 	let probeInject = $state(false);
 	let probeExcludesText = $state('');
 	let maxBodyBytes = $state(0);
+	let proxyTimeoutSeconds = $state(0);
+	let acmeStaging = $state<TriState>('');
 	let allowedEdges = $state<string[]>([]);
 	let extraPorts = $state<ExtraPort[]>([]);
 	let hcPath = $state('');
 	let hcInterval = $state(30);
 	let hcTimeout = $state(5);
 	let hcFailures = $state(3);
+
+	// Security Headers Policy
+	let shEnabled = $state<TriState>('');
+	let shHstsMaxAge = $state(0);
+	let shHstsSubdomains = $state<TriState>('');
+	let shHstsPreload = $state<TriState>('');
+	let shXFrame = $state('');
+	let shReferrer = $state('');
+	let shNosniff = $state<TriState>('');
 
 	let initialSnapshot = $state('');
 
@@ -62,6 +87,32 @@
 		{ value: 'http', label: 'HTTP' }
 	];
 
+	const ACME_STAGING_OPTIONS: SelectOption[] = [
+		{ value: '', label: 'Inherit Cluster Default', description: 'Follow global Cluster Settings ACME mode' },
+		{ value: 'disabled', label: 'Production Let\'s Encrypt', description: 'Issue publicly trusted TLS certificates' },
+		{ value: 'enabled', label: 'Staging Let\'s Encrypt (Testing)', description: 'Untrusted test certs — avoids production rate limits' }
+	];
+
+	const TRISTATE_OPTIONS: SelectOption[] = [
+		{ value: '', label: 'Inherit / Default' },
+		{ value: 'enabled', label: 'Enabled' },
+		{ value: 'disabled', label: 'Disabled' }
+	];
+
+	const X_FRAME_OPTIONS: SelectOption[] = [
+		{ value: '', label: 'Default / Do not override' },
+		{ value: 'DENY', label: 'DENY', description: 'Prevent framing on all origins' },
+		{ value: 'SAMEORIGIN', label: 'SAMEORIGIN', description: 'Allow framing only on the same origin' }
+	];
+
+	const REFERRER_POLICY_OPTIONS: SelectOption[] = [
+		{ value: '', label: 'Default / Do not override' },
+		{ value: 'strict-origin-when-cross-origin', label: 'strict-origin-when-cross-origin (Recommended)' },
+		{ value: 'no-referrer', label: 'no-referrer' },
+		{ value: 'same-origin', label: 'same-origin' },
+		{ value: 'origin-when-cross-origin', label: 'origin-when-cross-origin' }
+	];
+
 	let originOptions = $derived<SelectOption[]>(
 		origins.map((o) => ({
 			value: o.name,
@@ -71,12 +122,36 @@
 	);
 
 	let edgeOptions = $derived<SelectOption[]>(
-		edges.map((e) => ({
-			value: e.id,
-			label: e.id,
-			description: e.location || [e.continent, e.country].filter(Boolean).join(' / ') || undefined
-		}))
+		edges.map((e) => {
+			const reg = formatNodeRegion(e);
+			return {
+				value: e.id,
+				label: e.id,
+				description: reg !== '—' ? reg : undefined
+			};
+		})
 	);
+
+	function buildSecurityHeadersPayload(): SecurityHeadersConfig | null {
+		const hasAny =
+			shEnabled !== '' ||
+			Number(shHstsMaxAge) > 0 ||
+			shHstsSubdomains !== '' ||
+			shHstsPreload !== '' ||
+			shXFrame.trim() !== '' ||
+			shReferrer.trim() !== '' ||
+			shNosniff !== '';
+		if (!hasAny) return null;
+		return {
+			enabled: shEnabled || undefined,
+			hsts_max_age_seconds: Number(shHstsMaxAge) || 0,
+			hsts_include_subdomains: shHstsSubdomains || undefined,
+			hsts_preload: shHstsPreload || undefined,
+			x_frame_options: shXFrame.trim() || undefined,
+			referrer_policy: shReferrer.trim() || undefined,
+			nosniff: shNosniff || undefined
+		};
+	}
 
 	function serializeForm(): string {
 		return JSON.stringify({
@@ -90,6 +165,8 @@
 			probeInject,
 			probeExcludes: splitLinesOrCommas(probeExcludesText),
 			maxBodyBytes: Number(maxBodyBytes) || 0,
+			proxyTimeoutSeconds: Number(proxyTimeoutSeconds) || 0,
+			acmeStaging,
 			allowedEdges: [...allowedEdges].sort(),
 			extraPorts: extraPorts.map((p) => ({
 				port: Number(p.port) || 0,
@@ -99,7 +176,8 @@
 			hcPath: hcPath.trim(),
 			hcInterval: Number(hcInterval) || 30,
 			hcTimeout: Number(hcTimeout) || 5,
-			hcFailures: Number(hcFailures) || 3
+			hcFailures: Number(hcFailures) || 3,
+			securityHeaders: buildSecurityHeadersPayload()
 		});
 	}
 
@@ -114,6 +192,8 @@
 		probeInject = Boolean(d.probe_inject);
 		probeExcludesText = joinLines(d.probe_inject_exclude_prefixes);
 		maxBodyBytes = d.max_body_bytes ?? 0;
+		proxyTimeoutSeconds = d.proxy_timeout_seconds ?? 0;
+		acmeStaging = (d.acme_staging as TriState) ?? '';
 		allowedEdges = [...(d.allowed_edges ?? [])];
 		extraPorts = (d.extra_ports ?? []).map((ep) => ({
 			port: ep.port,
@@ -124,6 +204,16 @@
 		hcInterval = d.health_check?.interval_seconds ?? 30;
 		hcTimeout = d.health_check?.timeout_seconds ?? 5;
 		hcFailures = d.health_check?.failure_threshold ?? 3;
+
+		const sh = d.security_headers;
+		shEnabled = (sh?.enabled as TriState) ?? '';
+		shHstsMaxAge = sh?.hsts_max_age_seconds ?? 0;
+		shHstsSubdomains = (sh?.hsts_include_subdomains as TriState) ?? '';
+		shHstsPreload = (sh?.hsts_preload as TriState) ?? '';
+		shXFrame = sh?.x_frame_options ?? '';
+		shReferrer = sh?.referrer_policy ?? '';
+		shNosniff = (sh?.nosniff as TriState) ?? '';
+
 		error = '';
 		initialSnapshot = serializeForm();
 	}
@@ -142,12 +232,26 @@
 	let advancedSummary = $derived.by(() => {
 		const parts: string[] = [];
 		parts.push(maxBodyBytes > 0 ? `Max body ${formatBytes(maxBodyBytes)}` : 'Default body limit');
+		if (proxyTimeoutSeconds > 0) parts.push(`Timeout ${proxyTimeoutSeconds}s`);
+		if (acmeStaging === 'enabled') parts.push('ACME Staging');
+		else if (acmeStaging === 'disabled') parts.push('ACME Prod');
 		if (ipv6Preferred) parts.push('IPv6 preferred');
 		if (probeInject) parts.push('RUM probe ON');
 		if (allowedEdges.length > 0) parts.push(`${allowedEdges.length} pinned edge(s)`);
 		if (extraPorts.length > 0) parts.push(`${extraPorts.length} extra port(s)`);
 		if (hcPath.trim()) parts.push(`Health check ${hcPath.trim()}`);
 		return parts.join(' · ');
+	});
+
+	let secHeadersSummary = $derived.by(() => {
+		if (shEnabled === 'disabled') return 'Disabled';
+		const parts: string[] = [];
+		if (shEnabled === 'enabled') parts.push('Enabled');
+		if (shHstsMaxAge > 0) parts.push(`HSTS ${shHstsMaxAge}s`);
+		if (shXFrame.trim()) parts.push(shXFrame.trim());
+		if (shReferrer.trim()) parts.push(shReferrer.trim());
+		if (shNosniff === 'enabled') parts.push('nosniff');
+		return parts.length > 0 ? parts.join(' · ') : 'Inherit Cluster Default';
 	});
 
 	async function save() {
@@ -159,6 +263,7 @@
 		saving = true;
 		try {
 			const payload: Record<string, unknown> = {
+				...domain,
 				domain: domain.domain,
 				origin: isRedirect ? '' : origin.trim(),
 				redirect_to: isRedirect ? redirectTo.trim() : '',
@@ -167,11 +272,16 @@
 				ipv6_preferred: ipv6Preferred,
 				cache_enabled: cacheEnabled,
 				waf_enabled: Boolean(domain.waf_enabled),
-				waf_paranoia_level: domain.waf_paranoia_level ?? 1,
+				waf_paranoia_level: domain.waf_paranoia_level ?? 0,
 				waf_detection_only: Boolean(domain.waf_detection_only),
+				waf_max_body_bytes: domain.waf_max_body_bytes ?? 0,
+				waf_custom_rules: domain.waf_custom_rules ?? [],
 				probe_inject: probeInject,
 				probe_inject_exclude_prefixes: splitLinesOrCommas(probeExcludesText),
 				max_body_bytes: Number(maxBodyBytes) || 0,
+				proxy_timeout_seconds: Number(proxyTimeoutSeconds) || 0,
+				acme_staging: acmeStaging,
+				security_headers: buildSecurityHeadersPayload(),
 				allowed_edges: allowedEdges,
 				extra_ports: extraPorts
 					.filter((ep) => Number(ep.port) > 0)
@@ -189,6 +299,8 @@
 					timeout_seconds: Number(hcTimeout) || 5,
 					failure_threshold: Number(hcFailures) || 3
 				};
+			} else {
+				delete payload.health_check;
 			}
 
 			const updated = await api.put<DomainConfig>(`/api/v1/domains/${enc(domain.domain)}`, payload);
@@ -299,7 +411,7 @@
 							compact
 							bind:checked={websocket}
 							label="WebSocket Passthrough"
-							description="Allow HTTP/1.1 Upgrade connections to your backend."
+							description="Allow RFC 6455 HTTP/1.1 Upgrade connections to your backend."
 						/>
 						<ToggleSwitch
 							compact
@@ -315,8 +427,8 @@
 
 	{#if !isRedirect}
 		<CollapsibleSection
-			title="Advanced Networking, Limits & Health Checks"
-			subtitle="Body size limits, IPv6 preference, RUM probe injection, edge node pinning, extra ports, and active origin health checks."
+			title="Advanced Networking, Timeouts, TLS & Health Checks"
+			subtitle="Body size limits, proxy timeout, per-site ACME staging override, IPv6 preference, RUM probe, edge pinning, extra ports, and origin health checks."
 			summary={advancedSummary}
 			bind:open={advancedOpen}
 		>
@@ -327,8 +439,30 @@
 						label="Max Request Body Size"
 						bind:value={maxBodyBytes}
 						defaultUnit="MiB"
-						hint="0 uses cluster default"
+						hint="0 inherits origin / cluster default"
 					/>
+
+					<DurationInput
+						id="rt-proxy-timeout"
+						label="Proxy Response Timeout Override"
+						bind:value={proxyTimeoutSeconds}
+						defaultUnit="s"
+						min={0}
+						hint="0 inherits origin / cluster default"
+					/>
+				</div>
+
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+					<div>
+						<label class="label" for="rt-acme-staging">TLS Certificate ACME Mode</label>
+						<FilterableSelect
+							id="rt-acme-staging"
+							value={acmeStaging}
+							options={ACME_STAGING_OPTIONS}
+							onchange={(v) => (acmeStaging = (v as TriState) || '')}
+						/>
+						<p class="field-hint">Override cluster ACME staging mode for this site only.</p>
+					</div>
 
 					<div class="space-y-3 rounded-xl border p-3.5" style="background: var(--bg-raised); border-color: var(--border);">
 						<ToggleSwitch
@@ -450,7 +584,7 @@
 				<!-- Active Health Check -->
 				<div class="space-y-3 rounded-xl border p-4" style="border-color: var(--border);">
 					<h3 class="text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
-						Active Origin Health Check
+						Active Origin Health Check Override
 					</h3>
 					<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
 						<div>
@@ -459,7 +593,7 @@
 								id="rt-hc-path"
 								type="text"
 								class="input font-mono"
-								placeholder="/healthz (leave empty to disable)"
+								placeholder="/healthz (leave empty to inherit origin)"
 								bind:value={hcPath}
 							/>
 						</div>
@@ -475,6 +609,96 @@
 						</div>
 						<DurationInput id="rt-hc-interval" label="Probe Interval" bind:value={hcInterval} min={1} />
 						<DurationInput id="rt-hc-timeout" label="Probe Timeout" bind:value={hcTimeout} min={1} />
+					</div>
+				</div>
+			</div>
+		</CollapsibleSection>
+
+		<!-- Security Headers Policy -->
+		<CollapsibleSection
+			title="Security Headers Policy"
+			subtitle="Inject HSTS, X-Frame-Options, Referrer-Policy, and X-Content-Type-Options at the edge."
+			summary={secHeadersSummary}
+			summaryTone={shEnabled === 'enabled' ? 'success' : shEnabled === 'disabled' ? 'warning' : 'neutral'}
+			bind:open={secHeadersOpen}
+		>
+			<div class="space-y-4">
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+					<div>
+						<label class="label" for="sh-enabled">Security Headers Injection</label>
+						<FilterableSelect
+							id="sh-enabled"
+							value={shEnabled}
+							options={TRISTATE_OPTIONS}
+							onchange={(v) => (shEnabled = (v as TriState) || '')}
+						/>
+					</div>
+					<div>
+						<label class="label" for="sh-nosniff">X-Content-Type-Options: nosniff</label>
+						<FilterableSelect
+							id="sh-nosniff"
+							disabled={shEnabled === 'disabled'}
+							value={shNosniff}
+							options={TRISTATE_OPTIONS}
+							onchange={(v) => (shNosniff = (v as TriState) || '')}
+						/>
+					</div>
+				</div>
+
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-3 {shEnabled === 'disabled' ? 'opacity-55' : ''}">
+					<DurationInput
+						id="sh-hsts-age"
+						label="HSTS Max-Age"
+						bind:value={shHstsMaxAge}
+						defaultUnit="d"
+						min={0}
+						disabled={shEnabled === 'disabled'}
+						hint="0 = do not emit Strict-Transport-Security"
+					/>
+					<div>
+						<label class="label" for="sh-hsts-sub">HSTS Include Subdomains</label>
+						<FilterableSelect
+							id="sh-hsts-sub"
+							disabled={shEnabled === 'disabled'}
+							value={shHstsSubdomains}
+							options={TRISTATE_OPTIONS}
+							onchange={(v) => (shHstsSubdomains = (v as TriState) || '')}
+						/>
+					</div>
+					<div>
+						<label class="label" for="sh-hsts-pre">HSTS Preload</label>
+						<FilterableSelect
+							id="sh-hsts-pre"
+							disabled={shEnabled === 'disabled'}
+							value={shHstsPreload}
+							options={TRISTATE_OPTIONS}
+							onchange={(v) => (shHstsPreload = (v as TriState) || '')}
+						/>
+					</div>
+				</div>
+
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 {shEnabled === 'disabled' ? 'opacity-55' : ''}">
+					<div>
+						<label class="label" for="sh-xframe">X-Frame-Options</label>
+						<FilterableSelect
+							id="sh-xframe"
+							allowCustom
+							customLabel="Custom header value"
+							disabled={shEnabled === 'disabled'}
+							bind:value={shXFrame}
+							options={X_FRAME_OPTIONS}
+						/>
+					</div>
+					<div>
+						<label class="label" for="sh-referrer">Referrer-Policy</label>
+						<FilterableSelect
+							id="sh-referrer"
+							allowCustom
+							customLabel="Custom policy"
+							disabled={shEnabled === 'disabled'}
+							bind:value={shReferrer}
+							options={REFERRER_POLICY_OPTIONS}
+						/>
 					</div>
 				</div>
 			</div>

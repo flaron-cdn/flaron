@@ -68,8 +68,9 @@ type Cache struct {
 	mu                sync.Mutex
 	items             map[string]*list.Element
 	order             *list.List
-	maxEntry          int64
-	maxTotal          int64
+	maxEntry          atomic.Int64
+	maxTotal          atomic.Int64
+	globalEnabled     atomic.Bool
 	maxEntries        int
 	currentSize       int64
 	revalidateTimeout time.Duration
@@ -140,8 +141,6 @@ func New(cfg Config) *Cache {
 	c := &Cache{
 		items:             make(map[string]*list.Element),
 		order:             list.New(),
-		maxEntry:          cfg.MaxEntrySize,
-		maxTotal:          cfg.MaxTotalSize,
 		maxEntries:        defaultMaxEntries,
 		revalidateTimeout: cfg.RevalidateTimeout,
 		revalidating:      make(map[string]struct{}),
@@ -149,6 +148,9 @@ func New(cfg Config) *Cache {
 		bgCtx:             bgCtx,
 		bgCancel:          bgCancel,
 	}
+	c.maxEntry.Store(cfg.MaxEntrySize)
+	c.maxTotal.Store(cfg.MaxTotalSize)
+	c.globalEnabled.Store(true)
 	if cfg.PolicyStore != nil {
 		c.policyStore.Store(cfg.PolicyStore)
 	}
@@ -162,6 +164,50 @@ func New(cfg Config) *Cache {
 // SetPolicyStore attaches or replaces the per-domain PolicyStore.
 func (c *Cache) SetPolicyStore(ps *PolicyStore) {
 	c.policyStore.Store(ps)
+}
+
+// SetGlobalEnabled toggles edge caching node/cluster-wide at runtime without
+// restarting the server. When false, all requests bypass the cache.
+func (c *Cache) SetGlobalEnabled(enabled bool) {
+	c.globalEnabled.Store(enabled)
+}
+
+// GlobalEnabled reports whether edge caching is currently enabled globally.
+func (c *Cache) GlobalEnabled() bool {
+	return c.globalEnabled.Load()
+}
+
+// SetLimits hot-reloads the cache total byte cap and per-entry byte cap.
+// Non-positive values fall back to DefaultMaxTotalSize / DefaultMaxEntrySize.
+// Existing entries exceeding the new limits are evicted immediately (LRU order).
+func (c *Cache) SetLimits(maxTotal, maxEntry int64) {
+	if maxTotal <= 0 {
+		maxTotal = DefaultMaxTotalSize
+	}
+	if maxEntry <= 0 {
+		maxEntry = DefaultMaxEntrySize
+	}
+	c.maxTotal.Store(maxTotal)
+	c.maxEntry.Store(maxEntry)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for elem := c.order.Front(); elem != nil; {
+		next := elem.Next()
+		e := elem.Value.(*entry)
+		if e.size > maxEntry || e.size > maxTotal {
+			c.removeLocked(elem)
+		}
+		elem = next
+	}
+	for c.currentSize > maxTotal && c.order.Len() > 0 {
+		c.removeLocked(c.order.Back())
+	}
+}
+
+// Limits returns the current (maxTotal, maxEntry) byte caps.
+func (c *Cache) Limits() (maxTotal, maxEntry int64) {
+	return c.maxTotal.Load(), c.maxEntry.Load()
 }
 
 // SetAuthChecker attaches or replaces the AuthChecker callback.
@@ -280,17 +326,26 @@ func (c *Cache) lookup(key string) (*entry, lookupState) {
 }
 
 func (c *Cache) put(e *entry) {
-	if e == nil || e.size > c.maxEntry || e.size > c.maxTotal {
+	maxEntry := c.maxEntry.Load()
+	maxTotal := c.maxTotal.Load()
+	if e == nil || e.size > maxEntry || e.size > maxTotal {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	// Re-read limits under lock in case SetLimits raced with put.
+	maxEntry = c.maxEntry.Load()
+	maxTotal = c.maxTotal.Load()
+	if e.size > maxEntry || e.size > maxTotal {
+		return
+	}
+
 	if old, ok := c.items[e.key]; ok {
 		c.removeLocked(old)
 	}
 
-	for (c.currentSize+e.size > c.maxTotal || c.order.Len() >= c.maxEntries) && c.order.Len() > 0 {
+	for (c.currentSize+e.size > maxTotal || c.order.Len() >= c.maxEntries) && c.order.Len() > 0 {
 		c.removeLocked(c.order.Back())
 	}
 
@@ -326,7 +381,7 @@ func (c *Cache) Middleware(checker DomainCacheChecker, next http.Handler) http.H
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := normalizeDomainKey(r.Host)
 
-		if r.Method != http.MethodGet || checker == nil || !checker.IsCacheEnabled(host) {
+		if !c.GlobalEnabled() || r.Method != http.MethodGet || checker == nil || !checker.IsCacheEnabled(host) {
 			w.Header().Set(headerCacheStatus, statusBYPASS)
 			next.ServeHTTP(w, r)
 			return
@@ -502,7 +557,7 @@ func (c *Cache) serveMissWithHooks(
 			if decision.cacheable {
 				cachedHeaders = cloneCacheableHeaders(h)
 				h.Set(headerCacheStatus, statusMISS)
-				pipeline.WithBodyCapture(state, captureLimit(c.maxEntry))
+				pipeline.WithBodyCapture(state, captureLimit(c.maxEntry.Load()))
 			} else {
 				h.Set(headerCacheStatus, statusBYPASS)
 				// Immediately release waiting singleflight followers so
@@ -528,7 +583,7 @@ func (c *Cache) serveMissWithHooks(
 				return nil
 			}
 			body, capped := snap.Body()
-			if capped || int64(len(body)) > c.maxEntry || int64(len(body)) > c.maxTotal {
+			if capped || int64(len(body)) > c.maxEntry.Load() || int64(len(body)) > c.maxTotal.Load() {
 				if finishLeader != nil {
 					finishLeader(nil, false)
 				}
@@ -607,7 +662,7 @@ func (c *Cache) evaluateResponse(
 	// Reject known oversized bodies before allocating any capture buffer.
 	if clStr := strings.TrimSpace(h.Get("Content-Length")); clStr != "" {
 		if cl, err := strconv.ParseInt(clStr, 10, 64); err == nil {
-			if cl < 0 || cl > c.maxEntry || cl > c.maxTotal {
+			if cl < 0 || cl > c.maxEntry.Load() || cl > c.maxTotal.Load() {
 				return cacheDecision{}
 			}
 		}
@@ -870,7 +925,7 @@ func (c *Cache) triggerRevalidate(key, host string, r *http.Request, encNorm str
 			}
 			return
 		}
-		if bw.overflow || int64(len(bw.buf)) > c.maxEntry || int64(len(bw.buf)) > c.maxTotal {
+		if bw.overflow || int64(len(bw.buf)) > c.maxEntry.Load() || int64(len(bw.buf)) > c.maxTotal.Load() {
 			return
 		}
 
@@ -934,7 +989,7 @@ func (w *bgRevalidateWriter) Write(p []byte) (int, error) {
 	if w.abort || w.overflow || len(p) == 0 {
 		return len(p), nil
 	}
-	if int64(len(w.buf))+int64(len(p)) > w.cache.maxEntry {
+	if int64(len(w.buf))+int64(len(p)) > w.cache.maxEntry.Load() {
 		w.overflow = true
 		w.buf = nil
 		return len(p), nil

@@ -2,55 +2,196 @@ package admin
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"strings"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 )
 
 // OriginResponse is the JSON representation of an origin server.
 type OriginResponse struct {
-	Name          string   `json:"name"`
-	Address       string   `json:"address"`
-	Port          int32    `json:"port,omitempty"`
-	TLS           bool     `json:"tls,omitempty"`
-	SNIHostname   string   `json:"sni_hostname,omitempty"`
-	IPv4Addresses []string `json:"ipv4_addresses,omitempty"`
-	IPv6Addresses []string `json:"ipv6_addresses,omitempty"`
+	Name                         string               `json:"name"`
+	Address                      string               `json:"address"`
+	Port                         int32                `json:"port,omitempty"`
+	TLS                          bool                 `json:"tls,omitempty"`
+	SNIHostname                  string               `json:"sni_hostname,omitempty"`
+	IPv4Addresses                []string             `json:"ipv4_addresses,omitempty"`
+	IPv6Addresses                []string             `json:"ipv6_addresses,omitempty"`
+	TLSVerifyMode                string               `json:"tls_verify_mode,omitempty"`
+	CATrustPolicy                string               `json:"ca_trust_policy,omitempty"`
+	TrustedCAIDs                 []string             `json:"trusted_ca_ids,omitempty"`
+	DialTimeoutSeconds           int32                `json:"dial_timeout_seconds,omitempty"`
+	TLSHandshakeTimeoutSeconds   int32                `json:"tls_handshake_timeout_seconds,omitempty"`
+	ResponseHeaderTimeoutSeconds int32                `json:"response_header_timeout_seconds,omitempty"`
+	IdleConnTimeoutSeconds       int32                `json:"idle_conn_timeout_seconds,omitempty"`
+	MaxIdleConnsPerHost          int32                `json:"max_idle_conns_per_host,omitempty"`
+	HTTPProtocol                 string               `json:"http_protocol,omitempty"`
+	IPv6Preferred                string               `json:"ipv6_preferred,omitempty"`
+	MaxBodyBytes                 int64                `json:"max_body_bytes,omitempty"`
+	HealthCheck                  *HealthCheckResponse `json:"health_check,omitempty"`
 }
 
 // OriginDetailResponse includes the origin plus domains that reference it.
 type OriginDetailResponse struct {
-	Name          string   `json:"name"`
-	Address       string   `json:"address"`
-	Port          int32    `json:"port,omitempty"`
-	TLS           bool     `json:"tls,omitempty"`
-	SNIHostname   string   `json:"sni_hostname,omitempty"`
-	IPv4Addresses []string `json:"ipv4_addresses,omitempty"`
-	IPv6Addresses []string `json:"ipv6_addresses,omitempty"`
-	Domains       []string `json:"domains"`
+	Name                         string               `json:"name"`
+	Address                      string               `json:"address"`
+	Port                         int32                `json:"port,omitempty"`
+	TLS                          bool                 `json:"tls,omitempty"`
+	SNIHostname                  string               `json:"sni_hostname,omitempty"`
+	IPv4Addresses                []string             `json:"ipv4_addresses,omitempty"`
+	IPv6Addresses                []string             `json:"ipv6_addresses,omitempty"`
+	TLSVerifyMode                string               `json:"tls_verify_mode,omitempty"`
+	CATrustPolicy                string               `json:"ca_trust_policy,omitempty"`
+	TrustedCAIDs                 []string             `json:"trusted_ca_ids,omitempty"`
+	DialTimeoutSeconds           int32                `json:"dial_timeout_seconds,omitempty"`
+	TLSHandshakeTimeoutSeconds   int32                `json:"tls_handshake_timeout_seconds,omitempty"`
+	ResponseHeaderTimeoutSeconds int32                `json:"response_header_timeout_seconds,omitempty"`
+	IdleConnTimeoutSeconds       int32                `json:"idle_conn_timeout_seconds,omitempty"`
+	MaxIdleConnsPerHost          int32                `json:"max_idle_conns_per_host,omitempty"`
+	HTTPProtocol                 string               `json:"http_protocol,omitempty"`
+	IPv6Preferred                string               `json:"ipv6_preferred,omitempty"`
+	MaxBodyBytes                 int64                `json:"max_body_bytes,omitempty"`
+	HealthCheck                  *HealthCheckResponse `json:"health_check,omitempty"`
+	Domains                      []string             `json:"domains"`
 }
 
 // OriginRequest is the JSON input for creating/updating an origin server.
 type OriginRequest struct {
-	Name          string   `json:"name"`
-	Address       string   `json:"address"`
-	Port          int32    `json:"port,omitempty"`
-	TLS           bool     `json:"tls,omitempty"`
-	SNIHostname   string   `json:"sni_hostname,omitempty"`
-	IPv4Addresses []string `json:"ipv4_addresses,omitempty"`
-	IPv6Addresses []string `json:"ipv6_addresses,omitempty"`
+	Name                         string              `json:"name"`
+	Address                      string              `json:"address"`
+	Port                         int32               `json:"port,omitempty"`
+	TLS                          bool                `json:"tls,omitempty"`
+	SNIHostname                  string              `json:"sni_hostname,omitempty"`
+	IPv4Addresses                []string            `json:"ipv4_addresses,omitempty"`
+	IPv6Addresses                []string            `json:"ipv6_addresses,omitempty"`
+	TLSVerifyMode                string              `json:"tls_verify_mode,omitempty"`
+	CATrustPolicy                string              `json:"ca_trust_policy,omitempty"`
+	TrustedCAIDs                 []string            `json:"trusted_ca_ids,omitempty"`
+	DialTimeoutSeconds           int32               `json:"dial_timeout_seconds,omitempty"`
+	TLSHandshakeTimeoutSeconds   int32               `json:"tls_handshake_timeout_seconds,omitempty"`
+	ResponseHeaderTimeoutSeconds int32               `json:"response_header_timeout_seconds,omitempty"`
+	IdleConnTimeoutSeconds       int32               `json:"idle_conn_timeout_seconds,omitempty"`
+	MaxIdleConnsPerHost          int32               `json:"max_idle_conns_per_host,omitempty"`
+	HTTPProtocol                 string              `json:"http_protocol,omitempty"`
+	IPv6Preferred                string              `json:"ipv6_preferred,omitempty"`
+	MaxBodyBytes                 int64               `json:"max_body_bytes,omitempty"`
+	HealthCheck                  *HealthCheckRequest `json:"health_check,omitempty"`
 }
 
 func originToResponse(o *pb.OriginServer) OriginResponse {
 	return OriginResponse{
-		Name:          o.Name,
-		Address:       o.Address,
-		Port:          o.Port,
-		TLS:           o.Tls,
-		SNIHostname:   o.SniHostname,
-		IPv4Addresses: o.Ipv4Addresses,
-		IPv6Addresses: o.Ipv6Addresses,
+		Name:                         o.Name,
+		Address:                      o.Address,
+		Port:                         o.Port,
+		TLS:                          o.Tls,
+		SNIHostname:                  o.SniHostname,
+		IPv4Addresses:                o.Ipv4Addresses,
+		IPv6Addresses:                o.Ipv6Addresses,
+		TLSVerifyMode:                formatOriginTLSVerifyMode(o.TlsVerifyMode),
+		CATrustPolicy:                formatOriginCATrustPolicy(o.CaTrustPolicy),
+		TrustedCAIDs:                 o.TrustedCaIds,
+		DialTimeoutSeconds:           o.DialTimeoutSeconds,
+		TLSHandshakeTimeoutSeconds:   o.TlsHandshakeTimeoutSeconds,
+		ResponseHeaderTimeoutSeconds: o.ResponseHeaderTimeoutSeconds,
+		IdleConnTimeoutSeconds:       o.IdleConnTimeoutSeconds,
+		MaxIdleConnsPerHost:          o.MaxIdleConnsPerHost,
+		HTTPProtocol:                 formatOriginHTTPProtocol(o.HttpProtocol),
+		IPv6Preferred:                formatTriState(o.Ipv6Preferred),
+		MaxBodyBytes:                 o.MaxBodyBytes,
+		HealthCheck:                  healthCheckToResponse(o.HealthCheck),
 	}
+}
+
+func (h *Handler) originFromRequest(name string, req *OriginRequest) (*pb.OriginServer, error) {
+	if req.Port < 0 || req.Port > 65535 {
+		return nil, fmt.Errorf("port must be between 0 and 65535")
+	}
+	verifyMode, err := parseOriginTLSVerifyMode(req.TLSVerifyMode)
+	if err != nil {
+		return nil, fmt.Errorf("tls_verify_mode: %w", err)
+	}
+	caPolicy, err := parseOriginCATrustPolicy(req.CATrustPolicy)
+	if err != nil {
+		return nil, fmt.Errorf("ca_trust_policy: %w", err)
+	}
+	httpProto, err := parseOriginHTTPProtocol(req.HTTPProtocol)
+	if err != nil {
+		return nil, fmt.Errorf("http_protocol: %w", err)
+	}
+	ipv6Pref, err := parseTriState(req.IPv6Preferred)
+	if err != nil {
+		return nil, fmt.Errorf("ipv6_preferred: %w", err)
+	}
+	if req.DialTimeoutSeconds < 0 {
+		return nil, fmt.Errorf("dial_timeout_seconds must be >= 0")
+	}
+	if req.TLSHandshakeTimeoutSeconds < 0 {
+		return nil, fmt.Errorf("tls_handshake_timeout_seconds must be >= 0")
+	}
+	if req.ResponseHeaderTimeoutSeconds < 0 {
+		return nil, fmt.Errorf("response_header_timeout_seconds must be >= 0")
+	}
+	if req.IdleConnTimeoutSeconds < 0 {
+		return nil, fmt.Errorf("idle_conn_timeout_seconds must be >= 0")
+	}
+	if req.MaxIdleConnsPerHost < 0 {
+		return nil, fmt.Errorf("max_idle_conns_per_host must be >= 0")
+	}
+	if req.MaxBodyBytes < 0 {
+		return nil, fmt.Errorf("max_body_bytes must be >= 0")
+	}
+
+	var trustedCAIDs []string
+	if len(req.TrustedCAIDs) > 0 {
+		seen := make(map[string]struct{}, len(req.TrustedCAIDs))
+		for _, rawID := range req.TrustedCAIDs {
+			id := strings.TrimSpace(rawID)
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			if h != nil && h.store != nil {
+				if _, ok := h.store.GetTrustedOriginCA(id); !ok {
+					return nil, fmt.Errorf("trusted_ca_ids: unknown CA id %q", id)
+				}
+			}
+			seen[id] = struct{}{}
+			trustedCAIDs = append(trustedCAIDs, id)
+		}
+	}
+	if caPolicy == pb.OriginCATrustPolicy_ORIGIN_CA_TRUST_PINNED_ONLY && len(trustedCAIDs) == 0 {
+		return nil, fmt.Errorf("ca_trust_policy 'pinned_only' requires at least one trusted_ca_id")
+	}
+
+	hc, err := validateHealthCheckRequest(req.HealthCheck)
+	if err != nil {
+		return nil, err
+	}
+
+	return &pb.OriginServer{
+		Name:                         name,
+		Address:                      req.Address,
+		Port:                         req.Port,
+		Tls:                          req.TLS,
+		SniHostname:                  req.SNIHostname,
+		Ipv4Addresses:                req.IPv4Addresses,
+		Ipv6Addresses:                req.IPv6Addresses,
+		TlsVerifyMode:                verifyMode,
+		CaTrustPolicy:                caPolicy,
+		TrustedCaIds:                 trustedCAIDs,
+		DialTimeoutSeconds:           req.DialTimeoutSeconds,
+		TlsHandshakeTimeoutSeconds:   req.TLSHandshakeTimeoutSeconds,
+		ResponseHeaderTimeoutSeconds: req.ResponseHeaderTimeoutSeconds,
+		IdleConnTimeoutSeconds:       req.IdleConnTimeoutSeconds,
+		MaxIdleConnsPerHost:          req.MaxIdleConnsPerHost,
+		HttpProtocol:                 httpProto,
+		Ipv6Preferred:                ipv6Pref,
+		MaxBodyBytes:                 req.MaxBodyBytes,
+		HealthCheck:                  hc,
+	}, nil
 }
 
 func (h *Handler) handleListOrigins(w http.ResponseWriter, r *http.Request) {
@@ -100,14 +241,10 @@ func (h *Handler) handleCreateOrigin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	origin := &pb.OriginServer{
-		Name:          req.Name,
-		Address:       req.Address,
-		Port:          req.Port,
-		Tls:           req.TLS,
-		SniHostname:   req.SNIHostname,
-		Ipv4Addresses: req.IPv4Addresses,
-		Ipv6Addresses: req.IPv6Addresses,
+	origin, err := h.originFromRequest(req.Name, &req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	if err := h.propose(pb.EntryType_ORIGIN_UPDATE, origin); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -135,15 +272,28 @@ func (h *Handler) handleGetOrigin(w http.ResponseWriter, r *http.Request) {
 		}
 		domains = filtered
 	}
+	base := originToResponse(origin)
 	writeJSON(w, http.StatusOK, OriginDetailResponse{
-		Name:          origin.Name,
-		Address:       origin.Address,
-		Port:          origin.Port,
-		TLS:           origin.Tls,
-		SNIHostname:   origin.SniHostname,
-		IPv4Addresses: origin.Ipv4Addresses,
-		IPv6Addresses: origin.Ipv6Addresses,
-		Domains:       domains,
+		Name:                         base.Name,
+		Address:                      base.Address,
+		Port:                         base.Port,
+		TLS:                          base.TLS,
+		SNIHostname:                  base.SNIHostname,
+		IPv4Addresses:                base.IPv4Addresses,
+		IPv6Addresses:                base.IPv6Addresses,
+		TLSVerifyMode:                base.TLSVerifyMode,
+		CATrustPolicy:                base.CATrustPolicy,
+		TrustedCAIDs:                 base.TrustedCAIDs,
+		DialTimeoutSeconds:           base.DialTimeoutSeconds,
+		TLSHandshakeTimeoutSeconds:   base.TLSHandshakeTimeoutSeconds,
+		ResponseHeaderTimeoutSeconds: base.ResponseHeaderTimeoutSeconds,
+		IdleConnTimeoutSeconds:       base.IdleConnTimeoutSeconds,
+		MaxIdleConnsPerHost:          base.MaxIdleConnsPerHost,
+		HTTPProtocol:                 base.HTTPProtocol,
+		IPv6Preferred:                base.IPv6Preferred,
+		MaxBodyBytes:                 base.MaxBodyBytes,
+		HealthCheck:                  base.HealthCheck,
+		Domains:                      domains,
 	})
 }
 
@@ -169,14 +319,10 @@ func (h *Handler) handleUpdateOrigin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	origin := &pb.OriginServer{
-		Name:          name,
-		Address:       req.Address,
-		Port:          req.Port,
-		Tls:           req.TLS,
-		SniHostname:   req.SNIHostname,
-		Ipv4Addresses: req.IPv4Addresses,
-		Ipv6Addresses: req.IPv6Addresses,
+	origin, err := h.originFromRequest(name, &req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	if err := h.propose(pb.EntryType_ORIGIN_UPDATE, origin); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

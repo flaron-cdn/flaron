@@ -6,6 +6,7 @@
 	import { toastStore } from '$lib/toast.svelte';
 	import {
 		Badge,
+		ByteInput,
 		CodeEditor,
 		CollapsibleSection,
 		DirtyGuard,
@@ -20,6 +21,7 @@
 	interface WAFWireConfig {
 		global_enabled: boolean;
 		default_paranoia_level: number;
+		default_max_body_bytes?: number;
 		exclusions: WAFExclusion[];
 		custom_rules: string[] | string;
 	}
@@ -66,6 +68,7 @@
 	let domains = $state<DomainConfig[]>([]);
 	let globalEnabled = $state(false);
 	let defaultParanoiaStr = $state('1');
+	let defaultMaxBodyBytes = $state(0);
 	let exclusions = $state<EditableExclusion[]>([]);
 	let customRulesText = $state('');
 
@@ -95,6 +98,7 @@
 		return {
 			global_enabled: globalEnabled,
 			default_paranoia_level: Number(defaultParanoiaStr) || 1,
+			default_max_body_bytes: Math.max(0, Number(defaultMaxBodyBytes) || 0),
 			exclusions: exclusions
 				.filter((e) => e.domain.trim() !== '')
 				.map((e) => ({
@@ -113,6 +117,7 @@
 		originalWire = cfg;
 		globalEnabled = Boolean(cfg.global_enabled);
 		defaultParanoiaStr = String(cfg.default_paranoia_level || 1);
+		defaultMaxBodyBytes = cfg.default_max_body_bytes ?? 0;
 		exclusions = (cfg.exclusions ?? []).map((e) => ({
 			domain: e.domain ?? '',
 			ruleIdsText: (e.rule_ids ?? []).join(', '),
@@ -238,26 +243,42 @@
 					Global Firewall Defaults
 				</h2>
 			</div>
-			<div class="card-body grid grid-cols-1 items-start gap-6 sm:grid-cols-2">
-				<ToggleSwitch
-					id="waf-global-enabled"
-					label="Enable Global Firewall (WAF)"
-					description="Master switch for OWASP Core Rule Set inspection across all sites with WAF turned on."
-					disabled={!authStore.isAdmin}
-					bind:checked={globalEnabled}
-				/>
-
-				<div>
-					<label class="label" for="waf-paranoia">Default Sensitivity Level (1–4)</label>
-					<FilterableSelect
-						id="waf-paranoia"
-						options={PARANOIA_OPTIONS}
+			<div class="card-body space-y-5">
+				<div class="grid grid-cols-1 items-start gap-6 sm:grid-cols-2">
+					<ToggleSwitch
+						id="waf-global-enabled"
+						label="Enable Global Firewall (WAF)"
+						description="Master switch for OWASP Core Rule Set inspection across all sites with WAF turned on."
 						disabled={!authStore.isAdmin}
-						bind:value={defaultParanoiaStr}
+						bind:checked={globalEnabled}
 					/>
-					<p class="field-hint">
-						Individual sites can override this sensitivity level or run in Detection Only mode.
-					</p>
+
+					<div>
+						<label class="label" for="waf-paranoia">Default Sensitivity Level (1–4)</label>
+						<FilterableSelect
+							id="waf-paranoia"
+							options={PARANOIA_OPTIONS}
+							disabled={!authStore.isAdmin}
+							bind:value={defaultParanoiaStr}
+						/>
+						<p class="field-hint">
+							Individual sites can inherit this level, override it, or run in Detection Only mode.
+						</p>
+					</div>
+				</div>
+
+				<div class="border-t pt-4" style="border-color: var(--border);">
+					<div class="max-w-md">
+						<ByteInput
+							id="waf-max-body"
+							label="Default WAF Body Inspection Limit"
+							defaultUnit="MiB"
+							allowZeroDefault
+							hint="Independent of proxy max request size. 0 = default (50 MiB); individual sites can override under Sites → WAF."
+							disabled={!authStore.isAdmin}
+							bind:value={defaultMaxBodyBytes}
+						/>
+					</div>
 				</div>
 			</div>
 		</div>
@@ -342,7 +363,7 @@
 
 		<CollapsibleSection
 			title="Custom SecLang Directives (Expert)"
-			subtitle="Append custom ModSecurity / Coraza SecRule lines to the global firewall ruleset."
+			subtitle="Append custom ModSecurity / Coraza SecRule lines to the global firewall ruleset (site-scoped custom rules can also be added under Sites → WAF)."
 			summary={customRuleCount > 0 ? `${customRuleCount} directive(s)` : 'None'}
 			summaryTone={customRuleCount > 0 ? 'primary' : 'neutral'}
 			bind:open={customRulesOpen}

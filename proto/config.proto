@@ -57,7 +57,45 @@ message RaftLogEntry {
   bytes payload = 2;
 }
 
+// --- Shared Granularity Enums ---
+
+enum TriState {
+  TRI_STATE_UNSPECIFIED = 0;
+  TRI_STATE_ENABLED = 1;
+  TRI_STATE_DISABLED = 2;
+}
+
+enum OriginTLSVerifyMode {
+  ORIGIN_TLS_VERIFY_UNSPECIFIED = 0;
+  ORIGIN_TLS_VERIFY_STRICT = 1;
+  ORIGIN_TLS_VERIFY_PERMISSIVE_WARN = 2;
+  ORIGIN_TLS_VERIFY_INSECURE = 3;
+}
+
+enum OriginCATrustPolicy {
+  ORIGIN_CA_TRUST_UNSPECIFIED = 0;
+  ORIGIN_CA_TRUST_SYSTEM_AND_CLUSTER = 1;
+  ORIGIN_CA_TRUST_PINNED_ONLY = 2;
+  ORIGIN_CA_TRUST_SYSTEM_ONLY = 3;
+}
+
+enum OriginHTTPProtocol {
+  ORIGIN_HTTP_AUTO = 0;
+  ORIGIN_HTTP_1_1 = 1;
+  ORIGIN_HTTP_2 = 2;
+}
+
 // --- Domain / Proxy Config ---
+
+message SecurityHeadersConfig {
+  TriState enabled = 1;
+  int32 hsts_max_age_seconds = 2;
+  TriState hsts_include_subdomains = 3;
+  TriState hsts_preload = 4;
+  string x_frame_options = 5;
+  string referrer_policy = 6;
+  TriState nosniff = 7;
+}
 
 message DomainConfig {
   string domain = 1;
@@ -88,6 +126,11 @@ message DomainConfig {
   repeated BucketBinding bucket_bindings = 22;
   ShieldConfig shield = 23;
   CachePolicyConfig cache_policy = 24;
+  TriState acme_staging = 25;
+  int64 waf_max_body_bytes = 26;
+  int32 proxy_timeout_seconds = 27;
+  repeated string waf_custom_rules = 28;
+  SecurityHeadersConfig security_headers = 29;
 }
 
 message ExtraPort {
@@ -295,6 +338,18 @@ message OriginServer {
   string sni_hostname = 5;
   repeated string ipv4_addresses = 6;
   repeated string ipv6_addresses = 7;
+  OriginTLSVerifyMode tls_verify_mode = 8;
+  OriginCATrustPolicy ca_trust_policy = 9;
+  repeated string trusted_ca_ids = 10;
+  int32 dial_timeout_seconds = 11;
+  int32 tls_handshake_timeout_seconds = 12;
+  int32 response_header_timeout_seconds = 13;
+  int32 idle_conn_timeout_seconds = 14;
+  int32 max_idle_conns_per_host = 15;
+  OriginHTTPProtocol http_protocol = 16;
+  TriState ipv6_preferred = 17;
+  int64 max_body_bytes = 18;
+  HealthCheckConfig health_check = 19;
 }
 
 // --- DNS ---
@@ -310,6 +365,9 @@ message ZoneConfig {
   uint32 min_ttl = 8;
   repeated string nameservers = 9;
   string nameserver_group = 10;
+  uint32 default_ttl = 11;
+  string default_datacenter = 12;
+  GeoRoutingConfig geo_routing_override = 13;
 }
 
 message NameserverGroup {
@@ -388,6 +446,16 @@ message EdgeNode {
   // that was used to register this node. Used for duplicate-ID protection —
   // a re-registration must present the same CN as the original registrant.
   string cert_cn = 9;
+  bool draining = 10;
+  int64 cache_max_bytes = 11;
+  int64 cache_max_entry_bytes = 12;
+  TriState cache_enabled = 13;
+  string log_level = 14;
+  TriState ipv6_egress_capable = 15;
+  TriState speed_probes_enabled = 16;
+  TriState webrtc_probes_enabled = 17;
+  TriState rum_collection_enabled = 18;
+  TriState fetch_proxy_enabled = 19;
 }
 
 // --- Certificates ---
@@ -429,6 +497,7 @@ message WAFConfig {
   int32 default_paranoia_level = 2;
   repeated WAFExclusion exclusions = 3;
   repeated string custom_rules = 4;
+  int64 default_max_body_bytes = 5;
 }
 
 message WAFExclusion {
@@ -471,6 +540,8 @@ message APIKey {
   google.protobuf.Timestamp created_at = 6;
   google.protobuf.Timestamp last_used = 7;
   repeated string allowed_sites = 8;
+  repeated string fetch_allowed_hosts = 9;
+  int64 fetch_max_response_bytes = 10;
 }
 
 // --- Global Settings ---
@@ -491,6 +562,14 @@ message GlobalSettings {
   int64 fetch_proxy_max_response_bytes = 13;
   bytes session_signing_key = 14;
   bool acme_staging = 15;
+  OriginTLSVerifyMode default_origin_tls_verify_mode = 16;
+  string admin_host = 17;
+  string ns_domain = 18;
+  string probe_host = 19;
+  repeated string fetch_proxy_allowed_hosts = 20;
+  TriState geodns_health_check_enabled = 21;
+  TriState proxy_cache_enabled = 22;
+  TriState probe_inject_enabled = 23;
 }
 
 // --- Aurora Rules Engine ---
@@ -596,6 +675,8 @@ message FlareResourceLimits {
   int32 max_concurrent          = 12;
   int32 pool_min                = 13;
   int32 pool_max                = 14;
+  repeated string fetch_allowed_hosts = 15;
+  int64 fetch_max_response_bytes      = 16;
 }
 
 // --- Nebula (static asset hosting) ---

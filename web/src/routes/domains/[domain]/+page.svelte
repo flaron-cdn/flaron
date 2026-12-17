@@ -158,7 +158,15 @@
 					: 'ON'
 				: undefined
 		},
-		{ id: 'waf', label: 'Firewall (WAF)', badge: domain?.waf_enabled ? `L${domain.waf_paranoia_level || 1}` : undefined },
+		{
+			id: 'waf',
+			label: 'Firewall (WAF)',
+			badge: domain?.waf_enabled
+				? domain.waf_paranoia_level
+					? `L${domain.waf_paranoia_level}`
+					: 'ON'
+				: undefined
+		},
 		{ id: 'halo', label: 'Login Gate (Halo)', badge: domain?.halo_enabled ? 'ON' : undefined },
 		{ id: 'storage', label: 'Storage Bindings', dividerBefore: true },
 		{ id: 'kv', label: 'Edge KV' },

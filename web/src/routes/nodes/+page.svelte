@@ -17,7 +17,7 @@
 		RefreshCw,
 		CheckCircle2,
 		Clock,
-		MapPin
+		SlidersHorizontal
 	} from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
@@ -25,21 +25,26 @@
 	import { nodeColor } from '$lib/theme.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
-	import { formatDateTime, formatNodeRegion } from '$lib/format';
+	import { formatBytes, formatDateTime, formatNodeRegion } from '$lib/format';
 	import {
 		Badge,
+		ByteInput,
 		CollapsibleSection,
 		FilterableSelect,
 		Modal,
 		PageHeader,
-		StatCard
+		SlideOver,
+		StatCard,
+		ToggleSwitch
 	} from '$lib/components';
 	import type { SelectOption } from '$lib/components';
 	import type {
 		AllowedPeer,
 		AllowedPeersListResponse,
 		ClusterStatusResponse,
-		EdgeNode
+		EdgeNode,
+		LogLevel,
+		TriState
 	} from '$lib/types';
 
 	interface MergedNode {
@@ -54,7 +59,46 @@
 		raft_role: string;
 		draining: boolean;
 		healthy: boolean;
+		cache_max_bytes?: number;
+		cache_max_entry_bytes?: number;
+		cache_enabled?: TriState;
+		log_level?: LogLevel;
+		ipv6_egress_capable?: TriState;
+		speed_probes_enabled?: TriState;
+		webrtc_probes_enabled?: TriState;
+		rum_collection_enabled?: TriState;
+		fetch_proxy_enabled?: TriState;
 	}
+
+	const CONTINENT_OPTIONS: SelectOption[] = [
+		{ value: 'AF', label: 'Africa', badge: 'AF' },
+		{ value: 'AN', label: 'Antarctica', badge: 'AN' },
+		{ value: 'AS', label: 'Asia', badge: 'AS' },
+		{ value: 'EU', label: 'Europe', badge: 'EU' },
+		{ value: 'NA', label: 'North America', badge: 'NA' },
+		{ value: 'OC', label: 'Oceania', badge: 'OC' },
+		{ value: 'SA', label: 'South America', badge: 'SA' }
+	];
+
+	const TRISTATE_CLUSTER_OPTIONS: SelectOption[] = [
+		{ value: '', label: 'Inherit Cluster Default', description: 'Follows Cluster Settings or host fallback' },
+		{ value: 'enabled', label: 'Enabled', description: 'Force enabled on this edge node' },
+		{ value: 'disabled', label: 'Disabled', description: 'Force disabled on this edge node' }
+	];
+
+	const IPV6_EGRESS_OPTIONS: SelectOption[] = [
+		{ value: '', label: 'Auto-Detect (Inherit)', description: 'Enabled automatically when node has a Public IPv6 address' },
+		{ value: 'enabled', label: 'Enabled (IPv6 Egress Available)', description: 'Allow dialing IPv6 origins from this node' },
+		{ value: 'disabled', label: 'Disabled (IPv4 Only)', description: 'Prevent dialing IPv6 origins even if origins prefer IPv6' }
+	];
+
+	const LOG_LEVEL_OPTIONS: SelectOption[] = [
+		{ value: '', label: 'Inherit Default', description: 'Use host bootstrap log level (typically info)' },
+		{ value: 'debug', label: 'Debug', description: 'Verbose diagnostics — hot-reloads immediately with no restart' },
+		{ value: 'info', label: 'Info', description: 'Standard operational logs' },
+		{ value: 'warn', label: 'Warn', description: 'Warnings and errors only' },
+		{ value: 'error', label: 'Error', description: 'Errors only' }
+	];
 
 	let edges = $state<EdgeNode[]>([]);
 	let clusterStatus = $state<ClusterStatusResponse | null>(null);
@@ -82,55 +126,97 @@
 	let editPeerLabel = $state('');
 	let savingPeerLabel = $state(false);
 
-	// Edit node region modal
-	const CONTINENT_OPTIONS: SelectOption[] = [
-		{ value: 'AF', label: 'Africa', badge: 'AF' },
-		{ value: 'AN', label: 'Antarctica', badge: 'AN' },
-		{ value: 'AS', label: 'Asia', badge: 'AS' },
-		{ value: 'EU', label: 'Europe', badge: 'EU' },
-		{ value: 'NA', label: 'North America', badge: 'NA' },
-		{ value: 'OC', label: 'Oceania', badge: 'OC' },
-		{ value: 'SA', label: 'South America', badge: 'SA' }
-	];
+	// Configure Node SlideOver state
+	let cfgNode = $state<MergedNode | null>(null);
+	let cfgLocation = $state('');
+	let cfgContinent = $state('');
+	let cfgCountry = $state('');
+	let cfgDraining = $state(false);
+	let cfgIpv6Egress = $state<string>('');
+	let cfgCacheEnabled = $state<string>('');
+	let cfgCacheMaxBytes = $state(0);
+	let cfgCacheMaxEntryBytes = $state(0);
+	let cfgLogLevel = $state<string>('');
+	let cfgSpeedProbes = $state<string>('');
+	let cfgWebrtcProbes = $state<string>('');
+	let cfgRumCollection = $state<string>('');
+	let cfgFetchProxy = $state<string>('');
+	let cfgCacheOpen = $state(false);
+	let cfgProbesOpen = $state(false);
+	let savingConfig = $state(false);
+	let cfgError = $state('');
 
-	let editRegionNode = $state<MergedNode | null>(null);
-	let editRegionLocation = $state('');
-	let editRegionContinent = $state('');
-	let editRegionCountry = $state('');
-	let savingRegion = $state(false);
-	let regionError = $state('');
+	let cfgCacheSummary = $derived.by(() => {
+		const parts: string[] = [];
+		if (cfgCacheEnabled === 'disabled') parts.push('Disabled');
+		else if (cfgCacheEnabled === 'enabled') parts.push('Enabled');
+		if (cfgCacheMaxBytes > 0) parts.push(`Max ${formatBytes(cfgCacheMaxBytes)}`);
+		if (cfgCacheMaxEntryBytes > 0) parts.push(`Entry ${formatBytes(cfgCacheMaxEntryBytes)}`);
+		return parts.length > 0 ? parts.join(' · ') : 'Cluster / Host defaults';
+	});
 
-	function openEditRegion(node: MergedNode) {
-		editRegionNode = node;
-		editRegionLocation = node.location ?? '';
-		editRegionContinent = (node.continent ?? '').toUpperCase();
-		editRegionCountry = (node.country ?? '').toUpperCase();
-		regionError = '';
+	let cfgProbesSummary = $derived.by(() => {
+		const overrides: string[] = [];
+		if (cfgSpeedProbes) overrides.push(`Speed: ${cfgSpeedProbes}`);
+		if (cfgWebrtcProbes) overrides.push(`WebRTC: ${cfgWebrtcProbes}`);
+		if (cfgRumCollection) overrides.push(`RUM: ${cfgRumCollection}`);
+		if (cfgFetchProxy) overrides.push(`Fetch: ${cfgFetchProxy}`);
+		return overrides.length > 0 ? overrides.join(' · ') : 'All inheriting defaults';
+	});
+
+	function openConfigureNode(node: MergedNode) {
+		cfgNode = node;
+		cfgLocation = node.location ?? '';
+		cfgContinent = (node.continent ?? '').toUpperCase();
+		cfgCountry = (node.country ?? '').toUpperCase();
+		cfgDraining = Boolean(node.draining);
+		cfgIpv6Egress = node.ipv6_egress_capable ?? '';
+		cfgCacheEnabled = node.cache_enabled ?? '';
+		cfgCacheMaxBytes = node.cache_max_bytes ?? 0;
+		cfgCacheMaxEntryBytes = node.cache_max_entry_bytes ?? 0;
+		cfgLogLevel = node.log_level ?? '';
+		cfgSpeedProbes = node.speed_probes_enabled ?? '';
+		cfgWebrtcProbes = node.webrtc_probes_enabled ?? '';
+		cfgRumCollection = node.rum_collection_enabled ?? '';
+		cfgFetchProxy = node.fetch_proxy_enabled ?? '';
+		cfgCacheOpen = Boolean(cfgCacheEnabled || cfgCacheMaxBytes > 0 || cfgCacheMaxEntryBytes > 0);
+		cfgProbesOpen = Boolean(cfgSpeedProbes || cfgWebrtcProbes || cfgRumCollection || cfgFetchProxy);
+		cfgError = '';
 	}
 
-	async function handleSaveRegion(e: SubmitEvent) {
+	async function handleSaveNodeConfig(e: SubmitEvent) {
 		e.preventDefault();
-		if (!editRegionNode) return;
-		regionError = '';
-		const country = editRegionCountry.trim().toUpperCase();
+		if (!cfgNode) return;
+		cfgError = '';
+		const country = cfgCountry.trim().toUpperCase();
 		if (country && !/^[A-Z]{2}$/.test(country)) {
-			regionError = 'Country must be a 2-letter ISO-3166 alpha-2 code (e.g. US, AU, DE) or empty.';
+			cfgError = 'Country must be a 2-letter ISO-3166 alpha-2 code (e.g. US, AU, DE) or empty.';
 			return;
 		}
-		savingRegion = true;
+		savingConfig = true;
 		try {
-			await api.put(`/api/v1/edges/${enc(editRegionNode.id)}`, {
-				location: editRegionLocation.trim(),
-				continent: editRegionContinent.trim().toUpperCase(),
-				country
+			await api.put(`/api/v1/edges/${enc(cfgNode.id)}`, {
+				location: cfgLocation.trim(),
+				continent: cfgContinent.trim().toUpperCase(),
+				country,
+				draining: cfgDraining,
+				ipv6_egress_capable: cfgIpv6Egress,
+				cache_enabled: cfgCacheEnabled,
+				cache_max_bytes: Math.max(0, Number(cfgCacheMaxBytes) || 0),
+				cache_max_entry_bytes: Math.max(0, Number(cfgCacheMaxEntryBytes) || 0),
+				log_level: cfgLogLevel,
+				speed_probes_enabled: cfgSpeedProbes,
+				webrtc_probes_enabled: cfgWebrtcProbes,
+				rum_collection_enabled: cfgRumCollection,
+				fetch_proxy_enabled: cfgFetchProxy
 			});
-			toastStore.success(`Updated region for "${editRegionNode.id}".`);
-			editRegionNode = null;
+			toastStore.success(`Updated live configuration for "${cfgNode.id}".`);
+			cfgNode = null;
 			await loadAll();
 		} catch (err) {
-			regionError = err instanceof ApiError ? err.message : 'Failed to update node region';
+			cfgError = err instanceof ApiError ? err.message : 'Failed to update node configuration';
 		} finally {
-			savingRegion = false;
+			savingConfig = false;
 		}
 	}
 
@@ -174,22 +260,32 @@
 				joined_at: e.joined_at,
 				raft_role: clusterStatus?.leader === e.id ? 'leader' : 'voter',
 				draining: Boolean(e.draining),
-				healthy: e.healthy ?? true
+				healthy: e.healthy ?? true,
+				cache_max_bytes: e.cache_max_bytes,
+				cache_max_entry_bytes: e.cache_max_entry_bytes,
+				cache_enabled: e.cache_enabled,
+				log_level: e.log_level,
+				ipv6_egress_capable: e.ipv6_egress_capable,
+				speed_probes_enabled: e.speed_probes_enabled,
+				webrtc_probes_enabled: e.webrtc_probes_enabled,
+				rum_collection_enabled: e.rum_collection_enabled,
+				fetch_proxy_enabled: e.fetch_proxy_enabled
 			});
 		}
 		for (const n of sseStore.data?.nodes ?? []) {
 			const existing = map.get(n.id);
 			map.set(n.id, {
+				...(existing ?? {}),
 				id: n.id,
-				location: n.location || existing?.location,
+				location: existing?.location || n.location,
 				public_ip: n.public_ip || existing?.public_ip,
 				public_ipv6: n.public_ipv6 || existing?.public_ipv6,
 				raft_address: n.raft_address || existing?.raft_address,
-				continent: n.continent || existing?.continent,
-				country: n.country || existing?.country,
+				continent: existing?.continent || n.continent,
+				country: existing?.country || n.country,
 				joined_at: n.joined_at || existing?.joined_at,
 				raft_role: n.raft_role || existing?.raft_role || 'follower',
-				draining: Boolean(n.draining),
+				draining: Boolean(n.draining || existing?.draining),
 				healthy: n.healthy
 			});
 		}
@@ -218,7 +314,6 @@
 		`flaron join \\\n  --node-id ${snippetNodeId} \\\n  --join ${leaderAddr} \\\n  --public-ip ${snippetPublicIp}`
 	);
 
-	// Step 3 live verification: check if lastAddedPeer appears in live SSE node list
 	let joinedPendingNode = $derived.by(() => {
 		if (!lastAddedPeer) return null;
 		const cleanIp = lastAddedPeer.ip.split('/')[0];
@@ -232,6 +327,22 @@
 		);
 	});
 
+	function nodeOverrideTags(node: MergedNode): string[] {
+		const tags: string[] = [];
+		if (node.log_level) tags.push(`Log: ${node.log_level}`);
+		if (node.cache_enabled === 'disabled') tags.push('Cache: Off');
+		else if (node.cache_max_bytes && node.cache_max_bytes > 0) {
+			tags.push(`Cache: ${formatBytes(node.cache_max_bytes)}`);
+		}
+		if (node.ipv6_egress_capable === 'disabled') tags.push('IPv4 Only');
+		else if (node.ipv6_egress_capable === 'enabled') tags.push('IPv6 Forced');
+		if (node.fetch_proxy_enabled === 'disabled') tags.push('Fetch: Off');
+		if (node.speed_probes_enabled === 'disabled') tags.push('Speed: Off');
+		if (node.webrtc_probes_enabled === 'disabled') tags.push('WebRTC: Off');
+		if (node.rum_collection_enabled === 'disabled') tags.push('RUM: Off');
+		return tags;
+	}
+
 	async function copyJoinSnippet() {
 		await navigator.clipboard.writeText(joinSnippet);
 		copiedJoin = true;
@@ -243,8 +354,8 @@
 		const ok = await confirmStore.ask({
 			title: `${next ? 'Drain' : 'Resume'} edge node "${node.id}"?`,
 			message: next
-				? `Node "${node.id}" will return 503 on health probes so edge traffic drains gracefully.`
-				: `Node "${node.id}" will return 200 OK on health probes and resume serving live traffic.`,
+				? `Node "${node.id}" will return 503 on health probes and persist its draining state in Raft across restarts.`
+				: `Node "${node.id}" will clear its persisted draining state, return 200 OK on health probes, and resume serving live traffic.`,
 			confirmLabel: next ? 'Drain Node' : 'Resume Node',
 			danger: next
 		});
@@ -253,7 +364,7 @@
 		busyNode = node.id;
 		try {
 			await api.post(`/api/v1/nodes/${enc(node.id)}/drain`, { draining: next });
-			toastStore.success(`Node "${node.id}" is now ${next ? 'draining' : 'active'}.`);
+			toastStore.success(`Node "${node.id}" is now ${next ? 'draining (persisted)' : 'active'}.`);
 			await loadAll();
 		} catch (err) {
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to update drain state');
@@ -384,7 +495,7 @@
 <div class="space-y-6">
 	<PageHeader
 		title="Edge Nodes & Peers"
-		subtitle="Live edge fleet health, graceful node draining, Raft leadership, and cluster peer IP authorization."
+		subtitle="Live edge fleet health, per-node cache/logging/probe configuration, persisted draining, and cluster peer authorization."
 	>
 		{#snippet badges()}
 			<Badge variant={sseStore.connected ? 'success' : 'warning'} dot>
@@ -689,6 +800,7 @@
 			<div class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
 				{#each mergedNodes as node (node.id)}
 					{@const accent = nodeColor(node.id)}
+					{@const overrides = nodeOverrideTags(node)}
 					<div class="card overflow-hidden">
 						<div class="h-1.5 w-full" style="background: {accent};"></div>
 						<div class="space-y-3 p-4">
@@ -742,6 +854,14 @@
 								</div>
 							</dl>
 
+							{#if overrides.length > 0}
+								<div class="flex flex-wrap gap-1 border-t pt-2.5" style="border-color: var(--border);">
+									{#each overrides as tag, idx (`${node.id}-ov-${idx}`)}
+										<Badge variant="neutral" mono>{tag}</Badge>
+									{/each}
+								</div>
+							{/if}
+
 							{#if authStore.isAdmin}
 								<div
 									class="flex flex-wrap items-center justify-between gap-2 border-t pt-3"
@@ -765,10 +885,10 @@
 										<button
 											type="button"
 											class="btn btn-sm btn-ghost"
-											onclick={() => openEditRegion(node)}
+											onclick={() => openConfigureNode(node)}
 										>
-											<MapPin class="h-3.5 w-3.5" />
-											Edit Region
+											<SlidersHorizontal class="h-3.5 w-3.5" />
+											Configure
 										</button>
 									</div>
 									<button
@@ -793,6 +913,7 @@
 	</div>
 </div>
 
+<!-- Edit Peer Label Modal -->
 <Modal
 	open={Boolean(editPeer)}
 	title="Edit Peer Label"
@@ -826,68 +947,191 @@
 	{/snippet}
 </Modal>
 
-<Modal
-	open={Boolean(editRegionNode)}
-	title="Edit Node Region"
-	subtitle={editRegionNode ? `Update geographic metadata for ${editRegionNode.id}` : ''}
-	size="sm"
-	onClose={() => (editRegionNode = null)}
+<!-- Configure Edge Node SlideOver -->
+<SlideOver
+	open={Boolean(cfgNode)}
+	title={cfgNode ? `Configure ${cfgNode.id}` : 'Configure Edge Node'}
+	subtitle="Per-node Raft settings hot-reload live on this PoP and persist across restarts."
+	wide
+	onClose={() => (cfgNode = null)}
 >
-	<form id="edit-node-region-form" class="space-y-4" onsubmit={handleSaveRegion}>
-		{#if regionError}
-			<div
-				class="rounded-lg border px-3 py-2 text-xs"
-				style="background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);"
-				role="alert"
-			>
-				{regionError}
+	{#if cfgNode}
+		<form id="configure-node-form" class="space-y-5" onsubmit={handleSaveNodeConfig}>
+			{#if cfgError}
+				<div
+					class="rounded-lg border px-3 py-2 text-xs"
+					style="background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);"
+					role="alert"
+				>
+					{cfgError}
+				</div>
+			{/if}
+
+			<!-- Geographic Region -->
+			<div class="space-y-3">
+				<h3 class="text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
+					Geographic Region
+				</h3>
+				<div>
+					<label class="label" for="cfg-nr-location">Location / City</label>
+					<input
+						id="cfg-nr-location"
+						class="input"
+						placeholder="e.g. Frankfurt, Singapore, New York"
+						bind:value={cfgLocation}
+					/>
+				</div>
+				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+					<div>
+						<label class="label" for="cfg-nr-continent">Continent</label>
+						<FilterableSelect
+							id="cfg-nr-continent"
+							clearable
+							placeholder="Select continent…"
+							options={CONTINENT_OPTIONS}
+							bind:value={cfgContinent}
+						/>
+					</div>
+					<div>
+						<label class="label" for="cfg-nr-country">Country (2-letter ISO)</label>
+						<input
+							id="cfg-nr-country"
+							class="input font-mono uppercase"
+							maxlength="2"
+							placeholder="e.g. DE, SG, US"
+							bind:value={cfgCountry}
+						/>
+					</div>
+				</div>
 			</div>
-		{/if}
 
-		<div>
-			<label class="label" for="edit-nr-location">Location / City</label>
-			<input
-				id="edit-nr-location"
-				class="input"
-				placeholder="e.g. Frankfurt, Singapore, New York"
-				bind:value={editRegionLocation}
-			/>
-		</div>
+			<!-- Traffic, Drain & Diagnostics -->
+			<div class="space-y-3 border-t pt-4" style="border-color: var(--border);">
+				<h3 class="text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
+					Traffic, Egress &amp; Diagnostics
+				</h3>
 
-		<div>
-			<label class="label" for="edit-nr-continent">Continent</label>
-			<FilterableSelect
-				id="edit-nr-continent"
-				clearable
-				placeholder="Select continent…"
-				options={CONTINENT_OPTIONS}
-				bind:value={editRegionContinent}
-			/>
-		</div>
+				<ToggleSwitch
+					id="cfg-draining"
+					label="Persist Drain State (Maintenance Mode)"
+					description="Returns 503 on health probes and stays drained in Raft even if the node restarts."
+					tone="danger"
+					bind:checked={cfgDraining}
+				/>
 
-		<div>
-			<label class="label" for="edit-nr-country">Country (2-letter ISO code)</label>
-			<input
-				id="edit-nr-country"
-				class="input font-mono uppercase"
-				maxlength="2"
-				placeholder="e.g. DE, SG, US"
-				bind:value={editRegionCountry}
-			/>
-			<p class="field-hint">Used for GeoDNS routing and fleet regional grouping.</p>
-		</div>
-	</form>
+				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+					<div>
+						<label class="label" for="cfg-ipv6-egress">IPv6 Egress Capability</label>
+						<FilterableSelect
+							id="cfg-ipv6-egress"
+							options={IPV6_EGRESS_OPTIONS}
+							bind:value={cfgIpv6Egress}
+						/>
+					</div>
+					<div>
+						<label class="label" for="cfg-log-level">Live Log Level</label>
+						<FilterableSelect
+							id="cfg-log-level"
+							options={LOG_LEVEL_OPTIONS}
+							bind:value={cfgLogLevel}
+						/>
+					</div>
+				</div>
+			</div>
+
+			<!-- Memory & Edge Cache Budget -->
+			<CollapsibleSection
+				title="Memory & Edge Cache Budget"
+				subtitle="Tune RAM cache limits or disable caching on this specific node without restarting."
+				summary={cfgCacheSummary}
+				bind:open={cfgCacheOpen}
+			>
+				<div class="space-y-4">
+					<div>
+						<label class="label" for="cfg-cache-enabled">Edge Proxy Cache</label>
+						<FilterableSelect
+							id="cfg-cache-enabled"
+							options={TRISTATE_CLUSTER_OPTIONS}
+							bind:value={cfgCacheEnabled}
+						/>
+					</div>
+					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+						<ByteInput
+							id="cfg-cache-max"
+							label="Max Cache RAM"
+							defaultUnit="MiB"
+							allowZeroDefault
+							hint="0 = inherit host / default (128 MiB). Shrinking evicts excess LRU entries live."
+							bind:value={cfgCacheMaxBytes}
+						/>
+						<ByteInput
+							id="cfg-cache-entry"
+							label="Max Single Entry Size"
+							defaultUnit="MiB"
+							allowZeroDefault
+							hint="0 = inherit host / default (10 MiB)."
+							bind:value={cfgCacheMaxEntryBytes}
+						/>
+					</div>
+				</div>
+			</CollapsibleSection>
+
+			<!-- Node Capabilities & Probes -->
+			<CollapsibleSection
+				title="Node Capabilities & Probes"
+				subtitle="Override synthetic probes, RUM beacon ingestion, and outbound fetch proxy on this PoP."
+				summary={cfgProbesSummary}
+				bind:open={cfgProbesOpen}
+			>
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+					<div>
+						<label class="label" for="cfg-speed-probes">Speed Probes</label>
+						<FilterableSelect
+							id="cfg-speed-probes"
+							options={TRISTATE_CLUSTER_OPTIONS}
+							bind:value={cfgSpeedProbes}
+						/>
+					</div>
+					<div>
+						<label class="label" for="cfg-webrtc-probes">WebRTC Probes</label>
+						<FilterableSelect
+							id="cfg-webrtc-probes"
+							options={TRISTATE_CLUSTER_OPTIONS}
+							bind:value={cfgWebrtcProbes}
+						/>
+					</div>
+					<div>
+						<label class="label" for="cfg-rum">RUM Collection</label>
+						<FilterableSelect
+							id="cfg-rum"
+							options={TRISTATE_CLUSTER_OPTIONS}
+							bind:value={cfgRumCollection}
+						/>
+					</div>
+					<div>
+						<label class="label" for="cfg-fetch-proxy">Outbound Fetch Proxy</label>
+						<FilterableSelect
+							id="cfg-fetch-proxy"
+							options={TRISTATE_CLUSTER_OPTIONS}
+							bind:value={cfgFetchProxy}
+						/>
+					</div>
+				</div>
+			</CollapsibleSection>
+		</form>
+	{/if}
+
 	{#snippet footer()}
-		<button type="button" class="btn btn-secondary" onclick={() => (editRegionNode = null)}>
+		<button type="button" class="btn btn-secondary" onclick={() => (cfgNode = null)}>
 			Cancel
 		</button>
 		<button
 			type="submit"
-			form="edit-node-region-form"
+			form="configure-node-form"
 			class="btn btn-primary"
-			disabled={savingRegion}
+			disabled={savingConfig}
 		>
-			{savingRegion ? 'Saving…' : 'Save Region'}
+			{savingConfig ? 'Saving…' : 'Save Node Configuration'}
 		</button>
 	{/snippet}
-</Modal>
+</SlideOver>

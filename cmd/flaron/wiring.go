@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -58,18 +59,241 @@ var (
 	_ admin.CertStoreManager    = (*certStoreManagerAdapter)(nil)
 )
 
+// resolveTriState resolves a protobuf TriState with a boolean fallback.
+func resolveTriState(v pb.TriState, fallback bool) bool {
+	switch v {
+	case pb.TriState_TRI_STATE_ENABLED:
+		return true
+	case pb.TriState_TRI_STATE_DISABLED:
+		return false
+	default:
+		return fallback
+	}
+}
+
+// parseLogLevel parses a log level string into an slog.Level, returning
+// fallback when raw is empty or unrecognized.
+func parseLogLevel(raw string, fallback slog.Level) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug
+	case "info":
+		return slog.LevelInfo
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return fallback
+	}
+}
+
+// effectiveDefaultOriginTLSMode computes the cluster default origin TLS
+// verification mode: GlobalSettings > FLARON_ORIGIN_TLS_INSECURE > STRICT.
+func effectiveDefaultOriginTLSMode(g *pb.GlobalSettings, envInsecure bool) pb.OriginTLSVerifyMode {
+	if g != nil && g.DefaultOriginTlsVerifyMode != pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_UNSPECIFIED {
+		return g.DefaultOriginTlsVerifyMode
+	}
+	if envInsecure {
+		return pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_PERMISSIVE_WARN
+	}
+	return pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_STRICT
+}
+
+// parseCSVHosts splits a comma-separated host list into trimmed non-empty items.
+func parseCSVHosts(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, h := range strings.Split(raw, ",") {
+		h = strings.TrimSpace(h)
+		if h != "" {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// effectiveFetchAllowedHosts returns GlobalSettings.FetchProxyAllowedHosts when
+// configured, falling back to FLARON_FETCH_PROXY_ALLOWED_HOSTS (default "*").
+func effectiveFetchAllowedHosts(g *pb.GlobalSettings) []string {
+	if g != nil && len(g.FetchProxyAllowedHosts) > 0 {
+		return append([]string(nil), g.FetchProxyAllowedHosts...)
+	}
+	return parseCSVHosts(envOr("FLARON_FETCH_PROXY_ALLOWED_HOSTS", "*"))
+}
+
+// effectiveFetchMaxResponseBytes returns GlobalSettings.FetchProxyMaxResponseBytes
+// when > 0, else 50 MiB.
+func effectiveFetchMaxResponseBytes(g *pb.GlobalSettings) int64 {
+	if g != nil && g.FetchProxyMaxResponseBytes > 0 {
+		return g.FetchProxyMaxResponseBytes
+	}
+	return 50 << 20
+}
+
+// ensureAdminHostCert ensures a self-signed fallback certificate exists for the
+// configured admin host so HTTPS handshakes succeed immediately.
+func ensureAdminHostCert(cs *certstore.Store, adminHost string, logger *slog.Logger) {
+	adminHost = strings.TrimSpace(adminHost)
+	if cs == nil || adminHost == "" {
+		return
+	}
+	if _, err := cs.Get(adminHost); err == nil {
+		return
+	}
+	selfSigned := acme.NewSelfSignedIssuer(365 * 24 * time.Hour)
+	bundle, issueErr := selfSigned.Issue(context.Background(), adminHost, nil)
+	if issueErr != nil {
+		if logger != nil {
+			logger.Warn("failed to issue self-signed cert for admin host", "host", adminHost, "error", issueErr)
+		}
+		return
+	}
+	if _, putErr := cs.Put(adminHost, bundle); putErr != nil {
+		if logger != nil {
+			logger.Warn("failed to store admin host cert", "host", adminHost, "error", putErr)
+		}
+		return
+	}
+	if logger != nil {
+		logger.Info("issued self-signed cert for admin host", "host", adminHost)
+	}
+}
+
+// domainRoutingACMEIssuer routes certificate issuance to either a staging or
+// production ACME Lego issuer based on DomainConfig.AcmeStaging (TriState),
+// falling back to the cluster default staging mode.
+type domainRoutingACMEIssuer struct {
+	node           *cluster.Node
+	dataDir        string
+	email          string
+	defaultStaging bool
+
+	mu            sync.Mutex
+	prodIssuer    acme.Issuer
+	stagingIssuer acme.Issuer
+}
+
+func newDomainRoutingACMEIssuer(node *cluster.Node, dataDir, email string, defaultStaging bool, initialIssuer acme.Issuer) *domainRoutingACMEIssuer {
+	r := &domainRoutingACMEIssuer{
+		node:           node,
+		dataDir:        dataDir,
+		email:          email,
+		defaultStaging: defaultStaging,
+	}
+	if defaultStaging {
+		r.stagingIssuer = initialIssuer
+	} else {
+		r.prodIssuer = initialIssuer
+	}
+	return r
+}
+
+func (r *domainRoutingACMEIssuer) issuerForMode(staging bool) (acme.Issuer, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if staging && r.stagingIssuer != nil {
+		return r.stagingIssuer, nil
+	}
+	if !staging && r.prodIssuer != nil {
+		return r.prodIssuer, nil
+	}
+
+	cp := acme.NewRaftChallengeProvider(
+		r.node,
+		acme.WithZoneResolver(&storeZoneResolver{store: r.node.Store()}),
+	)
+	provider := acme.NewLegoDNSProvider(cp)
+	keyPath := os.Getenv("FLARON_ACME_ACCOUNT_KEY_PATH")
+	if keyPath == "" {
+		if staging {
+			keyPath = filepath.Join(r.dataDir, "acme-account-staging.key")
+		} else {
+			keyPath = filepath.Join(r.dataDir, "acme-account.key")
+		}
+	} else if staging != r.defaultStaging {
+		// Avoid colliding staging/production ACME account keys when a per-domain
+		// override differs from the cluster default.
+		if staging {
+			keyPath = keyPath + ".staging"
+		} else {
+			keyPath = keyPath + ".prod"
+		}
+	}
+	iss, err := acme.NewLegoIssuer(acme.LegoIssuerConfig{
+		Email:          r.email,
+		Staging:        staging,
+		AccountKeyPath: keyPath,
+	}, provider)
+	if err != nil {
+		return nil, err
+	}
+	if staging {
+		r.stagingIssuer = iss
+	} else {
+		r.prodIssuer = iss
+	}
+	return iss, nil
+}
+
+func (r *domainRoutingACMEIssuer) Issue(ctx context.Context, domain string, sans []string) (*certstore.CertBundle, error) {
+	staging := r.defaultStaging
+	if r.node != nil {
+		if dc, ok := r.node.Store().GetDomain(domain); ok {
+			staging = resolveTriState(dc.AcmeStaging, r.defaultStaging)
+		}
+	}
+	iss, err := r.issuerForMode(staging)
+	if err != nil {
+		return nil, err
+	}
+	return iss.Issue(ctx, domain, sans)
+}
+
 // wafGlobalFromProto converts the Raft-replicated pb.WAFConfig to waf.GlobalConfig.
 // When cfg is nil (never configured in Raft), global_enabled defaults to true
 // (Configured=false) so upgrades never silently disable per-domain WAF protection.
 func wafGlobalFromProto(cfg *pb.WAFConfig) waf.GlobalConfig {
+	return wafGlobalFromProtoWithStore(cfg, nil, true, 0)
+}
+
+// wafGlobalFromProtoWithStore builds the complete waf.GlobalConfig including
+// per-domain custom SecLang rules from store and env fallbacks when Raft WAF
+// config is unset.
+func wafGlobalFromProtoWithStore(cfg *pb.WAFConfig, store *config.Store, envEnabled bool, envMaxBodyBytes int64) waf.GlobalConfig {
+	var domainCustom map[string][]string
+	if store != nil {
+		for _, dc := range store.ListDomains() {
+			if dc != nil && len(dc.WafCustomRules) > 0 {
+				if domainCustom == nil {
+					domainCustom = make(map[string][]string)
+				}
+				domainCustom[strings.ToLower(strings.TrimSpace(dc.Domain))] = append([]string(nil), dc.WafCustomRules...)
+			}
+		}
+	}
+
 	if cfg == nil {
-		return waf.GlobalConfig{GlobalEnabled: true}
+		return waf.GlobalConfig{
+			GlobalEnabled:       envEnabled,
+			DefaultMaxBodyBytes: envMaxBodyBytes,
+			DomainCustomRules:   domainCustom,
+		}
+	}
+	maxBody := cfg.DefaultMaxBodyBytes
+	if maxBody <= 0 {
+		maxBody = envMaxBodyBytes
 	}
 	out := waf.GlobalConfig{
 		Configured:           true,
 		GlobalEnabled:        cfg.GlobalEnabled,
 		DefaultParanoiaLevel: int(cfg.DefaultParanoiaLevel),
+		DefaultMaxBodyBytes:  maxBody,
 		CustomRules:          append([]string(nil), cfg.CustomRules...),
+		DomainCustomRules:    domainCustom,
 	}
 	if len(cfg.Exclusions) > 0 {
 		out.Exclusions = make([]waf.Exclusion, 0, len(cfg.Exclusions))
@@ -88,75 +312,161 @@ func wafGlobalFromProto(cfg *pb.WAFConfig) waf.GlobalConfig {
 	return out
 }
 
-// syncWAFConfig applies the initial global WAFConfig (if set) and hooks FSM
-// updates so changes to global_enabled, default_paranoia_level, exclusions,
-// and custom_rules reload the Coraza engine live.
-func syncWAFConfig(node *cluster.Node, wafMW *waf.Middleware, logger *slog.Logger) {
+// syncWAFConfig applies the initial global WAFConfig + per-domain custom rules
+// and hooks FSM updates so changes reload the Coraza engines live. Returns a
+// reload function suitable for wiring into DomainConfig change callbacks.
+func syncWAFConfig(node *cluster.Node, wafMW *waf.Middleware, logger *slog.Logger) func() {
 	if wafMW == nil {
-		return
+		return func() {}
 	}
-	if cfg := node.Store().GetWAFConfig(); cfg != nil {
-		if err := wafMW.ApplyGlobalConfig(wafGlobalFromProto(cfg)); err != nil {
-			logger.Error("failed to apply initial global WAF config", "error", err)
-		}
-	}
-	node.FSM().SetWAFConfigChangeFunc(func(cfg *pb.WAFConfig) {
-		if err := wafMW.ApplyGlobalConfig(wafGlobalFromProto(cfg)); err != nil {
-			logger.Error("failed to hot-reload global WAF config", "error", err)
+	envEnabled := envOr("ENABLE_WAF", "true") == "true"
+	envBodyLimit := envInt64("FLARON_WAF_MAX_BODY_BYTES", waf.DefaultRequestBodyLimit)
+	apply := func(cfg *pb.WAFConfig, reason string) {
+		if err := wafMW.ApplyGlobalConfig(wafGlobalFromProtoWithStore(cfg, node.Store(), envEnabled, envBodyLimit)); err != nil {
+			logger.Error("failed to apply WAF config", "reason", reason, "error", err)
 			return
 		}
-		logger.Info("hot-reloaded global WAF config",
-			"global_enabled", cfg.GetGlobalEnabled(),
+		logger.Info("synced WAF config",
+			"reason", reason,
+			"global_enabled", cfg == nil && envEnabled || cfg != nil && cfg.GetGlobalEnabled(),
 			"paranoia", cfg.GetDefaultParanoiaLevel(),
+			"max_body_bytes", cfg.GetDefaultMaxBodyBytes(),
 			"exclusions", len(cfg.GetExclusions()),
 			"custom_rules", len(cfg.GetCustomRules()),
 		)
+	}
+	apply(node.Store().GetWAFConfig(), "startup")
+	node.FSM().SetWAFConfigChangeFunc(func(cfg *pb.WAFConfig) {
+		apply(cfg, "waf_config_change")
 	})
+	return func() {
+		apply(node.Store().GetWAFConfig(), "domain_config_change")
+	}
 }
 
-// syncHealthChecker populates the origin health checker from all domains and
-// keeps per-domain HealthCheckConfig (path, interval, timeout, failure_threshold)
-// synchronized live as domains are created, updated, or deleted.
+// rebuildHealthChecker reconciles origin health checks from Raft state.
+// Origin-level HealthCheckConfig takes precedence (keyed by origin.Name),
+// avoiding multi-domain overwrite races. Legacy domain-level HealthCheckConfig
+// is honored deterministically (sorted by domain) for origins without an
+// origin-level health check.
+func rebuildHealthChecker(store *config.Store, hc *proxy.HealthChecker, defaultTLSMode *atomic.Int32, ipv6Capable *atomic.Bool) {
+	if store == nil || hc == nil {
+		return
+	}
+	nodeIPv6 := true
+	if ipv6Capable != nil {
+		nodeIPv6 = ipv6Capable.Load()
+	}
+	defaultMode := pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_STRICT
+	if defaultTLSMode != nil {
+		if m := pb.OriginTLSVerifyMode(defaultTLSMode.Load()); m != pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_UNSPECIFIED {
+			defaultMode = m
+		}
+	}
+
+	resolveTLSOpts := func(origin *pb.OriginServer) proxy.OriginTLSOptions {
+		mode := origin.TlsVerifyMode
+		if mode == pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_UNSPECIFIED {
+			mode = defaultMode
+		}
+		return proxy.OriginTLSOptions{
+			VerifyMode:    mode,
+			CATrustPolicy: origin.CaTrustPolicy,
+			TrustedCAIDs:  append([]string(nil), origin.TrustedCaIds...),
+		}
+	}
+
+	activeOrigins := make(map[string]struct{})
+	originDefined := make(map[string]struct{})
+
+	// 1. Origin-level health checks (canonical, race-free).
+	for _, origin := range store.ListOrigins() {
+		if origin == nil || origin.HealthCheck == nil || origin.HealthCheck.Path == "" {
+			continue
+		}
+		scheme := "http"
+		if origin.Tls {
+			scheme = "https"
+		}
+		preferV6 := resolveOriginPreferIPv6(origin.Ipv6Preferred, false, nodeIPv6)
+		addr := strings.Trim(selectOriginAddr(origin, preferV6), "[]")
+		if addr == "" {
+			continue
+		}
+		hostPort := net.JoinHostPort(addr, strconv.Itoa(int(origin.Port)))
+		healthURL := fmt.Sprintf("%s://%s%s", scheme, hostPort, origin.HealthCheck.Path)
+		hcCfg := proxy.HealthCheckConfig{
+			Interval:         time.Duration(origin.HealthCheck.IntervalSeconds) * time.Second,
+			Timeout:          time.Duration(origin.HealthCheck.TimeoutSeconds) * time.Second,
+			FailureThreshold: int(origin.HealthCheck.FailureThreshold),
+			HostHeader:       origin.SniHostname,
+			TLSOpts:          resolveTLSOpts(origin),
+		}
+		hc.AddOriginWithConfig(origin.Name, healthURL, hcCfg)
+		activeOrigins[origin.Name] = struct{}{}
+		originDefined[origin.Name] = struct{}{}
+	}
+
+	// 2. Legacy per-domain health checks (deterministic order, only for origins
+	// that did not configure an origin-level HealthCheck).
+	domains := store.ListDomains()
+	sort.Slice(domains, func(i, j int) bool {
+		return domains[i].Domain < domains[j].Domain
+	})
+	for _, dc := range domains {
+		if dc == nil || dc.HealthCheck == nil || dc.HealthCheck.Path == "" {
+			continue
+		}
+		if _, already := originDefined[dc.Origin]; already {
+			continue
+		}
+		origin, ok := store.GetOrigin(dc.Origin)
+		if !ok {
+			continue
+		}
+		scheme := "http"
+		if origin.Tls {
+			scheme = "https"
+		}
+		preferV6 := resolveOriginPreferIPv6(origin.Ipv6Preferred, dc.Ipv6Preferred, nodeIPv6)
+		addr := strings.Trim(selectOriginAddr(origin, preferV6), "[]")
+		if addr == "" {
+			continue
+		}
+		hostHeader := origin.SniHostname
+		if hostHeader == "" {
+			hostHeader = strings.TrimPrefix(dc.Domain, "*.")
+		}
+		hostPort := net.JoinHostPort(addr, strconv.Itoa(int(origin.Port)))
+		healthURL := fmt.Sprintf("%s://%s%s", scheme, hostPort, dc.HealthCheck.Path)
+		hcCfg := proxy.HealthCheckConfig{
+			Interval:         time.Duration(dc.HealthCheck.IntervalSeconds) * time.Second,
+			Timeout:          time.Duration(dc.HealthCheck.TimeoutSeconds) * time.Second,
+			FailureThreshold: int(dc.HealthCheck.FailureThreshold),
+			HostHeader:       hostHeader,
+			TLSOpts:          resolveTLSOpts(origin),
+		}
+		hc.AddOriginWithConfig(dc.Origin, healthURL, hcCfg)
+		activeOrigins[dc.Origin] = struct{}{}
+		originDefined[dc.Origin] = struct{}{}
+	}
+
+	for name := range hc.Statuses() {
+		if _, keep := activeOrigins[name]; !keep {
+			hc.RemoveOrigin(name)
+		}
+	}
+}
+
+// syncHealthChecker populates the origin health checker from all origins/domains
+// and hooks domain config updates. Retained for tests and standalone wiring.
 func syncHealthChecker(node *cluster.Node, hc *proxy.HealthChecker, logger *slog.Logger) {
 	if hc == nil {
 		return
 	}
 	rebuild := func() {
-		store := node.Store()
-		activeOrigins := make(map[string]struct{})
-		for _, dc := range store.ListDomains() {
-			if dc.HealthCheck == nil || dc.HealthCheck.Path == "" {
-				continue
-			}
-			origin, ok := store.GetOrigin(dc.Origin)
-			if !ok {
-				continue
-			}
-			scheme := "http"
-			if origin.Tls {
-				scheme = "https"
-			}
-			addr := strings.Trim(selectOriginAddr(origin, dc.Ipv6Preferred), "[]")
-			if addr == "" {
-				continue
-			}
-			hostPort := net.JoinHostPort(addr, strconv.Itoa(int(origin.Port)))
-			healthURL := fmt.Sprintf("%s://%s%s", scheme, hostPort, dc.HealthCheck.Path)
-			hcCfg := proxy.HealthCheckConfig{
-				Interval:         time.Duration(dc.HealthCheck.IntervalSeconds) * time.Second,
-				Timeout:          time.Duration(dc.HealthCheck.TimeoutSeconds) * time.Second,
-				FailureThreshold: int(dc.HealthCheck.FailureThreshold),
-			}
-			hc.AddOriginWithConfig(dc.Origin, healthURL, hcCfg)
-			activeOrigins[dc.Origin] = struct{}{}
-		}
-		for name := range hc.Statuses() {
-			if _, keep := activeOrigins[name]; !keep {
-				hc.RemoveOrigin(name)
-			}
-		}
+		rebuildHealthChecker(node.Store(), hc, nil, nil)
 	}
-
 	rebuild()
 	node.FSM().SetDomainConfigChangeFunc(func(domain string, _ *pb.DomainConfig) {
 		rebuild()
@@ -418,10 +728,13 @@ func wireActivityHooks(node *cluster.Node, authSvc *admin.Service, logger *slog.
 }
 
 // optionalServices holds references to optional runtime services that support
-// live GlobalSettings hot-reload.
+// live GlobalSettings and per-EdgeNode hot-reload.
 type optionalServices struct {
 	speedRunner  *speed.Runner
+	speedGate    *atomic.Bool
 	webrtcSub    *webrtcpkg.Subsystem
+	webrtcGate   *atomic.Bool
+	rumGate      *atomic.Bool
 	fetchHandler *fetchproxy.Handler
 }
 
@@ -446,108 +759,195 @@ type adminExtraDeps struct {
 	localPurgeAll     func()
 }
 
-// runtimeReloader fans out GlobalSettings updates across every live runtime
-// component without requiring a process restart.
+// runtimeReloader fans out GlobalSettings and local EdgeNode updates across
+// every live runtime component without requiring a process restart.
 type runtimeReloader struct {
-	mu                 sync.Mutex
-	node               *cluster.Node
-	dataDir            string
-	defaultSigningKey  []byte
-	proxySrv           *proxy.Server
-	wafMW              *waf.Middleware
-	healthChecker      *proxy.HealthChecker
-	analyticsEngine    *analytics.Engine
-	acmeMgr            *acme.Manager
-	adminAuth          *admin.Service
-	adminSession       *admin.SessionManager
-	adminMiddleware    *admin.Middleware
-	optional           *optionalServices
-	logger             *slog.Logger
-	lastAcmeStagingSet bool
-	lastAcmeStaging    bool
-	lastAcmeEmail      string
+	mu                      sync.Mutex
+	node                    *cluster.Node
+	nodeID                  string
+	dataDir                 string
+	defaultSigningKey       []byte
+	certStore               *certstore.Store
+	hostRouter              *hostRouter
+	proxySrv                *proxy.Server
+	wafMW                   *waf.Middleware
+	healthChecker           *proxy.HealthChecker
+	shieldVerifier          *shield.OriginVerifier
+	responseCache           *cache.Cache
+	probeInjector           *dynamicProbeInjector
+	analyticsEngine         *analytics.Engine
+	acmeMgr                 *acme.Manager
+	adminAuth               *admin.Service
+	adminSession            *admin.SessionManager
+	adminMiddleware         *admin.Middleware
+	optional                *optionalServices
+	geoDNSHealthEnabled     *atomic.Bool
+	defaultOriginTLSMode    *atomic.Int32
+	ipv6EgressCapable       *atomic.Bool
+	logLevelVar             *slog.LevelVar
+	envLogLevel             slog.Level
+	envOriginTLSInsecure    bool
+	envCacheEnabled         bool
+	envCacheMaxBytes        int64
+	envCacheMaxEntryBytes   int64
+	envSpeedProbesEnabled   bool
+	envWebrtcProbesEnabled  bool
+	envRumCollectionEnabled bool
+	envFetchProxyEnabled    bool
+	envProbeInjectEnabled   bool
+	envGeoDNSHealthEnabled  bool
+	rebuildHealthChecks     func()
+	logger                  *slog.Logger
+	lastGlobalSettings      *pb.GlobalSettings
+	lastAcmeStagingSet      bool
+	lastAcmeStaging         bool
+	lastAcmeEmail           string
 }
 
 func (r *runtimeReloader) Apply(g *pb.GlobalSettings) {
-	if g == nil {
-		return
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.proxySrv != nil {
+	r.lastGlobalSettings = g
+
+	if r.proxySrv != nil && g != nil {
 		r.proxySrv.SetDefaultMaxBodyBytes(g.DefaultMaxBodyBytes)
 		if g.ProxyTimeoutSeconds > 0 {
 			r.proxySrv.SetProxyTimeout(time.Duration(g.ProxyTimeoutSeconds) * time.Second)
 		}
 	}
 
-	if r.wafMW != nil && g.DefaultMaxBodyBytes > 0 {
-		if err := r.wafMW.SetBodyLimits(g.DefaultMaxBodyBytes, waf.DefaultRequestBodyNoFilesLimit); err != nil {
-			r.logger.Warn("failed to update WAF body limits from global settings", "error", err)
+	// Origin TLS default verification mode (GlobalSettings > FLARON_ORIGIN_TLS_INSECURE > STRICT).
+	effTLSMode := effectiveDefaultOriginTLSMode(g, r.envOriginTLSInsecure)
+	tlsModeChanged := false
+	if r.defaultOriginTLSMode != nil {
+		prev := pb.OriginTLSVerifyMode(r.defaultOriginTLSMode.Swap(int32(effTLSMode)))
+		tlsModeChanged = prev != effTLSMode
+	}
+	if r.proxySrv != nil {
+		r.proxySrv.SetDefaultOriginTLSVerifyMode(effTLSMode)
+	}
+	if tlsModeChanged {
+		if r.shieldVerifier != nil {
+			r.shieldVerifier.ClearTransports()
+		}
+		if r.healthChecker != nil {
+			r.healthChecker.ClearTransports()
+		}
+		if r.rebuildHealthChecks != nil {
+			r.rebuildHealthChecks()
 		}
 	}
 
-	if r.adminSession != nil {
-		key := g.SessionSigningKey
-		if len(key) == 0 {
-			key = r.defaultSigningKey
-		}
-		ttl := time.Duration(g.SessionTtlHours) * time.Hour
-		r.adminSession.UpdateKeyAndTTL(key, ttl)
+	// Admin host hot-reload (GlobalSettings.AdminHost > FLARON_ADMIN_HOST).
+	adminHost := strings.TrimSpace(os.Getenv("FLARON_ADMIN_HOST"))
+	if g != nil && strings.TrimSpace(g.AdminHost) != "" {
+		adminHost = strings.TrimSpace(g.AdminHost)
+	}
+	if r.hostRouter != nil {
+		r.hostRouter.SetAdminHost(adminHost)
+	}
+	if r.proxySrv != nil {
+		r.proxySrv.SetAdminHost(adminHost)
+	}
+	if adminHost != "" && r.certStore != nil {
+		ensureAdminHostCert(r.certStore, adminHost, r.logger)
 	}
 
-	if r.adminMiddleware != nil {
-		limit := int(g.AdminRateLimit)
-		if limit <= 0 {
-			limit = defaultAdminRateLimit
+	// Probe injection host & toggle (GlobalSettings > env).
+	if r.probeInjector != nil {
+		probeEnabled := r.envProbeInjectEnabled
+		probeHost := strings.TrimSpace(os.Getenv("FLARON_PROBE_HOST"))
+		if g != nil {
+			probeEnabled = resolveTriState(g.ProbeInjectEnabled, probeEnabled)
+			if strings.TrimSpace(g.ProbeHost) != "" {
+				probeHost = strings.TrimSpace(g.ProbeHost)
+			}
 		}
-		r.adminMiddleware.UpdateConfig(admin.MiddlewareConfig{
-			RateLimit:       limit,
-			RateLimitWindow: time.Minute,
-		})
+		r.probeInjector.Set(probeEnabled, probeHost)
 	}
 
-	if r.adminAuth != nil && (g.AuthLockoutThreshold > 0 || g.AuthLockoutMinutes > 0) {
-		threshold := int(g.AuthLockoutThreshold)
-		if threshold <= 0 {
-			threshold = 10
+	// GeoDNS health checking toggle (GlobalSettings > env).
+	if r.geoDNSHealthEnabled != nil {
+		geoHCEnabled := r.envGeoDNSHealthEnabled
+		if g != nil {
+			geoHCEnabled = resolveTriState(g.GeodnsHealthCheckEnabled, geoHCEnabled)
 		}
-		dur := time.Duration(g.AuthLockoutMinutes) * time.Minute
-		if dur <= 0 {
-			dur = 15 * time.Minute
-		}
-		r.adminAuth.UpdateConfig(admin.ServiceConfig{
-			LockoutThreshold: threshold,
-			LockoutDuration:  dur,
-		})
+		r.geoDNSHealthEnabled.Store(geoHCEnabled)
 	}
 
-	if r.healthChecker != nil && g.HealthCheckIntervalSeconds > 0 {
-		r.healthChecker.SetDefaultInterval(time.Duration(g.HealthCheckIntervalSeconds) * time.Second)
-	}
+	if g != nil {
+		if r.adminSession != nil {
+			key := g.SessionSigningKey
+			if len(key) == 0 {
+				key = r.defaultSigningKey
+			}
+			ttl := time.Duration(g.SessionTtlHours) * time.Hour
+			r.adminSession.UpdateKeyAndTTL(key, ttl)
+		}
 
-	if r.analyticsEngine != nil && g.MetricsRollupIntervalSeconds > 0 {
-		r.analyticsEngine.SetRollupInterval(time.Duration(g.MetricsRollupIntervalSeconds) * time.Second)
+		if r.adminMiddleware != nil {
+			limit := int(g.AdminRateLimit)
+			if limit <= 0 {
+				limit = defaultAdminRateLimit
+			}
+			r.adminMiddleware.UpdateConfig(admin.MiddlewareConfig{
+				RateLimit:       limit,
+				RateLimitWindow: time.Minute,
+			})
+		}
+
+		if r.adminAuth != nil && (g.AuthLockoutThreshold > 0 || g.AuthLockoutMinutes > 0) {
+			threshold := int(g.AuthLockoutThreshold)
+			if threshold <= 0 {
+				threshold = 10
+			}
+			dur := time.Duration(g.AuthLockoutMinutes) * time.Minute
+			if dur <= 0 {
+				dur = 15 * time.Minute
+			}
+			r.adminAuth.UpdateConfig(admin.ServiceConfig{
+				LockoutThreshold: threshold,
+				LockoutDuration:  dur,
+			})
+		}
+
+		if r.healthChecker != nil && g.HealthCheckIntervalSeconds > 0 {
+			r.healthChecker.SetDefaultInterval(time.Duration(g.HealthCheckIntervalSeconds) * time.Second)
+		}
+
+		if r.analyticsEngine != nil && g.MetricsRollupIntervalSeconds > 0 {
+			r.analyticsEngine.SetRollupInterval(time.Duration(g.MetricsRollupIntervalSeconds) * time.Second)
+		}
 	}
 
 	if r.optional != nil {
-		if r.optional.speedRunner != nil && g.SpeedProbeIntervalSeconds > 0 {
-			r.optional.speedRunner.SetInterval(time.Duration(g.SpeedProbeIntervalSeconds) * time.Second)
+		if g != nil {
+			if r.optional.speedRunner != nil && g.SpeedProbeIntervalSeconds > 0 {
+				r.optional.speedRunner.SetInterval(time.Duration(g.SpeedProbeIntervalSeconds) * time.Second)
+			}
+			if r.optional.webrtcSub != nil && g.WebrtcSessionTimeoutSeconds > 0 {
+				r.optional.webrtcSub.SetConnectionTimeout(time.Duration(g.WebrtcSessionTimeoutSeconds) * time.Second)
+			}
 		}
-		if r.optional.webrtcSub != nil && g.WebrtcSessionTimeoutSeconds > 0 {
-			r.optional.webrtcSub.SetConnectionTimeout(time.Duration(g.WebrtcSessionTimeoutSeconds) * time.Second)
-		}
-		if r.optional.fetchHandler != nil && g.FetchProxyMaxResponseBytes > 0 {
-			r.optional.fetchHandler.SetMaxResponseBytes(g.FetchProxyMaxResponseBytes)
+		if r.optional.fetchHandler != nil {
+			r.optional.fetchHandler.SetAllowedHosts(effectiveFetchAllowedHosts(g))
+			r.optional.fetchHandler.SetMaxResponseBytes(effectiveFetchMaxResponseBytes(g))
 		}
 	}
 
+	// Re-apply local EdgeNode settings so combined global+node settings (e.g. cache_enabled) stay consistent.
+	if r.node != nil && r.nodeID != "" {
+		localNode, _ := r.node.Store().GetEdgeNode(r.nodeID)
+		r.applyLocalNodeLocked(localNode, false)
+	}
+
 	// Hot-reload ACME Lego issuer when acme_staging or email changes.
-	if r.acmeMgr != nil {
-		email := os.Getenv("FLARON_ACME_EMAIL")
+	// Precedence: Raft GlobalSettings.AdminEmail > FLARON_ACME_EMAIL.
+	if r.acmeMgr != nil && g != nil {
+		email := strings.TrimSpace(g.AdminEmail)
 		if email == "" {
-			email = g.AdminEmail
+			email = strings.TrimSpace(os.Getenv("FLARON_ACME_EMAIL"))
 		}
 		stagingChanged := !r.lastAcmeStagingSet || r.lastAcmeStaging != g.AcmeStaging
 		emailChanged := email != "" && email != r.lastAcmeEmail
@@ -566,12 +966,131 @@ func (r *runtimeReloader) Apply(g *pb.GlobalSettings) {
 			if err != nil {
 				r.logger.Warn("failed to hot-reload ACME issuer from global settings", "staging", g.AcmeStaging, "error", err)
 			} else {
-				r.acmeMgr.SetIssuer(issuer)
+				r.acmeMgr.SetIssuer(newDomainRoutingACMEIssuer(r.node, r.dataDir, email, g.AcmeStaging, issuer))
 				r.lastAcmeStagingSet = true
 				r.lastAcmeStaging = g.AcmeStaging
 				r.lastAcmeEmail = email
 				r.logger.Info("hot-reloaded ACME issuer", "email", email, "staging", g.AcmeStaging)
 			}
+		}
+	}
+}
+
+// ApplyEdgeNode applies per-node Raft configuration overrides for the local
+// edge node live without requiring a process restart.
+func (r *runtimeReloader) ApplyEdgeNode(n *pb.EdgeNode) {
+	if n == nil || (r.nodeID != "" && n.Id != r.nodeID) {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.applyLocalNodeLocked(n, true)
+}
+
+func (r *runtimeReloader) applyLocalNodeLocked(n *pb.EdgeNode, applyDrain bool) {
+	g := r.lastGlobalSettings
+	if g == nil && r.node != nil {
+		g = r.node.Store().GetGlobalSettings()
+	}
+
+	// 1. Drain state (only updated on explicit EdgeNode changes or startup seed,
+	// so GlobalSettings changes do not clobber transient drain toggles).
+	if applyDrain && n != nil && r.proxySrv != nil {
+		r.proxySrv.SetDraining(n.Draining)
+	}
+
+	// 2. Live log level.
+	if r.logLevelVar != nil {
+		rawLevel := ""
+		if n != nil {
+			rawLevel = n.LogLevel
+		}
+		r.logLevelVar.Set(parseLogLevel(rawLevel, r.envLogLevel))
+	}
+
+	// 3. Edge cache global toggle + per-node memory budget.
+	if r.responseCache != nil {
+		clusterCacheEnabled := r.envCacheEnabled
+		if g != nil {
+			clusterCacheEnabled = resolveTriState(g.ProxyCacheEnabled, clusterCacheEnabled)
+		}
+		nodeCacheEnabled := clusterCacheEnabled
+		if n != nil {
+			nodeCacheEnabled = resolveTriState(n.CacheEnabled, clusterCacheEnabled)
+		}
+		r.responseCache.SetGlobalEnabled(nodeCacheEnabled)
+
+		maxTotal := r.envCacheMaxBytes
+		if maxTotal <= 0 {
+			maxTotal = cache.DefaultConfig().MaxTotalSize
+		}
+		maxEntry := r.envCacheMaxEntryBytes
+		if maxEntry <= 0 {
+			maxEntry = cache.DefaultConfig().MaxEntrySize
+		}
+		if n != nil {
+			if n.CacheMaxBytes > 0 {
+				maxTotal = n.CacheMaxBytes
+			}
+			if n.CacheMaxEntryBytes > 0 {
+				maxEntry = n.CacheMaxEntryBytes
+			}
+		}
+		r.responseCache.SetLimits(maxTotal, maxEntry)
+	}
+
+	// 4. IPv6 egress capability gate.
+	if r.ipv6EgressCapable != nil {
+		capable := true
+		if n != nil && n.Ipv6EgressCapable == pb.TriState_TRI_STATE_DISABLED {
+			capable = false
+		}
+		prev := r.ipv6EgressCapable.Swap(capable)
+		if prev != capable {
+			if r.proxySrv != nil {
+				r.proxySrv.ClearTransports()
+			}
+			if r.shieldVerifier != nil {
+				r.shieldVerifier.ClearTransports()
+			}
+			if r.healthChecker != nil {
+				r.healthChecker.ClearTransports()
+			}
+			if r.rebuildHealthChecks != nil {
+				r.rebuildHealthChecks()
+			}
+		}
+	}
+
+	// 5. Per-node optional capability gates.
+	if r.optional != nil {
+		if r.optional.speedGate != nil {
+			en := r.envSpeedProbesEnabled
+			if n != nil {
+				en = resolveTriState(n.SpeedProbesEnabled, en)
+			}
+			r.optional.speedGate.Store(en)
+		}
+		if r.optional.webrtcGate != nil {
+			en := r.envWebrtcProbesEnabled
+			if n != nil {
+				en = resolveTriState(n.WebrtcProbesEnabled, en)
+			}
+			r.optional.webrtcGate.Store(en)
+		}
+		if r.optional.rumGate != nil {
+			en := r.envRumCollectionEnabled
+			if n != nil {
+				en = resolveTriState(n.RumCollectionEnabled, en)
+			}
+			r.optional.rumGate.Store(en)
+		}
+		if r.optional.fetchHandler != nil {
+			en := r.envFetchProxyEnabled
+			if n != nil {
+				en = resolveTriState(n.FetchProxyEnabled, en)
+			}
+			r.optional.fetchHandler.SetEnabled(en)
 		}
 	}
 }

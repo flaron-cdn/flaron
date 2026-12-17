@@ -16,10 +16,18 @@
 		DurationInput,
 		FilterableSelect,
 		Modal,
-		PageHeader
+		PageHeader,
+		ToggleSwitch
 	} from '$lib/components';
 	import type { ColumnDef, FacetChip, SelectOption } from '$lib/components';
-	import type { DNSRecord, DNSZone, GeoTarget, NameserverGroup } from '$lib/types';
+	import type {
+		DNSRecord,
+		DNSZone,
+		EdgeNode,
+		GeoRoutingRule,
+		GeoTarget,
+		NameserverGroup
+	} from '$lib/types';
 
 	type RecordRow = DNSRecord & Record<string, unknown> & { _rowKey: string };
 
@@ -36,6 +44,17 @@
 
 	const RECORD_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'SRV', 'NS', 'DYNA'] as const;
 
+	const CONTINENT_OPTIONS: SelectOption[] = [
+		{ value: '', label: 'Any Continent' },
+		{ value: 'AF', label: 'Africa', badge: 'AF' },
+		{ value: 'AN', label: 'Antarctica', badge: 'AN' },
+		{ value: 'AS', label: 'Asia', badge: 'AS' },
+		{ value: 'EU', label: 'Europe', badge: 'EU' },
+		{ value: 'NA', label: 'North America', badge: 'NA' },
+		{ value: 'OC', label: 'Oceania', badge: 'OC' },
+		{ value: 'SA', label: 'South America', badge: 'SA' }
+	];
+
 	interface EditableGeoTarget {
 		datacenter: string;
 		ipsText: string;
@@ -48,6 +67,7 @@
 	let zone = $state<DNSZone | null>(null);
 	let records = $state<RecordRow[]>([]);
 	let nsGroups = $state<NameserverGroup[]>([]);
+	let edges = $state<EdgeNode[]>([]);
 	let loading = $state(true);
 	let notFound = $state(false);
 	let savingZone = $state(false);
@@ -60,9 +80,23 @@
 	let retry = $state(900);
 	let expire = $state(1209600);
 	let minTtl = $state(300);
+	let defaultTtl = $state(0);
+	let defaultDatacenter = $state('');
+	let geoOverrideEnabled = $state(false);
+	let geoOverrideDefaultDc = $state('');
+	let geoOverrideRules = $state<GeoRoutingRule[]>([]);
 	let nsGroup = $state('');
 	let nameserversText = $state('');
 	let zoneInitialSnapshot = $state('');
+
+	let datacenterOptions = $derived<SelectOption[]>([
+		{ value: '', label: 'Inherit Global Default' },
+		...edges.map((e) => ({
+			value: e.id,
+			label: e.id,
+			description: [e.location, e.country, e.continent].filter(Boolean).join(' · ') || undefined
+		}))
+	]);
 
 	let nsGroupOptions = $derived<SelectOption[]>([
 		{ value: '', label: 'None (use custom nameservers)' },
@@ -74,17 +108,36 @@
 		}))
 	]);
 
-	function zoneSnapshot() {
-		return JSON.stringify({
+	function buildZonePayload() {
+		return {
 			primary_ns: primaryNs.trim(),
 			admin_email: adminEmail.trim(),
 			refresh: Number(refresh) || 0,
 			retry: Number(retry) || 0,
 			expire: Number(expire) || 0,
 			min_ttl: Number(minTtl) || 0,
+			default_ttl: Math.max(0, Number(defaultTtl) || 0),
+			default_datacenter: defaultDatacenter.trim(),
+			geo_routing_override: geoOverrideEnabled
+				? {
+						default_datacenter: geoOverrideDefaultDc.trim() || defaultDatacenter.trim(),
+						rules: geoOverrideRules
+							.filter((r) => r.datacenter.trim() !== '')
+							.map((r, idx) => ({
+								continent: (r.continent ?? '').trim().toUpperCase(),
+								country: (r.country ?? '').trim().toUpperCase(),
+								datacenter: r.datacenter.trim(),
+								priority: Number(r.priority) || (idx + 1) * 10
+							}))
+					}
+				: null,
 			nameserver_group: nsGroup.trim(),
-			nameservers: splitLinesOrCommas(nameserversText)
-		});
+			nameservers: nsGroup.trim() ? [] : splitLinesOrCommas(nameserversText)
+		};
+	}
+
+	function zoneSnapshot() {
+		return JSON.stringify(buildZonePayload());
 	}
 
 	let zoneDirty = $derived(zoneInitialSnapshot !== '' && zoneSnapshot() !== zoneInitialSnapshot);
@@ -97,9 +150,37 @@
 		retry = z.retry ?? 900;
 		expire = z.expire ?? 1209600;
 		minTtl = z.min_ttl ?? 300;
+		defaultTtl = z.default_ttl ?? 0;
+		defaultDatacenter = z.default_datacenter ?? '';
+		if (z.geo_routing_override && ((z.geo_routing_override.rules?.length ?? 0) > 0 || z.geo_routing_override.default_datacenter)) {
+			geoOverrideEnabled = true;
+			geoOverrideDefaultDc = z.geo_routing_override.default_datacenter ?? '';
+			geoOverrideRules = (z.geo_routing_override.rules ?? []).map((r) => ({
+				continent: r.continent ?? '',
+				country: r.country ?? '',
+				datacenter: r.datacenter ?? '',
+				priority: r.priority ?? 10
+			}));
+		} else {
+			geoOverrideEnabled = false;
+			geoOverrideDefaultDc = '';
+			geoOverrideRules = [];
+		}
 		nsGroup = z.nameserver_group ?? '';
 		nameserversText = joinLines(z.nameservers);
 		zoneInitialSnapshot = zoneSnapshot();
+	}
+
+	function addZoneGeoRule() {
+		const nextPriority = (geoOverrideRules.length + 1) * 10;
+		geoOverrideRules = [
+			...geoOverrideRules,
+			{ continent: '', country: '', datacenter: edges[0]?.id ?? '', priority: nextPriority }
+		];
+	}
+
+	function removeZoneGeoRule(index: number) {
+		geoOverrideRules = geoOverrideRules.filter((_, i) => i !== index);
 	}
 
 	// Record create/edit modal state
@@ -125,11 +206,13 @@
 		loading = true;
 		notFound = false;
 		try {
-			const [z, recs, groups] = await Promise.all([
+			const [z, recs, groups, edgeList] = await Promise.all([
 				api.get<DNSZone>(`/api/v1/dns/zones/${enc(zoneName)}`),
 				api.get<DNSRecord[]>(`/api/v1/dns/zones/${enc(zoneName)}/records`),
-				api.get<NameserverGroup[]>('/api/v1/nameservers').catch(() => [] as NameserverGroup[])
+				api.get<NameserverGroup[]>('/api/v1/nameservers').catch(() => [] as NameserverGroup[]),
+				api.get<EdgeNode[]>('/api/v1/edges').catch(() => [] as EdgeNode[])
 			]);
+			edges = edgeList ?? [];
 			applyZone(z);
 			records = (recs ?? []).map((r, idx) => ({
 				...r,
@@ -154,18 +237,12 @@
 	async function handleSaveZone() {
 		savingZone = true;
 		try {
-			const updated = await api.patch<DNSZone>(`/api/v1/dns/zones/${enc(zoneName)}`, {
-				primary_ns: primaryNs.trim(),
-				admin_email: adminEmail.trim(),
-				refresh: Number(refresh),
-				retry: Number(retry),
-				expire: Number(expire),
-				min_ttl: Number(minTtl),
-				nameserver_group: nsGroup.trim(),
-				nameservers: nsGroup.trim() ? [] : splitLinesOrCommas(nameserversText)
-			});
+			const updated = await api.patch<DNSZone>(
+				`/api/v1/dns/zones/${enc(zoneName)}`,
+				buildZonePayload()
+			);
 			applyZone(updated);
-			toastStore.success(`Zone "${zoneName}" SOA & nameserver settings saved.`);
+			toastStore.success(`Zone "${zoneName}" SOA, nameserver, and geo settings saved.`);
 		} catch (err) {
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to update zone');
 		} finally {
@@ -198,7 +275,7 @@
 		recError = '';
 		recName = '@';
 		recType = 'A';
-		recTtl = zone?.min_ttl || 300;
+		recTtl = zone?.default_ttl || zone?.min_ttl || 300;
 		recValue = '';
 		recPriority = 10;
 		recExchange = '';
@@ -429,6 +506,15 @@
 			{#if zone?.nameserver_group}
 				<Badge variant="neutral" mono>NS Group: {zone.nameserver_group}</Badge>
 			{/if}
+			{#if zone?.default_ttl && zone.default_ttl > 0}
+				<Badge variant="neutral" mono>Default TTL: {zone.default_ttl}s</Badge>
+			{/if}
+			{#if zone?.default_datacenter}
+				<Badge variant="primary" mono>Fallback DC: {zone.default_datacenter}</Badge>
+			{/if}
+			{#if zone?.geo_routing_override}
+				<Badge variant="primary">Custom Geo Policy ({zone.geo_routing_override.rules?.length ?? 0})</Badge>
+			{/if}
 		{/snippet}
 		{#snippet actions()}
 			{#if !loading && !notFound}
@@ -457,9 +543,15 @@
 		</div>
 	{:else}
 		<CollapsibleSection
-			title="Zone SOA & Nameserver Settings"
-			subtitle="Configure authoritative nameservers, primary NS, hostmaster email, and SOA timers."
-			summary={nsGroup ? `NS Group: ${nsGroup}` : `${splitLinesOrCommas(nameserversText).length} custom NS`}
+			title="Zone SOA, Nameservers & Geo Defaults"
+			subtitle="Configure authoritative nameservers, SOA timers, per-zone default TTL, fallback datacenter, and optional Geo-Routing policy override."
+			summary={[
+				nsGroup ? `NS Group: ${nsGroup}` : `${splitLinesOrCommas(nameserversText).length} custom NS`,
+				defaultTtl > 0 ? `TTL ${defaultTtl}s` : '',
+				geoOverrideEnabled ? `Geo Override (${geoOverrideRules.length})` : defaultDatacenter ? `DC: ${defaultDatacenter}` : ''
+			]
+				.filter(Boolean)
+				.join(' · ')}
 			bind:open={zoneSettingsOpen}
 		>
 			{#snippet actions()}
@@ -500,7 +592,7 @@
 					<DurationInput id="edit-refresh" label="Refresh" defaultUnit="h" bind:value={refresh} />
 					<DurationInput id="edit-retry" label="Retry" defaultUnit="m" bind:value={retry} />
 					<DurationInput id="edit-expire" label="Expire" defaultUnit="d" bind:value={expire} />
-					<DurationInput id="edit-minttl" label="Min TTL" defaultUnit="m" bind:value={minTtl} />
+					<DurationInput id="edit-minttl" label="Min TTL (SOA)" defaultUnit="m" bind:value={minTtl} />
 				</div>
 
 				{#if !nsGroup}
@@ -515,6 +607,133 @@
 						></textarea>
 					</div>
 				{/if}
+
+				<!-- Per-Zone DNS & Geo-Routing Overrides -->
+				<div class="space-y-4 border-t pt-4" style="border-color: var(--border);">
+					<h3 class="text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
+						Per-Zone TTL &amp; Geo-Routing Overrides
+					</h3>
+
+					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+						<DurationInput
+							id="edit-default-ttl"
+							label="Zone Default Record TTL"
+							defaultUnit="m"
+							min={0}
+							hint="0 = inherit cluster default TTL from Settings."
+							bind:value={defaultTtl}
+						/>
+						<div>
+							<label class="label" for="edit-default-dc">Default Fallback Datacenter</label>
+							<FilterableSelect
+								id="edit-default-dc"
+								mono
+								allowCustom
+								clearable
+								customLabel="Use custom datacenter"
+								placeholder="Inherit global Geo-Routing default"
+								options={datacenterOptions}
+								bind:value={defaultDatacenter}
+							/>
+							<p class="field-hint">Optional zone-level fallback edge node / datacenter for DYNA lookups.</p>
+						</div>
+					</div>
+
+					<ToggleSwitch
+						id="edit-geo-override"
+						label="Override Global Geo-Routing Policy for This Zone"
+						description="Define custom continent/country routing rules scoped exclusively to this DNS zone."
+						compact
+						bind:checked={geoOverrideEnabled}
+					/>
+
+					{#if geoOverrideEnabled}
+						<div class="space-y-3 rounded-lg border p-3.5" style="border-color: var(--border); background: var(--bg-raised);">
+							<div class="flex flex-wrap items-end justify-between gap-3">
+								<div class="min-w-0 flex-1 max-w-sm">
+									<label class="label" for="edit-geo-ov-dc">Override Fallback Datacenter</label>
+									<FilterableSelect
+										id="edit-geo-ov-dc"
+										size="sm"
+										mono
+										allowCustom
+										clearable
+										options={datacenterOptions}
+										placeholder="Fallback datacenter for unmatched regions"
+										bind:value={geoOverrideDefaultDc}
+									/>
+								</div>
+								<button type="button" class="btn btn-sm btn-secondary" onclick={addZoneGeoRule}>
+									<Plus class="h-3.5 w-3.5" />
+									Add Routing Rule
+								</button>
+							</div>
+
+							{#if geoOverrideRules.length === 0}
+								<p class="text-xs" style="color: var(--text-muted);">
+									No per-zone rules added yet. Add a rule to route specific continents or countries to a preferred edge datacenter.
+								</p>
+							{:else}
+								<div class="space-y-2">
+									{#each geoOverrideRules as rule, idx (idx)}
+										<div class="grid grid-cols-1 items-end gap-2 sm:grid-cols-12">
+											<div class="sm:col-span-3">
+												<label class="label" for="zgeo-cont-{idx}">Continent</label>
+												<FilterableSelect
+													id="zgeo-cont-{idx}"
+													size="sm"
+													options={CONTINENT_OPTIONS}
+													bind:value={rule.continent}
+												/>
+											</div>
+											<div class="sm:col-span-2">
+												<label class="label" for="zgeo-ctry-{idx}">Country</label>
+												<input
+													id="zgeo-ctry-{idx}"
+													class="input font-mono text-xs uppercase"
+													maxlength="2"
+													placeholder="US"
+													bind:value={rule.country}
+												/>
+											</div>
+											<div class="sm:col-span-4">
+												<label class="label" for="zgeo-dc-{idx}">Target Datacenter</label>
+												<FilterableSelect
+													id="zgeo-dc-{idx}"
+													size="sm"
+													mono
+													allowCustom
+													options={datacenterOptions.filter((o) => o.value !== '')}
+													placeholder="edge-eu-1"
+													bind:value={rule.datacenter}
+												/>
+											</div>
+											<div class="sm:col-span-2">
+												<label class="label" for="zgeo-prio-{idx}">Priority</label>
+												<input
+													id="zgeo-prio-{idx}"
+													type="number"
+													class="input font-mono text-xs"
+													bind:value={rule.priority}
+												/>
+											</div>
+											<div class="text-right sm:col-span-1">
+												<button
+													type="button"
+													class="btn btn-sm btn-danger-ghost !px-1.5"
+													aria-label="Remove zone geo rule {idx + 1}"
+													onclick={() => removeZoneGeoRule(idx)}
+												>
+													<Trash2 class="h-3.5 w-3.5" />
+												</button>
+											</div>
+										</div>
+									{/each}
+								</div>
+							{/if}
+						</div>
+					{/if}
+				</div>
 			</div>
 		</CollapsibleSection>
 

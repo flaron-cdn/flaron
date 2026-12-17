@@ -2,9 +2,14 @@ package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
+
+	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 )
 
 const (
@@ -17,6 +22,8 @@ type HealthCheckConfig struct {
 	Interval         time.Duration
 	Timeout          time.Duration
 	FailureThreshold int
+	HostHeader       string
+	TLSOpts          OriginTLSOptions
 }
 
 type originCheck struct {
@@ -25,16 +32,22 @@ type originCheck struct {
 	interval         time.Duration
 	timeout          time.Duration
 	failureThreshold int
+	hostHeader       string
+	tlsOpts          OriginTLSOptions
 	lastChecked      time.Time
 	healthy          bool
 	failures         int
 }
 
 type HealthChecker struct {
-	mu      sync.RWMutex
-	cfg     HealthCheckConfig
-	client  *http.Client
-	origins map[string]*originCheck
+	mu           sync.RWMutex
+	cfg          HealthCheckConfig
+	client       *http.Client
+	trustStore   *OriginCATrustStore
+	transports   sync.Map // map[string]*http.Transport
+	origins      map[string]*originCheck
+	enabled      bool
+	enabledValid bool
 }
 
 func NewHealthChecker(cfg HealthCheckConfig) *HealthChecker {
@@ -52,9 +65,46 @@ func NewHealthChecker(cfg HealthCheckConfig) *HealthChecker {
 		cfg: cfg,
 		client: &http.Client{
 			Timeout: cfg.Timeout,
+			Transport: &http.Transport{
+				Proxy: nil,
+			},
 		},
 		origins: make(map[string]*originCheck),
+		enabled: true,
 	}
+}
+
+// SetOriginCATrust wires the cluster OriginCATrustStore into HTTPS health check
+// probes and flushes cached probe transports whenever trusted CAs reload.
+func (hc *HealthChecker) SetOriginCATrust(trust *OriginCATrustStore) {
+	hc.mu.Lock()
+	hc.trustStore = trust
+	hc.mu.Unlock()
+	if trust != nil {
+		trust.AddOnChange(hc.ClearTransports)
+	}
+	hc.ClearTransports()
+}
+
+// ClearTransports evicts all cached probe transports so CA/origin TLS changes
+// take effect on the very next health check probe.
+func (hc *HealthChecker) ClearTransports() {
+	hc.transports.Range(func(k, v any) bool {
+		hc.transports.Delete(k)
+		if tr, ok := v.(*http.Transport); ok && tr != nil {
+			tr.CloseIdleConnections()
+		}
+		return true
+	})
+}
+
+// SetEnabled toggles whether health probes mark origins unhealthy (when false,
+// IsHealthy returns true and probes are skipped).
+func (hc *HealthChecker) SetEnabled(enabled bool) {
+	hc.mu.Lock()
+	hc.enabled = enabled
+	hc.enabledValid = true
+	hc.mu.Unlock()
 }
 
 func (hc *HealthChecker) AddOrigin(name, healthURL string) {
@@ -72,6 +122,8 @@ func (hc *HealthChecker) AddOriginWithConfig(name, healthURL string, cfg HealthC
 		existing.interval = cfg.Interval
 		existing.timeout = cfg.Timeout
 		existing.failureThreshold = cfg.FailureThreshold
+		existing.hostHeader = cfg.HostHeader
+		existing.tlsOpts = cfg.TLSOpts
 		return
 	}
 	hc.origins[name] = &originCheck{
@@ -80,6 +132,8 @@ func (hc *HealthChecker) AddOriginWithConfig(name, healthURL string, cfg HealthC
 		interval:         cfg.Interval,
 		timeout:          cfg.Timeout,
 		failureThreshold: cfg.FailureThreshold,
+		hostHeader:       cfg.HostHeader,
+		tlsOpts:          cfg.TLSOpts,
 		healthy:          true,
 	}
 }
@@ -105,6 +159,9 @@ func (hc *HealthChecker) SetDefaultInterval(d time.Duration) {
 func (hc *HealthChecker) IsHealthy(name string) bool {
 	hc.mu.RLock()
 	defer hc.mu.RUnlock()
+	if hc.enabledValid && !hc.enabled {
+		return true
+	}
 	oc, ok := hc.origins[name]
 	if !ok {
 		return true
@@ -149,14 +206,20 @@ func (hc *HealthChecker) Start(ctx context.Context) {
 }
 
 type probeTask struct {
-	name    string
-	url     string
-	timeout time.Duration
+	name       string
+	url        string
+	timeout    time.Duration
+	hostHeader string
+	tlsOpts    OriginTLSOptions
 }
 
 func (hc *HealthChecker) checkDue(ctx context.Context, forceAll bool) {
 	now := time.Now()
 	hc.mu.Lock()
+	if hc.enabledValid && !hc.enabled {
+		hc.mu.Unlock()
+		return
+	}
 	defaultInterval := hc.cfg.Interval
 	defaultTimeout := hc.cfg.Timeout
 	tasks := make([]probeTask, 0, len(hc.origins))
@@ -173,29 +236,78 @@ func (hc *HealthChecker) checkDue(ctx context.Context, forceAll bool) {
 			to = defaultTimeout
 		}
 		oc.lastChecked = now
-		tasks = append(tasks, probeTask{name: oc.name, url: oc.url, timeout: to})
+		tasks = append(tasks, probeTask{
+			name:       oc.name,
+			url:        oc.url,
+			timeout:    to,
+			hostHeader: oc.hostHeader,
+			tlsOpts:    oc.tlsOpts,
+		})
 	}
 	hc.mu.Unlock()
 
 	for _, t := range tasks {
-		healthy := hc.probe(ctx, t.url, t.timeout)
+		healthy := hc.probe(ctx, t)
 		hc.updateStatus(t.name, healthy)
 	}
 }
 
-func (hc *HealthChecker) probe(ctx context.Context, url string, timeout time.Duration) bool {
+func (hc *HealthChecker) probeClientFor(rawURL string, opts OriginTLSOptions) *http.Client {
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return hc.client
+	}
+	hc.mu.RLock()
+	trust := hc.trustStore
+	hc.mu.RUnlock()
+	if trust == nil && opts.VerifyMode == pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_UNSPECIFIED && opts.ServerName == "" {
+		return hc.client
+	}
+	if opts.OriginHost == "" {
+		opts.OriginHost = u.Host
+	}
+	caKey, _ := canonicalCAIDsKey(opts.TrustedCAIDs)
+	cacheKey := opts.OriginHost + "|" + opts.ServerName + "|" + opts.VerifyMode.String() + "|" + opts.CATrustPolicy.String() + "|" + caKey
+	if cached, ok := hc.transports.Load(cacheKey); ok {
+		return &http.Client{Transport: cached.(*http.Transport)}
+	}
+	var tlsCfg *tls.Config
+	if trust != nil {
+		tlsCfg = trust.TLSConfigForOrigin(opts)
+	} else {
+		tlsCfg = &tls.Config{
+			ServerName:         opts.ServerName,
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: opts.VerifyMode == pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_INSECURE || opts.VerifyMode == pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_PERMISSIVE_WARN, //nolint:gosec // explicitly configured per origin
+		}
+	}
+	tr := &http.Transport{
+		Proxy:               nil,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     60 * time.Second,
+		TLSClientConfig:     tlsCfg,
+	}
+	actual, _ := hc.transports.LoadOrStore(cacheKey, tr)
+	return &http.Client{Transport: actual.(*http.Transport)}
+}
+
+func (hc *HealthChecker) probe(ctx context.Context, t probeTask) bool {
 	probeCtx := ctx
 	var cancel context.CancelFunc
-	if timeout > 0 {
-		probeCtx, cancel = context.WithTimeout(ctx, timeout)
+	if t.timeout > 0 {
+		probeCtx, cancel = context.WithTimeout(ctx, t.timeout)
 		defer cancel()
 	}
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, t.url, nil)
 	if err != nil {
 		return false
 	}
+	if t.hostHeader != "" {
+		req.Host = t.hostHeader
+	}
 
-	resp, err := hc.client.Do(req)
+	client := hc.probeClientFor(t.url, t.tlsOpts)
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}

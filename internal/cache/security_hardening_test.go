@@ -211,3 +211,66 @@ func TestSecurity_CleanRevalidateRequestDropsUnkeyedHeaders(t *testing.T) {
 		t.Fatalf("keyed headers missing from background SWR request: %+v", bg.Header)
 	}
 }
+
+func TestCache_SetLimitsLiveEvictionAndGlobalEnabled(t *testing.T) {
+	c := New(Config{
+		MaxTotalSize: 4096,
+		MaxEntrySize: 1024,
+	})
+	defer c.Close()
+
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/css")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_, _ = w.Write(make([]byte, 512))
+	})
+	h := wrapWithPipeline(c, alwaysEnabledChecker{}, origin)
+
+	// Populate 4 entries of 512 bytes each (2048 bytes total).
+	for _, p := range []string{"/a.css", "/b.css", "/c.css", "/d.css"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://site.example.com"+p, nil))
+		if rec.Header().Get(headerCacheStatus) != statusMISS {
+			t.Fatalf("prime %s: want MISS, got %q", p, rec.Header().Get(headerCacheStatus))
+		}
+	}
+	if c.CurrentSize() != 2048 || c.Len() != 4 {
+		t.Fatalf("expected 4 entries / 2048 bytes, got %d / %d", c.Len(), c.CurrentSize())
+	}
+
+	// Shrink MaxTotalSize to 1024 -> immediately evicts 2 oldest LRU entries.
+	c.SetLimits(1024, 1024)
+	if c.CurrentSize() > 1024 || c.Len() != 2 {
+		t.Fatalf("after SetLimits(1024, 1024): expected <=1024 bytes / 2 entries, got %d / %d", c.CurrentSize(), c.Len())
+	}
+	if tot, ent := c.Limits(); tot != 1024 || ent != 1024 {
+		t.Fatalf("Limits() = (%d, %d), want (1024, 1024)", tot, ent)
+	}
+
+	// Shrink MaxEntrySize below 512 -> immediately evicts remaining 512-byte entries.
+	c.SetLimits(1024, 256)
+	if c.Len() != 0 || c.CurrentSize() != 0 {
+		t.Fatalf("after SetLimits(1024, 256): expected 0 entries, got %d (%d bytes)", c.Len(), c.CurrentSize())
+	}
+
+	// Restore larger limits and verify GlobalEnabled toggle.
+	c.SetLimits(4096, 1024)
+	c.SetGlobalEnabled(false)
+	if c.GlobalEnabled() {
+		t.Fatal("expected GlobalEnabled=false")
+	}
+	recBypass := httptest.NewRecorder()
+	h.ServeHTTP(recBypass, httptest.NewRequest(http.MethodGet, "https://site.example.com/a.css", nil))
+	if got := recBypass.Header().Get(headerCacheStatus); got != statusBYPASS {
+		t.Fatalf("with GlobalEnabled=false: want BYPASS, got %q", got)
+	}
+
+	c.SetGlobalEnabled(true)
+	recMiss := httptest.NewRecorder()
+	h.ServeHTTP(recMiss, httptest.NewRequest(http.MethodGet, "https://site.example.com/a.css", nil))
+	recHit := httptest.NewRecorder()
+	h.ServeHTTP(recHit, httptest.NewRequest(http.MethodGet, "https://site.example.com/a.css", nil))
+	if recMiss.Header().Get(headerCacheStatus) != statusMISS || recHit.Header().Get(headerCacheStatus) != statusHIT {
+		t.Fatalf("after re-enabling cache: miss=%q hit=%q", recMiss.Header().Get(headerCacheStatus), recHit.Header().Get(headerCacheStatus))
+	}
+}

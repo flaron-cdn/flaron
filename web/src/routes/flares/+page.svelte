@@ -5,7 +5,7 @@
 	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
-	import { formatBytes, formatDateTime } from '$lib/format';
+	import { formatBytes, formatDateTime, joinLines, splitLinesOrCommas } from '$lib/format';
 	import {
 		Badge,
 		ByteInput,
@@ -53,6 +53,8 @@
 		max_concurrent?: number;
 		pool_min?: number;
 		pool_max?: number;
+		fetch_allowed_hosts?: string[];
+		fetch_max_response_bytes?: number;
 	}
 
 	interface FlareRow extends Record<string, unknown> {
@@ -127,6 +129,8 @@
 	let limMaxConcurrent = $state(0);
 	let limPoolMin = $state(0);
 	let limPoolMax = $state(0);
+	let limFetchAllowedHostsText = $state('');
+	let limFetchMaxResponseBytes = $state(0);
 
 	let domainOptions = $derived<SelectOption[]>(
 		domains.map((d) => ({ value: d.domain, label: d.domain }))
@@ -224,6 +228,8 @@
 			limMaxConcurrent = 0;
 			limPoolMin = 0;
 			limPoolMax = 0;
+			limFetchAllowedHostsText = '';
+			limFetchMaxResponseBytes = 0;
 		}
 	}
 
@@ -253,6 +259,8 @@
 		limMaxSnowflakePer = 0;
 		limPoolMin = 0;
 		limPoolMax = 0;
+		limFetchAllowedHostsText = '';
+		limFetchMaxResponseBytes = 0;
 		permsOpen = false;
 		envOpen = false;
 		limitsOpen = false;
@@ -303,6 +311,8 @@
 		limMaxConcurrent = l.max_concurrent ?? 0;
 		limPoolMin = l.pool_min ?? 0;
 		limPoolMax = l.pool_max ?? 0;
+		limFetchAllowedHostsText = joinLines(l.fetch_allowed_hosts);
+		limFetchMaxResponseBytes = l.fetch_max_response_bytes ?? 0;
 
 		permsOpen = false;
 		envOpen = false;
@@ -379,7 +389,9 @@
 				max_snowflake_per: Number(limMaxSnowflakePer) || 0,
 				max_concurrent: Number(limMaxConcurrent) || 0,
 				pool_min: Number(limPoolMin) || 0,
-				pool_max: Number(limPoolMax) || 0
+				pool_max: Number(limPoolMax) || 0,
+				fetch_allowed_hosts: splitLinesOrCommas(limFetchAllowedHostsText),
+				fetch_max_response_bytes: Math.max(0, Number(limFetchMaxResponseBytes) || 0)
 			}
 		};
 
@@ -542,6 +554,12 @@
 					{/if}
 					{#if row.allowed_secrets?.length}
 						<Badge variant="neutral">{row.allowed_secrets.length} secret(s)</Badge>
+					{/if}
+					{#if row.limits?.fetch_allowed_hosts?.length}
+						<Badge variant="neutral" mono>fetch:{row.limits.fetch_allowed_hosts.length} host(s)</Badge>
+					{/if}
+					{#if row.limits?.fetch_max_response_bytes && row.limits.fetch_max_response_bytes > 0}
+						<Badge variant="neutral" mono>fetch≤{formatBytes(row.limits.fetch_max_response_bytes)}</Badge>
 					{/if}
 				</div>
 			</td>
@@ -912,6 +930,33 @@
 					<div>
 						<label class="label" for="lim-pmax">Warm Pool Max</label>
 						<input id="lim-pmax" type="number" class="input font-mono text-xs" bind:value={limPoolMax} />
+					</div>
+				</div>
+
+				<div class="space-y-3 border-t pt-4" style="border-color: var(--border);">
+					<h4 class="text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
+						Outbound Fetch Proxy Limits
+					</h4>
+					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+						<div>
+							<label class="label" for="lim-fetch-hosts">Allowed Fetch Hosts</label>
+							<textarea
+								id="lim-fetch-hosts"
+								rows="3"
+								class="textarea font-mono text-xs"
+								placeholder="api.example.com&#10;*.cdn.example.com"
+								bind:value={limFetchAllowedHostsText}
+							></textarea>
+							<p class="field-hint">Leave empty to inherit cluster fetch allowlist. Narrowly scopes outbound hosts this function may fetch.</p>
+						</div>
+						<ByteInput
+							id="lim-fetch-max"
+							label="Max Fetch Response Size"
+							defaultUnit="MiB"
+							allowZeroDefault
+							hint="0 = inherit node & cluster fetch ceiling."
+							bind:value={limFetchMaxResponseBytes}
+						/>
 					</div>
 				</div>
 			</div>
