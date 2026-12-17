@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -902,8 +903,46 @@ func (h *Handler) targetEdgeGeo(t *pb.GeoTarget) (countries, continents []string
 		if n.Continent != "" {
 			continents = []string{n.Continent}
 		}
+		return countries, continents
+	}
+	if len(t.Ips) > 0 {
+		ipToNode := h.edgeNodeByIP()
+		for _, rawIP := range t.Ips {
+			addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+			if err != nil {
+				continue
+			}
+			if n, ok := ipToNode[addr.Unmap()]; ok && n != nil {
+				if n.Country != "" {
+					countries = append(countries, n.Country)
+				}
+				if n.Continent != "" {
+					continents = append(continents, n.Continent)
+				}
+				if len(countries) > 0 || len(continents) > 0 {
+					return countries, continents
+				}
+			}
+		}
 	}
 	return countries, continents
+}
+
+func (h *Handler) edgeNodeByIP() map[netip.Addr]*pb.EdgeNode {
+	nodes := h.store.ListEdgeNodes()
+	m := make(map[netip.Addr]*pb.EdgeNode, len(nodes)*2)
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		if addr, err := netip.ParseAddr(strings.TrimSpace(n.PublicIp)); err == nil {
+			m[addr.Unmap()] = n
+		}
+		if addr6, err := netip.ParseAddr(strings.TrimSpace(n.PublicIpv6)); err == nil {
+			m[addr6.Unmap()] = n
+		}
+	}
+	return m
 }
 
 func hasStringFold(list []string, target string) bool {
@@ -1095,14 +1134,15 @@ func (h *Handler) filterSovereignTargets(targets []*pb.GeoTarget, fallbackIPs []
 		return targets, fallbackIPs, false
 	}
 	policy := eff.Policy
+	ipToNode := h.edgeNodeByIP()
 
 	filtered := make([]*pb.GeoTarget, 0, len(targets))
 	for _, t := range targets {
 		if t == nil {
 			continue
 		}
-		if h.geoTargetAllowedBySovereignty(policy, t) {
-			filtered = append(filtered, t)
+		if kept := h.filterGeoTargetBySovereignty(policy, t, ipToNode); kept != nil {
+			filtered = append(filtered, kept)
 		}
 	}
 
@@ -1110,50 +1150,99 @@ func (h *Handler) filterSovereignTargets(targets []*pb.GeoTarget, fallbackIPs []
 		return filtered, nil, true
 	}
 
-	// Strip any fallback IP belonging to an excluded registered EdgeNode so
-	// failover answers never leak a non-compliant PoP.
-	excludedIPs := make(map[string]struct{})
-	for _, n := range h.store.ListEdgeNodes() {
-		if n == nil || config.AllowsNode(policy, n) {
-			continue
-		}
-		if ip := net.ParseIP(strings.TrimSpace(n.PublicIp)); ip != nil {
-			excludedIPs[ip.String()] = struct{}{}
-		}
-		if ip6 := net.ParseIP(strings.TrimSpace(n.PublicIpv6)); ip6 != nil {
-			excludedIPs[ip6.String()] = struct{}{}
-		}
-	}
-	if len(excludedIPs) == 0 {
-		return filtered, fallbackIPs, true
-	}
-
 	safeFallback := make([]string, 0, len(fallbackIPs))
 	for _, raw := range fallbackIPs {
-		ip := net.ParseIP(strings.TrimSpace(raw))
-		if ip != nil {
-			if _, blocked := excludedIPs[ip.String()]; blocked {
+		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil {
+			continue
+		}
+		norm := addr.Unmap()
+		if n, found := ipToNode[norm]; found {
+			if config.AllowsNode(policy, n) {
+				safeFallback = append(safeFallback, raw)
+			}
+			continue
+		}
+		if h.geo != nil {
+			if g := h.geo.Lookup(net.IP(norm.AsSlice())); g != nil && (g.CountryCode != "" || g.Continent != "") {
+				if config.AllowsNode(policy, &pb.EdgeNode{Country: g.CountryCode, Continent: g.Continent}) {
+					safeFallback = append(safeFallback, raw)
+				}
 				continue
 			}
 		}
-		safeFallback = append(safeFallback, raw)
+		if config.AllowsNode(policy, nil) {
+			safeFallback = append(safeFallback, raw)
+		}
 	}
 	return filtered, safeFallback, true
 }
 
-func (h *Handler) geoTargetAllowedBySovereignty(policy *pb.EdgeSovereigntyPolicy, t *pb.GeoTarget) bool {
+// filterGeoTargetBySovereignty evaluates a single GeoTarget against policy.
+//  1. Exact EdgeNode.Id match via GetEdgeNode(t.Datacenter).
+//  2. For legacy/static DC labels (e.g. "toronto"/"sydney") that do not match an
+//     EdgeNode.Id directly, resolves each IP in t.Ips against registered EdgeNode
+//     public IPv4/IPv6 addresses (falling back to GeoIP lookup or target tags),
+//     returning a shallow copy containing only compliant IPs (or nil if none).
+func (h *Handler) filterGeoTargetBySovereignty(policy *pb.EdgeSovereigntyPolicy, t *pb.GeoTarget, ipToNode map[netip.Addr]*pb.EdgeNode) *pb.GeoTarget {
 	if node, ok := h.store.GetEdgeNode(t.Datacenter); ok && node != nil {
-		return config.AllowsNode(policy, node)
+		if config.AllowsNode(policy, node) {
+			return t
+		}
+		return nil
 	}
-	// Static custom GeoTarget not backed by an EdgeNode: evaluate using its
-	// Datacenter ID and any declared Countries/Continents tags.
+
+	if len(t.Ips) == 0 {
+		if h.geoTargetTagsAllowedBySovereignty(policy, t) {
+			return t
+		}
+		return nil
+	}
+
+	keptIPs := make([]string, 0, len(t.Ips))
+	for _, rawIP := range t.Ips {
+		addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+		if err != nil {
+			continue
+		}
+		norm := addr.Unmap()
+		if n, found := ipToNode[norm]; found {
+			if config.AllowsNode(policy, n) {
+				keptIPs = append(keptIPs, rawIP)
+			}
+			continue
+		}
+		if h.geo != nil {
+			if g := h.geo.Lookup(net.IP(norm.AsSlice())); g != nil && (g.CountryCode != "" || g.Continent != "") {
+				if config.AllowsNode(policy, &pb.EdgeNode{Id: t.Datacenter, Country: g.CountryCode, Continent: g.Continent}) {
+					keptIPs = append(keptIPs, rawIP)
+				}
+				continue
+			}
+		}
+		if h.geoTargetTagsAllowedBySovereignty(policy, t) {
+			keptIPs = append(keptIPs, rawIP)
+		}
+	}
+	if len(keptIPs) == 0 {
+		return nil
+	}
+	if len(keptIPs) == len(t.Ips) {
+		return t
+	}
+	return &pb.GeoTarget{
+		Datacenter: t.Datacenter,
+		Ips:        keptIPs,
+		Continents: t.Continents,
+		Countries:  t.Countries,
+	}
+}
+
+func (h *Handler) geoTargetTagsAllowedBySovereignty(policy *pb.EdgeSovereigntyPolicy, t *pb.GeoTarget) bool {
 	synth := &pb.EdgeNode{Id: t.Datacenter}
 	if len(t.Countries) == 0 && len(t.Continents) == 0 {
 		return config.AllowsNode(policy, synth)
 	}
-	// Check every declared country/continent combination:
-	// - In ALLOW mode, allow if Datacenter ID or any tag matches.
-	// - In DENY mode, deny if Datacenter ID or any tag matches.
 	if policy.Mode == pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_ALLOW {
 		if config.AllowsNode(policy, synth) {
 			return true

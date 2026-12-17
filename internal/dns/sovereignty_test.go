@@ -100,3 +100,110 @@ func TestSovereignty_GeoDNS_DenyCountryInheritanceAndFallbackSanitization(t *tes
 		t.Fatalf("expected zero-compliant domain to fail closed with 0 answers, got %v", rEmpty.Answer)
 	}
 }
+
+func TestSovereignty_LegacyStaticDCLabels_ResolveByEdgeNodeIP(t *testing.T) {
+	store := config.NewStore()
+	// Registered EdgeNodes with canonical IDs (edge-yyz, edge-syd, edge-nyc).
+	store.SetEdgeNode(&pb.EdgeNode{
+		Id: "edge-yyz", PublicIp: "198.51.100.10", PublicIpv6: "2001:db8::10", Country: "CA", Continent: "NA",
+	})
+	store.SetEdgeNode(&pb.EdgeNode{
+		Id: "edge-syd", PublicIp: "198.51.100.20", PublicIpv6: "2001:db8::20", Country: "AU", Continent: "OC",
+	})
+	store.SetEdgeNode(&pb.EdgeNode{
+		Id: "edge-nyc", PublicIp: "198.51.100.30", PublicIpv6: "2001:db8::30", Country: "US", Continent: "NA",
+	})
+
+	store.SetDNSZone(&pb.ZoneConfig{
+		Zone:      "legacy.example.com",
+		PrimaryNs: "ns1.legacy.example.com",
+		MinTtl:    60,
+	})
+	store.SetDomain(&pb.DomainConfig{
+		Domain: "legacy.example.com",
+		Sovereignty: &pb.EdgeSovereigntyPolicy{
+			Mode:                 pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_DENY,
+			Countries:            []string{"US"},
+			StrictCertResidency:  true,
+			FailClosedUnknownGeo: true,
+		},
+	})
+	// Legacy migrated apex DYNA record using human city labels ("toronto", "sydney",
+	// "newyork") and NO countries/continents tags — only the registered EdgeNode IPs!
+	store.SetDNSRecord(&pb.DNSRecord{
+		Zone: "legacy.example.com", Name: "@", Type: pb.DNSRecordType_DYNA, Ttl: 60,
+		Rdata: &pb.DNSRecord_Dyna{Dyna: &pb.DYNARecord{
+			Targets: []*pb.GeoTarget{
+				{Datacenter: "newyork", Ips: []string{"198.51.100.30", "2001:db8::30"}},
+				{Datacenter: "toronto", Ips: []string{"198.51.100.10", "2001:db8::10"}},
+				{Datacenter: "sydney", Ips: []string{"198.51.100.20", "2001:db8::20"}},
+			},
+			FallbackIps: []string{"198.51.100.30", "198.51.100.20"},
+		}},
+	})
+
+	geo := NewStaticGeo(map[string]*GeoResult{
+		"203.0.113.10": {CountryCode: "US", Continent: "NA"},
+		"203.0.113.20": {CountryCode: "AU", Continent: "OC"},
+	})
+	h := NewHandler(store, geo, slog.Default())
+
+	askECS := func(qtype uint16, clientIP string) *dns.Msg {
+		req := new(dns.Msg)
+		req.SetQuestion("legacy.example.com.", qtype)
+		req.SetEdns0(1232, false)
+		req.IsEdns0().Option = append(req.IsEdns0().Option, &dns.EDNS0_SUBNET{
+			Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: net.ParseIP(clientIP),
+		})
+		w := &captureResponseWriter{
+			local:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 53},
+			remote: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 53000},
+		}
+		h.ServeDNS(w, req)
+		return w.msgs[0]
+	}
+
+	// 1. US ECS visitor -> "newyork" excluded via EdgeNode IP match, steered cleanly to "toronto" (CA/NA)!
+	rUSA := askECS(dns.TypeA, "203.0.113.10")
+	if len(rUSA.Answer) != 1 || rUSA.Answer[0].(*dns.A).A.String() != "198.51.100.10" {
+		t.Fatalf("US ECS A: want toronto 198.51.100.10 (zero US IPs), got %v", rUSA.Answer)
+	}
+	rUSAAAA := askECS(dns.TypeAAAA, "203.0.113.10")
+	if len(rUSAAAA.Answer) != 1 || rUSAAAA.Answer[0].(*dns.AAAA).AAAA.String() != "2001:db8::10" {
+		t.Fatalf("US ECS AAAA: want toronto 2001:db8::10, got %v", rUSAAAA.Answer)
+	}
+
+	// 2. AU ECS visitor -> steered to "sydney" (AU/OC)!
+	rAUA := askECS(dns.TypeA, "203.0.113.20")
+	if len(rAUA.Answer) != 1 || rAUA.Answer[0].(*dns.A).A.String() != "198.51.100.20" {
+		t.Fatalf("AU ECS A: want sydney 198.51.100.20, got %v", rAUA.Answer)
+	}
+
+	// 3. Mixed target containing both an excluded US IP and a compliant CA IP keeps ONLY the CA IP.
+	store.SetDomain(&pb.DomainConfig{
+		Domain: "mixed.legacy.example.com",
+		Sovereignty: &pb.EdgeSovereigntyPolicy{
+			Mode:                 pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_DENY,
+			Countries:            []string{"US"},
+			FailClosedUnknownGeo: true,
+		},
+	})
+	store.SetDNSRecord(&pb.DNSRecord{
+		Zone: "legacy.example.com", Name: "mixed", Type: pb.DNSRecordType_DYNA, Ttl: 60,
+		Rdata: &pb.DNSRecord_Dyna{Dyna: &pb.DYNARecord{
+			Targets: []*pb.GeoTarget{
+				{Datacenter: "northamerica", Ips: []string{"198.51.100.30", "198.51.100.10"}},
+			},
+		}},
+	})
+	reqMixed := new(dns.Msg)
+	reqMixed.SetQuestion("mixed.legacy.example.com.", dns.TypeA)
+	wMixed := &captureResponseWriter{
+		local:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 53},
+		remote: &net.TCPAddr{IP: net.ParseIP("203.0.113.10"), Port: 53000},
+	}
+	h.ServeDNS(wMixed, reqMixed)
+	if len(wMixed.msgs[0].Answer) != 1 || wMixed.msgs[0].Answer[0].(*dns.A).A.String() != "198.51.100.10" {
+		t.Fatalf("mixed target must strip US IP and keep compliant CA IP, got %v", wMixed.msgs[0].Answer)
+	}
+}
