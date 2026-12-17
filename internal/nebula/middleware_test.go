@@ -610,3 +610,134 @@ func TestMiddleware_RangeRequest(t *testing.T) {
 		t.Fatalf("expected partial body '0123', got %q", string(got))
 	}
 }
+
+func TestMiddleware_StandaloneWithoutAuroraDirective(t *testing.T) {
+	blobStore := newTestStore(t)
+	indexBody := []byte("<html>standalone index</html>")
+	helloBody := []byte("hello standalone nebula")
+	indexHash := putBlob(t, blobStore, indexBody)
+	helloHash := putBlob(t, blobStore, helloBody)
+
+	cfg := &stubConfig{
+		domains: map[string]*pb.DomainConfig{
+			"static.example.test": {
+				Domain: "static.example.test",
+				Nebula: &pb.NebulaConfig{
+					Enabled:            true,
+					OverlayMode:        false,
+					BypassPathPrefixes: []string{"/api/"},
+				},
+			},
+		},
+		deployments: map[string]*pb.NebulaDeployment{
+			"static.example.test": {
+				SiteId:       "static.example.test",
+				ManifestHash: "manifest-v1",
+				Files: []*pb.NebulaFile{
+					{RequestPath: "/index.html", ContentHash: indexHash, Size: int64(len(indexBody)), ContentType: "text/html"},
+					{RequestPath: "/hello.txt", ContentHash: helloHash, Size: int64(len(helloBody)), ContentType: "text/plain"},
+				},
+			},
+		},
+	}
+
+	mw := nebula.NewMiddleware(nebula.MiddlewareConfig{
+		Config: cfg,
+		Blobs:  blobStore,
+	})
+
+	proxyCalled := false
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyCalled = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("proxied"))
+	})
+	handler := newPipelineHandler(mw.Wrap(next))
+
+	// 1. Direct asset with non-standard Host port & uppercase domain serves 200 without Aurora directive.
+	req := httptest.NewRequest("GET", "https://STATIC.EXAMPLE.TEST:18443/hello.txt", nil)
+	req.Host = "STATIC.EXAMPLE.TEST:18443"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != string(helloBody) {
+		t.Fatalf("standalone /hello.txt: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if proxyCalled {
+		t.Fatal("standalone static hit must not fall through to origin proxy")
+	}
+
+	// 2. Root "/" resolves to "/index.html".
+	recRoot := httptest.NewRecorder()
+	handler.ServeHTTP(recRoot, httptest.NewRequest("GET", "https://static.example.test:18443/", nil))
+	if recRoot.Code != http.StatusOK || recRoot.Body.String() != string(indexBody) {
+		t.Fatalf("standalone /: code=%d body=%q", recRoot.Code, recRoot.Body.String())
+	}
+
+	// 3. Missing path in standalone mode returns 404 (never falls through to proxy!).
+	recMiss := httptest.NewRecorder()
+	handler.ServeHTTP(recMiss, httptest.NewRequest("GET", "https://static.example.test/does-not-exist", nil))
+	if recMiss.Code != http.StatusNotFound || proxyCalled {
+		t.Fatalf("standalone miss: want 404 without proxy, got code=%d proxyCalled=%v", recMiss.Code, proxyCalled)
+	}
+
+	// 4. BypassPathPrefixes still falls through to next.
+	recBypass := httptest.NewRecorder()
+	handler.ServeHTTP(recBypass, httptest.NewRequest("GET", "https://static.example.test/api/status", nil))
+	if recBypass.Code != http.StatusOK || !proxyCalled {
+		t.Fatalf("bypass prefix did not reach next: code=%d proxyCalled=%v", recBypass.Code, proxyCalled)
+	}
+}
+
+func TestMiddleware_OverlayWithoutAuroraDirective(t *testing.T) {
+	blobStore := newTestStore(t)
+	assetBody := []byte("overlay static file")
+	assetHash := putBlob(t, blobStore, assetBody)
+
+	cfg := &stubConfig{
+		domains: map[string]*pb.DomainConfig{
+			"overlay.example.test": {
+				Domain: "overlay.example.test",
+				Nebula: &pb.NebulaConfig{
+					Enabled:     true,
+					OverlayMode: true,
+				},
+			},
+		},
+		deployments: map[string]*pb.NebulaDeployment{
+			"overlay.example.test": {
+				SiteId:       "overlay.example.test",
+				ManifestHash: "manifest-overlay",
+				Files: []*pb.NebulaFile{
+					{RequestPath: "/hello.txt", ContentHash: assetHash, Size: int64(len(assetBody)), ContentType: "text/plain"},
+				},
+			},
+		},
+	}
+
+	mw := nebula.NewMiddleware(nebula.MiddlewareConfig{
+		Config: cfg,
+		Blobs:  blobStore,
+	})
+
+	proxyCalls := 0
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyCalls++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("origin-dynamic"))
+	})
+	handler := newPipelineHandler(mw.Wrap(next))
+
+	// Hit in deployment serves static asset directly without calling origin.
+	recHit := httptest.NewRecorder()
+	handler.ServeHTTP(recHit, httptest.NewRequest("GET", "https://overlay.example.test:18443/hello.txt", nil))
+	if recHit.Code != http.StatusOK || recHit.Body.String() != string(assetBody) || proxyCalls != 0 {
+		t.Fatalf("overlay hit: code=%d body=%q proxyCalls=%d", recHit.Code, recHit.Body.String(), proxyCalls)
+	}
+
+	// Miss in overlay mode falls through cleanly to origin proxy.
+	recMiss := httptest.NewRecorder()
+	handler.ServeHTTP(recMiss, httptest.NewRequest("GET", "https://overlay.example.test:18443/dynamic", nil))
+	if recMiss.Code != http.StatusOK || recMiss.Body.String() != "origin-dynamic" || proxyCalls != 1 {
+		t.Fatalf("overlay miss: code=%d body=%q proxyCalls=%d", recMiss.Code, recMiss.Body.String(), proxyCalls)
+	}
+}

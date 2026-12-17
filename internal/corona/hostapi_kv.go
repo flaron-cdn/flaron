@@ -102,7 +102,7 @@ func registerPlasmaGet(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, value, "plasma_get")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, value, "plasma_get")
 		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
 		Export("plasma_get")
 }
@@ -266,7 +266,7 @@ func registerPlasmaIncrement(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 
 			result := make([]byte, 8)
 			binary.LittleEndian.PutUint64(result, uint64(newVal))
-			stack[0] = writeResultToGuest(mod, ic, cfg, result, "plasma_increment")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, result, "plasma_increment")
 		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI64}, []api.ValueType{api.ValueTypeI64}).
 		Export("plasma_increment")
 }
@@ -319,7 +319,7 @@ func registerPlasmaDecrement(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 
 			result := make([]byte, 8)
 			binary.LittleEndian.PutUint64(result, uint64(newVal))
-			stack[0] = writeResultToGuest(mod, ic, cfg, result, "plasma_decrement")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, result, "plasma_decrement")
 		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI64}, []api.ValueType{api.ValueTypeI64}).
 		Export("plasma_decrement")
 }
@@ -353,7 +353,7 @@ func registerPlasmaList(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, data, "plasma_list")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, data, "plasma_list")
 		}), []api.ValueType{}, []api.ValueType{api.ValueTypeI64}).
 		Export("plasma_list")
 }
@@ -392,7 +392,7 @@ func registerSecretGet(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, []byte(val), "secret_get")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, []byte(val), "secret_get")
 		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
 		Export("secret_get")
 }
@@ -441,7 +441,7 @@ func registerSnowflakeID(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, []byte(result), "snowflake_id")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, []byte(result), "snowflake_id")
 		}), []api.ValueType{}, []api.ValueType{api.ValueTypeI64}).
 		Export("snowflake_id")
 }

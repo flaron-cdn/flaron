@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -88,14 +89,20 @@ func (d *HTTPDistributor) PullCert(ctx context.Context, peerAddr string, domain 
 	}
 
 	var payload certTransferPayload
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxCertPushSize)).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("decode pull response: %w", err)
 	}
 
-	return &certstore.CertBundle{
+	bundle := &certstore.CertBundle{
 		CertPEM: []byte(payload.CertPEM),
 		KeyPEM:  []byte(payload.KeyPEM),
-	}, nil
+	}
+	if normDomain, err := certstore.ValidateDomain(domain); err != nil {
+		return nil, fmt.Errorf("pull cert: %w", err)
+	} else if err := certstore.VerifyBundleForDomain(normDomain, bundle); err != nil {
+		return nil, fmt.Errorf("pull cert: %w", err)
+	}
+	return bundle, nil
 }
 
 // CertHandler serves the HTTP endpoints for cert push/pull between peers.
@@ -121,6 +128,11 @@ const maxCertPushSize = 1 << 20 // 1 MB
 
 func (h *CertHandler) handlePush(w http.ResponseWriter, r *http.Request) {
 	domain := r.PathValue("domain")
+	normDomain, err := certstore.ValidateDomain(domain)
+	if err != nil {
+		http.Error(w, "invalid domain", http.StatusBadRequest)
+		return
+	}
 
 	var payload certTransferPayload
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxCertPushSize)).Decode(&payload); err != nil {
@@ -132,8 +144,12 @@ func (h *CertHandler) handlePush(w http.ResponseWriter, r *http.Request) {
 		CertPEM: []byte(payload.CertPEM),
 		KeyPEM:  []byte(payload.KeyPEM),
 	}
+	if err := certstore.VerifyBundleForDomain(normDomain, bundle); err != nil {
+		http.Error(w, "invalid certificate bundle", http.StatusBadRequest)
+		return
+	}
 
-	if _, err := h.store.Put(domain, bundle); err != nil {
+	if _, err := h.store.Put(normDomain, bundle); err != nil {
 		http.Error(w, "store failed", http.StatusInternalServerError)
 		return
 	}

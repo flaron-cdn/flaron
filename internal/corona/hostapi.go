@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
+	"strings"
 
 	"github.com/flaron-cdn/flaron/internal/beam"
 	"github.com/flaron-cdn/flaron/internal/edgeops"
@@ -116,7 +117,7 @@ func registerReqMethod(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				stack[0] = 0
 				return
 			}
-			ptr, size, err := ic.writeToGuest(mod, []byte(ic.Method))
+			ptr, size, err := ic.writeToGuest(ctx, mod, []byte(ic.Method))
 			if err != nil {
 				cfg.Logger.Error("corona: req_method write failed", "error", err)
 				stack[0] = 0
@@ -135,7 +136,7 @@ func registerReqURL(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				stack[0] = 0
 				return
 			}
-			ptr, size, err := ic.writeToGuest(mod, []byte(ic.URL))
+			ptr, size, err := ic.writeToGuest(ctx, mod, []byte(ic.URL))
 			if err != nil {
 				cfg.Logger.Error("corona: req_url write failed", "error", err)
 				stack[0] = 0
@@ -170,7 +171,7 @@ func registerReqHeaderGet(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			ptr, size, err := ic.writeToGuest(mod, []byte(value))
+			ptr, size, err := ic.writeToGuest(ctx, mod, []byte(value))
 			if err != nil {
 				cfg.Logger.Error("corona: req_header_get write failed", "error", err)
 				stack[0] = 0
@@ -189,7 +190,7 @@ func registerReqBody(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				stack[0] = 0
 				return
 			}
-			ptr, size, err := ic.writeToGuest(mod, ic.Body)
+			ptr, size, err := ic.writeToGuest(ctx, mod, ic.Body)
 			if err != nil {
 				cfg.Logger.Error("corona: req_body write failed", "error", err)
 				stack[0] = 0
@@ -248,14 +249,22 @@ func registerRespHeaderSet(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
+			name := strings.TrimSpace(string(nameBytes))
+			val := string(valBytes)
+			if !isValidHeaderName(name) || !isValidHeaderValue(val) || isReservedHeaderName(name) {
+				cfg.Logger.Warn("corona: resp_header_set rejected invalid or reserved header",
+					"flare", flareNameOf(ic), "header", name)
+				return
+			}
+
 			if ic.InHook && ic.HookSnap != nil {
 				// Route to the pipeline snapshot's header map so mutations
 				// take effect on the wire. Reached only from a body-phase
 				// hook re-entering the flare module.
-				ic.HookSnap.Headers().Set(string(nameBytes), string(valBytes))
+				ic.HookSnap.Headers().Set(name, val)
 				return
 			}
-			ic.RespHeaders[string(nameBytes)] = string(valBytes)
+			ic.RespHeaders[name] = val
 		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{}).
 		Export("resp_header_set")
 }
@@ -314,7 +323,7 @@ func registerRespBodyGet(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				stack[0] = 0
 				return
 			}
-			ptr, size, err := ic.writeToGuest(mod, body)
+			ptr, size, err := ic.writeToGuest(ctx, mod, body)
 			if err != nil {
 				cfg.Logger.Error("corona: resp_body_get write failed", "error", err)
 				stack[0] = 0
@@ -399,7 +408,7 @@ func registerBeamFetch(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 			}
 			if ic.FetchCount >= maxFetch {
 				cfg.Logger.Warn("corona: beam fetch limit exceeded", "flare", ic.FlareConfig.Name, "count", ic.FetchCount)
-				writeErrorToGuest(mod, ic, "fetch limit exceeded")
+				writeErrorToGuest(ctx, mod, ic, "fetch limit exceeded")
 				stack[0] = 0
 				return
 			}
@@ -436,14 +445,14 @@ func registerBeamFetch(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 			}
 
 			if cfg.BeamClient == nil {
-				writeErrorToGuest(mod, ic, "beam not configured")
+				writeErrorToGuest(ctx, mod, ic, "beam not configured")
 				stack[0] = 0
 				return
 			}
 
 			if err := validateBeamFetchURL(string(urlBytes)); err != nil {
 				cfg.Logger.Warn("corona: beam_fetch blocked", "url", string(urlBytes), "reason", err)
-				writeErrorToGuest(mod, ic, "fetch not allowed")
+				writeErrorToGuest(ctx, mod, ic, "fetch not allowed")
 				stack[0] = 0
 				return
 			}
@@ -451,7 +460,7 @@ func registerBeamFetch(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 			result, err := cfg.BeamClient.Fetch(ctx, string(urlBytes), opts)
 			if err != nil {
 				cfg.Logger.Warn("corona: beam fetch failed", "url", string(urlBytes), "error", err)
-				writeErrorToGuest(mod, ic, err.Error())
+				writeErrorToGuest(ctx, mod, ic, err.Error())
 				stack[0] = 0
 				return
 			}
@@ -466,7 +475,7 @@ func registerBeamFetch(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			ptr, size, err := ic.writeToGuest(mod, respJSON)
+			ptr, size, err := ic.writeToGuest(ctx, mod, respJSON)
 			if err != nil {
 				cfg.Logger.Error("corona: beam_fetch write response failed", "error", err)
 				stack[0] = 0
@@ -550,7 +559,7 @@ func invCtxFromContext(ctx context.Context) *InvocationContext {
 	return ic
 }
 
-func writeErrorToGuest(mod api.Module, ic *InvocationContext, msg string) {
+func writeErrorToGuest(ctx context.Context, mod api.Module, ic *InvocationContext, msg string) {
 	errJSON, _ := json.Marshal(map[string]string{"error": msg})
-	_, _, _ = ic.writeToGuest(mod, errJSON)
+	_, _, _ = ic.writeToGuest(ctx, mod, errJSON)
 }

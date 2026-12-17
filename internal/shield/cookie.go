@@ -2,11 +2,13 @@ package shield
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -33,10 +35,18 @@ type CookieSigner struct {
 }
 
 // NewCookieSigner derives domain-separated signing keys from masterSecret.
+// If masterSecret is shorter than 16 bytes, an ephemeral 32-byte random secret
+// is generated so cookies can never be signed with publicly computable keys.
 func NewCookieSigner(masterSecret []byte) *CookieSigner {
+	secret := masterSecret
+	if len(secret) < 16 {
+		slog.Warn("shield: cluster secret shorter than 16 bytes; generating ephemeral cookie signing key")
+		secret = make([]byte, 32)
+		_, _ = rand.Read(secret)
+	}
 	return &CookieSigner{
-		authKey:      deriveSubkey(masterSecret, "flaron-shield-auth-v1"),
-		clearanceKey: deriveSubkey(masterSecret, "flaron-shield-clearance-v1"),
+		authKey:      deriveSubkey(secret, "flaron-shield-auth-v1"),
+		clearanceKey: deriveSubkey(secret, "flaron-shield-clearance-v1"),
 	}
 }
 

@@ -298,9 +298,19 @@ func TestUI_LoginAndLogout_JSONAndForm(t *testing.T) {
 		t.Errorf("form login: status=%d location=%q, want 303 /", recForm.Code, recForm.Header().Get("Location"))
 	}
 
-	// JSON logout clears cookie and returns 200
+	// Logout without CSRF header rejected with 403 (LOW-02)
+	reqOutNoCSRF := httptest.NewRequest(http.MethodPost, "/logout", nil)
+	reqOutNoCSRF.Header.Set("Accept", "application/json")
+	recOutNoCSRF := httptest.NewRecorder()
+	routes.ServeHTTP(recOutNoCSRF, reqOutNoCSRF)
+	if recOutNoCSRF.Code != http.StatusForbidden {
+		t.Errorf("logout without CSRF header: status = %d, want 403", recOutNoCSRF.Code)
+	}
+
+	// JSON logout with X-Flaron-Admin: 1 clears cookie and returns 200
 	reqOut := httptest.NewRequest(http.MethodPost, "/logout", nil)
 	reqOut.Header.Set("Accept", "application/json")
+	reqOut.Header.Set("X-Flaron-Admin", "1")
 	recOut := httptest.NewRecorder()
 	routes.ServeHTTP(recOut, reqOut)
 	if recOut.Code != http.StatusOK {

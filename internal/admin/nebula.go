@@ -246,13 +246,20 @@ func (h *Handler) handleCreateDeployment(w http.ResponseWriter, r *http.Request)
 	}
 
 	if dom.Nebula == nil || !dom.Nebula.Enabled {
-		updated := proto.Clone(dom).(*pb.DomainConfig)
-		if updated.Nebula == nil {
-			updated.Nebula = &pb.NebulaConfig{}
-		}
-		updated.Nebula.Enabled = true
-		if err := h.propose(pb.EntryType_CONFIG_UPDATE, updated); err != nil {
-			h.logger.Warn("nebula deploy: failed to auto-enable nebula", "site", siteID, "error", err)
+		if info.Role == pb.UserRole_ADMIN || info.CanAccessDomain(siteID) {
+			// Only admins (or explicitly permitted domains where Nebula wasn't disabled by policy)
+			// auto-enable Nebula on first deploy; non-admin operators must have Nebula enabled by an admin
+			// if the domain already has a reverse-proxy Origin configured.
+			if info.Role == pb.UserRole_ADMIN || dom.Origin == "" || dom.Nebula != nil {
+				updated := proto.Clone(dom).(*pb.DomainConfig)
+				if updated.Nebula == nil {
+					updated.Nebula = &pb.NebulaConfig{}
+				}
+				updated.Nebula.Enabled = true
+				if err := h.propose(pb.EntryType_CONFIG_UPDATE, updated); err != nil {
+					h.logger.Warn("nebula deploy: failed to auto-enable nebula", "site", siteID, "error", err)
+				}
+			}
 		}
 	}
 
@@ -695,10 +702,14 @@ func (h *Handler) requireDeployScope(r *http.Request, siteID string) error {
 		return fmt.Errorf("api key missing SCOPE_DEPLOY_SITES scope")
 	}
 
+	if info.Role != pb.UserRole_ADMIN && !info.CanAccessDomain(siteID) {
+		return fmt.Errorf("access denied for site %q", siteID)
+	}
+
 	if len(apiKey.AllowedSites) > 0 {
 		allowed := false
 		for _, s := range apiKey.AllowedSites {
-			if s == siteID {
+			if (s == "*" && info.Role == pb.UserRole_ADMIN) || s == siteID {
 				allowed = true
 				break
 			}

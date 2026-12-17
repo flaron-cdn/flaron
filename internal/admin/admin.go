@@ -32,12 +32,13 @@ type SettingsReader interface {
 
 // AuthInfo holds the authenticated identity attached to a request context.
 type AuthInfo struct {
-	Username       string
-	Role           pb.UserRole
-	AllowedDomains []string
-	KeyID          string           // non-empty when authenticated via API key
-	Scopes         []pb.APIKeyScope // populated when authenticated via API key
-	AllowedSites   []string         // optional site restriction for deploy_sites API keys
+	Username            string
+	Role                pb.UserRole
+	AllowedDomains      []string
+	KeyID               string           // non-empty when authenticated via API key
+	Scopes              []pb.APIKeyScope // populated when authenticated via API key
+	AllowedSites        []string         // optional site restriction for deploy_sites API keys
+	PasswordFingerprint string           // session-only hash derivative of user.PasswordHash
 }
 
 // IsAdmin returns true if the user has the admin role.
@@ -98,22 +99,26 @@ func (a AuthInfo) CanWrite() bool {
 }
 
 // CanDeploySite reports whether the identity can deploy to siteID via Nebula.
+// Always enforces the underlying user's domain authorization in addition to key scope/site limits.
 func (a AuthInfo) CanDeploySite(siteID string) bool {
+	if a.Role != pb.UserRole_ADMIN && !a.CanAccessDomain(siteID) {
+		return false
+	}
 	if a.KeyID == "" {
-		return a.Role == pb.UserRole_ADMIN || a.CanAccessDomain(siteID)
+		return true
 	}
 	if !a.HasScope(pb.APIKeyScope_SCOPE_DEPLOY_SITES) {
 		return false
 	}
 	if len(a.AllowedSites) > 0 {
 		for _, s := range a.AllowedSites {
-			if s == "*" || s == siteID {
+			if (s == "*" && a.Role == pb.UserRole_ADMIN) || s == siteID {
 				return true
 			}
 		}
 		return false
 	}
-	return a.Role == pb.UserRole_ADMIN || a.CanAccessDomain(siteID)
+	return true
 }
 
 // CanAccessDomain returns true if the user is allowed to access the given domain.

@@ -296,7 +296,7 @@
 					style="background: var(--bg-inset); border-color: var(--border);"
 				>{`tar -cf site.tar -C dist .
 curl -X POST \\
-  -H "Authorization: Bearer ${revealedKey.plaintext_key}" \\
+  -H "X-API-Key: ${revealedKey.plaintext_key}" \\
   -H "Content-Type: application/x-tar" \\
   -H "X-Nebula-Version-Tag: v1.0.0" \\
   --data-binary @site.tar \\

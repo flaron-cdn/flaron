@@ -121,7 +121,7 @@ func registerSparkGet(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 			binary.LittleEndian.PutUint32(result[:4], uint32(ttlSecs))
 			result = append(result, value...)
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, result, "spark_get")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, result, "spark_get")
 		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
 		Export("spark_get")
 }
@@ -267,7 +267,7 @@ func registerSparkList(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 			}
 
 			ic.SparkUsed = true
-			stack[0] = writeResultToGuest(mod, ic, cfg, data, "spark_list")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, data, "spark_list")
 		}), []api.ValueType{}, []api.ValueType{api.ValueTypeI64}).
 		Export("spark_list")
 }

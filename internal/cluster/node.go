@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/flaron-cdn/flaron/internal/config"
@@ -31,12 +32,15 @@ type NodeConfig struct {
 
 // Node wraps a hashicorp/raft instance with the flaron FSM.
 type Node struct {
-	raft       *raft.Raft
-	fsm        *FSM
-	config     NodeConfig
-	logger     *slog.Logger
-	localAddr  raft.ServerAddress
-	peerFilter *PeerFilter
+	raft         *raft.Raft
+	fsm          *FSM
+	config       NodeConfig
+	logger       *slog.Logger
+	localAddr    raft.ServerAddress
+	peerFilter   *PeerFilter
+	peerSyncCh   chan struct{}
+	peerSyncStop chan struct{}
+	peerSyncOnce sync.Once
 }
 
 func NewNode(cfg NodeConfig) (*Node, error) {
@@ -73,7 +77,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		return nil, fmt.Errorf("create snapshot store: %w", err)
 	}
 
-	transport, localAddr, err := createTransport(cfg, raftWriter)
+	transport, localAddr, tlsLayer, err := createTransport(cfg, raftWriter)
 	if err != nil {
 		return nil, err
 	}
@@ -99,22 +103,65 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 
 	node := &Node{
-		raft:       r,
-		fsm:        fsm,
-		config:     cfg,
-		logger:     cfg.Logger,
-		localAddr:  localAddr,
-		peerFilter: cfg.PeerFilter,
+		raft:         r,
+		fsm:          fsm,
+		config:       cfg,
+		logger:       cfg.Logger,
+		localAddr:    localAddr,
+		peerFilter:   cfg.PeerFilter,
+		peerSyncCh:   make(chan struct{}, 1),
+		peerSyncStop: make(chan struct{}),
+	}
+
+	if tlsLayer != nil {
+		tlsLayer.SetPeerCNChecker(func(cn string) bool {
+			if cn == node.config.NodeID {
+				return true
+			}
+			future := node.raft.GetConfiguration()
+			if future.Error() != nil {
+				return false
+			}
+			servers := future.Configuration().Servers
+			if len(servers) == 0 {
+				// Unbootstrapped joining follower receiving initial AppendEntries
+				// before its first Raft configuration replicates.
+				return true
+			}
+			for _, srv := range servers {
+				if string(srv.ID) == cn {
+					return true
+				}
+			}
+			return false
+		})
 	}
 
 	if cfg.PeerFilter != nil {
 		node.syncPeerFilter()
+		go node.peerSyncLoop()
 		fsm.SetPeerAllowlistChangeFunc(func() {
-			node.syncPeerFilter()
+			// Coalesce async syncs off the Raft FSM goroutine so Restore/Apply
+			// never deadlocks calling raft.GetConfiguration() synchronously.
+			select {
+			case node.peerSyncCh <- struct{}{}:
+			default:
+			}
 		})
 	}
 
 	return node, nil
+}
+
+func (n *Node) peerSyncLoop() {
+	for {
+		select {
+		case <-n.peerSyncStop:
+			return
+		case <-n.peerSyncCh:
+			n.syncPeerFilter()
+		}
+	}
 }
 
 // PeerFilter returns the node's in-process cluster peer IP allowlist, if configured.
@@ -362,6 +409,36 @@ func (n *Node) DeleteMitigation(id string) error {
 	}, 10*time.Second)
 }
 
+// AddTrustedOriginCA proposes a TRUSTED_CA_ADD Raft entry for a private origin CA issuer.
+func (n *Node) AddTrustedOriginCA(ca *pb.TrustedOriginCA) error {
+	if ca == nil || ca.Id == "" {
+		return fmt.Errorf("trusted origin ca requires id")
+	}
+	payload, err := proto.Marshal(ca)
+	if err != nil {
+		return fmt.Errorf("marshal trusted origin ca: %w", err)
+	}
+	return n.Apply(&pb.RaftLogEntry{
+		Type:    pb.EntryType_TRUSTED_CA_ADD,
+		Payload: payload,
+	}, 10*time.Second)
+}
+
+// DeleteTrustedOriginCA proposes a TRUSTED_CA_DELETE Raft entry removing a trusted private origin CA.
+func (n *Node) DeleteTrustedOriginCA(id string) error {
+	if id == "" {
+		return fmt.Errorf("trusted origin ca id is required")
+	}
+	payload, err := proto.Marshal(&pb.TrustedOriginCA{Id: id})
+	if err != nil {
+		return fmt.Errorf("marshal trusted origin ca delete: %w", err)
+	}
+	return n.Apply(&pb.RaftLogEntry{
+		Type:    pb.EntryType_TRUSTED_CA_DELETE,
+		Payload: payload,
+	}, 10*time.Second)
+}
+
 // LeaderID returns the ServerID of the current Raft leader.
 func (n *Node) LeaderID() string {
 	_, id := n.raft.LeaderWithID()
@@ -412,20 +489,14 @@ func (n *Node) PeerAddresses() []string {
 }
 
 // KnownNodeIDSet returns a NodeIDLister that reports whether a given node ID
-// identifies a current cluster member. Membership is the union of: nodes in
-// the active Raft configuration, and nodes registered in the edge node
-// registry. Each call takes a fresh snapshot, so newly admitted members are
-// visible to subsequent requests without restart.
+// identifies an active member in the current Raft configuration. Self-registered
+// EdgeNode records are intentionally excluded so removed/revoked peers cannot
+// regain cluster privileges by re-registering.
 func (n *Node) KnownNodeIDSet() NodeIDLister {
 	ids := make(map[string]struct{})
 	if future := n.raft.GetConfiguration(); future.Error() == nil {
 		for _, srv := range future.Configuration().Servers {
 			ids[string(srv.ID)] = struct{}{}
-		}
-	}
-	for _, edge := range n.Store().ListEdgeNodes() {
-		if edge.GetId() != "" {
-			ids[edge.GetId()] = struct{}{}
 		}
 	}
 	return NodeIDListerFunc(func(id string) bool {
@@ -436,16 +507,21 @@ func (n *Node) KnownNodeIDSet() NodeIDLister {
 
 // Shutdown gracefully shuts down the Raft node.
 func (n *Node) Shutdown() error {
+	n.peerSyncOnce.Do(func() {
+		if n.peerSyncStop != nil {
+			close(n.peerSyncStop)
+		}
+	})
 	future := n.raft.Shutdown()
 	return future.Error()
 }
 
-func createTransport(cfg NodeConfig, logOutput *slogWriter) (raft.Transport, raft.ServerAddress, error) {
+func createTransport(cfg NodeConfig, logOutput *slogWriter) (raft.Transport, raft.ServerAddress, *tlsStreamLayer, error) {
 	var advertise net.Addr
 	if cfg.AdvertiseAddr != "" {
 		addr, err := net.ResolveTCPAddr("tcp", cfg.AdvertiseAddr)
 		if err != nil {
-			return nil, "", fmt.Errorf("resolve advertise addr %q: %w", cfg.AdvertiseAddr, err)
+			return nil, "", nil, fmt.Errorf("resolve advertise addr %q: %w", cfg.AdvertiseAddr, err)
 		}
 		advertise = addr
 	}
@@ -453,12 +529,12 @@ func createTransport(cfg NodeConfig, logOutput *slogWriter) (raft.Transport, raf
 	if cfg.TLS != nil {
 		tlsCfg, err := LoadTLSConfig(*cfg.TLS)
 		if err != nil {
-			return nil, "", fmt.Errorf("load TLS config: %w", err)
+			return nil, "", nil, fmt.Errorf("load TLS config: %w", err)
 		}
 
 		stream, err := newTLSStreamLayer(cfg.BindAddr, tlsCfg, cfg.PeerFilter)
 		if err != nil {
-			return nil, "", fmt.Errorf("create TLS stream: %w", err)
+			return nil, "", nil, fmt.Errorf("create TLS stream: %w", err)
 		}
 
 		transport := raft.NewNetworkTransport(stream, 3, 10*time.Second, logOutput)
@@ -466,23 +542,23 @@ func createTransport(cfg NodeConfig, logOutput *slogWriter) (raft.Transport, raf
 		if advertise != nil {
 			localAddr = raft.ServerAddress(advertise.String())
 		}
-		return transport, localAddr, nil
+		return transport, localAddr, stream, nil
 	}
 
 	if cfg.PeerFilter != nil {
 		stream, err := newPlainStreamLayer(cfg.BindAddr, advertise, cfg.PeerFilter)
 		if err != nil {
-			return nil, "", fmt.Errorf("create filtered tcp stream: %w", err)
+			return nil, "", nil, fmt.Errorf("create filtered tcp stream: %w", err)
 		}
 		transport := raft.NewNetworkTransport(stream, 3, 10*time.Second, logOutput)
-		return transport, raft.ServerAddress(stream.Addr().String()), nil
+		return transport, raft.ServerAddress(stream.Addr().String()), nil, nil
 	}
 
 	transport, err := raft.NewTCPTransport(cfg.BindAddr, advertise, 3, 10*time.Second, logOutput)
 	if err != nil {
-		return nil, "", fmt.Errorf("create transport: %w", err)
+		return nil, "", nil, fmt.Errorf("create transport: %w", err)
 	}
-	return transport, transport.LocalAddr(), nil
+	return transport, transport.LocalAddr(), nil, nil
 }
 
 // slogWriter adapts slog.Logger to io.Writer for Raft's log output.

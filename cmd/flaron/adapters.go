@@ -22,6 +22,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/dns"
 	"github.com/flaron-cdn/flaron/internal/fetchproxy"
 	"github.com/flaron-cdn/flaron/internal/health"
+	myhttp "github.com/flaron-cdn/flaron/internal/httputil"
 	"github.com/flaron-cdn/flaron/internal/probe"
 	"github.com/flaron-cdn/flaron/internal/proxy"
 	"github.com/flaron-cdn/flaron/internal/rum"
@@ -415,14 +416,25 @@ func (v *fetchProxyKeyValidator) ValidateKey(key string) bool {
 }
 
 // auroraDomainResolver adapts config.Store to aurora.DomainResolver.
+// Normalizes hostnames (port, case, trailing dot) and falls back to single-label
+// *.parent wildcards so Aurora rules cannot be bypassed via Host formatting.
 type auroraDomainResolver struct {
 	store *config.Store
 }
 
 func (a *auroraDomainResolver) ResolveDomain(host string) (string, bool) {
-	_, ok := a.store.GetDomain(host)
-	if ok {
-		return host, true
+	norm := myhttp.NormalizeHost(host)
+	if norm == "" {
+		return "", false
+	}
+	if _, ok := a.store.GetDomain(norm); ok {
+		return norm, true
+	}
+	if parts := strings.SplitN(norm, ".", 2); len(parts) == 2 && parts[0] != "*" {
+		wildcard := "*." + parts[1]
+		if _, ok := a.store.GetDomain(wildcard); ok {
+			return wildcard, true
+		}
 	}
 	return "", false
 }

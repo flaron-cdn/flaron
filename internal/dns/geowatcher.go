@@ -3,6 +3,7 @@ package dns
 import (
 	"log/slog"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -17,8 +18,11 @@ type GeoReloader interface {
 // Some updaters (geoipupdate) write atomically via rename, so we watch the
 // directory and filter events by filename.
 type GeoWatcher struct {
-	watcher *fsnotify.Watcher
-	done    chan struct{}
+	watcher   *fsnotify.Watcher
+	done      chan struct{}
+	loopDone  chan struct{}
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // NewGeoWatcher starts watching dbPath for writes/creates/renames and calls
@@ -39,8 +43,9 @@ func NewGeoWatcher(dbPath string, reloader GeoReloader, logger *slog.Logger) (*G
 	}
 
 	gw := &GeoWatcher{
-		watcher: w,
-		done:    make(chan struct{}),
+		watcher:  w,
+		done:     make(chan struct{}),
+		loopDone: make(chan struct{}),
 	}
 
 	go gw.loop(dbPath, base, reloader, logger)
@@ -51,11 +56,13 @@ func NewGeoWatcher(dbPath string, reloader GeoReloader, logger *slog.Logger) (*G
 func (gw *GeoWatcher) loop(dbPath, baseName string, reloader GeoReloader, logger *slog.Logger) {
 	const debounce = 500 * time.Millisecond
 	var timer *time.Timer
+	var timerC <-chan time.Time
 
 	defer func() {
 		if timer != nil {
 			timer.Stop()
 		}
+		close(gw.loopDone)
 	}()
 
 	for {
@@ -71,16 +78,26 @@ func (gw *GeoWatcher) loop(dbPath, baseName string, reloader GeoReloader, logger
 				continue
 			}
 
-			if timer != nil {
-				timer.Stop()
-			}
-			timer = time.AfterFunc(debounce, func() {
-				if err := reloader.Reload(dbPath); err != nil {
-					logger.Error("geoip reload failed", "path", dbPath, "error", err)
-				} else {
-					logger.Info("geoip database reloaded", "path", dbPath)
+			if timer == nil {
+				timer = time.NewTimer(debounce)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
 				}
-			})
+				timer.Reset(debounce)
+			}
+			timerC = timer.C
+
+		case <-timerC:
+			timerC = nil
+			if err := reloader.Reload(dbPath); err != nil {
+				logger.Error("geoip reload failed", "path", dbPath, "error", err)
+			} else {
+				logger.Info("geoip database reloaded", "path", dbPath)
+			}
 
 		case err, ok := <-gw.watcher.Errors:
 			if !ok {
@@ -95,6 +112,10 @@ func (gw *GeoWatcher) loop(dbPath, baseName string, reloader GeoReloader, logger
 }
 
 func (gw *GeoWatcher) Close() error {
-	close(gw.done)
-	return gw.watcher.Close()
+	gw.closeOnce.Do(func() {
+		close(gw.done)
+		gw.closeErr = gw.watcher.Close()
+		<-gw.loopDone
+	})
+	return gw.closeErr
 }

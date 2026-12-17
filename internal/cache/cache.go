@@ -4,7 +4,9 @@ import (
 	"container/list"
 	"context"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,7 +33,9 @@ const (
 	// DefaultRevalidateTimeout bounds background stale-while-revalidate refreshes.
 	DefaultRevalidateTimeout = 30 * time.Second
 
-	defaultMaxEntries = 100_000
+	defaultMaxEntries  = 100_000
+	maxCacheableURILen = 4096
+	maxConcurrentReval = 32
 )
 
 // Config configures the in-memory edge response cache.
@@ -78,6 +82,7 @@ type Cache struct {
 
 	revalMu      sync.Mutex
 	revalidating map[string]struct{}
+	revalSem     chan struct{}
 	bgCtx        context.Context
 	bgCancel     context.CancelFunc
 	bgWG         sync.WaitGroup
@@ -140,6 +145,7 @@ func New(cfg Config) *Cache {
 		maxEntries:        defaultMaxEntries,
 		revalidateTimeout: cfg.RevalidateTimeout,
 		revalidating:      make(map[string]struct{}),
+		revalSem:          make(chan struct{}, maxConcurrentReval),
 		bgCtx:             bgCtx,
 		bgCancel:          bgCancel,
 	}
@@ -344,10 +350,19 @@ func (c *Cache) Middleware(checker DomainCacheChecker, next http.Handler) http.H
 			return
 		}
 
+		reqURI := r.URL.RequestURI()
+		if len(reqURI) > maxCacheableURILen {
+			w.Header().Set(headerCacheStatus, statusBYPASS)
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		reqAuth := c.isRequestAuthenticated(r, policy)
 		encNorm := normalizeAcceptEncoding(r.Header.Get("Accept-Encoding"))
 		acceptClass := classifyAccept(r.Header.Get("Accept"))
-		key := buildCacheKey(host, r.URL.RequestURI(), encNorm, acceptClass)
+		originNorm := normalizeOriginHeader(r.Header.Get("Origin"))
+		hostPort := cacheHostPort(host, r)
+		key := buildFullCacheKey(hostPort, reqURI, encNorm, acceptClass, originNorm)
 		state := pipeline.FromContext(r.Context())
 
 		if e, st := c.lookup(key); st != lookupMiss {
@@ -583,7 +598,8 @@ func (c *Cache) evaluateResponse(
 		return cacheDecision{evictOnNonCacheable: true}
 	}
 
-	dir := parseCacheControl(h.Get("Cache-Control"))
+	// Combine ALL Cache-Control header lines fail-closed.
+	dir := parseCacheControlValues(h.Values("Cache-Control"))
 	if dir.noStore || dir.private {
 		return cacheDecision{evictOnNonCacheable: true}
 	}
@@ -620,9 +636,16 @@ func (c *Cache) evaluateResponse(
 		ttl       time.Duration
 	)
 
+	explicitZeroFreshness := (dir.hasSMaxAge && dir.sMaxAge == 0) || (dir.hasMaxAge && dir.maxAge == 0)
+
 	switch kind {
 	case kindStatic:
-		if dir.noCache {
+		if dir.noCache || explicitZeroFreshness {
+			return cacheDecision{}
+		}
+		// Never cache responses to authenticated requests unless the origin
+		// explicitly declares Cache-Control: public.
+		if reqAuth && !dir.public {
 			return cacheDecision{}
 		}
 		switch {
@@ -650,7 +673,7 @@ func (c *Cache) evaluateResponse(
 		if kind == kindJSON && !policy.CacheUnauthJSON {
 			return cacheDecision{}
 		}
-		if dir.noCache {
+		if dir.noCache || explicitZeroFreshness {
 			return cacheDecision{}
 		}
 		switch {
@@ -742,27 +765,82 @@ func cloneCacheableHeaders(h http.Header) http.Header {
 	return cloned
 }
 
+// cacheHostPort appends a non-standard listener/Host port (e.g. :8448) to the
+// canonical host so extra-port listeners never share cache keys with :443.
+func cacheHostPort(host string, r *http.Request) string {
+	var port string
+	if addr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && addr != nil {
+		if _, p, err := net.SplitHostPort(addr.String()); err == nil {
+			port = p
+		}
+	}
+	if port == "" {
+		if _, p, err := net.SplitHostPort(r.Host); err == nil {
+			port = p
+		}
+	}
+	if port == "" || port == "443" || port == "80" {
+		return host
+	}
+	return host + ":" + port
+}
+
+// buildCleanRevalidateRequest builds a minimal, unauthenticated background GET
+// request carrying ONLY keyed request headers so unkeyed client headers cannot
+// poison stale-while-revalidate refreshes.
+func buildCleanRevalidateRequest(ctx context.Context, r *http.Request, encNorm string) *http.Request {
+	u := &url.URL{
+		Scheme:   r.URL.Scheme,
+		Host:     r.URL.Host,
+		Path:     r.URL.Path,
+		RawPath:  r.URL.RawPath,
+		RawQuery: r.URL.RawQuery,
+	}
+	bgReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), http.NoBody)
+	if err != nil {
+		bgReq = r.Clone(ctx)
+		bgReq.Body = http.NoBody
+		bgReq.ContentLength = 0
+		bgReq.Header = make(http.Header)
+	}
+	bgReq.Host = r.Host
+	if encNorm == encGzip {
+		bgReq.Header.Set("Accept-Encoding", encGzip)
+	}
+	if acc := r.Header.Get("Accept"); acc != "" {
+		bgReq.Header.Set("Accept", acc)
+	}
+	if orig := r.Header.Get("Origin"); orig != "" {
+		bgReq.Header.Set("Origin", orig)
+	}
+	return bgReq
+}
+
 // triggerRevalidate launches at most one background refresh for key when a
 // stale entry is served within its stale-while-revalidate window.
 func (c *Cache) triggerRevalidate(key, host string, r *http.Request, encNorm string, policy *Policy, next http.Handler) {
+	select {
+	case c.revalSem <- struct{}{}:
+	default:
+		// Global background revalidation concurrency cap reached.
+		return
+	}
+
 	c.revalMu.Lock()
 	if _, exists := c.revalidating[key]; exists {
 		c.revalMu.Unlock()
+		<-c.revalSem
 		return
 	}
 	c.revalidating[key] = struct{}{}
 	c.revalMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(c.bgCtx, c.revalidateTimeout)
-	bgReq := r.Clone(ctx)
-	bgReq.Body = http.NoBody
-	bgReq.ContentLength = 0
-	// Strip any credentials/cookies so background refreshes are strictly unauthenticated.
-	bgReq.Header.Del("Authorization")
-	bgReq.Header.Del("Cookie")
+	bgReq := buildCleanRevalidateRequest(ctx, r, encNorm)
 
 	c.bgWG.Add(1)
 	go func() {
+		defer func() { <-c.revalSem }()
 		defer c.bgWG.Done()
 		defer cancel()
 		defer func() {

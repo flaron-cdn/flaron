@@ -6,8 +6,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -175,9 +177,25 @@ func validateHost(ctx context.Context, host string) error {
 	return nil
 }
 
+var beamBlockedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT / cloud IMDS
+	netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+	netip.MustParsePrefix("224.0.0.0/4"),     // IPv4 multicast
+	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved & broadcast
+	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 NAT64 well-known
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 NAT64 local-use
+	netip.MustParsePrefix("100::/64"),        // RFC 6666 discard-only
+	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 documentation
+	netip.MustParsePrefix("ff00::/8"),        // IPv6 multicast
+}
+
 // ssrfSafeDialer returns a DialContext that validates resolved IPs at connection time.
-// This is the primary SSRF defense — it catches DNS rebinding attacks where the
-// hostname resolves to a safe IP at parse time but a private IP at dial time.
+// Fails closed on unparseable or scoped IP addresses and blocks all non-global CIDRs.
 func ssrfSafeDialer(timeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
@@ -189,60 +207,70 @@ func ssrfSafeDialer(timeout time.Duration) func(ctx context.Context, network, ad
 		if err != nil {
 			return nil, fmt.Errorf("beam: DNS resolution failed: %w", err)
 		}
-
-		for _, ipStr := range ips {
-			ip := net.ParseIP(ipStr)
-			if ip == nil {
-				continue
-			}
-			if isBlockedIP(ip) {
-				return nil, fmt.Errorf("beam: blocked address %s", ipStr)
-			}
-		}
-
 		if len(ips) == 0 {
 			return nil, fmt.Errorf("beam: no addresses resolved for %s", host)
 		}
 
-		// Connect to first valid resolved IP
-		dialer := &net.Dialer{Timeout: timeout}
-		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0], port))
+		validated := make([]netip.Addr, 0, len(ips))
+		for _, ipStr := range ips {
+			parsed, parseErr := netip.ParseAddr(ipStr)
+			if parseErr != nil {
+				return nil, fmt.Errorf("beam: unparseable resolved IP %q denied", ipStr)
+			}
+			if isBlockedAddr(parsed) {
+				return nil, fmt.Errorf("beam: blocked address %s", ipStr)
+			}
+			validated = append(validated, parsed.Unmap())
+		}
+
+		dialer := &net.Dialer{
+			Timeout: timeout,
+			Control: func(_, address string, _ syscall.RawConn) error {
+				h, _, splitErr := net.SplitHostPort(address)
+				if splitErr != nil {
+					return fmt.Errorf("beam: invalid dial target: %w", splitErr)
+				}
+				a, parseErr := netip.ParseAddr(h)
+				if parseErr != nil || isBlockedAddr(a) {
+					return fmt.Errorf("beam: blocked dial address %s", h)
+				}
+				return nil
+			},
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(validated[0].String(), port))
 	}
+}
+
+// isBlockedAddr returns true if addr is invalid, scoped, or belongs to a
+// non-global / private / CGNAT / NAT64 / multicast / reserved network.
+func isBlockedAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	for _, p := range beamBlockedPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 // isBlockedIP returns true if the IP is in a range that must be blocked for SSRF protection.
 func isBlockedIP(ip net.IP) bool {
-	if ip.IsLoopback() {
+	if ip == nil {
 		return true
 	}
-	if ip.IsPrivate() {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
 		return true
 	}
-	if ip.IsLinkLocalUnicast() {
-		return true
-	}
-	if ip.IsLinkLocalMulticast() {
-		return true
-	}
-	if ip.IsUnspecified() {
-		return true
-	}
-
-	// Carrier-grade NAT (RFC 6598): 100.64.0.0/10
-	cgnat := net.IPNet{
-		IP:   net.ParseIP("100.64.0.0"),
-		Mask: net.CIDRMask(10, 32),
-	}
-	if cgnat.Contains(ip) {
-		return true
-	}
-
-	// IPv4-mapped IPv6 — check the mapped IPv4 part
-	if ip4 := ip.To4(); ip4 != nil && !ip.Equal(ip4) {
-		return isBlockedIP(ip4)
-	}
-
-	return false
+	return isBlockedAddr(addr)
 }
 
 var _ Fetcher = (*Client)(nil)

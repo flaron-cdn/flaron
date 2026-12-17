@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
 	"sync"
@@ -266,9 +267,9 @@ func TestPoWAdaptiveDifficulty(t *testing.T) {
 		t.Fatalf("expected base difficulty 20 under 0 load, got %d", d)
 	}
 
-	// Issue 75 challenges (75% of threshold=100 -> midpoint between 20 and 24 => 22)
+	// Issue 75 challenges from distinct client IPs (75% of threshold=100 -> midpoint between 20 and 24 => 22)
 	for i := 0; i < 75; i++ {
-		_, err := engine.MakeChallenge("app.example.org", "1.1.1.1", "ua", 20)
+		_, err := engine.MakeChallenge("app.example.org", fmt.Sprintf("198.51.100.%d", i+1), "ua", 20)
 		if err != nil {
 			t.Fatalf("MakeChallenge: %v", err)
 		}
@@ -277,9 +278,9 @@ func TestPoWAdaptiveDifficulty(t *testing.T) {
 		t.Fatalf("expected adaptive difficulty 22 at 75%% load, got %d", d)
 	}
 
-	// Issue 50 more -> 125% of threshold => capped at max 24
+	// Issue 50 more from distinct client IPs -> 125% of threshold => capped at max 24
 	for i := 0; i < 50; i++ {
-		_, _ = engine.MakeChallenge("app.example.org", "1.1.1.1", "ua", 20)
+		_, _ = engine.MakeChallenge("app.example.org", fmt.Sprintf("203.0.113.%d", i+1), "ua", 20)
 	}
 	if d := engine.AdaptiveDifficulty("app.example.org", 20, 24, 100); d != 24 {
 		t.Fatalf("expected max difficulty 24 at >100%% load, got %d", d)

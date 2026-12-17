@@ -33,16 +33,15 @@ func registerEdgeOps(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 	registerTimestamp(b, cfg)
 }
 
-// resolveSecret fetches a domain secret from the secrets store.
+// resolveSecret fetches an allowlisted domain secret from the secrets store.
 func resolveSecret(cfg HostAPIConfig, ic *InvocationContext, keyName string) (string, error) {
 	if cfg.Secrets == nil {
 		return "", fmt.Errorf("secrets not configured")
 	}
-	domain := ""
-	if ic.FlareConfig != nil {
-		domain = ic.FlareConfig.Domain
+	if ic == nil || ic.FlareConfig == nil || !isSecretAllowed(ic.FlareConfig, keyName) {
+		return "", fmt.Errorf("secret %q not allowed", keyName)
 	}
-	val, ok := cfg.Secrets.GetSecret(domain, keyName)
+	val, ok := cfg.Secrets.GetSecret(ic.FlareConfig.Domain, keyName)
 	if !ok {
 		return "", fmt.Errorf("secret %q not found", keyName)
 	}
@@ -88,7 +87,7 @@ func registerCryptoHash(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, []byte(result), "crypto_hash")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, []byte(result), "crypto_hash")
 		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
 		Export("crypto_hash")
 }
@@ -119,7 +118,7 @@ func registerCryptoHMAC(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 			}
 
 			result := edgeops.ComputeHMAC([]byte(secret), []byte(args.Input))
-			stack[0] = writeResultToGuest(mod, ic, cfg, []byte(result), "crypto_hmac")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, []byte(result), "crypto_hmac")
 		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
 		Export("crypto_hmac")
 }
@@ -156,7 +155,7 @@ func registerCryptoSignJWT(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, []byte(result), "crypto_sign_jwt")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, []byte(result), "crypto_sign_jwt")
 		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
 		Export("crypto_sign_jwt")
 }
@@ -195,7 +194,7 @@ func registerCryptoEncryptAES(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 			}
 
 			encoded := edgeops.Base64Encode(ciphertext, "")
-			stack[0] = writeResultToGuest(mod, ic, cfg, []byte(encoded), "crypto_encrypt_aes")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, []byte(encoded), "crypto_encrypt_aes")
 		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
 		Export("crypto_encrypt_aes")
 }
@@ -239,7 +238,7 @@ func registerCryptoDecryptAES(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, plaintext, "crypto_decrypt_aes")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, plaintext, "crypto_decrypt_aes")
 		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
 		Export("crypto_decrypt_aes")
 }
@@ -270,7 +269,7 @@ func registerCryptoRandomBytes(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, []byte(result), "crypto_random_bytes")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, []byte(result), "crypto_random_bytes")
 		}), []api.ValueType{api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
 		Export("crypto_random_bytes")
 }
@@ -303,7 +302,7 @@ func registerBytesTransform(b wazero.HostModuleBuilder, cfg HostAPIConfig, name 
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, result, name)
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, result, name)
 		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
 		Export(name)
 }
@@ -372,7 +371,7 @@ func registerIDUUID(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, []byte(result), "id_uuid")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, []byte(result), "id_uuid")
 		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
 		Export("id_uuid")
 }
@@ -394,7 +393,7 @@ func registerIDULID(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, []byte(result), "id_ulid")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, []byte(result), "id_ulid")
 		}), []api.ValueType{}, []api.ValueType{api.ValueTypeI64}).
 		Export("id_ulid")
 }
@@ -418,7 +417,7 @@ func registerIDNanoid(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, []byte(result), "id_nanoid")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, []byte(result), "id_nanoid")
 		}), []api.ValueType{api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
 		Export("id_nanoid")
 }
@@ -440,7 +439,7 @@ func registerIDKSUID(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, []byte(result), "id_ksuid")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, []byte(result), "id_ksuid")
 		}), []api.ValueType{}, []api.ValueType{api.ValueTypeI64}).
 		Export("id_ksuid")
 }
@@ -461,6 +460,12 @@ func registerIDSnowflake(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
+			if ic.SnowflakeCount >= snowflakeLimit(ic) {
+				stack[0] = 0
+				return
+			}
+			ic.SnowflakeCount++
+
 			result, err := edgeops.GenerateSnowflake(cfg.Snowflake)
 			if err != nil {
 				cfg.Logger.Warn("corona: id_snowflake failed", "error", err)
@@ -468,7 +473,7 @@ func registerIDSnowflake(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			stack[0] = writeResultToGuest(mod, ic, cfg, []byte(result), "id_snowflake")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, []byte(result), "id_snowflake")
 		}), []api.ValueType{}, []api.ValueType{api.ValueTypeI64}).
 		Export("id_snowflake")
 }
@@ -494,7 +499,7 @@ func registerTimestamp(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 			}
 
 			result := edgeops.Timestamp(args.Format)
-			stack[0] = writeResultToGuest(mod, ic, cfg, []byte(result), "timestamp")
+			stack[0] = writeResultToGuest(ctx, mod, ic, cfg, []byte(result), "timestamp")
 		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
 		Export("timestamp")
 }
@@ -514,11 +519,11 @@ func readEdgeOpsArgs(mod api.Module, stack []uint64) (*edgeOpsArgs, error) {
 	return &args, nil
 }
 
-func writeResultToGuest(mod api.Module, ic *InvocationContext, cfg HostAPIConfig, data []byte, fnName string) uint64 {
+func writeResultToGuest(ctx context.Context, mod api.Module, ic *InvocationContext, cfg HostAPIConfig, data []byte, fnName string) uint64 {
 	if len(data) == 0 {
 		return 0
 	}
-	ptr, size, err := ic.writeToGuest(mod, data)
+	ptr, size, err := ic.writeToGuest(ctx, mod, data)
 	if err != nil {
 		cfg.Logger.Error("corona: write result failed", "fn", fnName, "error", err)
 		return 0

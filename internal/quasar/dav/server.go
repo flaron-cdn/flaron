@@ -75,11 +75,18 @@ func (s *Server) Handler(bucketID string) http.Handler {
 			return
 		}
 		if r.Method == "PROPFIND" {
-			if r.Header.Get("Depth") == "infinity" {
-				http.Error(w, "infinite depth not allowed", http.StatusForbidden)
+			depth := r.Header.Get("Depth")
+			if depth != "0" && depth != "1" {
+				http.Error(w, "only Depth 0 or 1 allowed", http.StatusForbidden)
 				return
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+		}
+		if r.Method == "PROPPATCH" {
+			r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+		}
+		if r.Method == http.MethodPut {
+			r.Body = http.MaxBytesReader(w, r.Body, 256<<20)
 		}
 		if strings.Contains(r.URL.Path, "..") {
 			http.Error(w, "invalid path", http.StatusBadRequest)
@@ -245,15 +252,19 @@ type quasarRootFile struct {
 }
 
 func newQuasarRootFile(ctx context.Context, b backend.Backend) (*quasarRootFile, error) {
+	const maxRootEntries = 10000
 	var entries []os.FileInfo
 	cursor := ""
-	for {
+	for len(entries) < maxRootEntries {
 		infos, next, err := b.List(ctx, "", cursor, 1000)
 		if err != nil {
 			return nil, err
 		}
 		for _, info := range infos {
 			entries = append(entries, objectInfoToFileInfo(info.Key, info))
+			if len(entries) >= maxRootEntries {
+				break
+			}
 		}
 		if next == "" {
 			break

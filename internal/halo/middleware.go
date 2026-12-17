@@ -1,14 +1,14 @@
 package halo
 
 import (
-	"net"
+	"crypto/subtle"
 	"net/http"
-	"net/url"
 	"path"
 	"strings"
 	"time"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	myhttp "github.com/flaron-cdn/flaron/internal/httputil"
 	"github.com/flaron-cdn/flaron/internal/pipeline"
 )
 
@@ -62,7 +62,7 @@ func NewMiddleware(store *Store, opts ...Option) *Middleware {
 // Wrap returns an http.Handler that enforces Halo auth before calling next.
 func (m *Middleware) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := stripPort(r.Host)
+		host := myhttp.NormalizeHost(r.Host)
 		cfg, ok := m.store.Get(host)
 		if !ok || !cfg.Enabled {
 			next.ServeHTTP(w, r)
@@ -71,7 +71,7 @@ func (m *Middleware) Wrap(next http.Handler) http.Handler {
 
 		cleanPath := cleanRequestPath(r.URL.Path)
 
-		if isExcluded(cleanPath, cfg.ExcludePathPrefixes) {
+		if !hasAmbiguousPathEncoding(r) && isExcluded(cleanPath, cfg.ExcludePathPrefixes) && isExcluded(r.URL.Path, cfg.ExcludePathPrefixes) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -124,7 +124,7 @@ func (m *Middleware) validateSession(w http.ResponseWriter, r *http.Request, nex
 	for _, u := range cfg.Users {
 		if u.Username == username {
 			expected := hashDerivative(cfg.CookieSigningKey, u.PasswordHash)
-			if derivative == expected {
+			if subtle.ConstantTimeCompare([]byte(derivative), []byte(expected)) == 1 {
 				found = true
 			}
 			break
@@ -139,20 +139,32 @@ func (m *Middleware) validateSession(w http.ResponseWriter, r *http.Request, nex
 	return true
 }
 
-func stripPort(host string) string {
-	h, _, err := net.SplitHostPort(host)
-	if err != nil {
-		return host
+func cleanRequestPath(raw string) string {
+	if raw == "" {
+		return "/"
 	}
-	return h
+	cleaned := path.Clean(raw)
+	if !strings.HasPrefix(cleaned, "/") {
+		cleaned = "/" + cleaned
+	}
+	return cleaned
 }
 
-func cleanRequestPath(raw string) string {
-	unescaped, err := url.PathUnescape(raw)
-	if err != nil {
-		unescaped = raw
+// hasAmbiguousPathEncoding rejects path-exclusion matches when the request URL
+// contains encoded slash/backslash/dot traversal sequences or backslashes that
+// could be interpreted differently by downstream routers/origins.
+func hasAmbiguousPathEncoding(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return true
 	}
-	return path.Clean(unescaped)
+	if strings.Contains(r.URL.Path, "\\") || strings.Contains(r.URL.Path, "..") {
+		return true
+	}
+	raw := strings.ToLower(r.URL.EscapedPath())
+	if strings.Contains(raw, "%2f") || strings.Contains(raw, "%5c") || strings.Contains(raw, "%2e") {
+		return true
+	}
+	return false
 }
 
 func isExcluded(reqPath string, prefixes []string) bool {

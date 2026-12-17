@@ -5,9 +5,48 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"regexp"
+	"strings"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 )
+
+var (
+	wafExclusionDomainRe   = regexp.MustCompile(`^(\*\.)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+	wafForbiddenRuleDirect = regexp.MustCompile(`(?i)(^|[\s;"])(include|@inspectfile|@pmfromfile|@ipmatchfromfile|secauditlog|secauditlogtype|secdebuglog|secremoterules|secunicodemapfile)\b`)
+)
+
+func validateWAFConfigRequest(req *WAFConfigRequest) error {
+	if req.DefaultParanoiaLevel < 0 || req.DefaultParanoiaLevel > 4 {
+		return fmt.Errorf("default_paranoia_level must be between 0 and 4")
+	}
+	if len(req.CustomRules) > 256 {
+		return fmt.Errorf("custom_rules cannot exceed 256 entries")
+	}
+	for i, rule := range req.CustomRules {
+		if strings.ContainsRune(rule, 0) {
+			return fmt.Errorf("custom_rules[%d] contains null byte", i)
+		}
+		if wafForbiddenRuleDirect.MatchString(rule) {
+			return fmt.Errorf("custom_rules[%d] contains a forbidden filesystem or remote directive", i)
+		}
+	}
+	for i, e := range req.Exclusions {
+		d := strings.ToLower(strings.TrimSpace(e.Domain))
+		if d != "" && d != "*" && !wafExclusionDomainRe.MatchString(d) {
+			return fmt.Errorf("exclusions[%d]: invalid domain %q", i, e.Domain)
+		}
+		if len(e.RuleIDs) == 0 {
+			return fmt.Errorf("exclusions[%d]: at least one rule_id is required", i)
+		}
+		for _, id := range e.RuleIDs {
+			if id <= 0 {
+				return fmt.Errorf("exclusions[%d]: rule_id must be positive", i)
+			}
+		}
+	}
+	return nil
+}
 
 // WAFReloader reloads the WAF engine rules.
 type WAFReloader interface {
@@ -80,6 +119,11 @@ func (h *Handler) handleUpdateWAFConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if err := validateWAFConfigRequest(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	cfg := &pb.WAFConfig{
 		GlobalEnabled:        req.GlobalEnabled,
 		DefaultParanoiaLevel: req.DefaultParanoiaLevel,
@@ -89,9 +133,9 @@ func (h *Handler) handleUpdateWAFConfig(w http.ResponseWriter, r *http.Request) 
 		cfg.Exclusions = make([]*pb.WAFExclusion, len(req.Exclusions))
 		for i, e := range req.Exclusions {
 			cfg.Exclusions[i] = &pb.WAFExclusion{
-				Domain:  e.Domain,
+				Domain:  strings.ToLower(strings.TrimSpace(e.Domain)),
 				RuleIds: e.RuleIDs,
-				Reason:  e.Reason,
+				Reason:  strings.TrimSpace(e.Reason),
 			}
 		}
 	}
@@ -111,7 +155,8 @@ func (h *Handler) handleWAFReload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.wafReloader.Reload(); err != nil {
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("waf reload: %v", err))
+		h.logger.Error("waf reload failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "waf reload failed")
 		return
 	}
 

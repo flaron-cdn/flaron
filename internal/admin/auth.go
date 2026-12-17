@@ -13,6 +13,7 @@ const (
 	minPasswordLength   = 12
 	errInvalidCreds     = "invalid credentials"
 	lastUsedThrottleTTL = 10 * time.Minute
+	maxLockoutEntries   = 4096
 )
 
 // ServiceConfig holds auth service configuration.
@@ -45,6 +46,7 @@ type Service struct {
 
 type lockoutState struct {
 	failures    int
+	lastFailure time.Time
 	lockedUntil time.Time
 }
 
@@ -116,7 +118,7 @@ func (s *Service) LockoutStatus(username string) LockoutInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.sweepExpiredLocked()
+	s.sweepExpiredLocked(time.Now())
 	info := LockoutInfo{Username: username}
 	state, ok := s.lockouts[username]
 	if !ok {
@@ -149,19 +151,19 @@ func (s *Service) Login(username, password string) (AuthInfo, error) {
 	}
 	s.mu.Unlock()
 
-	if len(password) < minPasswordLength {
-		s.recordFailure(username)
-		s.recordLoginAudit(username, "failed")
-		return AuthInfo{}, fmt.Errorf(errInvalidCreds)
-	}
-
 	user, ok := s.users.GetUser(username)
 	if !ok {
-		// Prevent timing-based user enumeration: run bcrypt on a dummy hash
+		// Prevent timing-based user enumeration: run bcrypt on a dummy hash,
+		// but do NOT track arbitrary non-existent usernames in s.lockouts (HIGH-04).
 		_ = bcrypt.CompareHashAndPassword(
 			[]byte("$2a$12$000000000000000000000uGWDOkK2Fn9A0gFEjR4rZ0YHT0Fexamu"),
 			[]byte(password),
 		)
+		s.recordLoginAudit(username, "failed")
+		return AuthInfo{}, fmt.Errorf(errInvalidCreds)
+	}
+
+	if len(password) < minPasswordLength {
 		s.recordFailure(username)
 		s.recordLoginAudit(username, "failed")
 		return AuthInfo{}, fmt.Errorf(errInvalidCreds)
@@ -184,10 +186,32 @@ func (s *Service) Login(username, password string) (AuthInfo, error) {
 	}
 
 	return AuthInfo{
-		Username:       user.Username,
-		Role:           user.Role,
-		AllowedDomains: user.AllowedDomains,
+		Username:            user.Username,
+		Role:                user.Role,
+		AllowedDomains:      user.AllowedDomains,
+		PasswordFingerprint: PasswordFingerprint(user.PasswordHash),
 	}, nil
+}
+
+// ValidateSession re-checks a verified session cookie against the live user store
+// so deleted users, role demotions, domain revocations, and password changes take
+// effect immediately (HIGH-03).
+func (s *Service) ValidateSession(info AuthInfo) (AuthInfo, error) {
+	if s == nil || s.users == nil {
+		return info, nil
+	}
+	user, ok := s.users.GetUser(info.Username)
+	if !ok {
+		return AuthInfo{}, fmt.Errorf("user not found")
+	}
+	curFP := PasswordFingerprint(user.PasswordHash)
+	if info.PasswordFingerprint != "" && curFP != "" && info.PasswordFingerprint != curFP {
+		return AuthInfo{}, fmt.Errorf("session invalidated by password change")
+	}
+	info.Role = user.Role
+	info.AllowedDomains = user.AllowedDomains
+	info.PasswordFingerprint = curFP
+	return info, nil
 }
 
 // VerifyAPIKey validates an API key in the format "key_id.secret".
@@ -249,26 +273,49 @@ func (s *Service) recordFailure(username string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.sweepExpiredLocked()
+	now := time.Now()
+	s.sweepExpiredLocked(now)
 
 	state, exists := s.lockouts[username]
 	if !exists {
+		if len(s.lockouts) >= maxLockoutEntries {
+			// Evict oldest failure entry to keep memory strictly bounded.
+			var oldestUser string
+			var oldestTime time.Time
+			for u, st := range s.lockouts {
+				if oldestUser == "" || st.lastFailure.Before(oldestTime) {
+					oldestUser = u
+					oldestTime = st.lastFailure
+				}
+			}
+			if oldestUser != "" {
+				delete(s.lockouts, oldestUser)
+			}
+		}
 		state = &lockoutState{}
 		s.lockouts[username] = state
 	}
 
 	state.failures++
+	state.lastFailure = now
 	if s.config.LockoutThreshold > 0 && state.failures >= s.config.LockoutThreshold {
-		state.lockedUntil = time.Now().Add(s.config.LockoutDuration)
+		state.lockedUntil = now.Add(s.config.LockoutDuration)
 	}
 }
 
-// sweepExpiredLocked removes lockout entries whose lockout has expired
-// and whose failure count no longer matters. Must be called with s.mu held.
-func (s *Service) sweepExpiredLocked() {
-	now := time.Now()
+// sweepExpiredLocked removes expired lockouts and stale unlocked failure records.
+// Must be called with s.mu held.
+func (s *Service) sweepExpiredLocked(now time.Time) {
+	ttl := s.config.LockoutDuration
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
 	for user, state := range s.lockouts {
 		if !state.lockedUntil.IsZero() && now.After(state.lockedUntil) {
+			delete(s.lockouts, user)
+			continue
+		}
+		if state.lockedUntil.IsZero() && !state.lastFailure.IsZero() && now.Sub(state.lastFailure) > ttl {
 			delete(s.lockouts, user)
 		}
 	}

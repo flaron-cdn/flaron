@@ -53,7 +53,7 @@ func buildAdminCSP(indexHTML []byte) string {
 			}
 		}
 	}
-	return "default-src 'self'; script-src " + strings.Join(scriptSrc, " ") + "; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' blob: data:; child-src 'self' blob: data:; frame-ancestors 'none'"
+	return "default-src 'self'; script-src " + strings.Join(scriptSrc, " ") + "; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; child-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'"
 }
 
 // MiddlewareConfig holds middleware configuration.
@@ -103,7 +103,20 @@ func (m *Middleware) SetRateLimit(limit int) {
 	m.UpdateConfig(MiddlewareConfig{RateLimit: limit})
 }
 
-// RequireAuth checks session cookie or X-API-Key header and populates the request context.
+// extractAPIKey extracts an explicit API key from X-API-Key or Authorization: Bearer <key>.
+func extractAPIKey(r *http.Request) string {
+	if k := strings.TrimSpace(r.Header.Get("X-API-Key")); k != "" {
+		return k
+	}
+	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authz) > 7 && strings.EqualFold(authz[:7], "bearer ") {
+		return strings.TrimSpace(authz[7:])
+	}
+	return ""
+}
+
+// RequireAuth checks session cookie or explicit API key header (X-API-Key or
+// Authorization: Bearer) and populates the request context.
 func (m *Middleware) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var info AuthInfo
@@ -111,13 +124,20 @@ func (m *Middleware) RequireAuth(next http.Handler) http.Handler {
 
 		if cookie, err := r.Cookie(SessionCookieName); err == nil {
 			if ai, err := m.session.Verify(cookie.Value); err == nil {
-				info = ai
-				authenticated = true
+				if m.auth != nil {
+					if validated, vErr := m.auth.ValidateSession(ai); vErr == nil {
+						info = validated
+						authenticated = true
+					}
+				} else {
+					info = ai
+					authenticated = true
+				}
 			}
 		}
 
 		if !authenticated {
-			if apiKey := r.Header.Get("X-API-Key"); apiKey != "" {
+			if apiKey := extractAPIKey(r); apiKey != "" && m.auth != nil {
 				if ai, err := m.auth.VerifyAPIKey(apiKey); err == nil {
 					info = ai
 					authenticated = true
@@ -136,13 +156,21 @@ func (m *Middleware) RequireAuth(next http.Handler) http.Handler {
 }
 
 // RequireCSRF checks that the X-Flaron-Admin: 1 header is present on state-changing requests.
-// Safe methods (GET, HEAD, OPTIONS) are allowed without the header.
+// Safe methods (GET, HEAD, OPTIONS) and explicit API-key requests without a browser session
+// cookie are allowed without the browser CSRF header.
 func (m *Middleware) RequireCSRF(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead, http.MethodOptions:
 			next.ServeHTTP(w, r)
 			return
+		}
+
+		if extractAPIKey(r) != "" {
+			if _, err := r.Cookie(SessionCookieName); err != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
 		}
 
 		if r.Header.Get("X-Flaron-Admin") != "1" {
@@ -175,11 +203,17 @@ func addSecurityHeaders(next http.Handler) http.Handler {
 
 // RateLimit enforces per-user request rate limiting.
 // Requires RequireAuth to have populated the context first.
+// GET /api/v1/me is exempt so session-verification checks never hit 429 (BUG-06).
 func (m *Middleware) RateLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		info, ok := GetAuthInfo(r.Context())
 		if !ok {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/me" {
+			next.ServeHTTP(w, r)
 			return
 		}
 

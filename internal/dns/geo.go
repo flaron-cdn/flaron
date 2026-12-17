@@ -2,7 +2,7 @@ package dns
 
 import (
 	"net"
-	"sync/atomic"
+	"sync"
 
 	"github.com/oschwald/geoip2-golang"
 )
@@ -21,9 +21,11 @@ type GeoResult struct {
 	Longitude   float64
 }
 
-// GeoReader wraps a MaxMind GeoIP2 database with atomic swap for hot reload.
+// GeoReader wraps a MaxMind GeoIP2 database with RWMutex-synchronized hot reload
+// so Reload/Close never munmap pages while concurrent Lookup calls are active.
 type GeoReader struct {
-	db atomic.Pointer[geoip2.Reader]
+	mu sync.RWMutex
+	db *geoip2.Reader
 }
 
 func NewGeoReader(path string) (*GeoReader, error) {
@@ -31,17 +33,17 @@ func NewGeoReader(path string) (*GeoReader, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &GeoReader{}
-	r.db.Store(db)
-	return r, nil
+	return &GeoReader{db: db}, nil
 }
 
 func (r *GeoReader) Lookup(ip net.IP) *GeoResult {
-	db := r.db.Load()
-	if db == nil {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if r.db == nil {
 		return nil
 	}
-	record, err := db.City(ip)
+	record, err := r.db.City(ip)
 	if err != nil {
 		return nil
 	}
@@ -54,22 +56,31 @@ func (r *GeoReader) Lookup(ip net.IP) *GeoResult {
 	}
 }
 
-// Reload swaps the GeoIP database atomically.
+// Reload swaps the GeoIP database safely after draining concurrent readers.
 func (r *GeoReader) Reload(path string) error {
 	db, err := geoip2.Open(path)
 	if err != nil {
 		return err
 	}
-	old := r.db.Swap(db)
+	r.mu.Lock()
+	old := r.db
+	r.db = db
+	r.mu.Unlock()
+
 	if old != nil {
-		old.Close()
+		_ = old.Close()
 	}
 	return nil
 }
 
 func (r *GeoReader) Close() {
-	if db := r.db.Load(); db != nil {
-		db.Close()
+	r.mu.Lock()
+	old := r.db
+	r.db = nil
+	r.mu.Unlock()
+
+	if old != nil {
+		_ = old.Close()
 	}
 }
 

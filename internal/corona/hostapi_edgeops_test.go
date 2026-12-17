@@ -42,25 +42,43 @@ func TestResolveSecret(t *testing.T) {
 	tests := []struct {
 		name      string
 		domain    string
+		allowed   []string
 		keyName   string
 		want      string
 		wantError bool
 	}{
 		{
-			name:    "found",
+			name:    "found and allowed",
 			domain:  "example.com",
+			allowed: []string{"hmac-key"},
 			keyName: "hmac-key",
 			want:    "secret123",
 		},
 		{
+			name:      "denied when not in allowlist",
+			domain:    "example.com",
+			allowed:   []string{"other-key"},
+			keyName:   "hmac-key",
+			wantError: true,
+		},
+		{
+			name:      "denied when allowlist empty",
+			domain:    "example.com",
+			allowed:   nil,
+			keyName:   "hmac-key",
+			wantError: true,
+		},
+		{
 			name:      "not found",
 			domain:    "example.com",
+			allowed:   []string{"missing"},
 			keyName:   "missing",
 			wantError: true,
 		},
 		{
 			name:      "unknown domain",
 			domain:    "other.com",
+			allowed:   []string{"hmac-key"},
 			keyName:   "hmac-key",
 			wantError: true,
 		},
@@ -70,7 +88,7 @@ func TestResolveSecret(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := HostAPIConfig{Secrets: secrets}
 			ic := &InvocationContext{
-				FlareConfig: &FlareConfig{Domain: tc.domain},
+				FlareConfig: &FlareConfig{Domain: tc.domain, AllowedSecrets: tc.allowed},
 			}
 			val, err := resolveSecret(cfg, ic, tc.keyName)
 			if tc.wantError {

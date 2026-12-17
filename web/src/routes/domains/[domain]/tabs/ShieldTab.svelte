@@ -1661,7 +1661,7 @@
 					{#if previewHtml}
 						<iframe
 							title="Sandboxed Shield {previewKind} preview"
-							sandbox="allow-same-origin"
+							sandbox=""
 							srcdoc={previewHtml}
 							class="h-[460px] w-full rounded-lg border bg-white"
 							style="border-color: var(--border-strong);"

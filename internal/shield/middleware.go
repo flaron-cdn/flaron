@@ -20,6 +20,8 @@ const (
 	maxPoWVerifyBodyBytes = 8 * 1024
 	defaultAdaptiveLoad   = 120 // challenges/min threshold for adaptive PoW difficulty
 	defaultUnderAttackAdd = 4
+	edgeEndpointRPS       = 10.0
+	edgeEndpointBurst     = 30
 )
 
 type classCtxKeyType struct{}
@@ -106,6 +108,7 @@ type Shield struct {
 	metaProvider   atomic.Pointer[RequestMetaProvider]
 	replayTracker  *ClearanceReplayTracker
 	suspicion      *ClientSuspicionTracker
+	edgeLimiter    *ipBucketMap
 	pow            ChallengeEngine
 	themes         ThemeProvider
 	signer         *CookieSigner
@@ -140,8 +143,12 @@ func New(cfg Config) *Shield {
 
 	powEngine := cfg.PoW
 	if powEngine == nil {
+		var powSecret []byte
+		if len(cfg.ClusterSecret) >= 16 {
+			powSecret = deriveSubkey(cfg.ClusterSecret, "flaron-shield-pow-v1")
+		}
 		powEngine = NewPoWEngine(PoWConfig{
-			Secret:  deriveSubkey(cfg.ClusterSecret, "flaron-shield-pow-v1"),
+			Secret:  powSecret,
 			NowFunc: nowFn,
 		})
 	}
@@ -156,6 +163,7 @@ func New(cfg Config) *Shield {
 		limiter:        limiter,
 		replayTracker:  NewClearanceReplayTracker(0, 0),
 		suspicion:      newClientSuspicionTracker(0),
+		edgeLimiter:    newIPBucketMap(edgeEndpointRPS, edgeEndpointBurst, nowFn()),
 		pow:            powEngine,
 		themes:         cfg.Themes,
 		signer:         NewCookieSigner(cfg.ClusterSecret),
@@ -283,19 +291,21 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// Built-in zero-sidecar endpoints.
-		if s.handleEdgeEndpoint(w, r, host, clientIP, reqPath, meta, cfg) {
-			return
+		// Canonical domain key for rate-limit buckets, suspicion tracking, and
+		// adaptive PoW load so wildcard subdomains ("*.example.com") share one
+		// bounded bucket instead of creating unbounded per-subdomain state.
+		cfgDomain := strings.ToLower(strings.TrimSpace(cfg.Domain))
+		if cfgDomain == "" {
+			cfgDomain = host
 		}
 
-		// Classify request (exemptions & hard drops).
-		class := Classify(r, cfg)
-
+		// Evaluate active dynamic mitigations FIRST so MitigationDrop cannot be
+		// bypassed via /_edge/* endpoints, static asset extensions, or Accept headers.
 		secState := &reqSecurityState{
 			meta:    meta,
 			uaClass: uaClass,
 		}
-		if bonus, strict := s.suspicion.Get(suspicionKey(host, clientIP), s.now()); bonus > 0 || strict {
+		if bonus, strict := s.suspicion.Get(suspicionKey(cfgDomain, clientIP), s.now()); bonus > 0 || strict {
 			secState.powBonus = bonus
 			secState.strictRL = strict
 		}
@@ -327,6 +337,25 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
+		if secState.hasMit && secState.mitigation.Action == MitigationDrop {
+			s.recordDecisionWithAnalytics(r, host, "drop", "mitigation:"+secState.mitigation.ID, secState.mitigation.ID)
+			if cfg.EffectiveMode() == ModeEnforce {
+				markShieldGenerator(r)
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
+			s.logger.Info("shield monitor: would drop via mitigation rule",
+				"domain", host, "ip", clientIP, "rule", secState.mitigation.ID)
+		}
+
+		// Built-in zero-sidecar endpoints (throttled per-IP inside handleEdgeEndpoint).
+		if s.handleEdgeEndpoint(w, r, host, cfgDomain, clientIP, reqPath, meta, cfg) {
+			return
+		}
+
+		// Classify request (exemptions & hard drops).
+		class := Classify(r, cfg)
+
 		ctx := context.WithValue(r.Context(), classCtxKey, class)
 		ctx = context.WithValue(ctx, reqSecurityCtxKey, secState)
 		r = r.WithContext(ctx)
@@ -342,7 +371,7 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 				"domain", host, "ip", clientIP, "path", reqPath, "reason", class.DropReason)
 		}
 
-		// Verified authentication check (authenticated users bypass unauth mitigations/RL/PoW).
+		// Verified authentication check (authenticated users bypass unauth RL/PoW).
 		authState := s.AuthenticateRequest(w, r, host, clientIP, cfg)
 		if authState.Authenticated {
 			r = r.WithContext(WithAuthState(r.Context(), authState))
@@ -350,18 +379,6 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 			s.recordDecisionWithAnalytics(r, host, "auth_bypass", authState.Source, authState.RuleName)
 			next.ServeHTTP(w, r)
 			return
-		}
-
-		// Dynamic mitigation rule enforcement (drop).
-		if secState.hasMit && secState.mitigation.Action == MitigationDrop && !class.ExemptRateLimit {
-			s.recordDecisionWithAnalytics(r, host, "drop", "mitigation:"+secState.mitigation.ID, secState.mitigation.ID)
-			if cfg.EffectiveMode() == ModeEnforce {
-				markShieldGenerator(r)
-				http.Error(w, "Forbidden", http.StatusForbidden)
-				return
-			}
-			s.logger.Info("shield monitor: would drop via mitigation rule",
-				"domain", host, "ip", clientIP, "rule", secState.mitigation.ID)
 		}
 
 		// Under-Attack mode drops spoofed and ancient browsers on unauth non-exempt requests.
@@ -379,7 +396,7 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 		// Global + tiered + per-entity (node or cluster-coordinated) unauthenticated rate limit.
 		if !class.ExemptRateLimit && cfg.RateLimit.Enabled {
 			allowed, reason, retryAfter := s.limiter.AllowWithContext(RateLimitRequest{
-				Domain:            host,
+				Domain:            cfgDomain,
 				ClientIP:          clientIP,
 				Subnet:            subnet,
 				ASN:               meta.ASN,
@@ -526,7 +543,18 @@ func (s *Shield) ChallengeMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Shield) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request, host, clientIP, reqPath string, meta RequestMeta, cfg *DomainShieldConfig) bool {
+func (s *Shield) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request, host, cfgDomain, clientIP, reqPath string, meta RequestMeta, cfg *DomainShieldConfig) bool {
+	if !isShieldEdgePath(reqPath) {
+		return false
+	}
+	if s.edgeLimiter != nil && !s.edgeLimiter.allow(cfgDomain+"|"+clientIP, s.now()) {
+		markShieldGenerator(r)
+		w.Header().Set("Retry-After", "5")
+		w.Header().Set("Cache-Control", "no-store")
+		writeShieldJSON(w, http.StatusTooManyRequests, map[string]string{"error": "edge_rate_limited"})
+		return true
+	}
+
 	switch {
 	case reqPath == EndpointVerifySession:
 		markShieldGenerator(r)
@@ -535,12 +563,12 @@ func (s *Shield) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request, host
 
 	case reqPath == EndpointMakeChallenge:
 		markShieldGenerator(r)
-		s.handleMakeChallenge(w, r, host, clientIP, meta, cfg)
+		s.handleMakeChallenge(w, r, host, cfgDomain, clientIP, meta, cfg)
 		return true
 
 	case reqPath == EndpointVerifyChallenge:
 		markShieldGenerator(r)
-		s.handleVerifyChallenge(w, r, host, clientIP, meta, cfg)
+		s.handleVerifyChallenge(w, r, host, cfgDomain, clientIP, meta, cfg)
 		return true
 
 	case strings.HasPrefix(reqPath, EndpointAssetsPrefix):
@@ -567,13 +595,13 @@ func isShieldEdgePath(reqPath string) bool {
 		strings.HasPrefix(reqPath, "/_edge/shield/")
 }
 
-func (s *Shield) effectivePoWDifficulty(r *http.Request, host, clientIP string, meta RequestMeta, cfg *DomainShieldConfig) uint8 {
+func (s *Shield) effectivePoWDifficulty(r *http.Request, host, cfgDomain, clientIP string, meta RequestMeta, cfg *DomainShieldConfig) uint8 {
 	diff := cfg.PoW.Difficulty
 	if diff == 0 {
 		diff = defaultPoWDifficulty
 	}
 	if cfg.PoW.MaxDifficulty > diff {
-		diff = s.pow.AdaptiveDifficulty(host, diff, cfg.PoW.MaxDifficulty, s.adaptiveLoadPM)
+		diff = s.pow.AdaptiveDifficulty(cfgDomain, diff, cfg.PoW.MaxDifficulty, s.adaptiveLoadPM)
 	}
 
 	var bonus uint8
@@ -584,7 +612,7 @@ func (s *Shield) effectivePoWDifficulty(r *http.Request, host, clientIP string, 
 		}
 		bonus += uaAdd
 	}
-	if suspBonus, _ := s.suspicion.Get(suspicionKey(host, clientIP), s.now()); suspBonus > 0 {
+	if suspBonus, _ := s.suspicion.Get(suspicionKey(cfgDomain, clientIP), s.now()); suspBonus > 0 {
 		bonus += suspBonus
 	}
 	if ms := s.mitigations.Load(); ms != nil {
@@ -615,7 +643,16 @@ func (s *Shield) effectivePoWDifficulty(r *http.Request, host, clientIP string, 
 	return diff
 }
 
-func (s *Shield) handleMakeChallenge(w http.ResponseWriter, r *http.Request, host, clientIP string, meta RequestMeta, cfg *DomainShieldConfig) {
+func (s *Shield) makeChallengeForClient(host, cfgDomain, clientIP, bindKey, uaFamily string, diff uint8) (ChallengePayload, error) {
+	if loader, ok := s.pow.(interface {
+		MakeChallengeWithLoad(domain, loadDomain, clientKey, bindKey, uaFamily string, difficulty uint8) (ChallengePayload, error)
+	}); ok {
+		return loader.MakeChallengeWithLoad(host, cfgDomain, IPPrefix(clientIP), bindKey, uaFamily, diff)
+	}
+	return s.pow.MakeChallenge(host, bindKey, uaFamily, diff)
+}
+
+func (s *Shield) handleMakeChallenge(w http.ResponseWriter, r *http.Request, host, cfgDomain, clientIP string, meta RequestMeta, cfg *DomainShieldConfig) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
@@ -627,12 +664,12 @@ func (s *Shield) handleMakeChallenge(w http.ResponseWriter, r *http.Request, hos
 		return
 	}
 
-	diff := s.effectivePoWDifficulty(r, host, clientIP, meta, cfg)
+	diff := s.effectivePoWDifficulty(r, host, cfgDomain, clientIP, meta, cfg)
 	bindMode := ResolveCookieBinding(cfg.PoW.CookieBinding, cfg.PoW.BindIPPrefix)
 	bindKey := CookieBindingKey(bindMode, clientIP, meta.ASN)
 	uaFamily := ExtractUAFamily(r.UserAgent())
 
-	payload, err := s.pow.MakeChallenge(host, bindKey, uaFamily, diff)
+	payload, err := s.makeChallengeForClient(host, cfgDomain, clientIP, bindKey, uaFamily, diff)
 	if err != nil {
 		s.logger.Error("shield make-challenge failed", "domain", host, "error", err)
 		writeShieldJSON(w, http.StatusInternalServerError, map[string]string{"error": "challenge_error"})
@@ -648,7 +685,7 @@ type verifyChallengeRequest struct {
 	Signals        *ClientPoWSignals `json:"signals,omitempty"`
 }
 
-func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, host, clientIP string, meta RequestMeta, cfg *DomainShieldConfig) {
+func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, host, cfgDomain, clientIP string, meta RequestMeta, cfg *DomainShieldConfig) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
@@ -674,9 +711,14 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 	var (
 		ok         bool
 		solvedDiff uint8
+		issuedAt   time.Time
 		err        error
 	)
-	if metaVerifier, hasMeta := s.pow.(interface {
+	if detailVerifier, hasDetails := s.pow.(interface {
+		VerifySolutionDetails(domain, clientIP, uaFamily, token, challengeToken string) (bool, uint8, time.Time, error)
+	}); hasDetails {
+		ok, solvedDiff, issuedAt, err = detailVerifier.VerifySolutionDetails(host, bindKey, uaFamily, req.Token, req.ChallengeToken)
+	} else if metaVerifier, hasMeta := s.pow.(interface {
 		VerifySolutionWithMeta(domain, clientIP, uaFamily, token, challengeToken string) (bool, uint8, error)
 	}); hasMeta {
 		ok, solvedDiff, err = metaVerifier.VerifySolutionWithMeta(host, bindKey, uaFamily, req.Token, req.ChallengeToken)
@@ -697,12 +739,29 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 		return
 	}
 
+	// Compute solve duration server-side from signed issuedAt so clients cannot
+	// forge timing telemetry or evade fast-solver detection. Clamp to [0, 300_000]ms.
+	const maxPoWSolveMs = int64(300_000)
 	var solveMs int64
-	if req.Signals != nil && req.Signals.SolveMs > 0 {
+	serverElapsedMs := int64(-1)
+	if !issuedAt.IsZero() {
+		elapsed := s.now().Sub(issuedAt).Milliseconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		if elapsed > maxPoWSolveMs {
+			elapsed = maxPoWSolveMs
+		}
+		serverElapsedMs = elapsed
+		solveMs = elapsed
+	} else if req.Signals != nil && req.Signals.SolveMs > 0 {
 		solveMs = req.Signals.SolveMs
+		if solveMs > maxPoWSolveMs {
+			solveMs = maxPoWSolveMs
+		}
 	}
 
-	assessment := EvaluateHeadlessSignals(req.Signals, r.UserAgent())
+	assessment := EvaluateHeadlessSignalsWithElapsed(req.Signals, r.UserAgent(), solvedDiff, serverElapsedMs)
 	threshold := cfg.PoW.HeadlessThreshold
 	if threshold <= 0 {
 		threshold = defaultHeadlessThreshold
@@ -716,7 +775,7 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 	}
 
 	if assessment.Score >= threshold {
-		suspKey := suspicionKey(host, clientIP)
+		suspKey := suspicionKey(cfgDomain, clientIP)
 		switch headlessAction {
 		case HeadlessActionDrop:
 			s.recordDecision(host, "drop", "headless_pow")
@@ -736,15 +795,14 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 			}
 
 		case HeadlessActionBumpPoW:
-			alreadyBumped, _ := s.suspicion.Get(suspKey, s.now())
-			if alreadyBumped == 0 {
-				bonus := cfg.PoW.HeadlessPoWBonus
-				if bonus == 0 {
-					bonus = defaultHeadlessPoWBonus
-				}
-				s.suspicion.Mark(suspKey, bonus, false, 15*time.Minute, s.now())
-				bumpedDiff := s.effectivePoWDifficulty(r, host, clientIP, meta, cfg)
-				retryPayload, mkErr := s.pow.MakeChallenge(host, bindKey, uaFamily, bumpedDiff)
+			bonus := cfg.PoW.HeadlessPoWBonus
+			if bonus == 0 {
+				bonus = defaultHeadlessPoWBonus
+			}
+			s.suspicion.Mark(suspKey, bonus, false, 15*time.Minute, s.now())
+			bumpedDiff := s.effectivePoWDifficulty(r, host, cfgDomain, clientIP, meta, cfg)
+			if solvedDiff < bumpedDiff {
+				retryPayload, mkErr := s.makeChallengeForClient(host, cfgDomain, clientIP, bindKey, uaFamily, bumpedDiff)
 				s.recordDecision(host, "pow_challenge", "headless_bump_pow")
 				analytics.RecordShield(r, analytics.ShieldSignal{
 					Action:          "challenge",
@@ -765,6 +823,22 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 
 		case HeadlessActionStrictRateLimit:
 			s.suspicion.Mark(suspKey, 0, true, 15*time.Minute, s.now())
+		}
+	}
+
+	// Verify solved difficulty satisfies current effective difficulty (prevents
+	// redeeming pre-fetched low-difficulty challenges after UnderAttack or bump).
+	requiredDiff := s.effectivePoWDifficulty(r, host, cfgDomain, clientIP, meta, cfg)
+	if solvedDiff < requiredDiff && cfg.EffectiveMode() == ModeEnforce {
+		retryPayload, mkErr := s.makeChallengeForClient(host, cfgDomain, clientIP, bindKey, uaFamily, requiredDiff)
+		if mkErr == nil {
+			s.recordDecision(host, "pow_challenge", "difficulty_escalated")
+			writeShieldJSON(w, http.StatusConflict, map[string]any{
+				"error":           "higher_difficulty_required",
+				"headless_score":  assessment.Score,
+				"retry_challenge": retryPayload,
+			})
+			return
 		}
 	}
 
@@ -812,7 +886,45 @@ func (s *Shield) verifyClearance(r *http.Request, host, clientIP, asn string, cf
 		return ClearanceClaims{}, false
 	}
 
-	// Track cross-IP / cross-ASN clearance cookie replay.
+	cfgDomain := strings.ToLower(strings.TrimSpace(cfg.Domain))
+	if cfgDomain == "" {
+		cfgDomain = host
+	}
+
+	// Enforce current UnderAttack minimum difficulty and HeadlessActionDrop policy
+	// so previously issued clearances cannot survive emergency policy escalation.
+	if cfg.EffectiveMode() == ModeEnforce {
+		if cfg.UnderAttack {
+			baseDiff := cfg.PoW.Difficulty
+			if baseDiff == 0 {
+				baseDiff = defaultPoWDifficulty
+			}
+			uaAdd := cfg.UnderAttackPoWBonus
+			if uaAdd == 0 {
+				uaAdd = defaultUnderAttackAdd
+			}
+			minDiff := int(baseDiff) + int(uaAdd)
+			if minDiff > maxPoWDifficultyCap {
+				minDiff = maxPoWDifficultyCap
+			}
+			if int(claims.Difficulty) < minDiff {
+				return ClearanceClaims{}, false
+			}
+		}
+		headlessAction := strings.ToLower(strings.TrimSpace(cfg.PoW.HeadlessAction))
+		if cfg.UnderAttack && (headlessAction == "" || headlessAction == HeadlessActionLog) {
+			headlessAction = HeadlessActionDrop
+		}
+		threshold := cfg.PoW.HeadlessThreshold
+		if threshold <= 0 {
+			threshold = defaultHeadlessThreshold
+		}
+		if headlessAction == HeadlessActionDrop && claims.HeadlessScore >= threshold {
+			return ClearanceClaims{}, false
+		}
+	}
+
+	// Track cross-IP / cross-ASN clearance cookie replay; fail closed in ModeEnforce.
 	if s.replayTracker != nil {
 		_, _, replayed := s.replayTracker.RecordAndCheck(c.Value, clientIP, asn, s.now())
 		if replayed {
@@ -822,8 +934,8 @@ func (s *Shield) verifyClearance(r *http.Request, host, clientIP, asn string, cf
 				HeadlessScore:   85,
 				HeadlessSignals: []string{"clearance_cookie_replay"},
 			})
-			if cfg.EffectiveMode() == ModeEnforce && (cfg.UnderAttack || cfg.PoW.HeadlessAction == HeadlessActionDrop || cfg.PoW.HeadlessAction == HeadlessActionBumpPoW) {
-				s.suspicion.Mark(suspicionKey(host, clientIP), defaultHeadlessPoWBonus, true, 15*time.Minute, s.now())
+			if cfg.EffectiveMode() == ModeEnforce {
+				s.suspicion.Mark(suspicionKey(cfgDomain, clientIP), defaultHeadlessPoWBonus, true, 15*time.Minute, s.now())
 				return ClearanceClaims{}, false
 			}
 		}

@@ -40,6 +40,7 @@ type Store struct {
 	quasarClusterConfig *pb.QuasarClusterConfig
 	allowedPeers        map[string]*pb.AllowedPeer
 	mitigations         map[string]*pb.MitigationRule
+	trustedOriginCAs    map[string]*pb.TrustedOriginCA
 	raftIndex           uint64
 }
 
@@ -66,6 +67,7 @@ func NewStore() *Store {
 		quasarBuckets:     make(map[string]*pb.BucketConfig),
 		allowedPeers:      make(map[string]*pb.AllowedPeer),
 		mitigations:       make(map[string]*pb.MitigationRule),
+		trustedOriginCAs:  make(map[string]*pb.TrustedOriginCA),
 	}
 }
 
@@ -1062,6 +1064,7 @@ func (s *Store) Snapshot() *pb.Snapshot {
 		QuasarClusterConfig: s.quasarClusterConfig,
 		AllowedPeers:        make(map[string]*pb.AllowedPeer, len(s.allowedPeers)),
 		Mitigations:         make(map[string]*pb.MitigationRule, len(s.mitigations)),
+		TrustedOriginCas:    make(map[string]*pb.TrustedOriginCA, len(s.trustedOriginCAs)),
 		GlobalSettings:      s.global,
 		RaftIndex:           s.raftIndex,
 		SchemaVersion:       1,
@@ -1120,6 +1123,9 @@ func (s *Store) Snapshot() *pb.Snapshot {
 	}
 	for k, v := range s.mitigations {
 		snap.Mitigations[k] = v
+	}
+	for k, v := range s.trustedOriginCAs {
+		snap.TrustedOriginCas[k] = v
 	}
 	if len(s.domainSecrets) > 0 {
 		snap.DomainSecrets = make(map[string]*pb.DomainSecretMap, len(s.domainSecrets))
@@ -1288,6 +1294,32 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 		}
 	}
 
+	s.trustedOriginCAs = make(map[string]*pb.TrustedOriginCA, len(snap.TrustedOriginCas))
+	for k, v := range snap.TrustedOriginCas {
+		if v == nil {
+			continue
+		}
+		id := v.Id
+		if id == "" {
+			id = k
+		}
+		if id == "" {
+			continue
+		}
+		s.trustedOriginCAs[id] = &pb.TrustedOriginCA{
+			Id:                id,
+			Name:              v.Name,
+			Pem:               v.Pem,
+			Subject:           v.Subject,
+			Issuer:            v.Issuer,
+			Sha256Fingerprint: v.Sha256Fingerprint,
+			NotBefore:         v.NotBefore,
+			NotAfter:          v.NotAfter,
+			AddedAt:           v.AddedAt,
+			AddedBy:           v.AddedBy,
+		}
+	}
+
 	s.global = snap.GlobalSettings
 	s.raftIndex = snap.RaftIndex
 }
@@ -1362,11 +1394,14 @@ func NormalizePeerIP(raw string) (string, netip.Prefix, error) {
 			return "", netip.Prefix{}, fmt.Errorf("invalid peer CIDR %q: %w", raw, err)
 		}
 		if p.Addr().Is4In6() {
-			bits := p.Bits() - 96
-			if bits < 0 {
-				bits = 0
+			if p.Bits() < 96 {
+				return "", netip.Prefix{}, fmt.Errorf("invalid IPv4-mapped IPv6 CIDR %q: prefix length must be >= 96", raw)
 			}
+			bits := p.Bits() - 96
 			p = netip.PrefixFrom(p.Addr().Unmap(), bits)
+		}
+		if p.Bits() == 0 {
+			return "", netip.Prefix{}, fmt.Errorf("invalid peer CIDR %q: /0 catch-all prefix is not allowed", raw)
 		}
 		p = p.Masked()
 		if p.IsSingleIP() {
@@ -1493,4 +1528,58 @@ func (s *Store) DeleteMitigation(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.mitigations, id)
+}
+
+// GetTrustedOriginCA returns a trusted private origin CA by ID.
+func (s *Store) GetTrustedOriginCA(id string) (*pb.TrustedOriginCA, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ca, ok := s.trustedOriginCAs[id]
+	return ca, ok
+}
+
+// ListTrustedOriginCAs returns all trusted private origin CAs sorted by Name, then ID.
+func (s *Store) ListTrustedOriginCAs() []*pb.TrustedOriginCA {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.TrustedOriginCA, 0, len(s.trustedOriginCAs))
+	for _, ca := range s.trustedOriginCAs {
+		result = append(result, ca)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Name != result[j].Name {
+			return result[i].Name < result[j].Name
+		}
+		return result[i].Id < result[j].Id
+	})
+	return result
+}
+
+// SetTrustedOriginCA stores or updates a trusted private origin CA.
+func (s *Store) SetTrustedOriginCA(ca *pb.TrustedOriginCA) {
+	if ca == nil || ca.Id == "" {
+		return
+	}
+	cp := &pb.TrustedOriginCA{
+		Id:                ca.Id,
+		Name:              ca.Name,
+		Pem:               ca.Pem,
+		Subject:           ca.Subject,
+		Issuer:            ca.Issuer,
+		Sha256Fingerprint: ca.Sha256Fingerprint,
+		NotBefore:         ca.NotBefore,
+		NotAfter:          ca.NotAfter,
+		AddedAt:           ca.AddedAt,
+		AddedBy:           ca.AddedBy,
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.trustedOriginCAs[cp.Id] = cp
+}
+
+// DeleteTrustedOriginCA removes a trusted private origin CA by ID.
+func (s *Store) DeleteTrustedOriginCA(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.trustedOriginCAs, id)
 }

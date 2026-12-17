@@ -353,14 +353,19 @@ func (p *Puller) fetchOnce(ctx context.Context, hash, peer string) error {
 		return fmt.Errorf("peer %s: status %d", peer, resp.StatusCode)
 	}
 
+	const maxPullBlobBytes = 64 << 20 // 64 MiB hard cap per pulled blob
+
 	var size int64
 	if cl := resp.Header.Get("Content-Length"); cl != "" {
 		if n, err := strconv.ParseInt(cl, 10, 64); err == nil {
+			if n < 0 || n > maxPullBlobBytes {
+				return fmt.Errorf("peer %s: blob size %d exceeds limit %d", peer, n, maxPullBlobBytes)
+			}
 			size = n
 		}
 	}
 
-	if err := p.store.Put(hash, resp.Body, size); err != nil {
+	if err := p.store.Put(hash, io.LimitReader(resp.Body, maxPullBlobBytes+1), size); err != nil {
 		if errors.Is(err, store.ErrAlreadyExists) {
 			return nil
 		}

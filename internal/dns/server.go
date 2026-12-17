@@ -4,8 +4,17 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/miekg/dns"
+)
+
+const (
+	defaultDNSReadTimeout  = 5 * time.Second
+	defaultDNSWriteTimeout = 5 * time.Second
+	defaultDNSIdleTimeout  = 10 * time.Second
+	defaultDNSMaxTCPQuery  = 100
+	defaultDNSUDPSize      = 1232
 )
 
 // Server runs authoritative DNS on UDP and TCP.
@@ -18,14 +27,21 @@ type Server struct {
 func NewServer(addr string, handler *Handler, logger *slog.Logger) *Server {
 	return &Server{
 		udp: &dns.Server{
-			Addr:    addr,
-			Net:     "udp",
-			Handler: handler,
+			Addr:         addr,
+			Net:          "udp",
+			Handler:      handler,
+			UDPSize:      defaultDNSUDPSize,
+			ReadTimeout:  defaultDNSReadTimeout,
+			WriteTimeout: defaultDNSWriteTimeout,
 		},
 		tcp: &dns.Server{
-			Addr:    addr,
-			Net:     "tcp",
-			Handler: handler,
+			Addr:          addr,
+			Net:           "tcp",
+			Handler:       handler,
+			ReadTimeout:   defaultDNSReadTimeout,
+			WriteTimeout:  defaultDNSWriteTimeout,
+			IdleTimeout:   func() time.Duration { return defaultDNSIdleTimeout },
+			MaxTCPQueries: defaultDNSMaxTCPQuery,
 		},
 		logger: logger,
 	}

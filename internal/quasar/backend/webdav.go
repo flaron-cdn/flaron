@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 )
 
 type webDAVBackend struct {
@@ -32,13 +31,17 @@ func newWebDAVBackend(baseURL string, cred *Credential, logger *slog.Logger) *we
 		baseURL:  base,
 		basePath: basePath,
 		cred:     cred,
-		client:   &http.Client{Timeout: 30 * time.Second},
+		client:   newSafeHTTPClient(),
 		logger:   logger,
 	}
 }
 
-func (b *webDAVBackend) objectURL(key string) string {
-	return b.baseURL + "/" + key
+func (b *webDAVBackend) objectURL(key string) (string, error) {
+	escapedKey, err := ValidateAndEscapeKey(key)
+	if err != nil {
+		return "", err
+	}
+	return b.baseURL + "/" + escapedKey, nil
 }
 
 func (b *webDAVBackend) addAuth(req *http.Request) {
@@ -48,7 +51,11 @@ func (b *webDAVBackend) addAuth(req *http.Request) {
 }
 
 func (b *webDAVBackend) Get(ctx context.Context, key string) (io.ReadCloser, *ObjectInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.objectURL(key), nil)
+	targetURL, err := b.objectURL(key)
+	if err != nil {
+		return nil, nil, fmt.Errorf("webdav get: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("webdav get: %w", err)
 	}
@@ -69,7 +76,11 @@ func (b *webDAVBackend) Get(ctx context.Context, key string) (io.ReadCloser, *Ob
 }
 
 func (b *webDAVBackend) Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) (*ObjectInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, b.objectURL(key), r)
+	targetURL, err := b.objectURL(key)
+	if err != nil {
+		return nil, fmt.Errorf("webdav put: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, r)
 	if err != nil {
 		return nil, fmt.Errorf("webdav put: %w", err)
 	}
@@ -101,7 +112,11 @@ func (b *webDAVBackend) Put(ctx context.Context, key string, r io.Reader, size i
 }
 
 func (b *webDAVBackend) Delete(ctx context.Context, key string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, b.objectURL(key), nil)
+	targetURL, err := b.objectURL(key)
+	if err != nil {
+		return fmt.Errorf("webdav delete: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, targetURL, nil)
 	if err != nil {
 		return fmt.Errorf("webdav delete: %w", err)
 	}
@@ -121,7 +136,11 @@ func (b *webDAVBackend) Delete(ctx context.Context, key string) error {
 }
 
 func (b *webDAVBackend) Head(ctx context.Context, key string) (*ObjectInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, b.objectURL(key), nil)
+	targetURL, err := b.objectURL(key)
+	if err != nil {
+		return nil, fmt.Errorf("webdav head: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, targetURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("webdav head: %w", err)
 	}
@@ -226,7 +245,7 @@ func (rt *davResType) isCollection() bool {
 
 func parsePropfind(body io.Reader, basePath, prefix string) ([]*ObjectInfo, error) {
 	var ms davMultistatus
-	if err := xml.NewDecoder(body).Decode(&ms); err != nil {
+	if err := xml.NewDecoder(io.LimitReader(body, maxListXMLBytes)).Decode(&ms); err != nil {
 		return nil, fmt.Errorf("decode propfind: %w", err)
 	}
 	infos := make([]*ObjectInfo, 0, len(ms.Responses))

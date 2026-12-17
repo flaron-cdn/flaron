@@ -497,9 +497,10 @@ func TestDeleteDomain_OperatorUnauthorized_Returns403(t *testing.T) {
 }
 
 func TestCreateDomain_OperatorCanCreateAllowed(t *testing.T) {
-	h, _, proposer := newTestAPIHandler(true)
+	h, store, proposer := newTestAPIHandler(true)
+	store.SetOrigin(&pb.OriginServer{Name: "web", Address: "10.0.0.1", Port: 443, Tls: true})
 
-	body := `{"domain":"allowed.com","origin":"10.0.0.1"}`
+	body := `{"domain":"allowed.com","origin":"web"}`
 	w := doRequest(t, h.Routes(), "POST", "/api/v1/domains", body, operatorAuth("allowed.com"))
 
 	if w.Code != http.StatusCreated {

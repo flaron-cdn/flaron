@@ -34,34 +34,34 @@
 	// All 14 live GlobalSettings fields preserved 100%
 	let adminEmail = $state('');
 	let defaultTtl = $state(300);
-	let defaultMaxBodyBytes = $state(10_485_760);
+	let defaultMaxBodyBytes = $state(0);
 	let proxyTimeoutSeconds = $state(30);
-	let sessionTtlHours = $state(24);
-	let adminRateLimit = $state(120);
-	let authLockoutThreshold = $state(5);
+	let sessionTtlHours = $state(4);
+	let adminRateLimit = $state(300);
+	let authLockoutThreshold = $state(10);
 	let authLockoutMinutes = $state(15);
 	let speedProbeIntervalSeconds = $state(60);
 	let healthCheckIntervalSeconds = $state(30);
 	let metricsRollupIntervalSeconds = $state(60);
 	let webrtcSessionTimeoutSeconds = $state(120);
-	let fetchProxyMaxResponseBytes = $state(10_485_760);
+	let fetchProxyMaxResponseBytes = $state(0);
 	let acmeStaging = $state(false);
 
 	function buildPayload(): GlobalSettings {
 		return {
 			admin_email: adminEmail.trim(),
 			default_ttl: Number(defaultTtl) || 300,
-			default_max_body_bytes: Number(defaultMaxBodyBytes) || 0,
+			default_max_body_bytes: Math.max(0, Number(defaultMaxBodyBytes) || 0),
 			proxy_timeout_seconds: Number(proxyTimeoutSeconds) || 30,
-			session_ttl_hours: Number(sessionTtlHours) || 24,
-			admin_rate_limit: Number(adminRateLimit) || 60,
-			auth_lockout_threshold: Number(authLockoutThreshold) || 5,
+			session_ttl_hours: Number(sessionTtlHours) || 4,
+			admin_rate_limit: Number(adminRateLimit) || 300,
+			auth_lockout_threshold: Number(authLockoutThreshold) || 10,
 			auth_lockout_minutes: Number(authLockoutMinutes) || 15,
 			speed_probe_interval_seconds: Number(speedProbeIntervalSeconds) || 60,
 			health_check_interval_seconds: Number(healthCheckIntervalSeconds) || 30,
 			metrics_rollup_interval_seconds: Number(metricsRollupIntervalSeconds) || 60,
 			webrtc_session_timeout_seconds: Number(webrtcSessionTimeoutSeconds) || 120,
-			fetch_proxy_max_response_bytes: Number(fetchProxyMaxResponseBytes) || 0,
+			fetch_proxy_max_response_bytes: Math.max(0, Number(fetchProxyMaxResponseBytes) || 0),
 			acme_staging: acmeStaging
 		};
 	}
@@ -73,18 +73,18 @@
 	function applySettings(s: GlobalSettings) {
 		original = s;
 		adminEmail = s.admin_email ?? '';
-		defaultTtl = s.default_ttl ?? 300;
-		defaultMaxBodyBytes = s.default_max_body_bytes ?? 10_485_760;
-		proxyTimeoutSeconds = s.proxy_timeout_seconds ?? 30;
-		sessionTtlHours = s.session_ttl_hours ?? 24;
-		adminRateLimit = s.admin_rate_limit ?? 120;
-		authLockoutThreshold = s.auth_lockout_threshold ?? 5;
-		authLockoutMinutes = s.auth_lockout_minutes ?? 15;
-		speedProbeIntervalSeconds = s.speed_probe_interval_seconds ?? 60;
-		healthCheckIntervalSeconds = s.health_check_interval_seconds ?? 30;
-		metricsRollupIntervalSeconds = s.metrics_rollup_interval_seconds ?? 60;
-		webrtcSessionTimeoutSeconds = s.webrtc_session_timeout_seconds ?? 120;
-		fetchProxyMaxResponseBytes = s.fetch_proxy_max_response_bytes ?? 10_485_760;
+		defaultTtl = s.default_ttl || 300;
+		defaultMaxBodyBytes = s.default_max_body_bytes ?? 0;
+		proxyTimeoutSeconds = s.proxy_timeout_seconds || 30;
+		sessionTtlHours = s.session_ttl_hours || 4;
+		adminRateLimit = s.admin_rate_limit || 300;
+		authLockoutThreshold = s.auth_lockout_threshold || 10;
+		authLockoutMinutes = s.auth_lockout_minutes || 15;
+		speedProbeIntervalSeconds = s.speed_probe_interval_seconds || 60;
+		healthCheckIntervalSeconds = s.health_check_interval_seconds || 30;
+		metricsRollupIntervalSeconds = s.metrics_rollup_interval_seconds || 60;
+		webrtcSessionTimeoutSeconds = s.webrtc_session_timeout_seconds || 120;
+		fetchProxyMaxResponseBytes = s.fetch_proxy_max_response_bytes ?? 0;
 		acmeStaging = Boolean(s.acme_staging);
 		initialSnapshot = JSON.stringify(buildPayload());
 	}

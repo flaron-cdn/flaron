@@ -54,9 +54,31 @@ const (
 )
 
 const (
-	storageMaxKeyBytes  = 1024
-	storageMaxListLimit = 1000
+	storageMaxKeyBytes         = 1024
+	storageMaxListLimit        = 1000
+	storageMaxOpsPerInvocation = 100
+	storageDefaultMaxGetBytes  = 16 << 20 // 16 MiB default cap on host-side storage_get read
 )
+
+func storageGetMaxBytes(ic *InvocationContext) int64 {
+	const hardCapBytes = int64(hardCapMemoryPages) << 16 // 128 MiB
+	if ic != nil && ic.FlareConfig != nil && ic.FlareConfig.Limits.MaxMemoryBytes > 0 {
+		m := ic.FlareConfig.Limits.MaxMemoryBytes
+		if m > hardCapBytes {
+			return hardCapBytes
+		}
+		return m
+	}
+	return storageDefaultMaxGetBytes
+}
+
+func chargeStorageOp(ic *InvocationContext) bool {
+	if ic.StorageOpCount >= storageMaxOpsPerInvocation {
+		return false
+	}
+	ic.StorageOpCount++
+	return true
+}
 
 type storageCap int
 
@@ -89,6 +111,12 @@ func registerStorageGet(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
+			if !chargeStorageOp(ic) {
+				ic.StorageLastError = storageErrRateLimited
+				stack[0] = 0
+				return
+			}
+
 			bindingPtr, bindingLen := decodePtrLen(stack)
 			keyPtr := api.DecodeU32(stack[2])
 			keyLen := api.DecodeU32(stack[3])
@@ -107,7 +135,7 @@ func registerStorageGet(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			rc, _, err := be.Get(ctx, key)
+			rc, info, err := be.Get(ctx, key)
 			if err != nil {
 				ic.StorageLastError = storageBackendErrCode(err)
 				stack[0] = 0
@@ -115,14 +143,26 @@ func registerStorageGet(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 			}
 			defer rc.Close()
 
-			data, err := io.ReadAll(rc)
+			maxRead := storageGetMaxBytes(ic)
+			if info != nil && info.Size > maxRead {
+				ic.StorageLastError = storageErrValueTooLarge
+				stack[0] = 0
+				return
+			}
+
+			data, err := io.ReadAll(io.LimitReader(rc, maxRead+1))
 			if err != nil {
 				ic.StorageLastError = storageErrInternal
 				stack[0] = 0
 				return
 			}
+			if int64(len(data)) > maxRead {
+				ic.StorageLastError = storageErrValueTooLarge
+				stack[0] = 0
+				return
+			}
 
-			ptr, size, err := ic.writeToGuest(mod, data)
+			ptr, size, err := ic.writeToGuest(ctx, mod, data)
 			if err != nil {
 				ic.StorageLastError = storageErrInternal
 				stack[0] = 0
@@ -149,6 +189,12 @@ func registerStoragePut(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 			ic := invCtxFromContext(ctx)
 			if ic == nil {
 				stack[0] = api.EncodeI32(storageErrInternal)
+				return
+			}
+
+			if !chargeStorageOp(ic) {
+				ic.StorageLastError = storageErrRateLimited
+				stack[0] = api.EncodeI32(storageErrRateLimited)
 				return
 			}
 
@@ -233,6 +279,12 @@ func registerStorageDelete(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
+			if !chargeStorageOp(ic) {
+				ic.StorageLastError = storageErrRateLimited
+				stack[0] = api.EncodeI32(storageErrRateLimited)
+				return
+			}
+
 			bindingPtr, bindingLen := decodePtrLen(stack)
 			keyPtr := api.DecodeU32(stack[2])
 			keyLen := api.DecodeU32(stack[3])
@@ -277,6 +329,12 @@ func registerStorageList(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 		WithGoModuleFunction(api.GoModuleFunc(func(ctx context.Context, mod api.Module, stack []uint64) {
 			ic := invCtxFromContext(ctx)
 			if ic == nil {
+				stack[0] = 0
+				return
+			}
+
+			if !chargeStorageOp(ic) {
+				ic.StorageLastError = storageErrRateLimited
 				stack[0] = 0
 				return
 			}
@@ -369,7 +427,7 @@ func registerStorageList(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			ptr, size, err := ic.writeToGuest(mod, respJSON)
+			ptr, size, err := ic.writeToGuest(ctx, mod, respJSON)
 			if err != nil {
 				ic.StorageLastError = storageErrInternal
 				stack[0] = 0
@@ -394,6 +452,12 @@ func registerStorageHead(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 		WithGoModuleFunction(api.GoModuleFunc(func(ctx context.Context, mod api.Module, stack []uint64) {
 			ic := invCtxFromContext(ctx)
 			if ic == nil {
+				stack[0] = 0
+				return
+			}
+
+			if !chargeStorageOp(ic) {
+				ic.StorageLastError = storageErrRateLimited
 				stack[0] = 0
 				return
 			}
@@ -441,7 +505,7 @@ func registerStorageHead(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				return
 			}
 
-			ptr, size, err := ic.writeToGuest(mod, respJSON)
+			ptr, size, err := ic.writeToGuest(ctx, mod, respJSON)
 			if err != nil {
 				ic.StorageLastError = storageErrInternal
 				stack[0] = 0

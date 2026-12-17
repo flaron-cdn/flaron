@@ -2,9 +2,13 @@ package dns
 
 import (
 	"log/slog"
+	"math"
 	"net"
+	"net/netip"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
@@ -12,8 +16,12 @@ import (
 )
 
 const (
-	maxCNAMEDepth = 8
-	maxTXTChunk   = 255
+	maxCNAMEDepth       = 8
+	maxTXTChunk         = 255
+	maxQNAMELabels      = 64
+	maxQNAMEWireLength  = 255
+	defaultUDPRRLPerSec = 200
+	maxUDPRRLBuckets    = 16384
 )
 
 // EdgeHealthProvider reports whether an edge IP is healthy.
@@ -31,12 +39,105 @@ func WithEdgeHealth(h EdgeHealthProvider) HandlerOption {
 	}
 }
 
+// WithUDPResponseRateLimit overrides the per-prefix UDP response rate limit
+// (responses per second) and enables RRL on loopback addresses as well.
+func WithUDPResponseRateLimit(perSec int) HandlerOption {
+	return func(handler *Handler) {
+		handler.rrl = newUDPRRL(perSec, true)
+	}
+}
+
+type udpRRLBucket struct {
+	count   int
+	resetAt time.Time
+	slipped bool
+}
+
+type udpRRL struct {
+	mu              sync.Mutex
+	buckets         map[netip.Prefix]*udpRRLBucket
+	limitPerSec     int
+	includeLoopback bool
+	lastSweep       time.Time
+}
+
+func newUDPRRL(limitPerSec int, includeLoopback bool) *udpRRL {
+	if limitPerSec <= 0 {
+		limitPerSec = defaultUDPRRLPerSec
+	}
+	return &udpRRL{
+		buckets:         make(map[netip.Prefix]*udpRRLBucket),
+		limitPerSec:     limitPerSec,
+		includeLoopback: includeLoopback,
+	}
+}
+
+type rrlDecision uint8
+
+const (
+	rrlAllow rrlDecision = iota
+	rrlSlipTC
+	rrlDrop
+)
+
+func (r *udpRRL) check(ip net.IP) rrlDecision {
+	if r == nil || ip == nil {
+		return rrlAllow
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return rrlAllow
+	}
+	addr = addr.Unmap()
+	if !r.includeLoopback && addr.IsLoopback() {
+		return rrlAllow
+	}
+	bits := 24
+	if addr.Is6() {
+		bits = 56
+	}
+	prefix := netip.PrefixFrom(addr, bits).Masked()
+
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if len(r.buckets) >= maxUDPRRLBuckets && now.Sub(r.lastSweep) >= time.Second {
+		for k, b := range r.buckets {
+			if now.After(b.resetAt) {
+				delete(r.buckets, k)
+			}
+		}
+		r.lastSweep = now
+	}
+
+	b, exists := r.buckets[prefix]
+	if !exists || now.After(b.resetAt) {
+		if !exists && len(r.buckets) >= maxUDPRRLBuckets {
+			return rrlSlipTC
+		}
+		r.buckets[prefix] = &udpRRLBucket{count: 1, resetAt: now.Add(time.Second)}
+		return rrlAllow
+	}
+	b.count++
+	if b.count <= r.limitPerSec {
+		return rrlAllow
+	}
+	// Slip to TC=1 on every second throttled packet so legitimate clients retry over TCP.
+	b.slipped = !b.slipped
+	if b.slipped {
+		return rrlSlipTC
+	}
+	return rrlDrop
+}
+
 // Handler serves authoritative DNS responses from the in-memory config store.
 type Handler struct {
 	store  *config.Store
 	geo    GeoLookup
 	health EdgeHealthProvider
 	logger *slog.Logger
+	rrl    *udpRRL
 }
 
 func NewHandler(store *config.Store, geo GeoLookup, logger *slog.Logger, opts ...HandlerOption) *Handler {
@@ -44,6 +145,7 @@ func NewHandler(store *config.Store, geo GeoLookup, logger *slog.Logger, opts ..
 		store:  store,
 		geo:    geo,
 		logger: logger,
+		rrl:    newUDPRRL(defaultUDPRRLPerSec, false),
 	}
 	for _, opt := range opts {
 		opt(h)
@@ -66,18 +168,78 @@ func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	m.Authoritative = true
 	m.Compress = true
 
-	if len(r.Question) == 0 {
-		m.Rcode = dns.RcodeServerFailure
+	// Per-prefix UDP Response Rate Limiting (HIGH-25).
+	if w != nil && w.LocalAddr() != nil && strings.HasPrefix(w.LocalAddr().Network(), "udp") {
+		if udpAddr, ok := w.RemoteAddr().(*net.UDPAddr); ok && udpAddr != nil {
+			switch h.rrl.check(udpAddr.IP) {
+			case rrlDrop:
+				return
+			case rrlSlipTC:
+				m.Authoritative = false
+				m.Truncated = true
+				_ = w.WriteMsg(m)
+				return
+			}
+		}
+	}
+
+	// Reject non-QUERY opcodes (MED-10).
+	if r.Opcode != dns.OpcodeQuery {
+		m.Authoritative = false
+		m.Rcode = dns.RcodeNotImplemented
+		h.writeReply(w, r, m)
+		return
+	}
+
+	// RFC 1035: exactly one question required (MED-10).
+	if len(r.Question) != 1 {
+		m.Authoritative = false
+		m.Rcode = dns.RcodeFormatError
+		h.writeReply(w, r, m)
+		return
+	}
+
+	// RFC 6891 §6.1.3: reject unsupported EDNS versions with BADVERS (MED-10).
+	if reqOpt := r.IsEdns0(); reqOpt != nil && reqOpt.Version() > 0 {
+		m.Authoritative = false
+		m.Rcode = dns.RcodeBadVers
+		m.SetEdns0(1232, false)
 		h.writeReply(w, r, m)
 		return
 	}
 
 	q := r.Question[0]
+	// Reject non-IN query classes (MED-10).
+	if q.Qclass != dns.ClassINET {
+		m.Authoritative = false
+		m.Rcode = dns.RcodeRefused
+		h.writeReply(w, r, m)
+		return
+	}
+
+	// Cap QNAME length and label count to prevent deep-QNAME store.mu contention (HIGH-25).
 	origQname := q.Name
+	if len(origQname) > maxQNAMEWireLength || dns.CountLabel(origQname) > maxQNAMELabels {
+		m.Authoritative = false
+		m.Rcode = dns.RcodeFormatError
+		h.writeReply(w, r, m)
+		return
+	}
+
+	// Validate EDNS0 Client Subnet (RFC 7871) before processing (MED-10).
+	ecs, ecsValid := extractAndValidateECS(r)
+	if !ecsValid {
+		m.Authoritative = false
+		m.Rcode = dns.RcodeFormatError
+		h.writeReply(w, r, m)
+		return
+	}
+
 	qnameLower := strings.ToLower(origQname)
 	zone := h.findZone(qnameLower)
 
 	if zone == "" {
+		m.Authoritative = false
 		m.Rcode = dns.RcodeRefused
 		h.writeReply(w, r, m)
 		return
@@ -87,7 +249,6 @@ func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	// Extract the record name relative to the zone.
 	// e.g., "app.example.com." in zone "example.com." → name "app"
 	name := extractName(qnameLower, zone)
-	ecs := extractECS(r)
 
 	// 1. Subzone NS delegation cut precedence (RFC 1034 §4.3.2):
 	// If an ancestor subzone or the queried non-apex name has NS records,
@@ -146,23 +307,40 @@ func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 
 // writeReply enforces RFC 6891 EDNS0 OPT echoing and RFC 1035 UDP truncation
 // (setting the TC bit cleanly when a UDP reply exceeds the client's buffer).
+// Refused/error responses omit OPT (except BADVERS) to minimize UDP amplification.
 func (h *Handler) writeReply(w dns.ResponseWriter, r, m *dns.Msg) {
 	maxSize := 512
-	if reqOpt := r.IsEdns0(); reqOpt != nil {
-		if m.IsEdns0() == nil {
-			m.SetEdns0(1232, false)
-		}
-		if sz := int(reqOpt.UDPSize()); sz > maxSize {
-			maxSize = sz
-		}
-		if maxSize > 1232 {
-			maxSize = 1232
+	suppressOPT := m.Rcode == dns.RcodeRefused ||
+		m.Rcode == dns.RcodeServerFailure ||
+		m.Rcode == dns.RcodeFormatError ||
+		m.Rcode == dns.RcodeNotImplemented
+	if !suppressOPT {
+		if reqOpt := r.IsEdns0(); reqOpt != nil {
+			if m.IsEdns0() == nil {
+				m.SetEdns0(1232, false)
+			}
+			if sz := int(reqOpt.UDPSize()); sz > maxSize {
+				maxSize = sz
+			}
+			if maxSize > 1232 {
+				maxSize = 1232
+			}
 		}
 	}
 	if w.LocalAddr() != nil && strings.HasPrefix(w.LocalAddr().Network(), "udp") {
 		m.Truncate(maxSize)
 	}
-	_ = w.WriteMsg(m)
+	if err := w.WriteMsg(m); err != nil {
+		if h.logger != nil {
+			h.logger.Warn("dns write reply failed", "rcode", m.Rcode, "error", err)
+		}
+		if m.Rcode != dns.RcodeServerFailure {
+			sf := new(dns.Msg)
+			sf.SetRcode(r, dns.RcodeServerFailure)
+			sf.Authoritative = false
+			_ = w.WriteMsg(sf)
+		}
+	}
 }
 
 // resolveOwner implements RFC 4592 §2.2.1 closest-encloser wildcard matching
@@ -453,8 +631,12 @@ func (h *Handler) handleDYNA(m *dns.Msg, record *pb.DNSRecord, rrName string, qt
 	if autoEdgeTargets {
 		targets = h.edgeNodeTargets()
 	}
-	targets = h.filterAllowedEdges(targets, trimDot(strings.ToLower(rrName)))
-	filtered := &pb.DYNARecord{Targets: targets, FallbackIps: dyna.FallbackIps}
+	targets, restricted := h.filterAllowedEdges(targets, trimDot(strings.ToLower(rrName)))
+	fallbackIPs := dyna.FallbackIps
+	if restricted && len(targets) == 0 {
+		fallbackIPs = nil
+	}
+	filtered := &pb.DYNARecord{Targets: targets, FallbackIps: fallbackIPs}
 
 	var clientIP net.IP
 	skipGeo := false
@@ -748,20 +930,43 @@ func (h *Handler) healthyFamilyIPs(ips []string, qtype uint16) []string {
 	return out
 }
 
-func extractECS(r *dns.Msg) *dns.EDNS0_SUBNET {
+func extractAndValidateECS(r *dns.Msg) (*dns.EDNS0_SUBNET, bool) {
 	if r == nil {
-		return nil
+		return nil, true
 	}
 	opt := r.IsEdns0()
 	if opt == nil {
-		return nil
+		return nil, true
 	}
 	for _, o := range opt.Option {
 		if ecs, ok := o.(*dns.EDNS0_SUBNET); ok {
-			return ecs
+			// RFC 7871 §6: client requests must have SourceScope == 0, valid
+			// address family (1=IPv4, 2=IPv6), valid netmask bounds, and matching IP.
+			if ecs.SourceScope != 0 {
+				return nil, false
+			}
+			switch ecs.Family {
+			case 1: // IPv4
+				if ecs.SourceNetmask > 32 {
+					return nil, false
+				}
+				if ecs.SourceNetmask > 0 && (ecs.Address == nil || ecs.Address.To4() == nil) {
+					return nil, false
+				}
+			case 2: // IPv6
+				if ecs.SourceNetmask > 128 {
+					return nil, false
+				}
+				if ecs.SourceNetmask > 0 && ecs.Address == nil {
+					return nil, false
+				}
+			default:
+				return nil, false
+			}
+			return ecs, true
 		}
 	}
-	return nil
+	return nil, true
 }
 
 func appendECSReply(m *dns.Msg, reqECS *dns.EDNS0_SUBNET, scope uint8) {
@@ -786,13 +991,13 @@ func appendECSReply(m *dns.Msg, reqECS *dns.EDNS0_SUBNET, scope uint8) {
 }
 
 // filterAllowedEdges returns only the GeoTargets whose datacenter ID is in the
-// domain's allowed_edges list. If allowed_edges is empty (default), all targets
-// pass through. If filtering removes all targets, the original list is returned
-// to avoid empty DNS responses.
-func (h *Handler) filterAllowedEdges(targets []*pb.GeoTarget, domain string) []*pb.GeoTarget {
+// domain's allowed_edges list, plus a boolean indicating whether an explicit
+// allowlist was applied. When allowed_edges is configured and matches no targets,
+// it fails closed (returns an empty slice) to enforce geo-residency isolation.
+func (h *Handler) filterAllowedEdges(targets []*pb.GeoTarget, domain string) ([]*pb.GeoTarget, bool) {
 	dc, ok := h.store.GetDomain(domain)
 	if !ok || len(dc.AllowedEdges) == 0 {
-		return targets
+		return targets, false
 	}
 
 	allowed := make(map[string]struct{}, len(dc.AllowedEdges))
@@ -807,10 +1012,7 @@ func (h *Handler) filterAllowedEdges(targets []*pb.GeoTarget, domain string) []*
 		}
 	}
 
-	if len(filtered) == 0 {
-		return targets
-	}
-	return filtered
+	return filtered, true
 }
 
 // edgeNodeTargets builds GeoTargets from live EdgeNode entries in the store.
@@ -885,7 +1087,10 @@ func (h *Handler) handleMX(m *dns.Msg, zoneClean, owner, rrName string) {
 	records := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_MX)
 	for _, r := range records {
 		mx := r.GetMx()
-		if mx == nil {
+		if mx == nil || mx.Priority > math.MaxUint16 {
+			continue
+		}
+		if _, ok := dns.IsDomainName(mx.Exchange); !ok {
 			continue
 		}
 		m.Answer = append(m.Answer, &dns.MX{
@@ -927,7 +1132,10 @@ func (h *Handler) handleSRV(m *dns.Msg, zoneClean, owner, rrName string) {
 	records := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_SRV)
 	for _, r := range records {
 		srv := r.GetSrv()
-		if srv == nil {
+		if srv == nil || srv.Priority > math.MaxUint16 || srv.Weight > math.MaxUint16 || srv.Port > math.MaxUint16 {
+			continue
+		}
+		if _, ok := dns.IsDomainName(srv.Target); !ok {
 			continue
 		}
 		m.Answer = append(m.Answer, &dns.SRV{

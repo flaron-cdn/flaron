@@ -2,7 +2,9 @@ package shield
 
 import (
 	"math"
+	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +14,7 @@ import (
 
 const (
 	defaultMaxIPBuckets = 50_000
+	defaultMaxRLDomains = 2048
 	ipBucketIdleTTL     = 5 * time.Minute
 	defaultStrictFactor = 0.25
 )
@@ -67,7 +70,9 @@ func (m *ipBucketMap) allowCost(key string, cost int, now time.Time) bool {
 			}
 		}
 		if len(m.entries) >= m.maxEntries {
-			m.entries = make(map[string]*ipBucketEntry)
+			// Evict oldest 10% instead of wiping the entire table so an attacker
+			// cannot reset active rate limits for other clients.
+			evictOldestIPBuckets(m.entries, m.maxEntries/10+1)
 		}
 		m.lastSweep = now
 	}
@@ -101,6 +106,27 @@ type compiledTier struct {
 	keyBy       string
 }
 
+func evictOldestIPBuckets(entries map[string]*ipBucketEntry, count int) {
+	if count <= 0 || len(entries) == 0 {
+		return
+	}
+	type kv struct {
+		k string
+		t time.Time
+	}
+	all := make([]kv, 0, len(entries))
+	for k, e := range entries {
+		all = append(all, kv{k: k, t: e.lastSeen})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].t.Before(all[j].t) })
+	if count > len(all) {
+		count = len(all)
+	}
+	for i := 0; i < count; i++ {
+		delete(entries, all[i].k)
+	}
+}
+
 func (t *compiledTier) matches(reqPath, rawQuery string) bool {
 	if t.pathRegex == nil && t.queryRegex == nil {
 		return false
@@ -108,8 +134,13 @@ func (t *compiledTier) matches(reqPath, rawQuery string) bool {
 	if t.pathRegex != nil && !t.pathRegex.MatchString(reqPath) {
 		return false
 	}
-	if t.queryRegex != nil && !t.queryRegex.MatchString(rawQuery) {
-		return false
+	if t.queryRegex != nil {
+		if !t.queryRegex.MatchString(rawQuery) {
+			decoded, err := url.QueryUnescape(rawQuery)
+			if err != nil || decoded == rawQuery || !t.queryRegex.MatchString(decoded) {
+				return false
+			}
+		}
 	}
 	return true
 }
@@ -328,6 +359,16 @@ func (rl *RateLimiter) AllowWithContext(req RateLimitRequest, cfg *RateLimitConf
 		rl.mu.Lock()
 		dl = rl.domains[req.Domain]
 		if dl == nil {
+			if len(rl.domains) >= defaultMaxRLDomains {
+				evict := len(rl.domains)/10 + 1
+				for k := range rl.domains {
+					delete(rl.domains, k)
+					evict--
+					if evict <= 0 {
+						break
+					}
+				}
+			}
 			dl = rl.buildDomainLimiter(cfg)
 			rl.domains[req.Domain] = dl
 		}

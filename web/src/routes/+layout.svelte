@@ -26,7 +26,7 @@
 
 	$effect(() => {
 		if (authStore.checked) {
-			if (!authStore.isAuthenticated && !isLoginRoute) {
+			if (authStore.unauthenticated && !isLoginRoute) {
 				goto('/login');
 			} else if (authStore.isAuthenticated && !isLoginRoute) {
 				sseStore.connect();
@@ -43,6 +43,24 @@
 		<div class="flex flex-col items-center gap-3">
 			<img src="/logo.svg" alt="Flaron" class="h-10 w-10 animate-pulse" />
 			<span class="text-xs font-medium" style="color: var(--text-muted);">Loading Flaron Admin…</span>
+		</div>
+	</div>
+{:else if authStore.loadError && !authStore.isAuthenticated}
+	<div class="flex min-h-screen items-center justify-center p-4" style="background: var(--bg-canvas);">
+		<div class="card w-full max-w-md space-y-4 p-6 text-center">
+			<img src="/logo.svg" alt="Flaron" class="mx-auto h-10 w-10" />
+			<h1 class="text-base font-semibold" style="color: var(--text-primary);">
+				Session Check Interrupted
+			</h1>
+			<p class="text-xs leading-relaxed" style="color: var(--text-muted);">
+				{authStore.loadError}
+			</p>
+			<div class="flex items-center justify-center gap-2">
+				<button type="button" class="btn btn-sm btn-primary" onclick={() => authStore.load(true)}>
+					Retry
+				</button>
+				<a href="/login" class="btn btn-sm btn-secondary">Sign in</a>
+			</div>
 		</div>
 	</div>
 {:else if authStore.isAuthenticated}

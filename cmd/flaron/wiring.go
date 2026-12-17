@@ -9,11 +9,14 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -424,20 +427,23 @@ type optionalServices struct {
 
 // adminExtraDeps bundles all platform subsystem handles wired into setupAdmin.
 type adminExtraDeps struct {
-	nodeID          string
-	sparkStore      *spark.Store
-	plasmaStore     *plasma.Store
-	nebulaStore     *nebulastore.Store
-	nebulaHinter    admin.NebulaHintQueuer
-	quasarCtrl      *quasarcontrol.Service
-	auditStore      *audit.Store
-	certManager     admin.CertStoreManager
-	fanoutAdapter   *clusterAdminFanout
-	analyticsFanout *analytics.ClusterAnalyticsFanout
-	clusterRL       *shield.ClusterRateCoordinator
-	isDraining      func() bool
-	localPurge      func(string)
-	localPurgeAll   func()
+	nodeID            string
+	sparkStore        *spark.Store
+	plasmaStore       *plasma.Store
+	nebulaStore       *nebulastore.Store
+	nebulaHinter      admin.NebulaHintQueuer
+	quasarCtrl        *quasarcontrol.Service
+	auditStore        *audit.Store
+	certManager       admin.CertStoreManager
+	fanoutAdapter     *clusterAdminFanout
+	analyticsFanout   *analytics.ClusterAnalyticsFanout
+	originCATrust     *proxy.OriginCATrustStore
+	originCAFanout    admin.OriginCAFanout
+	originTLSInsecure bool
+	clusterRL         *shield.ClusterRateCoordinator
+	isDraining        func() bool
+	localPurge        func(string)
+	localPurgeAll     func()
 }
 
 // runtimeReloader fans out GlobalSettings updates across every live runtime
@@ -574,11 +580,14 @@ func (r *runtimeReloader) Apply(g *pb.GlobalSettings) {
 var _ *config.Store
 
 const (
-	defaultAdminRateLimit    = 120
-	internalRLDeltasPath     = "/internal/shield/rl-deltas"
-	clusterRLSyncInterval    = 1500 * time.Millisecond
-	maxInternalRLDeltaBytes  = 2 << 20 // 2 MiB
-	clusterRLPushHTTPTimeout = 2 * time.Second
+	defaultAdminRateLimit         = 300
+	internalRLDeltasPath          = "/internal/shield/rl-deltas"
+	internalOriginCAsRejectedPath = "/internal/origin-cas/rejected"
+	clusterRLSyncInterval         = 1500 * time.Millisecond
+	maxInternalRLDeltaBytes       = 2 << 20 // 2 MiB
+	clusterRLPushHTTPTimeout      = 2 * time.Second
+	originCAFanoutHTTPTimeout     = 3 * time.Second
+	maxInternalOriginCABodyBytes  = 4 << 20 // 4 MiB
 )
 
 // openASNReader loads the optional GeoLite2-ASN.mmdb database from
@@ -793,9 +802,385 @@ func newInternalRLDeltasHandler(coord *shield.ClusterRateCoordinator) http.Handl
 			http.Error(w, "node_id required", http.StatusBadRequest)
 			return
 		}
+		// Prevent a compromised peer from spoofing another node's RL deltas (MED-06).
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			peerID := cluster.StripFlaronCN(r.TLS.PeerCertificates[0].Subject.CommonName)
+			if peerID != "" && peerID != batch.NodeID {
+				http.Error(w, "node_id does not match peer certificate CN", http.StatusForbidden)
+				return
+			}
+		}
 		coord.MergePeerDeltas(batch.NodeID, batch)
 		w.WriteHeader(http.StatusNoContent)
 	})
+}
+
+// syncTrustedOriginCAs loads all Raft-replicated TrustedOriginCAs into the
+// node's OriginCATrustStore and registers the FSM callback so additions/deletes
+// take effect immediately across proxy and Shield origin dials.
+func syncTrustedOriginCAs(node *cluster.Node, trustStore *proxy.OriginCATrustStore, logger *slog.Logger) {
+	if node == nil || trustStore == nil {
+		return
+	}
+	reload := func() {
+		cas := node.Store().ListTrustedOriginCAs()
+		trustStore.Reload(cas)
+		if logger != nil {
+			logger.Info("reloaded trusted private origin CAs", "count", len(cas))
+		}
+	}
+	reload()
+	node.FSM().SetTrustedOriginCAsChangeFunc(reload)
+}
+
+type shieldOriginTransportKey struct {
+	originHost         string
+	sni                string
+	insecureSkipVerify bool
+}
+
+type originCATrustRoundTripper struct {
+	trustStore         *proxy.OriginCATrustStore
+	insecureSkipVerify bool
+	timeout            time.Duration
+	transports         sync.Map // map[shieldOriginTransportKey]*http.Transport
+}
+
+func newShieldOriginHTTPClient(trustStore *proxy.OriginCATrustStore, insecureSkipVerify bool, timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	rt := &originCATrustRoundTripper{
+		trustStore:         trustStore,
+		insecureSkipVerify: insecureSkipVerify,
+		timeout:            timeout,
+	}
+	if trustStore != nil {
+		trustStore.AddOnChange(rt.clear)
+	}
+	return &http.Client{
+		Transport: rt,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func (rt *originCATrustRoundTripper) clear() {
+	rt.transports.Range(func(k, v any) bool {
+		rt.transports.Delete(k)
+		if tr, ok := v.(*http.Transport); ok && tr != nil {
+			tr.CloseIdleConnections()
+		}
+		return true
+	})
+}
+
+func (rt *originCATrustRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	isHTTPS := req.URL != nil && strings.EqualFold(req.URL.Scheme, "https")
+	sni := ""
+	originHost := ""
+	if isHTTPS {
+		originHost = req.URL.Host
+		sni = req.Host
+		if h, _, err := net.SplitHostPort(sni); err == nil {
+			sni = h
+		}
+		sni = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(sni)), "*.")
+	}
+	key := shieldOriginTransportKey{
+		originHost:         originHost,
+		sni:                sni,
+		insecureSkipVerify: rt.insecureSkipVerify && isHTTPS,
+	}
+	if cached, ok := rt.transports.Load(key); ok {
+		return cached.(*http.Transport).RoundTrip(req)
+	}
+
+	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   rt.timeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     60 * time.Second,
+		ForceAttemptHTTP2:   true,
+	}
+	if isHTTPS {
+		if rt.trustStore != nil {
+			tr.TLSClientConfig = rt.trustStore.TLSConfig(originHost, sni, rt.insecureSkipVerify)
+		} else {
+			tr.TLSClientConfig = &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				ServerName:         sni,
+				InsecureSkipVerify: rt.insecureSkipVerify, //nolint:gosec // explicitly configured
+			}
+		}
+	}
+	actual, _ := rt.transports.LoadOrStore(key, tr)
+	return actual.(*http.Transport).RoundTrip(req)
+}
+
+type internalRejectedOriginCAsPayload struct {
+	Rejected []proxy.RejectedOriginCA `json:"rejected"`
+}
+
+// newInternalOriginCAsRejectedHandler serves GET /internal/origin-cas/rejected on mTLS :4648.
+func newInternalOriginCAsRejectedHandler(trustStore *proxy.OriginCATrustStore) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var list []proxy.RejectedOriginCA
+		if trustStore != nil {
+			list = trustStore.ListRejected()
+		}
+		if list == nil {
+			list = []proxy.RejectedOriginCA{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(internalRejectedOriginCAsPayload{Rejected: list})
+	})
+}
+
+// newInternalOriginCAsClearHandler serves DELETE /internal/origin-cas/rejected/{fingerprint} on mTLS :4648.
+func newInternalOriginCAsClearHandler(trustStore *proxy.OriginCATrustStore) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fp := strings.TrimSpace(r.PathValue("fingerprint"))
+		if fp == "" {
+			http.Error(w, "fingerprint required", http.StatusBadRequest)
+			return
+		}
+		if trustStore != nil {
+			trustStore.ClearRejected(fp)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+// originCAFanoutAdapter implements admin.OriginCAFanout by aggregating local
+// and peer-edge observed untrusted origin issuers over mTLS :4648.
+type originCAFanoutAdapter struct {
+	node        *cluster.Node
+	localNodeID string
+	trustStore  *proxy.OriginCATrustStore
+	httpClient  *http.Client
+	scheme      string
+}
+
+var _ admin.OriginCAFanout = (*originCAFanoutAdapter)(nil)
+
+func buildOriginCAFanout(node *cluster.Node, localNodeID string, trustStore *proxy.OriginCATrustStore, httpClient *http.Client, clusterTLS *cluster.TLSConfig) admin.OriginCAFanout {
+	scheme := "http"
+	if clusterTLS != nil {
+		scheme = "https"
+	}
+	return &originCAFanoutAdapter{
+		node:        node,
+		localNodeID: localNodeID,
+		trustStore:  trustStore,
+		httpClient:  httpClient,
+		scheme:      scheme,
+	}
+}
+
+func (f *originCAFanoutAdapter) QueryRejectedOriginCAs(ctx context.Context) ([]admin.RejectedOriginCAEntry, []admin.OriginCAPeerError) {
+	type mergedRec struct {
+		entry     admin.RejectedOriginCAEntry
+		firstTime time.Time
+		lastTime  time.Time
+		nodes     map[string]struct{}
+	}
+
+	var mu sync.Mutex
+	merged := make(map[string]*mergedRec)
+	var peerErrors []admin.OriginCAPeerError
+
+	mergeOne := func(rec proxy.RejectedOriginCA, fallbackNodeID string) {
+		fp := strings.ToLower(strings.TrimSpace(rec.SHA256Fingerprint))
+		if fp == "" {
+			return
+		}
+		nodeID := strings.TrimSpace(rec.NodeID)
+		if nodeID == "" {
+			nodeID = fallbackNodeID
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		cur, ok := merged[fp]
+		if !ok {
+			cur = &mergedRec{
+				entry: admin.RejectedOriginCAEntry{
+					SHA256Fingerprint: fp,
+					Subject:           rec.Subject,
+					Issuer:            rec.Issuer,
+					IsCA:              rec.IsCA,
+					PEM:               rec.PEM,
+					OriginHost:        rec.OriginHost,
+					SNI:               rec.SNI,
+					ErrorReason:       rec.ErrorReason,
+					Mode:              rec.Mode,
+					HitCount:          rec.HitCount,
+				},
+				firstTime: rec.FirstSeen,
+				lastTime:  rec.LastSeen,
+				nodes:     make(map[string]struct{}),
+			}
+			if !rec.NotBefore.IsZero() {
+				cur.entry.NotBefore = rec.NotBefore.UTC().Format(time.RFC3339)
+			}
+			if !rec.NotAfter.IsZero() {
+				cur.entry.NotAfter = rec.NotAfter.UTC().Format(time.RFC3339)
+			}
+			merged[fp] = cur
+		} else {
+			cur.entry.HitCount += rec.HitCount
+			if !rec.FirstSeen.IsZero() && (cur.firstTime.IsZero() || rec.FirstSeen.Before(cur.firstTime)) {
+				cur.firstTime = rec.FirstSeen
+			}
+			if !rec.LastSeen.IsZero() && (cur.lastTime.IsZero() || rec.LastSeen.After(cur.lastTime)) {
+				cur.lastTime = rec.LastSeen
+				if rec.OriginHost != "" {
+					cur.entry.OriginHost = rec.OriginHost
+				}
+				if rec.SNI != "" {
+					cur.entry.SNI = rec.SNI
+				}
+				if rec.ErrorReason != "" {
+					cur.entry.ErrorReason = rec.ErrorReason
+				}
+			}
+			if cur.entry.PEM == "" && rec.PEM != "" {
+				cur.entry.PEM = rec.PEM
+			}
+			if rec.Mode == proxy.OriginCAModeRejected {
+				cur.entry.Mode = proxy.OriginCAModeRejected
+			}
+		}
+		if nodeID != "" {
+			cur.nodes[nodeID] = struct{}{}
+		}
+	}
+
+	if f.trustStore != nil {
+		for _, rec := range f.trustStore.ListRejected() {
+			mergeOne(rec, f.localNodeID)
+		}
+	}
+
+	if f.node != nil && f.httpClient != nil {
+		peers := f.node.Store().ListEdgeNodes()
+		var wg sync.WaitGroup
+		for _, peer := range peers {
+			if peer.Id == "" || peer.Id == f.localNodeID || peer.RaftAddress == "" {
+				continue
+			}
+			targetURL := fmt.Sprintf("%s://%s%s", f.scheme, cluster.InternalAddrFromRaft(peer.RaftAddress), internalOriginCAsRejectedPath)
+			wg.Add(1)
+			go func(peerID, target string) {
+				defer wg.Done()
+				reqCtx, cancel := context.WithTimeout(ctx, originCAFanoutHTTPTimeout)
+				defer cancel()
+				req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target, nil)
+				if err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.OriginCAPeerError{NodeID: peerID, Error: err.Error()})
+					mu.Unlock()
+					return
+				}
+				resp, err := f.httpClient.Do(req)
+				if err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.OriginCAPeerError{NodeID: peerID, Error: err.Error()})
+					mu.Unlock()
+					return
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.OriginCAPeerError{NodeID: peerID, Error: fmt.Sprintf("HTTP %d", resp.StatusCode)})
+					mu.Unlock()
+					return
+				}
+				var payload internalRejectedOriginCAsPayload
+				if err := json.NewDecoder(io.LimitReader(resp.Body, maxInternalOriginCABodyBytes)).Decode(&payload); err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.OriginCAPeerError{NodeID: peerID, Error: "decode response: " + err.Error()})
+					mu.Unlock()
+					return
+				}
+				for _, rec := range payload.Rejected {
+					mergeOne(rec, peerID)
+				}
+			}(peer.Id, targetURL)
+		}
+		wg.Wait()
+	}
+
+	out := make([]admin.RejectedOriginCAEntry, 0, len(merged))
+	for _, rec := range merged {
+		if !rec.firstTime.IsZero() {
+			rec.entry.FirstSeen = rec.firstTime.UTC().Format(time.RFC3339)
+		}
+		if !rec.lastTime.IsZero() {
+			rec.entry.LastSeen = rec.lastTime.UTC().Format(time.RFC3339)
+		}
+		if len(rec.nodes) > 0 {
+			rec.entry.NodeIDs = make([]string, 0, len(rec.nodes))
+			for id := range rec.nodes {
+				rec.entry.NodeIDs = append(rec.entry.NodeIDs, id)
+			}
+			sort.Strings(rec.entry.NodeIDs)
+		}
+		out = append(out, rec.entry)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].LastSeen != out[j].LastSeen {
+			return out[i].LastSeen > out[j].LastSeen
+		}
+		return out[i].SHA256Fingerprint < out[j].SHA256Fingerprint
+	})
+	sort.Slice(peerErrors, func(i, j int) bool {
+		return peerErrors[i].NodeID < peerErrors[j].NodeID
+	})
+	return out, peerErrors
+}
+
+func (f *originCAFanoutAdapter) ClearRejectedOriginCA(ctx context.Context, fingerprint string) {
+	fp := strings.ToLower(strings.TrimSpace(fingerprint))
+	if fp == "" {
+		return
+	}
+	if f.trustStore != nil {
+		f.trustStore.ClearRejected(fp)
+	}
+	if f.node == nil || f.httpClient == nil {
+		return
+	}
+	peers := f.node.Store().ListEdgeNodes()
+	var wg sync.WaitGroup
+	for _, peer := range peers {
+		if peer.Id == "" || peer.Id == f.localNodeID || peer.RaftAddress == "" {
+			continue
+		}
+		targetURL := fmt.Sprintf("%s://%s%s/%s", f.scheme, cluster.InternalAddrFromRaft(peer.RaftAddress), internalOriginCAsRejectedPath, url.PathEscape(fp))
+		wg.Add(1)
+		go func(target string) {
+			defer wg.Done()
+			reqCtx, cancel := context.WithTimeout(ctx, originCAFanoutHTTPTimeout)
+			defer cancel()
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodDelete, target, nil)
+			if err != nil {
+				return
+			}
+			resp, err := f.httpClient.Do(req)
+			if err != nil {
+				return
+			}
+			_ = resp.Body.Close()
+		}(targetURL)
+	}
+	wg.Wait()
 }
 
 // startClusterRLSync periodically pushes local Shield rate-limit deltas to all

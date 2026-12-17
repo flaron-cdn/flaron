@@ -332,19 +332,21 @@
 			await api.post('/api/v1/domains', payload);
 
 			// Optional follow-ups: Nebula static hosting config, High-Security Shield preset, Auto DYNA DNS
-			const followUps: Promise<unknown>[] = [];
+			const followUps: Array<{ label: string; promise: Promise<unknown> }> = [];
 			if (siteMode === 'static' && authStore.isAdmin) {
-				followUps.push(
-					api.put(`/api/v1/sites/${enc(d)}/nebula/config`, {
+				followUps.push({
+					label: 'Nebula static hosting configuration',
+					promise: api.put(`/api/v1/sites/${enc(d)}/nebula/config`, {
 						enabled: true,
-						overlay_mode: '',
+						overlay_mode: false,
 						spa_fallback_path: formSpaFallback ? '/index.html' : ''
 					})
-				);
+				});
 			}
 			if (siteMode !== 'redirect' && preset === 'high_security') {
-				followUps.push(
-					api.put(`/api/v1/domains/${enc(d)}/shield`, {
+				followUps.push({
+					label: 'Bot Shield high-security preset',
+					promise: api.put(`/api/v1/domains/${enc(d)}/shield`, {
 						enabled: true,
 						mode: 'enforce',
 						drop_ai_scrapers: true,
@@ -375,23 +377,35 @@
 							headless_pow_bonus: 4
 						}
 					})
-				);
+				});
 			}
 			if (formCreateDynaDns && matchedDnsZone && !d.startsWith('*.')) {
 				const zn = matchedDnsZone.zone.toLowerCase().replace(/\.$/, '');
 				const recName = d === zn ? '@' : d.slice(0, -(zn.length + 1));
-				followUps.push(
-					api.post(`/api/v1/dns/zones/${enc(matchedDnsZone.zone)}/records`, {
+				followUps.push({
+					label: `DYNA DNS record in ${matchedDnsZone.zone}`,
+					promise: api.post(`/api/v1/dns/zones/${enc(matchedDnsZone.zone)}/records`, {
 						name: recName,
 						type: 'DYNA',
 						ttl: 300,
 						dyna: { targets: [], fallback_ips: [] }
 					})
-				);
+				});
 			}
 
 			if (followUps.length > 0) {
-				await Promise.allSettled(followUps);
+				const settled = await Promise.allSettled(followUps.map((f) => f.promise));
+				const failed: string[] = [];
+				settled.forEach((res, idx) => {
+					if (res.status === 'rejected') {
+						const reason =
+							res.reason instanceof ApiError ? res.reason.message : 'request failed';
+						failed.push(`${followUps[idx].label}: ${reason}`);
+					}
+				});
+				if (failed.length > 0) {
+					toastStore.warning(`Website ${d} created, but follow-up failed — ${failed.join('; ')}`);
+				}
 			}
 
 			toastStore.success(`Added website ${d}.`);

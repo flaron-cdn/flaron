@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -16,7 +17,10 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-const raftTimeout = 10 * time.Second
+const (
+	raftTimeout     = 10 * time.Second
+	maxPEMFileBytes = 256 << 10 // 256 KiB cap on imported cert.pem / key.pem files
+)
 
 // RaftApplier proposes Raft log entries.
 type RaftApplier interface {
@@ -84,20 +88,43 @@ func Import(cfg Config) (*Result, error) {
 	var imported []importedCert
 
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
 			continue
 		}
 		domain := entry.Name()
+		if _, err := certstore.ValidateDomain(domain); err != nil {
+			result.Failed++
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: invalid domain name: %v", domain, err))
+			continue
+		}
 		certPath := filepath.Join(cfg.Dir, domain, "cert.pem")
 		keyPath := filepath.Join(cfg.Dir, domain, "key.pem")
 
-		if _, err := os.Stat(certPath); os.IsNotExist(err) {
+		if info, err := os.Lstat(certPath); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			result.Failed++
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: stat cert.pem: %v", domain, err))
+			continue
+		} else if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			result.Failed++
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: cert.pem must be a regular file (symlinks disallowed)", domain))
 			continue
 		}
 
-		if _, err := os.Stat(keyPath); os.IsNotExist(err) {
+		if info, err := os.Lstat(keyPath); err != nil {
+			if os.IsNotExist(err) {
+				result.Failed++
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: missing key.pem", domain))
+				continue
+			}
 			result.Failed++
-			result.Errors = append(result.Errors, fmt.Sprintf("%s: missing key.pem", domain))
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: stat key.pem: %v", domain, err))
+			continue
+		} else if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			result.Failed++
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: key.pem must be a regular file (symlinks disallowed)", domain))
 			continue
 		}
 
@@ -108,13 +135,13 @@ func Import(cfg Config) (*Result, error) {
 			}
 		}
 
-		certPEM, err := os.ReadFile(certPath)
+		certPEM, err := readRegularFileLimited(certPath, maxPEMFileBytes)
 		if err != nil {
 			result.Failed++
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: read cert.pem: %v", domain, err))
 			continue
 		}
-		keyPEM, err := os.ReadFile(keyPath)
+		keyPEM, err := readRegularFileLimited(keyPath, maxPEMFileBytes)
 		if err != nil {
 			result.Failed++
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: read key.pem: %v", domain, err))
@@ -164,6 +191,32 @@ func Import(cfg Config) (*Result, error) {
 	}
 
 	return result, nil
+}
+
+func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("file %q must be a regular non-symlink file", path)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file %q size %d exceeds limit %d", path, info.Size(), maxBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %q exceeds limit %d", path, maxBytes)
+	}
+	return data, nil
 }
 
 func isSelfSigned(bundle *certstore.CertBundle) bool {

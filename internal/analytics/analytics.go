@@ -327,11 +327,15 @@ func (e *Engine) Record(ev RequestEvent) {
 	}
 
 	if ev.Domain != "" {
+		domKey := ev.Domain
+		if ev.StatusCode == 421 {
+			domKey = "_unknown"
+		}
 		if e.accum.Domains == nil {
 			e.accum.Domains = make(map[string]int64)
 		}
-		if _, ok := e.accum.Domains[ev.Domain]; ok || len(e.accum.Domains) < maxAccumEntities {
-			e.accum.Domains[ev.Domain]++
+		if _, ok := e.accum.Domains[domKey]; ok || len(e.accum.Domains) < maxAccumEntities {
+			e.accum.Domains[domKey]++
 		}
 	}
 
@@ -387,27 +391,27 @@ func (e *Engine) Record(ev RequestEvent) {
 		e.secEvents.Add(SecurityEvent{
 			Timestamp:       ts.UTC(),
 			NodeID:          e.nodeID,
-			Domain:          ev.Domain,
-			ClientIP:        ev.ClientIP,
-			Subnet:          ev.Subnet,
-			ASN:             ev.ASN,
-			ASNOrg:          ev.ASNOrg,
-			Country:         ev.Country,
-			Method:          ev.Method,
+			Domain:          truncateString(ev.Domain, 128),
+			ClientIP:        truncateString(ev.ClientIP, 64),
+			Subnet:          truncateString(ev.Subnet, 64),
+			ASN:             truncateString(ev.ASN, 32),
+			ASNOrg:          truncateString(ev.ASNOrg, 128),
+			Country:         truncateString(ev.Country, 16),
+			Method:          truncateString(ev.Method, 16),
 			Path:            truncateString(ev.Path, 200),
-			Protocol:        ev.Protocol,
+			Protocol:        truncateString(ev.Protocol, 16),
 			StatusCode:      ev.StatusCode,
 			Action:          action,
-			Reason:          ev.ShieldReason,
-			RuleID:          ruleID,
-			JA4:             ev.JA4,
+			Reason:          truncateString(ev.ShieldReason, 128),
+			RuleID:          truncateString(ruleID, 64),
+			JA4:             truncateString(ev.JA4, 64),
 			UserAgent:       truncateString(ev.UserAgent, 240),
 			UAClass:         ev.UAClass,
 			SpoofMismatch:   ev.SpoofMismatch,
 			MismatchFlags:   append([]string(nil), ev.MismatchFlags...),
 			HeadlessScore:   ev.HeadlessScore,
 			HeadlessSignals: append([]string(nil), ev.HeadlessSignals...),
-			PoWSolveMs:      ev.PoWSolveMs,
+			PoWSolveMs:      clampPoWSolveMs(ev.PoWSolveMs),
 		})
 	}
 }
@@ -516,6 +520,21 @@ func (e *Engine) Flush() {
 	e.accumExt = newAccumState()
 }
 
+func (e *Engine) accumHasData() bool {
+	for _, c := range e.accum.Requests {
+		if c > 0 {
+			return true
+		}
+	}
+	return e.accum.BytesIn > 0 || e.accum.BytesOut > 0 ||
+		e.accum.CacheHits > 0 || e.accum.CacheMisses > 0 ||
+		e.accum.WAFBlocks > 0 || e.accum.ShieldDrops > 0 ||
+		e.accum.ShieldRateLimits > 0 || e.accum.ShieldChallenges > 0 ||
+		e.accum.ShieldPoWPassed > 0 || e.accum.ShieldPoWFailed > 0 ||
+		e.accum.ShieldAuthBypasses > 0 || len(e.accum.Domains) > 0 ||
+		len(e.accum.StatusCodes) > 0
+}
+
 func (e *Engine) Query(from, to time.Time, tier Tier) []Bucket {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -523,7 +542,28 @@ func (e *Engine) Query(from, to time.Time, tier Tier) []Bucket {
 	if tier < Tier1Min || tier > Tier4Day {
 		return nil
 	}
-	return e.tiers[tier].Query(from, to)
+	res := e.tiers[tier].Query(from, to)
+	if !e.accumHasData() {
+		return res
+	}
+
+	liveTS := truncateToTier(e.nowFn(), tier)
+	if liveTS.Before(from) || !liveTS.Before(to) {
+		return res
+	}
+
+	live := cloneBucket(e.accum)
+	live.Timestamp = liveTS
+	e.accumExt.finalizeInto(&live)
+
+	for i := range res {
+		if res[i].Timestamp.Equal(liveTS) {
+			mergeBucketInto(&res[i], &live)
+			return res
+		}
+	}
+	res = append(res, live)
+	return res
 }
 
 // QueryFiltered queries buckets in [from, to) for tier, optionally restricting

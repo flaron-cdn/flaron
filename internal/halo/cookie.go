@@ -44,6 +44,10 @@ func signCookie(domain, username string, passwordHash, signingKey []byte, issued
 // validateCookie verifies the cookie signature and extracts the payload fields.
 // Returns domain, username, hash_derivative, issued_at or an error.
 func validateCookie(value string, signingKey []byte) (domain, username, derivative string, issuedAt time.Time, err error) {
+	if len(signingKey) < 16 {
+		err = fmt.Errorf("invalid signing key length")
+		return
+	}
 	parts := strings.SplitN(value, ".", signedParts)
 	if len(parts) != signedParts {
 		err = fmt.Errorf("malformed cookie: expected %d parts", signedParts)

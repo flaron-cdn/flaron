@@ -140,7 +140,7 @@ func newIntegrationFixture(t *testing.T) *integrationFixture {
 		MaxWSConnections:  10,
 		WritesSparkKV:     true,
 		WritesPlasmaKV:    true,
-		AllowedSecrets:    []string{"api-key"},
+		AllowedSecrets:    []string{"api-key", "hmac-secret", "jwt-secret", "aes-key"},
 		Limits:            limits,
 		Routes: []FlareRoute{
 			{Path: "/*", Method: "*"},

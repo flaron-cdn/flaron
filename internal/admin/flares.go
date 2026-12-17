@@ -150,18 +150,22 @@ func toFlareResponse(f *pb.FlareConfig) flareResponse {
 }
 
 func (h *Handler) handleListFlares(w http.ResponseWriter, r *http.Request) {
+	info, _ := GetAuthInfoFromRequest(r)
 	flares := h.store.ListFlares()
 	result := make([]flareResponse, 0, len(flares))
 	for _, f := range flares {
-		result = append(result, toFlareResponse(f))
+		if info.IsAdmin() || info.CanAccessDomain(f.Domain) {
+			result = append(result, toFlareResponse(f))
+		}
 	}
 	writeJSON(w, http.StatusOK, result)
 }
 
 func (h *Handler) handleGetFlare(w http.ResponseWriter, r *http.Request) {
+	info, _ := GetAuthInfoFromRequest(r)
 	id := r.PathValue("id")
 	f, ok := h.store.GetFlare(id)
-	if !ok {
+	if !ok || (!info.IsAdmin() && !info.CanAccessDomain(f.Domain)) {
 		writeError(w, http.StatusNotFound, "flare not found")
 		return
 	}
@@ -173,6 +177,7 @@ func (h *Handler) handleDeployFlare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxWasmSize+MaxAPIBodySize)
 	if err := r.ParseMultipartForm(maxWasmSize + MaxAPIBodySize); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid multipart form")
 		return
@@ -248,6 +253,7 @@ func (h *Handler) handleUpdateFlare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxWasmSize+MaxAPIBodySize)
 	if err := r.ParseMultipartForm(maxWasmSize + MaxAPIBodySize); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid multipart form")
 		return

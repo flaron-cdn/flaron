@@ -55,9 +55,9 @@ func (s *SelfSignedIssuer) Issue(ctx context.Context, domain string, sans []stri
 		DNSNames:              allSANs,
 		NotBefore:             now,
 		NotAfter:              now.Add(s.validity),
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IsCA:                  true,
+		IsCA:                  false,
 		BasicConstraintsValid: true,
 	}
 

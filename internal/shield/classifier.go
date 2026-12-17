@@ -3,6 +3,7 @@ package shield
 import (
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 )
 
@@ -85,32 +86,7 @@ func Classify(r *http.Request, cfg *DomainShieldConfig) Classification {
 		return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "well_known"}
 	}
 
-	// 2. Static assets
-	if cfg.ExemptStaticAssets && isStaticAssetPath(reqPath) {
-		return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "static", IsStatic: true}
-	}
-
-	// 3. Per-domain allowed path prefixes
-	for _, prefix := range cfg.AllowPathPrefixes {
-		if prefix != "" && matchPathPrefix(reqPath, prefix) {
-			return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "allow_path"}
-		}
-	}
-
-	// 4. Per-domain exempt Accept header values (e.g. content-negotiated server-to-server protocols)
-	if len(cfg.ExemptAcceptHeaders) > 0 {
-		accept := strings.ToLower(r.Header.Get("Accept"))
-		if accept != "" {
-			for _, token := range cfg.ExemptAcceptHeaders {
-				tok := strings.ToLower(strings.TrimSpace(token))
-				if tok != "" && strings.Contains(accept, tok) {
-					return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "accept"}
-				}
-			}
-		}
-	}
-
-	// 5. Per-domain allowed user agents
+	// 2. Per-domain explicitly allowed user agents (override default scraper drops).
 	for _, allowed := range cfg.AllowUserAgents {
 		a := strings.ToLower(strings.TrimSpace(allowed))
 		if a != "" && strings.Contains(uaLower, a) {
@@ -118,7 +94,9 @@ func Classify(r *http.Request, cfg *DomainShieldConfig) Classification {
 		}
 	}
 
-	// 6. Drop AI scrapers & custom denied user agents (BEFORE machine metadata!)
+	// 3. Hard AI scraper & custom denied user-agent drops (evaluated BEFORE
+	// static assets, allow prefixes, Accept exemptions, and machine metadata so
+	// scrapers cannot evade drops via .css suffixes or Accept headers).
 	if cfg.DropAIScrapers {
 		for _, bot := range defaultAIScraperUAs {
 			if strings.Contains(uaLower, bot) {
@@ -133,17 +111,38 @@ func Classify(r *http.Request, cfg *DomainShieldConfig) Classification {
 		}
 	}
 
-	// 7. Generic machine metadata & syndication feeds
+	// 4. Static assets (GET/HEAD only, rejecting matrix-URI ; params & empty basenames)
+	if cfg.ExemptStaticAssets && (r.Method == http.MethodGet || r.Method == http.MethodHead) && isStaticAssetPath(r.URL.Path, reqPath) {
+		return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "static", IsStatic: true}
+	}
+
+	// 5. Per-domain allowed path prefixes
+	for _, prefix := range cfg.AllowPathPrefixes {
+		if prefix != "" && matchPathPrefix(reqPath, prefix) {
+			return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "allow_path"}
+		}
+	}
+
+	// 6. Generic machine metadata & syndication feeds
 	if cfg.ExemptMachineMetadata && isMachineMetadataPath(reqPath) {
 		return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "metadata"}
 	}
 
 	var c Classification
 
+	// 7. Per-domain exempt Accept media types (e.g. content-negotiated server-to-server protocols).
+	// Strictly parsed with quality values (q>0) and restricted to ExemptPoW only (never bypasses rate limits).
+	if len(cfg.ExemptAcceptHeaders) > 0 && matchesExemptAccept(r.Header.Get("Accept"), cfg.ExemptAcceptHeaders) {
+		c.ExemptPoW = true
+		c.ExemptReason = "accept"
+	}
+
 	// 8. API paths: exempt from HTML PoW, still eligible for unauth global rate limits
 	if cfg.ExemptAPIFromPoW && isAPIPath(reqPath) {
 		c.ExemptPoW = true
-		c.ExemptReason = "api"
+		if c.ExemptReason == "" {
+			c.ExemptReason = "api"
+		}
 	}
 
 	// 9. Non-GET/HEAD methods: exempt from HTML PoW
@@ -155,6 +154,60 @@ func Classify(r *http.Request, cfg *DomainShieldConfig) Classification {
 	}
 
 	return c
+}
+
+// matchesExemptAccept parses RFC 9110 Accept media ranges with q-value checking.
+// Entries with q=0 are ignored; if text/html is also requested at equal or higher
+// quality than the matched media type, exemption is denied to prevent browser/bot spoofing.
+func matchesExemptAccept(header string, exemptTokens []string) bool {
+	if strings.TrimSpace(header) == "" || len(exemptTokens) == 0 {
+		return false
+	}
+	want := make(map[string]struct{}, len(exemptTokens))
+	for _, tok := range exemptTokens {
+		t := strings.ToLower(strings.TrimSpace(tok))
+		if t != "" {
+			want[t] = struct{}{}
+		}
+	}
+	if len(want) == 0 {
+		return false
+	}
+
+	bestMatchQ := -1.0
+	htmlQ := -1.0
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		segs := strings.Split(part, ";")
+		media := strings.ToLower(strings.TrimSpace(segs[0]))
+		if media == "" {
+			continue
+		}
+		q := 1.0
+		for _, p := range segs[1:] {
+			p = strings.TrimSpace(p)
+			if len(p) >= 2 && (p[0] == 'q' || p[0] == 'Q') && p[1] == '=' {
+				if v, err := strconv.ParseFloat(strings.TrimSpace(p[2:]), 64); err == nil {
+					q = v
+				}
+			}
+		}
+		if q <= 0 {
+			continue
+		}
+		if media == "text/html" || media == "application/xhtml+xml" {
+			if q > htmlQ {
+				htmlQ = q
+			}
+		}
+		if _, ok := want[media]; ok && q > bestMatchQ {
+			bestMatchQ = q
+		}
+	}
+	return bestMatchQ > 0 && bestMatchQ > htmlQ
 }
 
 func cleanPath(p string) string {
@@ -178,13 +231,19 @@ func matchPathPrefix(reqPath, prefix string) bool {
 	return reqPath == prefix || strings.HasPrefix(reqPath, prefix+"/")
 }
 
-func isStaticAssetPath(p string) bool {
-	lower := strings.ToLower(p)
+func isStaticAssetPath(rawPath, cleanP string) bool {
+	// Reject matrix-URI parameter tricks (e.g. /admin;x.css) and backslashes.
+	if strings.ContainsAny(rawPath, ";\\") {
+		return false
+	}
+	lower := strings.ToLower(cleanP)
 	if lower == "/favicon.ico" || lower == "/apple-touch-icon.png" || lower == "/apple-touch-icon-precomposed.png" {
 		return true
 	}
-	ext := path.Ext(lower)
-	if ext == "" {
+	base := path.Base(lower)
+	ext := path.Ext(base)
+	// Require a non-empty stem before the extension (rejects bare "/.css" or "/.js").
+	if ext == "" || len(base) <= len(ext) {
 		return false
 	}
 	_, ok := staticExtensions[ext]

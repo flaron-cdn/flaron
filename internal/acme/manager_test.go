@@ -142,10 +142,7 @@ func (m *mockIssuer) Issue(ctx context.Context, domain string, _ []string) (*cer
 	if b, ok := m.bundles[domain]; ok {
 		return b, nil
 	}
-	return &certstore.CertBundle{
-		CertPEM: []byte("-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n"),
-		KeyPEM:  []byte("-----BEGIN EC PRIVATE KEY-----\nfake\n-----END EC PRIVATE KEY-----\n"),
-	}, nil
+	return acme.NewSelfSignedIssuer(90*24*time.Hour).Issue(ctx, domain, nil)
 }
 
 func (m *mockIssuer) issuedDomains() []string {
@@ -739,13 +736,19 @@ func TestManager_TriggerCheck_IssuesCertImmediately(t *testing.T) {
 	<-done
 }
 
+func mustIssueMgrTestBundle(t *testing.T, domain string) *certstore.CertBundle {
+	t.Helper()
+	b, err := acme.NewSelfSignedIssuer(24*time.Hour).Issue(context.Background(), domain, nil)
+	if err != nil {
+		t.Fatalf("issue %s: %v", domain, err)
+	}
+	return b
+}
+
 func TestPullMissingCerts_FollowerPullsFromPeer(t *testing.T) {
 	d := newTestManager(t)
 
-	bundle := &certstore.CertBundle{
-		CertPEM: []byte("peer-cert-pem"),
-		KeyPEM:  []byte("peer-key-pem"),
-	}
+	bundle := mustIssueMgrTestBundle(t, "example.com")
 	d.transport.mu.Lock()
 	d.transport.pushed["example.com"] = bundle
 	d.transport.mu.Unlock()
@@ -766,18 +769,15 @@ func TestPullMissingCerts_FollowerPullsFromPeer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cert not in store after pull: %v", err)
 	}
-	if string(got.CertPEM) != "peer-cert-pem" {
-		t.Errorf("cert PEM = %q, want %q", got.CertPEM, "peer-cert-pem")
+	if string(got.CertPEM) != string(bundle.CertPEM) {
+		t.Errorf("cert PEM mismatch after pull")
 	}
 }
 
 func TestPullMissingCerts_SkipsCertsAlreadyLocal(t *testing.T) {
 	d := newTestManager(t)
 
-	localBundle := &certstore.CertBundle{
-		CertPEM: []byte("local-cert"),
-		KeyPEM:  []byte("local-key"),
-	}
+	localBundle := mustIssueMgrTestBundle(t, "already.com")
 	if _, err := d.cs.Put("already.com", localBundle); err != nil {
 		t.Fatalf("put local cert: %v", err)
 	}
@@ -788,10 +788,7 @@ func TestPullMissingCerts_SkipsCertsAlreadyLocal(t *testing.T) {
 	})
 
 	d.transport.mu.Lock()
-	d.transport.pushed["already.com"] = &certstore.CertBundle{
-		CertPEM: []byte("peer-cert"),
-		KeyPEM:  []byte("peer-key"),
-	}
+	d.transport.pushed["already.com"] = mustIssueMgrTestBundle(t, "already.com")
 	d.transport.mu.Unlock()
 
 	err := d.mgr.PullMissingCerts(context.Background())
@@ -800,8 +797,8 @@ func TestPullMissingCerts_SkipsCertsAlreadyLocal(t *testing.T) {
 	}
 
 	got, _ := d.cs.Get("already.com")
-	if string(got.CertPEM) != "local-cert" {
-		t.Errorf("local cert was overwritten: got %q", got.CertPEM)
+	if string(got.CertPEM) != string(localBundle.CertPEM) {
+		t.Errorf("local cert was overwritten")
 	}
 }
 
@@ -836,14 +833,8 @@ func TestPullMissingCerts_NoPeers_ReturnsImmediately(t *testing.T) {
 func TestStart_LeaderPushesAllCertsToPeers(t *testing.T) {
 	d := newTestManager(t)
 
-	b1 := &certstore.CertBundle{
-		CertPEM: []byte("-----BEGIN CERTIFICATE-----\ncert1\n-----END CERTIFICATE-----\n"),
-		KeyPEM:  []byte("-----BEGIN EC PRIVATE KEY-----\nkey1\n-----END EC PRIVATE KEY-----\n"),
-	}
-	b2 := &certstore.CertBundle{
-		CertPEM: []byte("-----BEGIN CERTIFICATE-----\ncert2\n-----END CERTIFICATE-----\n"),
-		KeyPEM:  []byte("-----BEGIN EC PRIVATE KEY-----\nkey2\n-----END EC PRIVATE KEY-----\n"),
-	}
+	b1 := mustIssueMgrTestBundle(t, "alpha.com")
+	b2 := mustIssueMgrTestBundle(t, "beta.com")
 	if _, err := d.cs.Put("alpha.com", b1); err != nil {
 		t.Fatalf("put alpha: %v", err)
 	}
@@ -903,11 +894,9 @@ func TestStart_LeaderPushesAllCertsToPeers(t *testing.T) {
 func TestPullMissingCertsRetry_PullsImmediately(t *testing.T) {
 	d := newTestManager(t)
 
+	pullNowBundle := mustIssueMgrTestBundle(t, "pull-now.com")
 	d.transport.mu.Lock()
-	d.transport.pushed["pull-now.com"] = &certstore.CertBundle{
-		CertPEM: []byte("peer-cert"),
-		KeyPEM:  []byte("peer-key"),
-	}
+	d.transport.pushed["pull-now.com"] = pullNowBundle
 	d.transport.mu.Unlock()
 
 	d.meta.set("pull-now.com", &pb.CertMetadata{
@@ -938,19 +927,17 @@ func TestPullMissingCertsRetry_PullsImmediately(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cert not pulled: %v", err)
 	}
-	if string(got.CertPEM) != "peer-cert" {
-		t.Errorf("cert PEM = %q, want %q", got.CertPEM, "peer-cert")
+	if string(got.CertPEM) != string(pullNowBundle.CertPEM) {
+		t.Errorf("cert PEM mismatch after immediate pull")
 	}
 }
 
 func TestPullMissingCertsRetry_RetriesWhenPeersEmpty(t *testing.T) {
 	d := newTestManager(t)
 
+	delayedBundle := mustIssueMgrTestBundle(t, "delayed.com")
 	d.transport.mu.Lock()
-	d.transport.pushed["delayed.com"] = &certstore.CertBundle{
-		CertPEM: []byte("delayed-cert"),
-		KeyPEM:  []byte("delayed-key"),
-	}
+	d.transport.pushed["delayed.com"] = delayedBundle
 	d.transport.mu.Unlock()
 
 	d.meta.set("delayed.com", &pb.CertMetadata{
@@ -989,8 +976,8 @@ func TestPullMissingCertsRetry_RetriesWhenPeersEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cert not pulled after retry: %v", err)
 	}
-	if string(got.CertPEM) != "delayed-cert" {
-		t.Errorf("cert PEM = %q, want %q", got.CertPEM, "delayed-cert")
+	if string(got.CertPEM) != string(delayedBundle.CertPEM) {
+		t.Errorf("cert PEM mismatch after retry")
 	}
 }
 
@@ -1026,10 +1013,7 @@ func TestPullMissingCertsRetry_NoCertsNeeded_NoPeers(t *testing.T) {
 func TestPullMissingCertsRetry_AllCertsLocal(t *testing.T) {
 	d := newTestManager(t)
 
-	bundle := &certstore.CertBundle{
-		CertPEM: []byte("local-cert"),
-		KeyPEM:  []byte("local-key"),
-	}
+	bundle := mustIssueMgrTestBundle(t, "local.com")
 	if _, err := d.cs.Put("local.com", bundle); err != nil {
 		t.Fatalf("put: %v", err)
 	}
@@ -1064,11 +1048,9 @@ func TestPullMissingCertsRetry_AllCertsLocal(t *testing.T) {
 func TestPullMissingCertsRetry_EmptyMetadataWithPeers_KeepsRetrying(t *testing.T) {
 	d := newTestManager(t)
 
+	lateBundle := mustIssueMgrTestBundle(t, "late.com")
 	d.transport.mu.Lock()
-	d.transport.pushed["late.com"] = &certstore.CertBundle{
-		CertPEM: []byte("late-cert"),
-		KeyPEM:  []byte("late-key"),
-	}
+	d.transport.pushed["late.com"] = lateBundle
 	d.transport.mu.Unlock()
 
 	peers := &mockPeerLister{peers: []string{"peer1:4647"}}
@@ -1105,7 +1087,7 @@ func TestPullMissingCertsRetry_EmptyMetadataWithPeers_KeepsRetrying(t *testing.T
 	if err != nil {
 		t.Fatalf("cert not pulled after metadata arrived: %v", err)
 	}
-	if string(got.CertPEM) != "late-cert" {
-		t.Errorf("cert PEM = %q, want %q", got.CertPEM, "late-cert")
+	if string(got.CertPEM) != string(lateBundle.CertPEM) {
+		t.Errorf("cert PEM mismatch after metadata arrived")
 	}
 }

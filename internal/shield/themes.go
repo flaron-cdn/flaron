@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"text/template/parse"
 )
 
 const (
@@ -219,9 +220,9 @@ func (tm *ThemeManager) ServeAsset(w http.ResponseWriter, r *http.Request, theme
 	}
 	// Prevent active script execution if an uploaded asset is opened directly.
 	if strings.Contains(strings.ToLower(ct), "svg") {
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
 	} else {
-		w.Header().Set("Content-Security-Policy", "default-src 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	}
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "public, max-age=3600")
@@ -361,6 +362,14 @@ func (tm *ThemeManager) getOrCompileCustomTemplate(rawHTML string) (*template.Te
 	if err != nil {
 		return nil, err
 	}
+	// Reject {{define}}/{{template}}/{{block}} nodes to prevent recursive
+	// template expansion DoS.
+	if len(parsed.Templates()) > 1 {
+		return nil, fmt.Errorf("custom template must not define nested templates")
+	}
+	if parsed.Tree != nil && hasTemplateCallNode(parsed.Tree.Root) {
+		return nil, fmt.Errorf("custom template must not invoke {{template}} or {{block}}")
+	}
 
 	tm.customMu.Lock()
 	if len(tm.customCache) >= maxCachedCustomTemplates {
@@ -369,6 +378,32 @@ func (tm *ThemeManager) getOrCompileCustomTemplate(rawHTML string) (*template.Te
 	tm.customCache[sum] = parsed
 	tm.customMu.Unlock()
 	return parsed, nil
+}
+
+func hasTemplateCallNode(n parse.Node) bool {
+	if n == nil {
+		return false
+	}
+	switch node := n.(type) {
+	case *parse.TemplateNode:
+		return true
+	case *parse.ListNode:
+		if node == nil {
+			return false
+		}
+		for _, child := range node.Nodes {
+			if hasTemplateCallNode(child) {
+				return true
+			}
+		}
+	case *parse.IfNode:
+		return hasTemplateCallNode(node.List) || hasTemplateCallNode(node.ElseList)
+	case *parse.RangeNode:
+		return hasTemplateCallNode(node.List) || hasTemplateCallNode(node.ElseList)
+	case *parse.WithNode:
+		return hasTemplateCallNode(node.List) || hasTemplateCallNode(node.ElseList)
+	}
+	return false
 }
 
 func normalizeClientConfig(theme *ThemeConfig, cfg ClientShieldConfig) ClientShieldConfig {

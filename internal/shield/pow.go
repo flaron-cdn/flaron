@@ -11,6 +11,7 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -59,10 +60,13 @@ type PoWConfig struct {
 	NowFunc           func() time.Time
 }
 
+const maxTrackedLoadClientsPerWindow = 4096
+
 type domainLoadWindow struct {
 	windowStart int64
 	prevCount   int
 	currCount   int
+	currClients map[string]struct{}
 }
 
 // PoWEngine issues stateless HMAC-signed challenges and verifies SHA-256 solutions
@@ -142,9 +146,19 @@ func NewPoWEngine(cfg PoWConfig) *PoWEngine {
 // MakeChallenge generates a stateless HMAC-SHA256 signed PoW challenge.
 // Pending challenges consume zero server memory.
 func (e *PoWEngine) MakeChallenge(domain, clientIP, uaFamily string, difficulty uint8) (ChallengePayload, error) {
+	return e.MakeChallengeWithLoad(domain, domain, clientIP, clientIP, uaFamily, difficulty)
+}
+
+// MakeChallengeWithLoad issues a PoW challenge bound to domain/bindKey while
+// recording adaptive difficulty load under loadDomain deduplicated by clientKey.
+func (e *PoWEngine) MakeChallengeWithLoad(domain, loadDomain, clientKey, bindKey, uaFamily string, difficulty uint8) (ChallengePayload, error) {
 	normDomain := normalizeDomain(domain)
+	normLoadDomain := normalizeDomain(loadDomain)
+	if normLoadDomain == "" {
+		normLoadDomain = normDomain
+	}
 	normUA := strings.TrimSpace(uaFamily)
-	normIP := strings.TrimSpace(clientIP)
+	normBind := strings.TrimSpace(bindKey)
 
 	if difficulty == 0 {
 		difficulty = e.defaultDifficulty
@@ -167,12 +181,12 @@ func (e *PoWEngine) MakeChallenge(domain, clientIP, uaFamily string, difficulty 
 		return ChallengePayload{}, err
 	}
 
-	sig := e.signPayload(payloadBytes, normIP)
+	sig := e.signPayload(payloadBytes, normBind)
 	token := powTokenVersion + "." +
 		base64.RawURLEncoding.EncodeToString(payloadBytes) + "." +
 		base64.RawURLEncoding.EncodeToString(sig)
 
-	e.recordChallengeLoad(normDomain, now)
+	e.recordChallengeLoad(normLoadDomain, strings.TrimSpace(clientKey), now)
 
 	return ChallengePayload{
 		Challenge:      hex.EncodeToString(nonce[:]),
@@ -194,79 +208,86 @@ func (e *PoWEngine) VerifySolution(domain, clientIP, uaFamily string, token stri
 // VerifySolutionWithMeta validates a PoW solution and also returns the verified
 // challenge difficulty bits on success.
 func (e *PoWEngine) VerifySolutionWithMeta(domain, clientIP, uaFamily string, token string, challengeToken string) (bool, uint8, error) {
+	ok, diff, _, err := e.VerifySolutionDetails(domain, clientIP, uaFamily, token, challengeToken)
+	return ok, diff, err
+}
+
+// VerifySolutionDetails validates a PoW solution and returns the verified
+// challenge difficulty bits and signed issuance timestamp on success.
+func (e *PoWEngine) VerifySolutionDetails(domain, clientIP, uaFamily string, token string, challengeToken string) (bool, uint8, time.Time, error) {
 	normDomain := normalizeDomain(domain)
 	normUA := strings.TrimSpace(uaFamily)
 	normIP := strings.TrimSpace(clientIP)
 
 	parts := strings.Split(challengeToken, ".")
 	if len(parts) != 3 || parts[0] != powTokenVersion {
-		return false, 0, ErrInvalidChallengeToken
+		return false, 0, time.Time{}, ErrInvalidChallengeToken
 	}
 
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return false, 0, ErrInvalidChallengeToken
+		return false, 0, time.Time{}, ErrInvalidChallengeToken
 	}
 	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil || len(sigBytes) != sha256.Size {
-		return false, 0, ErrInvalidChallengeToken
+		return false, 0, time.Time{}, ErrInvalidChallengeToken
 	}
 
 	expectedSig := e.signPayload(payloadBytes, normIP)
 	if !hmac.Equal(expectedSig, sigBytes) {
-		return false, 0, ErrInvalidChallengeToken
+		return false, 0, time.Time{}, ErrInvalidChallengeToken
 	}
 
 	nonce, issuedAt, expiresAt, difficulty, tokDomain, tokUA, err := decodeChallengePayload(payloadBytes)
 	if err != nil {
-		return false, 0, ErrInvalidChallengeToken
+		return false, 0, time.Time{}, ErrInvalidChallengeToken
 	}
 
 	if tokDomain != normDomain || tokUA != normUA {
-		return false, 0, ErrChallengeMismatch
+		return false, 0, time.Time{}, ErrChallengeMismatch
 	}
 
 	now := e.now().Unix()
 	if now > expiresAt {
-		return false, 0, ErrChallengeExpired
+		return false, 0, time.Time{}, ErrChallengeExpired
 	}
 	skewSec := int64(e.maxClockSkew.Seconds())
 	if issuedAt > now+skewSec {
-		return false, 0, ErrInvalidChallengeToken
+		return false, 0, time.Time{}, ErrInvalidChallengeToken
 	}
 
 	// Fast replay check before hashing.
 	if e.isReplayed(nonce, now) {
-		return false, 0, ErrChallengeReplayed
+		return false, 0, time.Time{}, ErrChallengeReplayed
 	}
 
 	// Decode hex solution bytes.
 	solHex := strings.TrimSpace(token)
 	if len(solHex) == 0 || len(solHex)%2 != 0 || len(solHex) > powMaxSolutionBytes*2 {
-		return false, 0, ErrInvalidSolution
+		return false, 0, time.Time{}, ErrInvalidSolution
 	}
 	solBytes, err := hex.DecodeString(solHex)
 	if err != nil {
-		return false, 0, ErrInvalidSolution
+		return false, 0, time.Time{}, ErrInvalidSolution
 	}
 	if len(solBytes) < powMinSolutionBytes || len(solBytes) < powNonceBytes+powMinSolutionBytes {
-		return false, 0, ErrInvalidSolution
+		return false, 0, time.Time{}, ErrInvalidSolution
 	}
 	if !bytes.HasPrefix(solBytes, nonce[:]) {
-		return false, 0, ErrInvalidSolution
+		return false, 0, time.Time{}, ErrInvalidSolution
 	}
 
 	digest := sha256.Sum256(solBytes)
 	if LeadingZeroBits(digest[:]) < int(difficulty) {
-		return false, 0, ErrInsufficientWork
+		return false, 0, time.Time{}, ErrInsufficientWork
 	}
 
 	// Atomically record nonce in replay-guard set so concurrent replays cannot both pass.
 	if !e.markUsed(nonce, expiresAt, now) {
-		return false, 0, ErrChallengeReplayed
+		return false, 0, time.Time{}, ErrChallengeReplayed
 	}
 
-	return true, difficulty, nil
+	return true, difficulty, time.Unix(issuedAt, 0), nil
 }
 
 // AdaptiveDifficulty returns an effective PoW difficulty between base and max
@@ -382,19 +403,27 @@ func (e *PoWEngine) markUsed(nonce [powNonceBytes]byte, expiresAt, now int64) bo
 		e.sweepReplayLocked(now)
 	}
 
-	// Enforce hard memory cap even under extreme solve floods.
+	// Enforce hard memory cap by evicting oldest-expiry nonces first so freshly
+	// issued unexpired solutions cannot be randomly evicted under solve floods.
 	if len(e.used) >= e.maxReplayEntries {
 		evictTarget := e.maxReplayEntries / 10
 		if evictTarget < 1 {
 			evictTarget = 1
 		}
-		evicted := 0
-		for k := range e.used {
-			delete(e.used, k)
-			evicted++
-			if evicted >= evictTarget {
-				break
-			}
+		type nonceExp struct {
+			k   [powNonceBytes]byte
+			exp int64
+		}
+		all := make([]nonceExp, 0, len(e.used))
+		for k, exp := range e.used {
+			all = append(all, nonceExp{k: k, exp: exp})
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].exp < all[j].exp })
+		if evictTarget > len(all) {
+			evictTarget = len(all)
+		}
+		for i := 0; i < evictTarget; i++ {
+			delete(e.used, all[i].k)
 		}
 	}
 
@@ -411,7 +440,7 @@ func (e *PoWEngine) sweepReplayLocked(now int64) {
 	e.lastSweep = now
 }
 
-func (e *PoWEngine) recordChallengeLoad(domain string, now int64) {
+func (e *PoWEngine) recordChallengeLoad(domain, clientKey string, now int64) {
 	if domain == "" {
 		return
 	}
@@ -439,16 +468,33 @@ func (e *PoWEngine) recordChallengeLoad(domain string, now int64) {
 
 	switch {
 	case bucket == w.windowStart:
-		w.currCount++
+		// Same window.
 	case bucket == w.windowStart+winSec:
 		w.prevCount = w.currCount
-		w.currCount = 1
+		w.currCount = 0
+		w.currClients = nil
 		w.windowStart = bucket
 	default:
 		w.prevCount = 0
-		w.currCount = 1
+		w.currCount = 0
+		w.currClients = nil
 		w.windowStart = bucket
 	}
+
+	// Deduplicate adaptive load per unique client key (IP/subnet) within the window
+	// so a single attacker cannot spam make-challenge to force MaxDifficulty globally.
+	if clientKey != "" {
+		if w.currClients == nil {
+			w.currClients = make(map[string]struct{})
+		}
+		if _, seen := w.currClients[clientKey]; seen {
+			return
+		}
+		if len(w.currClients) < maxTrackedLoadClientsPerWindow {
+			w.currClients[clientKey] = struct{}{}
+		}
+	}
+	w.currCount++
 }
 
 func (e *PoWEngine) currentChallengeRate(domain string, now int64) float64 {

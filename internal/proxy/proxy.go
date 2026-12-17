@@ -93,12 +93,15 @@ type Config struct {
 	Geo                         GeoResolver
 	Certs                       CertProvider
 	OriginResolver              OriginResolver
+	OriginCATrust               *OriginCATrustStore
+	AdminHost                   string
 	NodeID                      string
 	Logger                      *slog.Logger
 	OriginTLSInsecureSkipVerify bool
 }
 
 type transportKey struct {
+	originHost         string
 	serverName         string
 	insecureSkipVerify bool
 }
@@ -108,6 +111,8 @@ type Server struct {
 	geo                         GeoResolver
 	certs                       CertProvider
 	originResolver              OriginResolver
+	originCATrust               *OriginCATrustStore
+	adminHost                   string
 	nodeID                      string
 	logger                      *slog.Logger
 	originTLSInsecureSkipVerify bool
@@ -132,6 +137,8 @@ func New(cfg Config) (*Server, error) {
 		geo:                         cfg.Geo,
 		certs:                       cfg.Certs,
 		originResolver:              cfg.OriginResolver,
+		originCATrust:               cfg.OriginCATrust,
+		adminHost:                   myhttp.NormalizeHost(cfg.AdminHost),
 		nodeID:                      cfg.NodeID,
 		logger:                      cfg.Logger,
 		originTLSInsecureSkipVerify: cfg.OriginTLSInsecureSkipVerify,
@@ -141,9 +148,13 @@ func New(cfg Config) (*Server, error) {
 		},
 	}
 
+	if s.originCATrust != nil {
+		s.originCATrust.AddOnChange(s.ClearTransports)
+	}
+
 	s.proxyTimeoutNanos.Store(int64(defaultProxyTimeout))
 	s.proxy = &httputil.ReverseProxy{
-		Director:      s.director,
+		Rewrite:       s.rewrite,
 		Transport:     roundTripperFunc(s.roundTrip),
 		FlushInterval: -1,
 		ModifyResponse: func(resp *http.Response) error {
@@ -152,6 +163,12 @@ func New(cfg Config) (*Server, error) {
 			// upstream X-Edge here so ReverseProxy.copyHeader neither leaks an
 			// origin value nor appends a duplicate header.
 			resp.Header.Del("X-Edge")
+			// Strip origin-forged X-Flaron-* response headers.
+			for k := range resp.Header {
+				if strings.HasPrefix(strings.ToLower(k), "x-flaron-") {
+					delete(resp.Header, k)
+				}
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -170,6 +187,18 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	return s, nil
+}
+
+// ClearTransports evicts all cached upstream HTTP transports and closes their
+// idle connections so newly trusted/revoked origin CAs take effect immediately.
+func (s *Server) ClearTransports() {
+	s.transports.Range(func(k, v any) bool {
+		s.transports.Delete(k)
+		if tr, ok := v.(*http.Transport); ok && tr != nil {
+			tr.CloseIdleConnections()
+		}
+		return true
+	})
 }
 
 // SetDraining toggles the drain state for http://health.edge.internal on port 80.
@@ -241,7 +270,14 @@ func (s *Server) HTTPSHandler() http.Handler {
 			w.Header().Set("X-Edge", s.nodeID)
 		}
 
-		host := myhttp.StripPort(r.Host)
+		if r.ProtoMajor == 2 {
+			if hdrHost := strings.TrimSpace(r.Header.Get("Host")); hdrHost != "" && !strings.EqualFold(hdrHost, strings.TrimSpace(r.Host)) {
+				http.Error(w, "Bad Request", http.StatusBadRequest)
+				return
+			}
+		}
+
+		host := myhttp.NormalizeHost(r.Host)
 
 		domain, ok := s.lookupDomain(host)
 		if !ok {
@@ -330,25 +366,31 @@ func (s *Server) WithWebSocketRouter(inner http.Handler, wsHandler http.Handler)
 			return
 		}
 
-		host := myhttp.StripPort(r.Host)
+		host := myhttp.NormalizeHost(r.Host)
 		domain, ok := s.lookupDomain(host)
 		if !ok {
 			http.Error(w, "Misdirected Request", http.StatusMisdirectedRequest)
 			return
 		}
 
-		ScrubUntrustedIngressHeaders(r)
-		clientAddr := clientIP(r)
-		s.enrichGeoHeaders(r, clientAddr)
-
 		if wsHandler != nil {
 			// Stash the resolved DomainInfo so the fallback handler can
-			// reach it without a second store lookup.
+			// reach it without a second store lookup. The wsHandler chain is
+			// responsible for ingress scrubbing, analytics, WAF, Halo, Shield,
+			// and Aurora checks before reaching WebSocketOriginHandler.
 			ctx := context.WithValue(r.Context(), ctxKeyWSDomain, domain)
 			wsHandler.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
 
+		if !domain.Websocket {
+			http.Error(w, "WebSocket not enabled", http.StatusForbidden)
+			return
+		}
+
+		ScrubUntrustedIngressHeaders(r)
+		clientAddr := clientIP(r)
+		s.enrichGeoHeaders(r, clientAddr)
 		s.proxyWebSocket(w, r, domain)
 	})
 }
@@ -359,15 +401,15 @@ func (s *Server) WithWebSocketRouter(inner http.Handler, wsHandler http.Handler)
 // matches, control flows here and the upgrade goes to origin.
 //
 // The handler trusts the upstream WS bypass to have already populated
-// the geo headers and resolved DomainInfo via WithWebSocketRouter. If
-// the resolved DomainInfo is missing it falls back to a fresh lookup.
+// the resolved DomainInfo via WithWebSocketRouter. If missing, it falls
+// back to a fresh lookup.
 func (s *Server) WebSocketOriginHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if domain, ok := r.Context().Value(ctxKeyWSDomain).(*DomainInfo); ok && domain != nil {
 			s.proxyWebSocket(w, r, domain)
 			return
 		}
-		host := myhttp.StripPort(r.Host)
+		host := myhttp.NormalizeHost(r.Host)
 		domain, ok := s.lookupDomain(host)
 		if !ok {
 			http.Error(w, "Misdirected Request", http.StatusMisdirectedRequest)
@@ -386,7 +428,7 @@ func (s *Server) HTTPHandler() http.Handler {
 		if state := pipeline.FromContext(r.Context()); state != nil {
 			state.MarkCurrent("proxy")
 		}
-		host := myhttp.StripPort(r.Host)
+		host := myhttp.NormalizeHost(r.Host)
 		if strings.EqualFold(host, healthEdgeInternalHost) {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			if s.IsDraining() {
@@ -398,31 +440,108 @@ func (s *Server) HTTPHandler() http.Handler {
 			_, _ = w.Write([]byte("OK\n"))
 			return
 		}
-		target := "https://" + host + r.URL.RequestURI()
+		if !isSafeRedirectHost(host) {
+			http.Error(w, "Misdirected Request", http.StatusMisdirectedRequest)
+			return
+		}
+		if _, ok := s.lookupDomain(host); !ok && (s.adminHost == "" || !strings.EqualFold(host, s.adminHost)) {
+			http.Error(w, "Misdirected Request", http.StatusMisdirectedRequest)
+			return
+		}
+		reqURI := r.URL.RequestURI()
+		if !isSafeRedirectRequestURI(reqURI) {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		target := "https://" + host + reqURI
 		http.Redirect(w, r, target, http.StatusMovedPermanently)
 	})
 }
 
-func (s *Server) director(req *http.Request) {
-	origin, _ := req.Context().Value(ctxKeyOrigin).(*url.URL)
+func isSafeRedirectHost(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c >= 0x7f || c == '@' || c == '/' || c == '\\' || c == '?' || c == '#' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeRedirectRequestURI(reqURI string) bool {
+	if !strings.HasPrefix(reqURI, "/") {
+		return false
+	}
+	if strings.HasPrefix(reqURI, "//") || strings.HasPrefix(reqURI, "/\\") {
+		return false
+	}
+	for i := 0; i < len(reqURI); i++ {
+		c := reqURI[i]
+		if c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) rewrite(pr *httputil.ProxyRequest) {
+	origin, _ := pr.In.Context().Value(ctxKeyOrigin).(*url.URL)
 	if origin == nil {
 		return
 	}
+	s.rewriteRequest(pr, origin)
+}
 
-	req.URL.Scheme = origin.Scheme
-	req.URL.Host = origin.Host
+func (s *Server) rewriteRequest(pr *httputil.ProxyRequest, origin *url.URL) {
+	pr.Out.URL.Scheme = origin.Scheme
+	pr.Out.URL.Host = origin.Host
+	// Preserve incoming Host (from HTTP/1.1 Host or HTTP/2 :authority) without
+	// trusting a separate header override.
+	pr.Out.Host = pr.In.Host
+	pr.Out.Header.Del("Host")
 
-	if host := req.Header.Get("Host"); host != "" {
-		req.Host = host
+	// Stamp authoritative forwarding headers directly from the verified client
+	// connection, never inheriting client-forged X-Forwarded-* values.
+	clientAddr := clientIP(pr.In)
+	if clientAddr != "" {
+		pr.Out.Header.Set("X-Forwarded-For", clientAddr)
+		pr.Out.Header.Set("X-Real-Ip", clientAddr)
 	}
-	if req.TLS != nil {
-		req.Header.Set("X-Forwarded-Proto", "https")
+	if pr.In.TLS != nil {
+		pr.Out.Header.Set("X-Forwarded-Proto", "https")
 	} else {
-		req.Header.Set("X-Forwarded-Proto", "http")
+		pr.Out.Header.Set("X-Forwarded-Proto", "http")
 	}
-	if req.Host != "" {
-		req.Header.Set("X-Forwarded-Host", req.Host)
+	if pr.In.Host != "" {
+		pr.Out.Header.Set("X-Forwarded-Host", pr.In.Host)
 	}
+	if s.nodeID != "" {
+		pr.Out.Header.Set("X-Edge-Location", s.nodeID)
+	}
+
+	// Restore authoritative Flaron-stamped headers onto pr.Out in case a client
+	// listed them in a Connection hop-by-hop header before ReverseProxy stripped
+	// hop-by-hop headers prior to calling Rewrite.
+	for k, vals := range pr.In.Header {
+		if isAuthoritativeForwardHeader(k) && len(vals) > 0 {
+			copied := make([]string, len(vals))
+			copy(copied, vals)
+			pr.Out.Header[k] = copied
+		}
+	}
+}
+
+func isAuthoritativeForwardHeader(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasPrefix(lower, "x-flaron-") ||
+		strings.HasPrefix(lower, "x-geo-") ||
+		lower == "x-edge-location" ||
+		lower == "x-real-ip" ||
+		lower == "x-halo-user" ||
+		lower == "x-trace-id"
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
@@ -443,11 +562,16 @@ func (s *Server) roundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (s *Server) transportForOrigin(target *url.URL, serverName string, insecureSkipVerify bool) *http.Transport {
-	if target == nil || !strings.EqualFold(target.Scheme, "https") {
+	isHTTPS := target != nil && strings.EqualFold(target.Scheme, "https")
+	originHost := ""
+	if !isHTTPS {
 		serverName = ""
 		insecureSkipVerify = false
+	} else if s.originCATrust != nil {
+		originHost = target.Host
 	}
 	key := transportKey{
+		originHost:         originHost,
 		serverName:         serverName,
 		insecureSkipVerify: insecureSkipVerify,
 	}
@@ -465,11 +589,15 @@ func (s *Server) transportForOrigin(target *url.URL, serverName string, insecure
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
-	if serverName != "" || insecureSkipVerify {
-		tr.TLSClientConfig = &tls.Config{
-			ServerName:         serverName,
-			InsecureSkipVerify: insecureSkipVerify, //nolint:gosec // explicitly configured per origin
-			MinVersion:         tls.VersionTLS12,
+	if isHTTPS {
+		if s.originCATrust != nil {
+			tr.TLSClientConfig = s.originCATrust.TLSConfig(originHost, serverName, insecureSkipVerify)
+		} else if serverName != "" || insecureSkipVerify {
+			tr.TLSClientConfig = &tls.Config{
+				ServerName:         serverName,
+				InsecureSkipVerify: insecureSkipVerify, //nolint:gosec // explicitly configured per origin
+				MinVersion:         tls.VersionTLS12,
+			}
 		}
 	}
 
@@ -478,6 +606,10 @@ func (s *Server) transportForOrigin(target *url.URL, serverName string, insecure
 }
 
 func (s *Server) lookupDomain(host string) (*DomainInfo, bool) {
+	host = myhttp.NormalizeHost(host)
+	if host == "" {
+		return nil, false
+	}
 	if d, ok := s.store.LookupDomain(host); ok {
 		return d, true
 	}
@@ -493,9 +625,11 @@ func (s *Server) lookupDomain(host string) (*DomainInfo, bool) {
 	return nil, false
 }
 
-// ScrubUntrustedIngressHeaders removes all spoofable Flaron/edge/geo headers
-// supplied by external clients. Must run as the outermost ingress stage BEFORE
-// Flaron's own geo, analytics, shield, or proxy middlewares stamp authoritative values.
+// ScrubUntrustedIngressHeaders removes all spoofable Flaron/edge/geo/auth/forwarding
+// headers supplied by external clients and sanitizes Connection tokens so clients
+// cannot strip authoritative headers via RFC 9110 hop-by-hop nomination.
+// Must run as the outermost ingress stage BEFORE Flaron's own geo, analytics,
+// halo, shield, or proxy middlewares stamp authoritative values.
 func ScrubUntrustedIngressHeaders(r *http.Request) {
 	for k := range r.Header {
 		lower := strings.ToLower(k)
@@ -503,9 +637,39 @@ func ScrubUntrustedIngressHeaders(r *http.Request) {
 			strings.HasPrefix(lower, "x-away-") ||
 			strings.HasPrefix(lower, "x-tls-fingerprint-") ||
 			strings.HasPrefix(lower, "x-geo-") ||
-			lower == "x-edge-location" {
+			strings.HasPrefix(lower, "x-forwarded-") ||
+			lower == "x-edge-location" ||
+			lower == "x-halo-user" ||
+			lower == "x-real-ip" ||
+			lower == "forwarded" ||
+			lower == "x-original-url" ||
+			lower == "x-rewrite-url" ||
+			lower == "x-host" ||
+			lower == "x-http-method-override" {
 			delete(r.Header, k)
 		}
+	}
+	sanitizeConnectionHeader(r.Header)
+}
+
+func sanitizeConnectionHeader(h http.Header) {
+	vals := h.Values("Connection")
+	if len(vals) == 0 {
+		return
+	}
+	var kept []string
+	for _, v := range vals {
+		for _, part := range strings.Split(v, ",") {
+			tok := strings.TrimSpace(part)
+			switch strings.ToLower(tok) {
+			case "close", "keep-alive", "upgrade", "http2-settings":
+				kept = append(kept, tok)
+			}
+		}
+	}
+	h.Del("Connection")
+	if len(kept) > 0 {
+		h.Set("Connection", strings.Join(kept, ", "))
 	}
 }
 

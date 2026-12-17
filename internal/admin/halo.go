@@ -180,9 +180,16 @@ func (h *Handler) handleCreateHaloUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.Username == "" {
-		writeError(w, http.StatusBadRequest, "username is required")
+	req.Username = strings.TrimSpace(req.Username)
+	if req.Username == "" || len(req.Username) > 128 {
+		writeError(w, http.StatusBadRequest, "username must be 1-128 characters")
 		return
+	}
+	for _, ch := range req.Username {
+		if ch == '|' || ch < 0x20 || ch == 0x7f {
+			writeError(w, http.StatusBadRequest, "username contains disallowed characters")
+			return
+		}
 	}
 	if len(req.Password) < haloMinPasswordLen {
 		writeError(w, http.StatusBadRequest, "password must be at least 12 characters")

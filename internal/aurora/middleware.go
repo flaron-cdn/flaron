@@ -161,8 +161,15 @@ func executeTerminal(w http.ResponseWriter, r *http.Request, a *Action, next htt
 		if status == 0 {
 			status = http.StatusFound
 		}
-		url := substituteURL(a.URL, r)
-		http.Redirect(w, r, url, status)
+		target := substituteURL(a.URL, r)
+		if !isSafeRedirectURL(target) {
+			if logger != nil {
+				logger.Warn("aurora blocked unsafe redirect target", "target", target)
+			}
+			http.Error(w, "Invalid redirect target", http.StatusBadRequest)
+			return
+		}
+		http.Redirect(w, r, target, status)
 
 	case ActionBlock:
 		status := a.Status

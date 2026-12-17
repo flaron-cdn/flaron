@@ -522,8 +522,10 @@ export interface QuasarBucketReplication {
 }
 
 export interface QuasarBucket {
-	bucket_id: string;
+	id?: string;
+	bucket_id?: string;
 	name?: string;
+	backend?: string;
 	backend_type?: string;
 	node_ids?: string[];
 	replication?: QuasarBucketReplication;

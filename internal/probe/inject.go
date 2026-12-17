@@ -2,7 +2,6 @@ package probe
 
 import (
 	"bytes"
-	"io"
 	"net/http"
 	"path"
 	"strconv"
@@ -56,10 +55,27 @@ type Injector struct {
 	scriptTag string
 }
 
+func isValidProbeHost(host string) bool {
+	if host == "" || len(host) > 255 {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':') {
+			return false
+		}
+	}
+	return true
+}
+
 func NewInjector(cfg ProbeConfig, probeHost string) *Injector {
+	probeHost = strings.TrimSpace(probeHost)
 	tag := ""
-	if probeHost != "" {
+	if isValidProbeHost(probeHost) {
 		tag = `<script src="https://` + probeHost + `/js/probe.js" defer></script>`
+	} else {
+		probeHost = ""
 	}
 	return &Injector{
 		config:    cfg,
@@ -70,7 +86,7 @@ func NewInjector(cfg ProbeConfig, probeHost string) *Injector {
 
 func (inj *Injector) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := myhttp.StripPort(r.Host)
+		host := strings.TrimSuffix(strings.ToLower(myhttp.StripPort(r.Host)), ".")
 
 		if !inj.shouldInject(host, r.URL.Path) || myhttp.IsWebSocketUpgrade(r) || !mightReturnHTML(r) {
 			next.ServeHTTP(w, r)
@@ -115,8 +131,15 @@ func (inj *Injector) Wrap(next http.Handler) http.Handler {
 
 		copyHeaders(w.Header(), capture.header)
 
-		if csp := w.Header().Get("Content-Security-Policy"); csp != "" {
-			w.Header().Set("Content-Security-Policy", inj.modifyCSP(csp))
+		if csps := w.Header().Values("Content-Security-Policy"); len(csps) > 0 {
+			updated := make([]string, len(csps))
+			for i, csp := range csps {
+				updated[i] = inj.modifyCSP(csp)
+			}
+			w.Header().Del("Content-Security-Policy")
+			for _, csp := range updated {
+				w.Header().Add("Content-Security-Policy", csp)
+			}
 		}
 
 		w.Header().Del("Content-Length")
@@ -133,7 +156,7 @@ func copyHeaders(dst, src http.Header) {
 	}
 }
 
-func (inj *Injector) shouldInject(host, path string) bool {
+func (inj *Injector) shouldInject(host, reqPath string) bool {
 	if inj.probeHost == "" {
 		return false
 	}
@@ -141,8 +164,15 @@ func (inj *Injector) shouldInject(host, path string) bool {
 		return false
 	}
 
+	cleaned := path.Clean(strings.ReplaceAll(reqPath, "\\", "/"))
+	if !strings.HasPrefix(cleaned, "/") {
+		cleaned = "/" + cleaned
+	}
 	for _, prefix := range inj.config.ProbeExcludePrefixes(host) {
-		if strings.HasPrefix(path, prefix) {
+		if prefix == "" {
+			continue
+		}
+		if strings.HasPrefix(reqPath, prefix) || strings.HasPrefix(cleaned, prefix) {
 			return false
 		}
 	}
@@ -150,11 +180,38 @@ func (inj *Injector) shouldInject(host, path string) bool {
 	return true
 }
 
+// indexASCIIFold finds the first index of lowerNeedle (which must be pure
+// lowercase ASCII) inside body using ASCII-only case folding so byte offsets
+// are guaranteed identical to body even when body contains multi-byte UTF-8
+// runes whose Unicode lowercasing changes byte length (e.g. U+0130 'İ').
+func indexASCIIFold(body, lowerNeedle []byte) int {
+	n := len(lowerNeedle)
+	if n == 0 || len(body) < n {
+		return -1
+	}
+	for i := 0; i <= len(body)-n; i++ {
+		match := true
+		for j := 0; j < n; j++ {
+			b := body[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
 func (inj *Injector) injectScript(body []byte) []byte {
 	tag := inj.scriptTag
-	lower := bytes.ToLower(body)
 
-	if idx := bytes.Index(lower, []byte("</head>")); idx != -1 {
+	if idx := indexASCIIFold(body, []byte("</head>")); idx != -1 {
 		result := make([]byte, 0, len(body)+len(tag))
 		result = append(result, body[:idx]...)
 		result = append(result, tag...)
@@ -162,7 +219,7 @@ func (inj *Injector) injectScript(body []byte) []byte {
 		return result
 	}
 
-	if idx := bytes.Index(lower, []byte("</body>")); idx != -1 {
+	if idx := indexASCIIFold(body, []byte("</body>")); idx != -1 {
 		result := make([]byte, 0, len(body)+len(tag))
 		result = append(result, body[:idx]...)
 		result = append(result, tag...)
@@ -176,24 +233,35 @@ func (inj *Injector) injectScript(body []byte) []byte {
 func (inj *Injector) modifyCSP(csp string) string {
 	directives := strings.Split(csp, ";")
 	modified := make([]string, 0, len(directives))
+	probeOrigin := "https://" + inj.probeHost
 
 	for _, d := range directives {
 		d = strings.TrimSpace(d)
 		if d == "" {
 			continue
 		}
-
-		if strings.HasPrefix(d, "script-src") && !strings.Contains(d, inj.probeHost) {
-			d += " " + inj.probeHost
+		fields := strings.Fields(d)
+		if len(fields) == 0 {
+			continue
 		}
-		if strings.HasPrefix(d, "connect-src") && !strings.Contains(d, inj.probeHost) {
-			d += " " + inj.probeHost
+		name := strings.ToLower(fields[0])
+		if (name == "script-src" || name == "connect-src") && !containsCSPSource(fields[1:], inj.probeHost, probeOrigin) {
+			d += " " + probeOrigin
 		}
 
 		modified = append(modified, d)
 	}
 
 	return strings.Join(modified, "; ")
+}
+
+func containsCSPSource(tokens []string, host, origin string) bool {
+	for _, tok := range tokens {
+		if strings.EqualFold(tok, host) || strings.EqualFold(tok, origin) {
+			return true
+		}
+	}
+	return false
 }
 
 func isHTML(ct string) bool {
@@ -279,11 +347,4 @@ func (rc *responseCapture) Flush() {
 			f.Flush()
 		}
 	}
-}
-
-func (rc *responseCapture) ReadFrom(r io.Reader) (int64, error) {
-	if rc.passthrough {
-		return io.Copy(rc.ResponseWriter, r)
-	}
-	return rc.body.ReadFrom(r)
 }

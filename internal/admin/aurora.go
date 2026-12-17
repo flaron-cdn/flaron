@@ -42,15 +42,38 @@ func (h *Handler) auroraAPI() *aurora.APIHandler {
 	return aurora.NewAPIHandler(h.auroraStore, &auroraProposer{h: h})
 }
 
+func (h *Handler) requireAuroraDomainAccess(w http.ResponseWriter, r *http.Request) bool {
+	domain := r.PathValue("domain")
+	if domain == "" {
+		writeError(w, http.StatusBadRequest, "domain required")
+		return false
+	}
+	info, _ := GetAuthInfoFromRequest(r)
+	if !info.CanAccessDomain(domain) {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return false
+	}
+	return true
+}
+
 func (h *Handler) handleListAuroras(w http.ResponseWriter, r *http.Request) {
+	if !h.requireAuroraDomainAccess(w, r) {
+		return
+	}
 	h.auroraAPI().HandleListRules(w, r)
 }
 
 func (h *Handler) handleGetAurora(w http.ResponseWriter, r *http.Request) {
+	if !h.requireAuroraDomainAccess(w, r) {
+		return
+	}
 	h.auroraAPI().HandleGetRule(w, r)
 }
 
 func (h *Handler) handleCreateAurora(w http.ResponseWriter, r *http.Request) {
+	if !h.requireAuroraDomainAccess(w, r) {
+		return
+	}
 	if !h.requireLeader(w, r) {
 		return
 	}
@@ -58,6 +81,9 @@ func (h *Handler) handleCreateAurora(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleUpdateAurora(w http.ResponseWriter, r *http.Request) {
+	if !h.requireAuroraDomainAccess(w, r) {
+		return
+	}
 	if !h.requireLeader(w, r) {
 		return
 	}
@@ -65,6 +91,9 @@ func (h *Handler) handleUpdateAurora(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleDeleteAurora(w http.ResponseWriter, r *http.Request) {
+	if !h.requireAuroraDomainAccess(w, r) {
+		return
+	}
 	if !h.requireLeader(w, r) {
 		return
 	}
@@ -72,11 +101,10 @@ func (h *Handler) handleDeleteAurora(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleSimulateAurora(w http.ResponseWriter, r *http.Request) {
-	domain := r.PathValue("domain")
-	if domain == "" {
-		writeError(w, http.StatusBadRequest, "domain required")
+	if !h.requireAuroraDomainAccess(w, r) {
 		return
 	}
+	domain := r.PathValue("domain")
 
 	var req aurora.SimulateRequest
 	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)

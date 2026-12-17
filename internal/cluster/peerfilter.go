@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"log/slog"
 	"net"
 	"net/http"
@@ -140,7 +141,9 @@ func (pf *PeerFilter) SyncFromStore(store *config.Store) {
 			}
 		}
 		if n.RaftAddress != "" {
-			prefixes = append(prefixes, resolveAddrPrefixes(n.RaftAddress)...)
+			// Parse literal IP/CIDR only during store sync (never perform
+			// blocking DNS lookups on FSM/store updates).
+			prefixes = append(prefixes, parseLiteralAddrPrefixes(n.RaftAddress)...)
 		}
 	}
 	for _, ap := range store.ListAllowedPeers() {
@@ -389,19 +392,17 @@ func parseRemoteIP(raw string) (netip.Addr, bool) {
 	return addr.Unmap(), true
 }
 
-func resolveAddrPrefixes(raw string) []netip.Prefix {
+func parseLiteralAddrPrefixes(raw string) []netip.Prefix {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return nil
 	}
-	// Try direct IP or CIDR first (handles bare IPv6 without SplitHostPort ambiguity).
 	if _, p, err := config.NormalizePeerIP(s); err == nil {
 		if p.Addr().IsUnspecified() {
 			return nil
 		}
 		return []netip.Prefix{p}
 	}
-	// Strip host:port if present.
 	host := s
 	if h, _, err := net.SplitHostPort(s); err == nil {
 		host = h
@@ -412,14 +413,31 @@ func resolveAddrPrefixes(raw string) []netip.Prefix {
 		}
 		return []netip.Prefix{p}
 	}
-	// Fallback: resolve hostname once at startup/sync.
-	ips, err := net.LookupIP(host)
+	return nil
+}
+
+func resolveAddrPrefixes(raw string) []netip.Prefix {
+	if lit := parseLiteralAddrPrefixes(raw); len(lit) > 0 {
+		return lit
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	host := s
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		host = h
+	}
+	// Bounded-timeout DNS fallback for static bootstrap env vars only.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil
 	}
 	var out []netip.Prefix
 	for _, ip := range ips {
-		if addr, ok := netip.AddrFromSlice(ip); ok {
+		if addr, ok := netip.AddrFromSlice(ip.IP); ok {
 			addr = addr.Unmap()
 			if !addr.IsUnspecified() {
 				out = append(out, netip.PrefixFrom(addr, addr.BitLen()))

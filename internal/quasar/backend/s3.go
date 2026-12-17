@@ -41,33 +41,36 @@ func newS3Backend(endpoint, bucket, region string, pathStyle bool, cred *Credent
 		region:    region,
 		pathStyle: pathStyle,
 		cred:      cred,
-		client:    &http.Client{Timeout: 30 * time.Second},
+		client:    newSafeHTTPClient(),
 		logger:    logger,
 	}
 }
 
-func (b *s3Backend) objectURL(key string) string {
-	if b.pathStyle {
-		return b.endpoint + "/" + b.bucket + "/" + key
-	}
-	u, err := url.Parse(b.endpoint)
+func (b *s3Backend) objectURL(key string) (string, error) {
+	escapedKey, err := ValidateAndEscapeKey(key)
 	if err != nil {
-		return b.endpoint + "/" + b.bucket + "/" + key
+		return "", err
 	}
-	u.Host = b.bucket + "." + u.Host
-	return u.String() + "/" + key
+	base, err := b.bucketURL()
+	if err != nil {
+		return "", err
+	}
+	return base + "/" + escapedKey, nil
 }
 
-func (b *s3Backend) bucketURL() string {
+func (b *s3Backend) bucketURL() (string, error) {
+	if err := ValidateS3BucketName(b.bucket); err != nil {
+		return "", err
+	}
 	if b.pathStyle {
-		return b.endpoint + "/" + b.bucket
+		return b.endpoint + "/" + url.PathEscape(b.bucket), nil
 	}
 	u, err := url.Parse(b.endpoint)
-	if err != nil {
-		return b.endpoint + "/" + b.bucket
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("invalid s3 endpoint")
 	}
 	u.Host = b.bucket + "." + u.Host
-	return u.String()
+	return strings.TrimRight(u.String(), "/"), nil
 }
 
 func (b *s3Backend) sign(req *http.Request, bodyHash string) {
@@ -78,7 +81,11 @@ func (b *s3Backend) sign(req *http.Request, bodyHash string) {
 }
 
 func (b *s3Backend) Get(ctx context.Context, key string) (io.ReadCloser, *ObjectInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.objectURL(key), nil)
+	targetURL, err := b.objectURL(key)
+	if err != nil {
+		return nil, nil, fmt.Errorf("s3 get: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("s3 get: %w", err)
 	}
@@ -99,7 +106,11 @@ func (b *s3Backend) Get(ctx context.Context, key string) (io.ReadCloser, *Object
 }
 
 func (b *s3Backend) Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) (*ObjectInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, b.objectURL(key), r)
+	targetURL, err := b.objectURL(key)
+	if err != nil {
+		return nil, fmt.Errorf("s3 put: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, r)
 	if err != nil {
 		return nil, fmt.Errorf("s3 put: %w", err)
 	}
@@ -131,7 +142,11 @@ func (b *s3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 }
 
 func (b *s3Backend) Delete(ctx context.Context, key string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, b.objectURL(key), nil)
+	targetURL, err := b.objectURL(key)
+	if err != nil {
+		return fmt.Errorf("s3 delete: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, targetURL, nil)
 	if err != nil {
 		return fmt.Errorf("s3 delete: %w", err)
 	}
@@ -151,7 +166,11 @@ func (b *s3Backend) Delete(ctx context.Context, key string) error {
 }
 
 func (b *s3Backend) Head(ctx context.Context, key string) (*ObjectInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, b.objectURL(key), nil)
+	targetURL, err := b.objectURL(key)
+	if err != nil {
+		return nil, fmt.Errorf("s3 head: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, targetURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("s3 head: %w", err)
 	}
@@ -174,7 +193,11 @@ func (b *s3Backend) List(ctx context.Context, prefix, cursor string, limit int) 
 	if limit <= 0 {
 		limit = 100
 	}
-	rawURL := b.bucketURL() + "?list-type=2&max-keys=" + strconv.Itoa(limit)
+	base, err := b.bucketURL()
+	if err != nil {
+		return nil, "", fmt.Errorf("s3 list: %w", err)
+	}
+	rawURL := base + "?list-type=2&max-keys=" + strconv.Itoa(limit)
 	if prefix != "" {
 		rawURL += "&prefix=" + url.QueryEscape(prefix)
 	}
@@ -214,7 +237,7 @@ type s3Object struct {
 
 func parseListBucketResult(body io.Reader) ([]*ObjectInfo, string, error) {
 	var result s3ListBucketResult
-	if err := xml.NewDecoder(body).Decode(&result); err != nil {
+	if err := xml.NewDecoder(io.LimitReader(body, maxListXMLBytes)).Decode(&result); err != nil {
 		return nil, "", fmt.Errorf("s3 list: decode: %w", err)
 	}
 	infos := make([]*ObjectInfo, 0, len(result.Contents))

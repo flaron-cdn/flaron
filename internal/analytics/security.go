@@ -23,7 +23,19 @@ const (
 	maxAccumEntities  = 2000
 	maxUniqueIPSample = 512
 	maxPoWSamples     = 512
+	maxPoWSolveMs     = int64(300_000) // 5 minutes upper bound on PoW timing telemetry
 )
+
+// clampPoWSolveMs bounds PoW solve timing telemetry to [0, maxPoWSolveMs].
+func clampPoWSolveMs(ms int64) int64 {
+	if ms <= 0 {
+		return 0
+	}
+	if ms > maxPoWSolveMs {
+		return maxPoWSolveMs
+	}
+	return ms
+}
 
 // ASNStat summarizes traffic and mitigations for a single Autonomous System.
 type ASNStat struct {
@@ -360,15 +372,20 @@ func (a *accumState) record(ev RequestEvent, nodeID string) {
 			a.ja4s = make(map[string]*ja4Accum)
 		}
 		cur, ok := a.ja4s[ev.JA4]
-		if !ok && len(a.ja4s) < maxAccumEntities {
-			cur = &ja4Accum{
-				stat: JA4Stat{
-					Fingerprint: ev.JA4,
-					SampleUA:    truncateString(ev.UserAgent, 160),
-				},
+		if !ok {
+			if len(a.ja4s) >= maxAccumEntities {
+				pruneLowHitJA4s(a.ja4s, maxAccumEntities/4)
 			}
-			a.ja4s[ev.JA4] = cur
-			ok = true
+			if len(a.ja4s) < maxAccumEntities {
+				cur = &ja4Accum{
+					stat: JA4Stat{
+						Fingerprint: ev.JA4,
+						SampleUA:    truncateString(ev.UserAgent, 160),
+					},
+				}
+				a.ja4s[ev.JA4] = cur
+				ok = true
+			}
 		}
 		if ok {
 			cur.stat.Requests++
@@ -400,14 +417,19 @@ func (a *accumState) record(ev RequestEvent, nodeID string) {
 			a.subnets = make(map[string]*SubnetStat)
 		}
 		cur, ok := a.subnets[ev.Subnet]
-		if !ok && len(a.subnets) < maxAccumEntities {
-			cur = &SubnetStat{
-				Subnet:  ev.Subnet,
-				ASN:     ev.ASN,
-				Country: ev.Country,
+		if !ok {
+			if len(a.subnets) >= maxAccumEntities {
+				pruneLowHitSubnets(a.subnets, maxAccumEntities/4)
 			}
-			a.subnets[ev.Subnet] = cur
-			ok = true
+			if len(a.subnets) < maxAccumEntities {
+				cur = &SubnetStat{
+					Subnet:  ev.Subnet,
+					ASN:     ev.ASN,
+					Country: ev.Country,
+				}
+				a.subnets[ev.Subnet] = cur
+				ok = true
+			}
 		}
 		if ok {
 			cur.Requests++
@@ -432,10 +454,15 @@ func (a *accumState) record(ev RequestEvent, nodeID string) {
 			a.paths = make(map[string]*PathStat)
 		}
 		cur, ok := a.paths[normPath]
-		if !ok && len(a.paths) < maxAccumEntities {
-			cur = &PathStat{Path: normPath}
-			a.paths[normPath] = cur
-			ok = true
+		if !ok {
+			if len(a.paths) >= maxAccumEntities {
+				pruneLowHitPaths(a.paths, maxAccumEntities/4)
+			}
+			if len(a.paths) < maxAccumEntities {
+				cur = &PathStat{Path: normPath}
+				a.paths[normPath] = cur
+				ok = true
+			}
 		}
 		if ok {
 			cur.Requests++
@@ -451,6 +478,11 @@ func (a *accumState) record(ev RequestEvent, nodeID string) {
 	if ev.StatusCode >= 400 && ev.StatusCode <= 599 {
 		codeStr := formatStatusCode(ev.StatusCode)
 		dom := strings.ToLower(strings.TrimSpace(ev.Domain))
+		if ev.StatusCode == 421 {
+			// Bucket unrecognized-Host 421 Misdirected Requests under "_unknown"
+			// so random Host floods cannot poison per-domain error telemetry.
+			dom = "_unknown"
+		}
 		if dom != "" {
 			if a.domainErrors == nil {
 				a.domainErrors = make(map[string]*DomainErrorStat)
@@ -483,19 +515,24 @@ func (a *accumState) record(ev RequestEvent, nodeID string) {
 				a.errorSources = make(map[errorSourceKey]*ErrorSourceStat)
 			}
 			es, ok := a.errorSources[key]
-			if !ok && len(a.errorSources) < maxAccumEntities {
-				var nodes []string
-				if nodeID != "" {
-					nodes = []string{nodeID}
+			if !ok {
+				if len(a.errorSources) >= maxAccumEntities {
+					pruneLowHitErrorSources(a.errorSources, maxAccumEntities/4)
 				}
-				es = &ErrorSourceStat{
-					Domain:     dom,
-					Path:       normPath,
-					StatusCode: ev.StatusCode,
-					Nodes:      nodes,
+				if len(a.errorSources) < maxAccumEntities {
+					var nodes []string
+					if nodeID != "" {
+						nodes = []string{nodeID}
+					}
+					es = &ErrorSourceStat{
+						Domain:     dom,
+						Path:       normPath,
+						StatusCode: ev.StatusCode,
+						Nodes:      nodes,
+					}
+					a.errorSources[key] = es
+					ok = true
 				}
-				a.errorSources[key] = es
-				ok = true
 			}
 			if ok {
 				es.Count++
@@ -506,8 +543,119 @@ func (a *accumState) record(ev RequestEvent, nodeID string) {
 		}
 	}
 
-	if ev.PoWSolveMs > 0 && len(a.powSamples) < maxPoWSamples {
-		a.powSamples = append(a.powSamples, ev.PoWSolveMs)
+	if clamped := clampPoWSolveMs(ev.PoWSolveMs); clamped > 0 && len(a.powSamples) < maxPoWSamples {
+		a.powSamples = append(a.powSamples, clamped)
+	}
+}
+
+// Periodic low-hitter pruning prevents minute-start cardinality floods of
+// single-hit random keys from blinding Top-K heavy hitters while keeping
+// amortized per-request cost O(1).
+func pruneLowHitPaths(m map[string]*PathStat, target int) {
+	removed := 0
+	for k, v := range m {
+		if v.Requests <= 1 {
+			delete(m, k)
+			removed++
+			if removed >= target {
+				return
+			}
+		}
+	}
+	if removed > 0 {
+		return
+	}
+	var minKey string
+	var minVal int64 = -1
+	for k, v := range m {
+		if minVal < 0 || v.Requests < minVal {
+			minKey = k
+			minVal = v.Requests
+		}
+	}
+	if minKey != "" {
+		delete(m, minKey)
+	}
+}
+
+func pruneLowHitJA4s(m map[string]*ja4Accum, target int) {
+	removed := 0
+	for k, v := range m {
+		if v.stat.Requests <= 1 {
+			delete(m, k)
+			removed++
+			if removed >= target {
+				return
+			}
+		}
+	}
+	if removed > 0 {
+		return
+	}
+	var minKey string
+	var minVal int64 = -1
+	for k, v := range m {
+		if minVal < 0 || v.stat.Requests < minVal {
+			minKey = k
+			minVal = v.stat.Requests
+		}
+	}
+	if minKey != "" {
+		delete(m, minKey)
+	}
+}
+
+func pruneLowHitSubnets(m map[string]*SubnetStat, target int) {
+	removed := 0
+	for k, v := range m {
+		if v.Requests <= 1 {
+			delete(m, k)
+			removed++
+			if removed >= target {
+				return
+			}
+		}
+	}
+	if removed > 0 {
+		return
+	}
+	var minKey string
+	var minVal int64 = -1
+	for k, v := range m {
+		if minVal < 0 || v.Requests < minVal {
+			minKey = k
+			minVal = v.Requests
+		}
+	}
+	if minKey != "" {
+		delete(m, minKey)
+	}
+}
+
+func pruneLowHitErrorSources(m map[errorSourceKey]*ErrorSourceStat, target int) {
+	removed := 0
+	for k, v := range m {
+		if v.Count <= 1 {
+			delete(m, k)
+			removed++
+			if removed >= target {
+				return
+			}
+		}
+	}
+	if removed > 0 {
+		return
+	}
+	var minKey errorSourceKey
+	var minVal int64 = -1
+	for k, v := range m {
+		if minVal < 0 || v.Count < minVal {
+			minKey = k
+			minVal = v.Count
+		}
+	}
+	if minVal >= 0 {
+		delete(m, minKey)
 	}
 }
 
@@ -576,9 +724,10 @@ func (a *accumState) finalizeInto(b *Bucket) {
 		b.ErrorSources = pruneTopErrorSources(list, MaxTopErrorSources)
 	}
 	if len(a.powSamples) > 0 {
-		sort.Slice(a.powSamples, func(i, j int) bool { return a.powSamples[i] < a.powSamples[j] })
-		b.PoWSolveMsP50 = percentileSorted(a.powSamples, 50)
-		b.PoWSolveMsP95 = percentileSorted(a.powSamples, 95)
+		samples := append([]int64(nil), a.powSamples...)
+		sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+		b.PoWSolveMsP50 = percentileSorted(samples, 50)
+		b.PoWSolveMsP95 = percentileSorted(samples, 95)
 	}
 	// Prune maps on bucket too to keep bounded top-100.
 	b.Domains = pruneTopMap(b.Domains, MaxTopK)

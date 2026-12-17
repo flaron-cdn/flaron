@@ -152,7 +152,7 @@
 	});
 
 	let cliSnippet = $derived(
-		`tar -cf site.tar -C dist .\ncurl -X POST \\\n  -H "Authorization: Bearer <YOUR_DEPLOY_KEY>" \\\n  -H "Content-Type: application/x-tar" \\\n  -H "X-Nebula-Version-Tag: v1.0.0" \\\n  --data-binary @site.tar \\\n  "https://<admin-host>/api/v1/sites/${selectedSiteId || 'site.example.com'}/nebula/deploy"`
+		`tar -cf site.tar -C dist .\ncurl -X POST \\\n  -H "X-API-Key: <YOUR_DEPLOY_KEY>" \\\n  -H "Content-Type: application/x-tar" \\\n  -H "X-Nebula-Version-Tag: v1.0.0" \\\n  --data-binary @site.tar \\\n  "https://<admin-host>/api/v1/sites/${selectedSiteId || 'site.example.com'}/nebula/deploy"`
 	);
 
 	function buildConfigPayload() {

@@ -151,7 +151,8 @@ func (s *Store) Close() {
 func (s *Store) Get(siteID, key string) ([]byte, bool) {
 	ns := s.getNamespace(siteID)
 	if ns == nil {
-		return s.getFromBbolt(siteID, key)
+		val, _, found := s.getFromBbolt(siteID, key)
+		return val, found
 	}
 
 	// Fast path: in-memory hit. Hold the lock exclusively because a hit
@@ -178,12 +179,12 @@ func (s *Store) Get(siteID, key string) ([]byte, bool) {
 	// Slow path: read from bbolt, then promote into the cache under the
 	// lock. promoteToMemory guards against concurrent writers inserting a
 	// fresher value while we were reading disk.
-	val, found := s.getFromBbolt(siteID, key)
+	val, expiresAt, found := s.getFromBbolt(siteID, key)
 	if !found {
 		return nil, false
 	}
 	ns.mu.Lock()
-	s.promoteToMemory(ns, siteID, key, val)
+	s.promoteToMemory(ns, siteID, key, val, expiresAt)
 	ns.mu.Unlock()
 	return val, true
 }
@@ -193,7 +194,8 @@ func (s *Store) Get(siteID, key string) ([]byte, bool) {
 func (s *Store) GetWithTTL(siteID, key string) ([]byte, int64, bool) {
 	ns := s.getNamespace(siteID)
 	if ns == nil {
-		return s.getFromBboltWithTTL(siteID, key)
+		val, ttl, _, found := s.getFromBboltWithTTL(siteID, key)
+		return val, ttl, found
 	}
 
 	ns.mu.Lock()
@@ -223,12 +225,12 @@ func (s *Store) GetWithTTL(siteID, key string) ([]byte, int64, bool) {
 	}
 	ns.mu.Unlock()
 
-	val, ttl, found := s.getFromBboltWithTTL(siteID, key)
+	val, ttl, expiresAt, found := s.getFromBboltWithTTL(siteID, key)
 	if !found {
 		return nil, 0, false
 	}
 	ns.mu.Lock()
-	s.promoteToMemory(ns, siteID, key, val)
+	s.promoteToMemory(ns, siteID, key, val, expiresAt)
 	ns.mu.Unlock()
 	return val, ttl, true
 }
@@ -455,51 +457,42 @@ func (s *Store) Clear(siteID string) {
 	}
 	s.mu.Unlock()
 
-	// Reclaim the in-memory bytes from the global accounting. Without this
-	// repeated Clear cycles leak the byte counter upward until the phantom
-	// quota trips on an empty store.
+	// Clear in-memory LRU state for this site. Note: s.totalBytes tracks
+	// on-disk bbolt bytes exclusively (updated on flush/restore), so we must
+	// NEVER subtract in-memory ns.size here — only the actual deleted bbolt bytes.
 	if ns != nil {
 		ns.mu.Lock()
-		freed := ns.size
-		for _, elem := range ns.entries {
-			if le, ok := elem.Value.(*lruEntry); ok && le.entry != nil {
-				freed += le.entry.size
-			}
-		}
 		ns.entries = nil
 		ns.order = nil
 		ns.size = 0
 		ns.mu.Unlock()
-
-		// Also tally the on-disk bytes for this site so the totalBytes
-		// accounting lines up with the bucket we're about to drop below.
-		var diskBytes int64
-		if err := s.db.View(func(tx *bolt.Tx) error {
-			b := tx.Bucket([]byte(bucketPrefix + siteID))
-			if b == nil {
-				return nil
-			}
-			return b.ForEach(func(k, v []byte) error {
-				diskBytes += int64(len(k) + len(v))
-				return nil
-			})
-		}); err != nil {
-			log.Printf("[WARN] spark: failed to tally disk bytes for clear of %s: %v", siteID, err)
-		}
-
-		if total := freed + diskBytes; total > 0 {
-			s.totalBytes.Add(-total)
-		}
 	}
 
+	var diskBytes int64
 	if err := s.db.Update(func(tx *bolt.Tx) error {
 		bname := []byte(bucketPrefix + siteID)
-		if tx.Bucket(bname) != nil {
-			return tx.DeleteBucket(bname)
+		b := tx.Bucket(bname)
+		if b == nil {
+			return nil
 		}
-		return nil
+		_ = b.ForEach(func(k, v []byte) error {
+			diskBytes += int64(len(k) + len(v))
+			return nil
+		})
+		return tx.DeleteBucket(bname)
 	}); err != nil {
 		log.Printf("[ERROR] spark: failed to drop bucket for %s: %v", siteID, err)
+	} else if diskBytes > 0 {
+		for {
+			cur := s.totalBytes.Load()
+			next := cur - diskBytes
+			if next < 0 {
+				next = 0
+			}
+			if s.totalBytes.CompareAndSwap(cur, next) {
+				break
+			}
+		}
 	}
 }
 
@@ -593,7 +586,7 @@ func (s *Store) evictExpiredLocked(ns *sparkNamespace, siteID string, now int64)
 	}
 }
 
-func (s *Store) promoteToMemory(ns *sparkNamespace, siteID, key string, value []byte) {
+func (s *Store) promoteToMemory(ns *sparkNamespace, siteID, key string, value []byte, expiresAt int64) {
 	// Guard against the unlock-read-relock race in Get / GetWithTTL: while we
 	// were reading from bbolt, another goroutine may have Set a fresh entry
 	// for this key. Skip the promotion so we don't clobber the newer value
@@ -611,7 +604,7 @@ func (s *Store) promoteToMemory(ns *sparkNamespace, siteID, key string, value []
 	now := time.Now().UnixNano()
 	e := &sparkEntry{
 		value:     make([]byte, len(value)),
-		expiresAt: 0, // will be set from disk entry if needed
+		expiresAt: expiresAt,
 		accessAt:  now,
 		size:      entrySize,
 	}
@@ -625,8 +618,9 @@ func (s *Store) promoteToMemory(ns *sparkNamespace, siteID, key string, value []
 
 // --- bbolt L2 ---
 
-func (s *Store) getFromBbolt(siteID, key string) ([]byte, bool) {
+func (s *Store) getFromBbolt(siteID, key string) ([]byte, int64, bool) {
 	var result []byte
+	var expiresAt int64
 	err := s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(bucketPrefix + siteID))
 		if b == nil {
@@ -646,17 +640,19 @@ func (s *Store) getFromBbolt(siteID, key string) ([]byte, bool) {
 		}
 		result = make([]byte, len(de.value))
 		copy(result, de.value)
+		expiresAt = de.expiresAt
 		return nil
 	})
 	if err != nil || result == nil {
-		return nil, false
+		return nil, 0, false
 	}
-	return result, true
+	return result, expiresAt, true
 }
 
-func (s *Store) getFromBboltWithTTL(siteID, key string) ([]byte, int64, bool) {
+func (s *Store) getFromBboltWithTTL(siteID, key string) ([]byte, int64, int64, bool) {
 	var result []byte
 	var ttlSecs int64
+	var expiresAt int64
 	err := s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(bucketPrefix + siteID))
 		if b == nil {
@@ -676,6 +672,7 @@ func (s *Store) getFromBboltWithTTL(siteID, key string) ([]byte, int64, bool) {
 		}
 		result = make([]byte, len(de.value))
 		copy(result, de.value)
+		expiresAt = de.expiresAt
 		if de.expiresAt > 0 {
 			ttlSecs = (de.expiresAt - now) / int64(time.Second)
 			if ttlSecs <= 0 {
@@ -685,9 +682,9 @@ func (s *Store) getFromBboltWithTTL(siteID, key string) ([]byte, int64, bool) {
 		return nil
 	})
 	if err != nil || result == nil {
-		return nil, 0, false
+		return nil, 0, 0, false
 	}
-	return result, ttlSecs, true
+	return result, ttlSecs, expiresAt, true
 }
 
 // --- Disk encoding ---

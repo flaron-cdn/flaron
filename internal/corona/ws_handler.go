@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sync/atomic"
+	"time"
 
 	"github.com/coder/websocket"
 	myhttp "github.com/flaron-cdn/flaron/internal/httputil"
@@ -117,7 +118,7 @@ func (r *WSRouter) serveFlare(w http.ResponseWriter, req *http.Request, domain s
 		Logger:      r.logger,
 		Method:      req.Method,
 		URL:         req.URL.String(),
-		Headers:     req.Header.Clone(),
+		Headers:     sanitizeRequestHeaders(req.Header, fc),
 	})
 	if err != nil {
 		switch {
@@ -184,9 +185,25 @@ func (r *WSRouter) runReadLoop(
 			break
 		}
 
-		_, data, err := conn.Read(ctx)
+		// Bound each blocking Read by the remaining session/idle timeout so
+		// silent peers cannot park a goroutine indefinitely.
+		readTimeout := defaultWSIdleTimeout
+		if rem := time.Until(sess.startedAt.Add(defaultWSSessionMax)); rem < readTimeout {
+			readTimeout = rem
+		}
+		if readTimeout <= 0 {
+			closeCode = int(websocket.StatusPolicyViolation)
+			_ = conn.Close(websocket.StatusPolicyViolation, "session expired")
+			break
+		}
+		readCtx, readCancel := context.WithTimeout(ctx, readTimeout)
+		_, data, err := conn.Read(readCtx)
+		readCancel()
 		if err != nil {
-			if status := websocket.CloseStatus(err); status != -1 {
+			if readCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+				closeCode = int(websocket.StatusPolicyViolation)
+				_ = conn.Close(websocket.StatusPolicyViolation, "idle timeout")
+			} else if status := websocket.CloseStatus(err); status != -1 {
 				closeCode = int(status)
 			} else {
 				closeCode = wsCloseGoingAway

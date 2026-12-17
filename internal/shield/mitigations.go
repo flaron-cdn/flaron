@@ -264,7 +264,7 @@ func (s *MitigationStore) Match(domain string, ctx MitigationContext, now time.T
 	// Slice is pre-sorted by severity descending, so first match wins!
 	for i := range *cur {
 		cm := &(*cur)[i]
-		if cm.domain != "" && cm.domain != dom {
+		if cm.domain != "" && !mitigationDomainMatches(cm.domain, dom) {
 			continue
 		}
 		if !cm.rule.ExpiresAt.IsZero() && !now.Before(cm.rule.ExpiresAt) {
@@ -304,4 +304,16 @@ func (s *MitigationStore) Match(domain string, ctx MitigationContext, now time.T
 		}
 	}
 	return MitigationRule{}, false
+}
+
+// mitigationDomainMatches matches exact domains and wildcard "*.parent" rules.
+func mitigationDomainMatches(ruleDomain, reqDomain string) bool {
+	if ruleDomain == reqDomain {
+		return true
+	}
+	if strings.HasPrefix(ruleDomain, "*.") && len(ruleDomain) > 2 {
+		suffix := ruleDomain[1:] // ".parent"
+		return len(reqDomain) > len(suffix) && strings.HasSuffix(reqDomain, suffix)
+	}
+	return false
 }

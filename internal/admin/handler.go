@@ -62,6 +62,8 @@ type Handler struct {
 	auditStore          AuditStore
 	nodeDrainController NodeDrainController
 	cachePurgeFanout    CachePurgeFanout
+	originCAFanout      OriginCAFanout
+	originTLSInsecure   bool
 	nodeID              string
 	defaultNSDomain     string
 	certCheckTrigger    func()
@@ -190,6 +192,18 @@ func WithCachePurgeFanout(f CachePurgeFanout) Option {
 	return func(h *Handler) { h.cachePurgeFanout = f }
 }
 
+// WithOriginCAFanout enables cluster-wide rejected/untrusted origin CA discovery
+// and cache invalidation across the edge fleet.
+func WithOriginCAFanout(f OriginCAFanout) Option {
+	return func(h *Handler) { h.originCAFanout = f }
+}
+
+// WithOriginTLSInsecure records whether FLARON_ORIGIN_TLS_INSECURE is enabled so
+// the Origin CAs UI can guide operators through zero-downtime private CA migration.
+func WithOriginTLSInsecure(insecure bool) Option {
+	return func(h *Handler) { h.originTLSInsecure = insecure }
+}
+
 func NewHandler(store *config.Store, proposer RaftProposer, opts ...Option) *Handler {
 	h := &Handler{
 		store:    store,
@@ -258,7 +272,7 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/keys", h.requireAuth(h.handleCreateKey))
 	mux.HandleFunc("DELETE /api/v1/keys/{id}", h.requireAuth(h.handleDeleteKey))
 
-	// TLS Certificates & Renewal Locks
+	// TLS Certificates, Renewal Locks & Trusted Origin CAs
 	mux.HandleFunc("GET /api/v1/certs", h.requireAuth(h.handleListCerts))
 	mux.HandleFunc("POST /api/v1/certs", h.requireAuth(h.requireAdmin(h.handleUploadCert)))
 	mux.HandleFunc("GET /api/v1/certs/locks", h.requireAuth(h.requireAdmin(h.handleListCertLocks)))
@@ -267,6 +281,12 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/certs/{domain}", h.requireAuth(h.requireAdmin(h.handleDeleteCert)))
 	mux.HandleFunc("POST /api/v1/certs/{domain}/renew", h.requireAuth(h.requireAdmin(h.handleRenewCert)))
 	mux.HandleFunc("DELETE /api/v1/certs/{domain}/lock", h.requireAuth(h.requireAdmin(h.handleReleaseCertLock)))
+
+	mux.HandleFunc("GET /api/v1/origin-cas", h.requireAuth(h.requireAdmin(h.handleListOriginCAs)))
+	mux.HandleFunc("POST /api/v1/origin-cas", h.requireAuth(h.requireAdmin(h.handleCreateOriginCA)))
+	mux.HandleFunc("DELETE /api/v1/origin-cas/{id}", h.requireAuth(h.requireAdmin(h.handleDeleteOriginCA)))
+	mux.HandleFunc("GET /api/v1/origin-cas/rejected", h.requireAuth(h.requireAdmin(h.handleListRejectedOriginCAs)))
+	mux.HandleFunc("POST /api/v1/origin-cas/rejected/{fingerprint}/trust", h.requireAuth(h.requireAdmin(h.handleTrustRejectedOriginCA)))
 
 	// Cluster, Nodes, Drain & Peer Allowlist
 	mux.HandleFunc("GET /api/v1/cluster/status", h.requireAuth(h.handleClusterStatus))
@@ -394,13 +414,13 @@ func (h *Handler) Routes() http.Handler {
 				next(w, r)
 			}
 		}
-		mux.HandleFunc("GET /api/v1/quasar/buckets", h.requireAuth(h.quasarControl.HandleListBuckets))
+		mux.HandleFunc("GET /api/v1/quasar/buckets", h.requireAuth(h.requireAdmin(h.quasarControl.HandleListBuckets)))
 		mux.HandleFunc("POST /api/v1/quasar/buckets", h.requireAuth(h.requireAdmin(requireQLeader(h.quasarControl.HandleCreateBucket))))
-		mux.HandleFunc("GET /api/v1/quasar/buckets/{bucket_id}", h.requireAuth(h.quasarControl.HandleGetBucket))
+		mux.HandleFunc("GET /api/v1/quasar/buckets/{bucket_id}", h.requireAuth(h.requireAdmin(h.quasarControl.HandleGetBucket)))
 		mux.HandleFunc("PUT /api/v1/quasar/buckets/{bucket_id}", h.requireAuth(h.requireAdmin(requireQLeader(h.quasarControl.HandleUpdateBucket))))
 		mux.HandleFunc("DELETE /api/v1/quasar/buckets/{bucket_id}", h.requireAuth(h.requireAdmin(requireQLeader(h.quasarControl.HandleDeleteBucket))))
-		mux.HandleFunc("GET /api/v1/quasar/buckets/{bucket_id}/objects", h.requireAuth(h.quasarControl.HandleListObjects))
-		mux.HandleFunc("GET /api/v1/quasar/buckets/{bucket_id}/objects/{key...}", h.requireAuth(h.quasarControl.HandleGetObject))
+		mux.HandleFunc("GET /api/v1/quasar/buckets/{bucket_id}/objects", h.requireAuth(h.requireAdmin(h.quasarControl.HandleListObjects)))
+		mux.HandleFunc("GET /api/v1/quasar/buckets/{bucket_id}/objects/{key...}", h.requireAuth(h.requireAdmin(h.quasarControl.HandleGetObject)))
 		mux.HandleFunc("DELETE /api/v1/quasar/buckets/{bucket_id}/objects/{key...}", h.requireAuth(h.requireAdmin(requireQLeader(h.quasarControl.HandleDeleteObject))))
 		mux.HandleFunc("GET /api/v1/quasar/config", h.requireAuth(h.requireAdmin(h.quasarControl.HandleGetClusterConfig)))
 		mux.HandleFunc("PUT /api/v1/quasar/config", h.requireAuth(h.requireAdmin(requireQLeader(h.quasarControl.HandleUpdateClusterConfig))))
@@ -516,10 +536,32 @@ func (h *Handler) requireLeader(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+const leaderProxyLoopHeader = "X-Flaron-Leader-Proxy"
+
+var hopByHopHeaders = map[string]bool{
+	"connection":          true,
+	"keep-alive":          true,
+	"proxy-authenticate":  true,
+	"proxy-authorization": true,
+	"te":                  true,
+	"trailer":             true,
+	"transfer-encoding":   true,
+	"upgrade":             true,
+}
+
+func isHopByHopHeader(k string) bool {
+	return hopByHopHeaders[strings.ToLower(k)]
+}
+
 // proxyToLeader forwards the request to the Raft leader's internal HTTP
 // port and copies the response back to the client. This avoids 307 redirects
 // to internal addresses that are unreachable from the browser.
 func (h *Handler) proxyToLeader(w http.ResponseWriter, r *http.Request, leaderRaft string) {
+	if r.Header.Get(leaderProxyLoopHeader) != "" {
+		writeError(w, http.StatusServiceUnavailable, "leader forwarding loop detected")
+		return
+	}
+
 	adminAddr := cluster.InternalAddrFromRaft(leaderRaft)
 	scheme := "http"
 	if h.clusterTLS {
@@ -527,18 +569,39 @@ func (h *Handler) proxyToLeader(w http.ResponseWriter, r *http.Request, leaderRa
 	}
 	targetURL := fmt.Sprintf("%s://%s%s", scheme, adminAddr, r.URL.RequestURI())
 
-	proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
+	maxBody := int64(MaxAPIBodySize)
+	if strings.Contains(r.URL.Path, "/deployments") || strings.HasSuffix(r.URL.Path, "/nebula/deploy") {
+		maxBody = MaxTarballSize
+	} else if strings.HasPrefix(r.URL.Path, "/api/v1/flares") {
+		maxBody = maxWasmSize + MaxAPIBodySize
+	}
+	var body io.Reader = r.Body
+	if r.Body != nil && r.Body != http.NoBody {
+		body = http.MaxBytesReader(w, r.Body, maxBody)
+	}
+
+	proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, body)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to create proxy request")
 		return
 	}
 	for key, vals := range r.Header {
+		if isHopByHopHeader(key) {
+			continue
+		}
 		for _, v := range vals {
 			proxyReq.Header.Add(key, v)
 		}
 	}
+	proxyReq.Header.Set(leaderProxyLoopHeader, "1")
 
-	resp, err := h.internalClient.Do(proxyReq)
+	// Never follow redirects while carrying Cookie / X-API-Key credentials (HIGH-07).
+	clientCopy := *h.internalClient
+	clientCopy.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	resp, err := clientCopy.Do(proxyReq)
 	if err != nil {
 		h.logger.Error("leader proxy failed", "leader", adminAddr, "error", err)
 		writeError(w, http.StatusBadGateway, "leader unreachable")
@@ -547,6 +610,10 @@ func (h *Handler) proxyToLeader(w http.ResponseWriter, r *http.Request, leaderRa
 	defer resp.Body.Close()
 
 	for key, vals := range resp.Header {
+		if isHopByHopHeader(key) {
+			continue
+		}
+		w.Header().Del(key)
 		for _, v := range vals {
 			w.Header().Add(key, v)
 		}
