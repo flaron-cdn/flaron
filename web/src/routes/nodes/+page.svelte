@@ -16,7 +16,8 @@
 		Pencil,
 		RefreshCw,
 		CheckCircle2,
-		Clock
+		Clock,
+		MapPin
 	} from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
@@ -24,14 +25,16 @@
 	import { nodeColor } from '$lib/theme.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
-	import { formatDateTime } from '$lib/format';
+	import { formatDateTime, formatNodeRegion } from '$lib/format';
 	import {
 		Badge,
 		CollapsibleSection,
+		FilterableSelect,
 		Modal,
 		PageHeader,
 		StatCard
 	} from '$lib/components';
+	import type { SelectOption } from '$lib/components';
 	import type {
 		AllowedPeer,
 		AllowedPeersListResponse,
@@ -78,6 +81,58 @@
 	let editPeer = $state<AllowedPeer | null>(null);
 	let editPeerLabel = $state('');
 	let savingPeerLabel = $state(false);
+
+	// Edit node region modal
+	const CONTINENT_OPTIONS: SelectOption[] = [
+		{ value: 'AF', label: 'Africa', badge: 'AF' },
+		{ value: 'AN', label: 'Antarctica', badge: 'AN' },
+		{ value: 'AS', label: 'Asia', badge: 'AS' },
+		{ value: 'EU', label: 'Europe', badge: 'EU' },
+		{ value: 'NA', label: 'North America', badge: 'NA' },
+		{ value: 'OC', label: 'Oceania', badge: 'OC' },
+		{ value: 'SA', label: 'South America', badge: 'SA' }
+	];
+
+	let editRegionNode = $state<MergedNode | null>(null);
+	let editRegionLocation = $state('');
+	let editRegionContinent = $state('');
+	let editRegionCountry = $state('');
+	let savingRegion = $state(false);
+	let regionError = $state('');
+
+	function openEditRegion(node: MergedNode) {
+		editRegionNode = node;
+		editRegionLocation = node.location ?? '';
+		editRegionContinent = (node.continent ?? '').toUpperCase();
+		editRegionCountry = (node.country ?? '').toUpperCase();
+		regionError = '';
+	}
+
+	async function handleSaveRegion(e: SubmitEvent) {
+		e.preventDefault();
+		if (!editRegionNode) return;
+		regionError = '';
+		const country = editRegionCountry.trim().toUpperCase();
+		if (country && !/^[A-Z]{2}$/.test(country)) {
+			regionError = 'Country must be a 2-letter ISO-3166 alpha-2 code (e.g. US, AU, DE) or empty.';
+			return;
+		}
+		savingRegion = true;
+		try {
+			await api.put(`/api/v1/edges/${enc(editRegionNode.id)}`, {
+				location: editRegionLocation.trim(),
+				continent: editRegionContinent.trim().toUpperCase(),
+				country
+			});
+			toastStore.success(`Updated region for "${editRegionNode.id}".`);
+			editRegionNode = null;
+			await loadAll();
+		} catch (err) {
+			regionError = err instanceof ApiError ? err.message : 'Failed to update node region';
+		} finally {
+			savingRegion = false;
+		}
+	}
 
 	async function loadAll() {
 		loading = true;
@@ -644,8 +699,7 @@
 										<h3 class="font-mono text-base font-bold">{node.id}</h3>
 									</div>
 									<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
-										{[node.location, node.country, node.continent].filter(Boolean).join(' · ') ||
-											'Edge Node'}
+										{formatNodeRegion(node)}
 									</p>
 								</div>
 								<div class="flex flex-wrap justify-end gap-1">
@@ -693,20 +747,30 @@
 									class="flex flex-wrap items-center justify-between gap-2 border-t pt-3"
 									style="border-color: var(--border);"
 								>
-									<button
-										type="button"
-										class="btn btn-sm btn-secondary"
-										disabled={busyNode === node.id}
-										onclick={() => handleToggleDrain(node)}
-									>
-										{#if node.draining}
-											<PlayCircle class="h-3.5 w-3.5" />
-											Resume
-										{:else}
-											<PauseCircle class="h-3.5 w-3.5" />
-											Drain
-										{/if}
-									</button>
+									<div class="flex flex-wrap items-center gap-1.5">
+										<button
+											type="button"
+											class="btn btn-sm btn-secondary"
+											disabled={busyNode === node.id}
+											onclick={() => handleToggleDrain(node)}
+										>
+											{#if node.draining}
+												<PlayCircle class="h-3.5 w-3.5" />
+												Resume
+											{:else}
+												<PauseCircle class="h-3.5 w-3.5" />
+												Drain
+											{/if}
+										</button>
+										<button
+											type="button"
+											class="btn btn-sm btn-ghost"
+											onclick={() => openEditRegion(node)}
+										>
+											<MapPin class="h-3.5 w-3.5" />
+											Edit Region
+										</button>
+									</div>
 									<button
 										type="button"
 										class="btn btn-sm btn-danger-ghost"
@@ -758,6 +822,72 @@
 			disabled={savingPeerLabel}
 		>
 			{savingPeerLabel ? 'Saving…' : 'Save Label'}
+		</button>
+	{/snippet}
+</Modal>
+
+<Modal
+	open={Boolean(editRegionNode)}
+	title="Edit Node Region"
+	subtitle={editRegionNode ? `Update geographic metadata for ${editRegionNode.id}` : ''}
+	size="sm"
+	onClose={() => (editRegionNode = null)}
+>
+	<form id="edit-node-region-form" class="space-y-4" onsubmit={handleSaveRegion}>
+		{#if regionError}
+			<div
+				class="rounded-lg border px-3 py-2 text-xs"
+				style="background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);"
+				role="alert"
+			>
+				{regionError}
+			</div>
+		{/if}
+
+		<div>
+			<label class="label" for="edit-nr-location">Location / City</label>
+			<input
+				id="edit-nr-location"
+				class="input"
+				placeholder="e.g. Frankfurt, Singapore, New York"
+				bind:value={editRegionLocation}
+			/>
+		</div>
+
+		<div>
+			<label class="label" for="edit-nr-continent">Continent</label>
+			<FilterableSelect
+				id="edit-nr-continent"
+				clearable
+				placeholder="Select continent…"
+				options={CONTINENT_OPTIONS}
+				bind:value={editRegionContinent}
+			/>
+		</div>
+
+		<div>
+			<label class="label" for="edit-nr-country">Country (2-letter ISO code)</label>
+			<input
+				id="edit-nr-country"
+				class="input font-mono uppercase"
+				maxlength="2"
+				placeholder="e.g. DE, SG, US"
+				bind:value={editRegionCountry}
+			/>
+			<p class="field-hint">Used for GeoDNS routing and fleet regional grouping.</p>
+		</div>
+	</form>
+	{#snippet footer()}
+		<button type="button" class="btn btn-secondary" onclick={() => (editRegionNode = null)}>
+			Cancel
+		</button>
+		<button
+			type="submit"
+			form="edit-node-region-form"
+			class="btn btn-primary"
+			disabled={savingRegion}
+		>
+			{savingRegion ? 'Saving…' : 'Save Region'}
 		</button>
 	{/snippet}
 </Modal>

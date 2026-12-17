@@ -654,14 +654,57 @@ func TestEdges_NodeDrainAndCachePurgeFanout(t *testing.T) {
 		t.Error("expected edge.Draining=true")
 	}
 
+	// PUT /api/v1/edges/syd updates region metadata while preserving network fields
+	store.SetEdgeNode(&pb.EdgeNode{
+		Id:          "syd",
+		Location:    "OldCity",
+		PublicIp:    "198.51.100.1",
+		PublicIpv6:  "2001:db8::1",
+		RaftAddress: "198.51.100.1:4647",
+		Continent:   "OC",
+		Country:     "AU",
+		JoinedAt:    timestamppb.New(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)),
+	})
+	wUpd := doRequest(t, routes, "PUT", "/api/v1/edges/syd",
+		`{"location":"Sydney","continent":"oc","country":"au"}`, adminAuth())
+	if wUpd.Code != http.StatusOK {
+		t.Fatalf("PUT edge: status=%d body=%s", wUpd.Code, wUpd.Body.String())
+	}
+	var updEdge admin.EdgeResponse
+	_ = json.Unmarshal(wUpd.Body.Bytes(), &updEdge)
+	if updEdge.Location != "Sydney" || updEdge.Continent != "OC" || updEdge.Country != "AU" {
+		t.Errorf("updated region mismatch: %+v", updEdge)
+	}
+	if updEdge.PublicIP != "198.51.100.1" || updEdge.PublicIPv6 != "2001:db8::1" || updEdge.RaftAddress != "198.51.100.1:4647" || updEdge.JoinedAt == "" {
+		t.Errorf("network identity not preserved: %+v", updEdge)
+	}
+	entries := proposer.appliedEntries()
+	if len(entries) != 1 || entries[0].Type != pb.EntryType_NODE_JOIN {
+		t.Fatalf("expected 1 NODE_JOIN entry, got %+v", entries)
+	}
+
+	// Validation & RBAC on PUT /api/v1/edges/{id}
+	if w := doRequest(t, routes, "PUT", "/api/v1/edges/syd", `{"continent":"XX"}`, adminAuth()); w.Code != http.StatusBadRequest {
+		t.Errorf("invalid continent: want 400, got %d", w.Code)
+	}
+	if w := doRequest(t, routes, "PUT", "/api/v1/edges/syd", `{"country":"AUS"}`, adminAuth()); w.Code != http.StatusBadRequest {
+		t.Errorf("invalid country: want 400, got %d", w.Code)
+	}
+	if w := doRequest(t, routes, "PUT", "/api/v1/edges/missing", `{"location":"London"}`, adminAuth()); w.Code != http.StatusNotFound {
+		t.Errorf("missing edge: want 404, got %d", w.Code)
+	}
+	if w := doRequest(t, routes, "PUT", "/api/v1/edges/syd", `{"location":"Hack"}`, operatorAuth("example.com")); w.Code != http.StatusForbidden {
+		t.Errorf("operator PUT edge: want 403, got %d", w.Code)
+	}
+
 	// DELETE /api/v1/edges/syd proposes NODE_LEAVE
 	wDelEdge := doRequest(t, routes, "DELETE", "/api/v1/edges/syd", "", adminAuth())
 	if wDelEdge.Code != http.StatusOK {
 		t.Fatalf("DELETE edge: status=%d body=%s", wDelEdge.Code, wDelEdge.Body.String())
 	}
-	entries := proposer.appliedEntries()
-	if len(entries) != 1 || entries[0].Type != pb.EntryType_NODE_LEAVE {
-		t.Fatalf("expected NODE_LEAVE, got %+v", entries)
+	entries = proposer.appliedEntries()
+	if len(entries) != 2 || entries[1].Type != pb.EntryType_NODE_LEAVE {
+		t.Fatalf("expected NODE_LEAVE as 2nd entry, got %+v", entries)
 	}
 
 	// POST /api/v1/domains/example.com/cache/purge fans out

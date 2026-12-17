@@ -957,8 +957,12 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		return node.Shutdown()
 	})
 
+	var regGeo dns.GeoLookup
+	if geoReader != nil {
+		regGeo = geoReader
+	}
 	g.Go(func() error {
-		return registerLocalEdgeNode(ctx, node, nodeID, logger, clusterTLS)
+		return registerLocalEdgeNode(ctx, node, nodeID, regGeo, logger, clusterTLS)
 	})
 
 	logger.Info("flaron started",
@@ -992,8 +996,8 @@ const (
 // node's view of the leader is stale. Retries forever with exponential
 // backoff until the ctx is cancelled — the self-registration lifetime is
 // bounded by the process lifetime.
-func registerLocalEdgeNode(ctx context.Context, node *cluster.Node, nodeID string, logger *slog.Logger, clusterTLS *cluster.TLSConfig) error {
-	req, ok := buildRegisterRequest(nodeID, node, logger)
+func registerLocalEdgeNode(ctx context.Context, node *cluster.Node, nodeID string, geo dns.GeoLookup, logger *slog.Logger, clusterTLS *cluster.TLSConfig) error {
+	req, ok := buildRegisterRequest(nodeID, node, geo, logger)
 	if !ok {
 		return nil
 	}
@@ -1007,6 +1011,7 @@ func registerLocalEdgeNode(ctx context.Context, node *cluster.Node, nodeID strin
 		if err == nil {
 			logger.Info("registered edge node",
 				"id", req.NodeID, "location", req.Location,
+				"continent", req.Continent, "country", req.Country,
 				"public_ip", req.PublicIP, "public_ipv6", req.PublicIPv6,
 			)
 			return nil
@@ -1036,25 +1041,76 @@ func sleepWithJitter(ctx context.Context, backoff time.Duration) bool {
 	}
 }
 
-// buildRegisterRequest assembles a RegisterRequest from env vars and applies
-// the same Normalize/Validate pass the HTTP handler enforces, so the leader
-// fast-path can't stamp garbage (whitespace, bad IPs, oversized fields) into
-// its own registry entry. Returns ok=false (and logs a warning) when the
-// public IP is unset or any field fails validation.
-func buildRegisterRequest(nodeID string, node *cluster.Node, logger *slog.Logger) (cluster.RegisterRequest, bool) {
-	if envOr("FLARON_PUBLIC_IP", "") == "" {
+// buildRegisterRequest assembles a RegisterRequest from env vars and fills any
+// unset Location/Continent/Country fields from existing Raft state (preserving
+// admin UI edits on restart) or GeoIP lookup against FLARON_PUBLIC_IP. Applies
+// the same Normalize/Validate pass the HTTP handler enforces, returning ok=false
+// when FLARON_PUBLIC_IP is unset or any field fails validation.
+func buildRegisterRequest(nodeID string, node *cluster.Node, geo dns.GeoLookup, logger *slog.Logger) (cluster.RegisterRequest, bool) {
+	publicIP := strings.TrimSpace(envOr("FLARON_PUBLIC_IP", ""))
+	if publicIP == "" {
 		logger.Warn("FLARON_PUBLIC_IP not set, edge node will not appear in DNS")
 		return cluster.RegisterRequest{}, false
 	}
-	req := cluster.RegisterRequest{
-		NodeID:      nodeID,
-		Location:    envOr("FLARON_LOCATION", ""),
-		PublicIP:    envOr("FLARON_PUBLIC_IP", ""),
-		PublicIPv6:  envOr("FLARON_PUBLIC_IPV6", ""),
-		Continent:   envOr("FLARON_CONTINENT", ""),
-		Country:     envOr("FLARON_COUNTRY", ""),
-		RaftAddress: string(node.LocalAddr()),
+	publicIPv6 := strings.TrimSpace(envOr("FLARON_PUBLIC_IPV6", ""))
+	envLoc := strings.TrimSpace(envOr("FLARON_LOCATION", ""))
+	envCont := strings.ToUpper(strings.TrimSpace(envOr("FLARON_CONTINENT", "")))
+	envCountry := strings.ToUpper(strings.TrimSpace(envOr("FLARON_COUNTRY", "")))
+
+	var raftAddr string
+	if node != nil {
+		raftAddr = string(node.LocalAddr())
 	}
+
+	req := cluster.RegisterRequest{
+		NodeID:        nodeID,
+		Location:      envLoc,
+		PublicIP:      publicIP,
+		PublicIPv6:    publicIPv6,
+		Continent:     envCont,
+		Country:       envCountry,
+		RaftAddress:   raftAddr,
+		AutoLocation:  envLoc == "",
+		AutoContinent: envCont == "",
+		AutoCountry:   envCountry == "",
+	}
+
+	// Preserve existing Raft region values (e.g. edited via Admin UI) whenever
+	// the corresponding env var was not explicitly configured.
+	if node != nil {
+		if existing, ok := node.GetEdgeNode(nodeID); ok {
+			req = req.MergeExistingRegion(existing)
+		}
+	}
+
+	// Auto-populate any remaining blank region fields via GeoIP lookup.
+	if geo != nil && (req.Location == "" || req.Continent == "" || req.Country == "") {
+		var res *dns.GeoResult
+		if ip := net.ParseIP(publicIP); ip != nil {
+			res = geo.Lookup(ip)
+		}
+		if res == nil && publicIPv6 != "" {
+			if ip6 := net.ParseIP(publicIPv6); ip6 != nil {
+				res = geo.Lookup(ip6)
+			}
+		}
+		if res != nil {
+			if req.Location == "" && res.CityName != "" {
+				req.Location = res.CityName
+			}
+			cont := res.ContinentCode
+			if cont == "" {
+				cont = res.Continent
+			}
+			if req.Continent == "" && cont != "" {
+				req.Continent = strings.ToUpper(cont)
+			}
+			if req.Country == "" && res.CountryCode != "" {
+				req.Country = strings.ToUpper(res.CountryCode)
+			}
+		}
+	}
+
 	if code := req.NormalizeAndValidate(); code != "" {
 		logger.Warn("edge node registration env vars invalid, edge node will not appear in DNS",
 			"reason", code,
@@ -1081,6 +1137,9 @@ func attemptRegister(ctx context.Context, node *cluster.Node, client *http.Clien
 // directly via Raft. The leader stamps its own nodeID as the cert_cn since
 // there's no TLS peer cert to derive from on the in-process path.
 func registerViaApply(node *cluster.Node, req cluster.RegisterRequest) error {
+	if existing, ok := node.GetEdgeNode(req.NodeID); ok {
+		req = req.MergeExistingRegion(existing)
+	}
 	if err := node.RegisterEdgeNode(req.ToEdgeNode(req.NodeID)); err != nil {
 		return fmt.Errorf("leader apply: %w", err)
 	}

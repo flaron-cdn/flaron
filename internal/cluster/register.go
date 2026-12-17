@@ -54,14 +54,40 @@ func StripFlaronCN(cn string) string {
 
 // RegisterRequest is the JSON body sent by a follower to the leader's
 // /internal/cluster/register endpoint to insert or refresh its EdgeNode entry.
+// AutoLocation/AutoContinent/AutoCountry mark fields populated automatically
+// via GeoIP (rather than explicit operator env vars) so an existing Raft/admin
+// edit is preserved on restart while still filling blank fields.
 type RegisterRequest struct {
-	NodeID      string `json:"node_id"`
-	Location    string `json:"location,omitempty"`
-	PublicIP    string `json:"public_ip"`
-	PublicIPv6  string `json:"public_ipv6,omitempty"`
-	Continent   string `json:"continent,omitempty"`
-	Country     string `json:"country,omitempty"`
-	RaftAddress string `json:"raft_address,omitempty"`
+	NodeID        string `json:"node_id"`
+	Location      string `json:"location,omitempty"`
+	PublicIP      string `json:"public_ip"`
+	PublicIPv6    string `json:"public_ipv6,omitempty"`
+	Continent     string `json:"continent,omitempty"`
+	Country       string `json:"country,omitempty"`
+	RaftAddress   string `json:"raft_address,omitempty"`
+	AutoLocation  bool   `json:"auto_location,omitempty"`
+	AutoContinent bool   `json:"auto_continent,omitempty"`
+	AutoCountry   bool   `json:"auto_country,omitempty"`
+}
+
+// MergeExistingRegion reconciles req's Location/Continent/Country with an
+// existing Raft EdgeNode record. Explicit operator-configured values always
+// win; empty or GeoIP auto-filled values preserve existing non-empty admin
+// edits while still populating previously blank fields.
+func (r RegisterRequest) MergeExistingRegion(existing *pb.EdgeNode) RegisterRequest {
+	if existing == nil {
+		return r
+	}
+	if existing.Location != "" && (r.Location == "" || r.AutoLocation) {
+		r.Location = existing.Location
+	}
+	if existing.Continent != "" && (r.Continent == "" || r.AutoContinent) {
+		r.Continent = existing.Continent
+	}
+	if existing.Country != "" && (r.Country == "" || r.AutoCountry) {
+		r.Country = existing.Country
+	}
+	return r
 }
 
 // ToEdgeNode builds a *pb.EdgeNode from a RegisterRequest, stamping the given
@@ -190,8 +216,8 @@ func (req *RegisterRequest) NormalizeAndValidate() string {
 	req.Location = strings.TrimSpace(req.Location)
 	req.PublicIP = strings.TrimSpace(req.PublicIP)
 	req.PublicIPv6 = strings.TrimSpace(req.PublicIPv6)
-	req.Continent = strings.TrimSpace(req.Continent)
-	req.Country = strings.TrimSpace(req.Country)
+	req.Continent = strings.ToUpper(strings.TrimSpace(req.Continent))
+	req.Country = strings.ToUpper(strings.TrimSpace(req.Country))
 	req.RaftAddress = strings.TrimSpace(req.RaftAddress)
 
 	if req.NodeID == "" || req.PublicIP == "" {
@@ -285,6 +311,7 @@ func (h *RegisterHandler) applyRegistration(w http.ResponseWriter, req RegisterR
 			writeRegisterError(w, http.StatusConflict, "node_id_cn_conflict")
 			return
 		}
+		req = req.MergeExistingRegion(existing)
 	}
 
 	if err := h.node.RegisterEdgeNode(req.ToEdgeNode(peerCN)); err != nil {
