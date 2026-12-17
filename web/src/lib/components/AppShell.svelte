@@ -188,6 +188,7 @@
 		// Secondary sub-pages accessible directly
 		const subPages: Array<{ label: string; href: string; adminOnly?: boolean }> = [
 			{ label: 'Global Firewall (WAF)', href: '/waf', adminOnly: true },
+			{ label: 'DNS Failover Pools', href: '/dns/pools' },
 			{ label: 'Nameserver Groups', href: '/nameservers' },
 			{ label: 'Geo-Routing Policies', href: '/georouting', adminOnly: true },
 			{ label: 'Edge Functions (Flares)', href: '/flares' },

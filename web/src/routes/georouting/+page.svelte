@@ -26,6 +26,7 @@
 
 	const DNS_TABS: SectionTabItem[] = [
 		{ id: 'zones', label: 'DNS Zones', href: '/dns' },
+		{ id: 'pools', label: 'Failover Pools', href: '/dns/pools' },
 		{ id: 'nameservers', label: 'Nameserver Groups', href: '/nameservers' },
 		{ id: 'georouting', label: 'Geo-Routing Policy', href: '/georouting' }
 	];

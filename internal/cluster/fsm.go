@@ -96,6 +96,17 @@ type EdgeNodeChangeFunc func(node *pb.EdgeNode)
 // profiles are added, updated, deleted, or restored from a snapshot.
 type CometChangeFunc func()
 
+// DNSPoolChangeFunc is called by the FSM whenever DNS failover/weighted pools
+// are created, updated, deleted, or restored from a snapshot.
+type DNSPoolChangeFunc func()
+
+// DNSTokenChangeFunc is called by the FSM whenever DDNS/ACME tokens change or restore.
+type DNSTokenChangeFunc func()
+
+// DNSZoneChangeFunc is called by the FSM whenever a DNS zone config or its synced
+// secondary records change or are restored from a snapshot.
+type DNSZoneChangeFunc func(zone string)
+
 type fsmCallbacks struct {
 	onAuroraChange              AuroraChangeFunc
 	onAuroraMapChange           AuroraMapChangeFunc
@@ -118,6 +129,9 @@ type fsmCallbacks struct {
 	onOriginChange              OriginChangeFunc
 	onEdgeNodeChange            EdgeNodeChangeFunc
 	onCometChange               CometChangeFunc
+	onDNSPoolChange             DNSPoolChangeFunc
+	onDNSTokenChange            DNSTokenChangeFunc
+	onDNSZoneChange             DNSZoneChangeFunc
 }
 
 // FSM implements raft.FSM backed by a config.Store.
@@ -293,6 +307,27 @@ func (f *FSM) SetCometChangeFunc(fn CometChangeFunc) {
 	f.cbMu.Unlock()
 }
 
+// SetDNSPoolChangeFunc sets a callback invoked whenever DNS pools change or restore.
+func (f *FSM) SetDNSPoolChangeFunc(fn DNSPoolChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onDNSPoolChange = fn
+	f.cbMu.Unlock()
+}
+
+// SetDNSTokenChangeFunc sets a callback invoked whenever DNS tokens change or restore.
+func (f *FSM) SetDNSTokenChangeFunc(fn DNSTokenChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onDNSTokenChange = fn
+	f.cbMu.Unlock()
+}
+
+// SetDNSZoneChangeFunc sets a callback invoked whenever DNS zone configs or secondary syncs apply.
+func (f *FSM) SetDNSZoneChangeFunc(fn DNSZoneChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onDNSZoneChange = fn
+	f.cbMu.Unlock()
+}
+
 func (f *FSM) Store() *config.Store {
 	return f.store
 }
@@ -388,6 +423,16 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 		err = f.applyCometProfileUpsert(entry.Payload)
 	case pb.EntryType_COMET_PROFILE_DELETE:
 		err = f.applyCometProfileDelete(entry.Payload)
+	case pb.EntryType_DNS_POOL_UPSERT:
+		err = f.applyDNSPoolUpsert(entry.Payload)
+	case pb.EntryType_DNS_POOL_DELETE:
+		err = f.applyDNSPoolDelete(entry.Payload)
+	case pb.EntryType_DNS_TOKEN_UPSERT:
+		err = f.applyDNSTokenUpsert(entry.Payload)
+	case pb.EntryType_DNS_TOKEN_DELETE:
+		err = f.applyDNSTokenDelete(entry.Payload)
+	case pb.EntryType_DNS_ZONE_SYNC_RECORDS:
+		err = f.applyDNSZoneSyncRecords(entry.Payload)
 	default:
 		// Rolling upgrade safety: an old binary must skip entry types introduced
 		// in a newer binary rather than wedge the FSM.
@@ -518,6 +563,17 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	if cbs.onCometChange != nil {
 		cbs.onCometChange()
 	}
+	if cbs.onDNSPoolChange != nil {
+		cbs.onDNSPoolChange()
+	}
+	if cbs.onDNSTokenChange != nil {
+		cbs.onDNSTokenChange()
+	}
+	if cbs.onDNSZoneChange != nil {
+		for z := range snap.DnsZones {
+			cbs.onDNSZoneChange(z)
+		}
+	}
 	f.logger.Info("restored snapshot", "raft_index", snap.RaftIndex, "domains", len(snap.Domains), "quasar_buckets", len(f.store.ListBuckets()))
 	return nil
 }
@@ -633,6 +689,7 @@ func (f *FSM) applyCertRenewalRelease(payload []byte) error {
 }
 
 func (f *FSM) applyDNSZoneChange(payload []byte) error {
+	cbs := f.callbacks()
 	var z pb.ZoneConfig
 	if err := proto.Unmarshal(payload, &z); err != nil {
 		return fmt.Errorf("unmarshal dns zone: %w", err)
@@ -642,11 +699,17 @@ func (f *FSM) applyDNSZoneChange(payload []byte) error {
 	if z.PrimaryNs == "" && z.Serial == 0 && len(z.Nameservers) == 0 {
 		f.store.DeleteDNSRecordsForZone(z.Zone)
 		f.store.DeleteDNSZone(z.Zone)
+		if cbs.onDNSZoneChange != nil {
+			cbs.onDNSZoneChange(z.Zone)
+		}
 		f.logger.Info("dns zone deleted", "zone", z.Zone)
 		return nil
 	}
 
 	f.store.SetDNSZone(&z)
+	if cbs.onDNSZoneChange != nil {
+		cbs.onDNSZoneChange(z.Zone)
+	}
 	f.logger.Info("dns zone updated", "zone", z.Zone)
 	return nil
 }
@@ -725,6 +788,32 @@ func (f *FSM) nebulaCleanupForSite(siteID string) {
 	})
 }
 
+func dnsRecordHasEmptyRdata(r *pb.DNSRecord) bool {
+	if r == nil || r.Rdata == nil {
+		return true
+	}
+	switch v := r.Rdata.(type) {
+	case *pb.DNSRecord_Value:
+		return v.Value == ""
+	case *pb.DNSRecord_Mx:
+		return v.Mx == nil
+	case *pb.DNSRecord_Srv:
+		return v.Srv == nil
+	case *pb.DNSRecord_Dyna:
+		return v.Dyna == nil
+	case *pb.DNSRecord_Caa:
+		return v.Caa == nil
+	case *pb.DNSRecord_Svcb:
+		return v.Svcb == nil
+	case *pb.DNSRecord_Tlsa:
+		return v.Tlsa == nil
+	case *pb.DNSRecord_Sshfp:
+		return v.Sshfp == nil
+	default:
+		return false
+	}
+}
+
 func (f *FSM) applyDNSRecordChange(payload []byte) error {
 	var r pb.DNSRecord
 	if err := proto.Unmarshal(payload, &r); err != nil {
@@ -732,7 +821,7 @@ func (f *FSM) applyDNSRecordChange(payload []byte) error {
 	}
 
 	// Empty Rdata signals record deletion (used by ACME challenge cleanup).
-	if r.GetValue() == "" && r.GetMx() == nil && r.GetSrv() == nil && r.GetDyna() == nil {
+	if dnsRecordHasEmptyRdata(&r) {
 		f.store.DeleteDNSRecord(r.Zone, r.Name, r.Type)
 		f.logger.Info("dns record deleted", "zone", r.Zone, "name", r.Name, "type", r.Type)
 		return nil
@@ -1489,6 +1578,142 @@ func (f *FSM) applyCometProfileDelete(payload []byte) error {
 		cbs.onCometChange()
 	}
 	f.logger.Info("comet profile deleted", "name", profile.Name)
+	return nil
+}
+
+func (f *FSM) applyDNSPoolUpsert(payload []byte) error {
+	cbs := f.callbacks()
+	var pool pb.DNSPool
+	if err := proto.Unmarshal(payload, &pool); err != nil {
+		return fmt.Errorf("unmarshal dns pool: %w", err)
+	}
+	if pool.Name == "" {
+		return fmt.Errorf("dns pool missing name")
+	}
+	now := timestamppb.Now().AsTime().Unix()
+	if existing, ok := f.store.GetDNSPool(pool.Name); ok {
+		if pool.CreatedAt == 0 && existing.CreatedAt > 0 {
+			pool.CreatedAt = existing.CreatedAt
+		}
+	}
+	if pool.CreatedAt == 0 {
+		pool.CreatedAt = now
+	}
+	if pool.UpdatedAt == 0 {
+		pool.UpdatedAt = now
+	}
+	f.store.SetDNSPool(&pool)
+	if cbs.onDNSPoolChange != nil {
+		cbs.onDNSPoolChange()
+	}
+	f.logger.Info("dns pool updated", "name", pool.Name, "strategy", pool.Strategy.String(), "endpoints", len(pool.Endpoints))
+	return nil
+}
+
+func (f *FSM) applyDNSPoolDelete(payload []byte) error {
+	cbs := f.callbacks()
+	var pool pb.DNSPool
+	if err := proto.Unmarshal(payload, &pool); err != nil {
+		return fmt.Errorf("unmarshal dns pool delete: %w", err)
+	}
+	if pool.Name == "" {
+		return fmt.Errorf("dns pool delete missing name")
+	}
+	f.store.DeleteDNSPool(pool.Name)
+	if cbs.onDNSPoolChange != nil {
+		cbs.onDNSPoolChange()
+	}
+	f.logger.Info("dns pool deleted", "name", pool.Name)
+	return nil
+}
+
+func (f *FSM) applyDNSTokenUpsert(payload []byte) error {
+	cbs := f.callbacks()
+	var tok pb.DNSToken
+	if err := proto.Unmarshal(payload, &tok); err != nil {
+		return fmt.Errorf("unmarshal dns token: %w", err)
+	}
+	if tok.Id == "" {
+		return fmt.Errorf("dns token missing id")
+	}
+	now := timestamppb.Now().AsTime().Unix()
+	if existing, ok := f.store.GetDNSToken(tok.Id); ok {
+		if tok.CreatedAt == 0 && existing.CreatedAt > 0 {
+			tok.CreatedAt = existing.CreatedAt
+		}
+		if tok.TokenHash == "" && existing.TokenHash != "" {
+			tok.TokenHash = existing.TokenHash
+		}
+		if tok.TsigSecret == "" && existing.TsigSecret != "" && tok.TsigKeyName == existing.TsigKeyName {
+			tok.TsigSecret = existing.TsigSecret
+		}
+	}
+	if tok.CreatedAt == 0 {
+		tok.CreatedAt = now
+	}
+	f.store.SetDNSToken(&tok)
+	if cbs.onDNSTokenChange != nil {
+		cbs.onDNSTokenChange()
+	}
+	f.logger.Info("dns token updated", "id", tok.Id, "zone", tok.Zone, "enabled", tok.Enabled)
+	return nil
+}
+
+func (f *FSM) applyDNSTokenDelete(payload []byte) error {
+	cbs := f.callbacks()
+	var tok pb.DNSToken
+	if err := proto.Unmarshal(payload, &tok); err != nil {
+		return fmt.Errorf("unmarshal dns token delete: %w", err)
+	}
+	if tok.Id == "" {
+		return fmt.Errorf("dns token delete missing id")
+	}
+	f.store.DeleteDNSToken(tok.Id)
+	if cbs.onDNSTokenChange != nil {
+		cbs.onDNSTokenChange()
+	}
+	f.logger.Info("dns token deleted", "id", tok.Id)
+	return nil
+}
+
+func (f *FSM) applyDNSZoneSyncRecords(payload []byte) error {
+	cbs := f.callbacks()
+	var syncPayload pb.DNSZoneSyncPayload
+	if err := proto.Unmarshal(payload, &syncPayload); err != nil {
+		return fmt.Errorf("unmarshal dns zone sync payload: %w", err)
+	}
+	if syncPayload.Zone == "" {
+		return fmt.Errorf("dns zone sync payload missing zone")
+	}
+	if syncPayload.SyncError == "" {
+		f.store.ReplaceDNSRecordsForZone(syncPayload.Zone, syncPayload.Records)
+	}
+	if existing, ok := f.store.GetDNSZone(syncPayload.Zone); ok {
+		updated := proto.Clone(existing).(*pb.ZoneConfig)
+		if updated.Secondary == nil {
+			updated.Secondary = &pb.ZoneSecondaryConfig{}
+		}
+		if syncPayload.SyncedAt > 0 {
+			updated.Secondary.LastSyncAt = syncPayload.SyncedAt
+		} else {
+			updated.Secondary.LastSyncAt = timestamppb.Now().AsTime().Unix()
+		}
+		updated.Secondary.LastSyncError = syncPayload.SyncError
+		if syncPayload.SyncError == "" && syncPayload.Serial > 0 {
+			updated.Serial = syncPayload.Serial
+			updated.Secondary.LastSyncSerial = syncPayload.Serial
+		}
+		f.store.SetDNSZone(updated)
+	}
+	if cbs.onDNSZoneChange != nil {
+		cbs.onDNSZoneChange(syncPayload.Zone)
+	}
+	f.logger.Info("dns secondary zone synced",
+		"zone", syncPayload.Zone,
+		"serial", syncPayload.Serial,
+		"records", len(syncPayload.Records),
+		"error", syncPayload.SyncError,
+	)
 	return nil
 }
 

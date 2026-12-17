@@ -804,7 +804,8 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		initialGeoDNSHealth = resolveTriState(gs.GeodnsHealthCheckEnabled, envGeoDNSHealth)
 	}
 	geoDNSHealthEnabled.Store(initialGeoDNSHealth)
-	dnsSrv := setupDNS(node, logger, geoReader, p.healthChecker, geoDNSHealthEnabled)
+	dnsSetup := setupDNS(node, logger, geoReader, p.healthChecker, p.originCATrust, geoDNSHealthEnabled)
+	dnsSrv := dnsSetup.server
 
 	acmeMgr, err := setupACME(node, logger, cs, nodeID, dataDir, clusterTLS)
 	if err != nil {
@@ -827,6 +828,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	analyticsFanout := buildAnalyticsFanout(node, nodeID, p.analyticsEngine, serveHTTPClient, clusterTLS)
 	originCAFanout := buildOriginCAFanout(node, nodeID, p.originCATrust, serveHTTPClient, clusterTLS)
 	cometFanout := buildCometFanout(node, nodeID, p.cometMgr, serveHTTPClient, clusterTLS)
+	dnsRRLFanout := buildDNSRRLFanout(node, nodeID, dnsSetup.handler, serveHTTPClient, clusterTLS)
 	fanoutAdapter := &clusterAdminFanout{
 		fanout:     clusterFanout,
 		localPurge: localPurgeFn,
@@ -842,25 +844,29 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	}
 
 	adminSrv, err := setupAdmin(node, logger, secret, cs, p.analyticsEngine, p.healthChecker, acmeMgr, p.wafMiddleware, p.auroraStore, secretStore, clusterTLS, metricsReg, p.proxySrv.SetDraining, localPurgeFn, adminExtraDeps{
-		nodeID:            nodeID,
-		sparkStore:        p.sparkStore,
-		plasmaStore:       p.plasmaStore,
-		nebulaStore:       nebulaStore,
-		nebulaHinter:      p.demuxDelegate,
-		quasarCtrl:        quasarCtrl,
-		auditStore:        auditStore,
-		certManager:       certMgrAdapter,
-		fanoutAdapter:     fanoutAdapter,
-		analyticsFanout:   analyticsFanout,
-		originCATrust:     p.originCATrust,
-		originCAFanout:    originCAFanout,
-		originTLSInsecure: p.originTLSInsecure,
-		cometMgr:          p.cometMgr,
-		cometFanout:       cometFanout,
-		clusterRL:         p.clusterRL,
-		isDraining:        p.proxySrv.IsDraining,
-		localPurge:        localPurgeFn,
-		localPurgeAll:     localPurgeAllFn,
+		nodeID:             nodeID,
+		sparkStore:         p.sparkStore,
+		plasmaStore:        p.plasmaStore,
+		nebulaStore:        nebulaStore,
+		nebulaHinter:       p.demuxDelegate,
+		quasarCtrl:         quasarCtrl,
+		auditStore:         auditStore,
+		certManager:        certMgrAdapter,
+		fanoutAdapter:      fanoutAdapter,
+		analyticsFanout:    analyticsFanout,
+		originCATrust:      p.originCATrust,
+		originCAFanout:     originCAFanout,
+		originTLSInsecure:  p.originTLSInsecure,
+		cometMgr:           p.cometMgr,
+		cometFanout:        cometFanout,
+		dnsHandler:         dnsSetup.handler,
+		dnsSecondarySyncer: dnsSetup.secondarySyncer,
+		dnsPoolHealth:      &dnsPoolHealthAdapter{mon: dnsSetup.poolHealthMon},
+		dnsRRLFanout:       dnsRRLFanout,
+		clusterRL:          p.clusterRL,
+		isDraining:         p.proxySrv.IsDraining,
+		localPurge:         localPurgeFn,
+		localPurgeAll:      localPurgeAllFn,
 	})
 	if err != nil {
 		return err
@@ -961,6 +967,12 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 
 	p.start(g, ctx, logger)
 	g.Go(func() error { return dnsSrv.Start(ctx) })
+	if dnsSetup.poolHealthMon != nil {
+		dnsSetup.poolHealthMon.Start(ctx)
+	}
+	if dnsSetup.secondarySyncer != nil {
+		dnsSetup.secondarySyncer.Start(ctx)
+	}
 	g.Go(func() error {
 		return acmeMgr.Start(ctx)
 	})
@@ -997,6 +1009,12 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 			if err := p.cometMgr.Close(); err != nil {
 				logger.Warn("comet close failed", "error", err)
 			}
+		}
+		if dnsSetup.poolHealthMon != nil {
+			dnsSetup.poolHealthMon.Stop()
+		}
+		if dnsSetup.secondarySyncer != nil {
+			dnsSetup.secondarySyncer.Stop()
 		}
 
 		if p.plasmaGossip != nil {
@@ -2227,21 +2245,38 @@ func syncFlareStore(node *cluster.Node, rt *corona.Runtime, fStore *corona.Flare
 	logger.Info("flare store synced", "flares", len(node.Store().ListFlares()))
 }
 
-func setupDNS(node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader, healthChecker *proxy.HealthChecker, geoDNSHealthEnabled *atomic.Bool) *dns.Server {
+type dnsRuntimeSetup struct {
+	server          *dns.Server
+	handler         *dns.Handler
+	poolHealthMon   *dns.PoolHealthMonitor
+	secondarySyncer *dns.SecondarySyncer
+}
+
+func setupDNS(node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader, healthChecker *proxy.HealthChecker, originCATrust *proxy.OriginCATrustStore, geoDNSHealthEnabled *atomic.Bool) *dnsRuntimeSetup {
 	dnsAddr := envOr("FLARON_DNS_ADDR", "0.0.0.0:53")
 	var dnsGeo dns.GeoLookup
 	if geoReader != nil {
 		dnsGeo = geoReader
 	}
+	poolHealthMon := dns.NewPoolHealthMonitor(node.Store(), originCATrust, logger.With("component", "dns-pool-health"))
+	secondarySyncer := dns.NewSecondarySyncer(node.Store(), raftZoneSyncApplier(node), logger.With("component", "dns-secondary"))
 	dnsOpts := []dns.HandlerOption{
 		dns.WithEdgeHealth(&dnsEdgeHealthAdapter{
 			checker: healthChecker,
 			enabled: geoDNSHealthEnabled,
 		}),
+		dns.WithPoolHealthMonitor(poolHealthMon),
+		dns.WithSecondarySyncer(secondarySyncer),
+		dns.WithRecordMutator(&raftDNSRecordMutator{node: node, logger: logger.With("component", "dns-update")}),
 	}
 	logger.Info("geodns health checking initialized", "enabled", geoDNSHealthEnabled == nil || geoDNSHealthEnabled.Load())
 	dnsHandler := dns.NewHandler(node.Store(), dnsGeo, logger.With("component", "dns"), dnsOpts...)
-	return dns.NewServer(dnsAddr, dnsHandler, logger.With("component", "dns"))
+	return &dnsRuntimeSetup{
+		server:          dns.NewServer(dnsAddr, dnsHandler, logger.With("component", "dns")),
+		handler:         dnsHandler,
+		poolHealthMon:   poolHealthMon,
+		secondarySyncer: secondarySyncer,
+	}
 }
 
 func setupACME(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, nodeID, dataDir string, clusterTLS *cluster.TLSConfig) (*acme.Manager, error) {
@@ -2360,6 +2395,14 @@ func (a *adminSetup) finalize() {
 			a.middleware.RequireAuth(
 				a.middleware.RateLimit(a.apiMux))))
 
+	// Scoped DDNS and ACME DNS-01 endpoints authenticate with their own
+	// least-privilege DNS tokens (Bearer / Basic / query token) and enforce
+	// dedicated per-IP and per-token rate limiting inside the handler, so they
+	// bypass admin session/API-key auth and browser CSRF checks while keeping
+	// standard security headers.
+	ddnsChain := a.middleware.SecurityHeaders(a.apiMux)
+
+	a.mux.Handle("/api/v1/ddns/", ddnsChain)
 	a.mux.Handle("/api/", apiChain)
 	a.mux.Handle("/", a.uiRoutes)
 	var internalHandler http.Handler = a.mux
@@ -2376,6 +2419,7 @@ func (a *adminSetup) finalize() {
 	// Build a separate handler for port 443 host routing — admin UI + API only,
 	// no internal cluster endpoints (join, certs, health, metrics).
 	pubMux := http.NewServeMux()
+	pubMux.Handle("/api/v1/ddns/", ddnsChain)
 	pubMux.Handle("/api/", apiChain)
 	pubMux.Handle("/", a.uiRoutes)
 	a.publicHandler = pubMux
@@ -2514,6 +2558,15 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	if extra.cometFanout != nil {
 		adminOpts = append(adminOpts, admin.WithCometFanout(extra.cometFanout))
 	}
+	if extra.dnsSecondarySyncer != nil {
+		adminOpts = append(adminOpts, admin.WithDNSSecondarySyncer(extra.dnsSecondarySyncer))
+	}
+	if extra.dnsPoolHealth != nil {
+		adminOpts = append(adminOpts, admin.WithDNSPoolHealthProvider(extra.dnsPoolHealth))
+	}
+	if extra.dnsRRLFanout != nil {
+		adminOpts = append(adminOpts, admin.WithDNSRRLFanout(extra.dnsRRLFanout))
+	}
 	adminOpts = append(adminOpts, admin.WithOriginTLSInsecure(extra.originTLSInsecure))
 	if extra.nodeID != "" {
 		adminOpts = append(adminOpts, admin.WithNodeID(extra.nodeID))
@@ -2638,6 +2691,10 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		internalCometStatsHandler = cluster.RequireClusterPeerCN(http.HandlerFunc(extra.cometMgr.ServeInternalStats), knownNodes)
 		internalCometPurgeHandler = cluster.RequireClusterPeerCN(http.HandlerFunc(extra.cometMgr.ServeInternalPurge), knownNodes)
 	}
+	var internalDNSRRLStatsHandler http.Handler
+	if extra.dnsHandler != nil {
+		internalDNSRRLStatsHandler = cluster.RequireClusterPeerCN(newInternalDNSRRLStatsHandler(extra.dnsHandler), knownNodes)
+	}
 
 	if pf := node.PeerFilter(); pf != nil {
 		joinChain = pf.SilentDropHTTPMiddleware(joinChain)
@@ -2656,6 +2713,9 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 			internalCometStatsHandler = pf.SilentDropHTTPMiddleware(internalCometStatsHandler)
 			internalCometPurgeHandler = pf.SilentDropHTTPMiddleware(internalCometPurgeHandler)
 		}
+		if internalDNSRRLStatsHandler != nil {
+			internalDNSRRLStatsHandler = pf.SilentDropHTTPMiddleware(internalDNSRRLStatsHandler)
+		}
 	}
 
 	mux.Handle("/internal/join", joinChain)
@@ -2673,6 +2733,9 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		mux.Handle("HEAD "+comet.InternalBlobPath, internalCometBlobHandler)
 		mux.Handle("GET "+comet.InternalStatsPath, internalCometStatsHandler)
 		mux.Handle("POST "+comet.InternalPurgePath, internalCometPurgeHandler)
+	}
+	if internalDNSRRLStatsHandler != nil {
+		mux.Handle("GET "+internalDNSRRLStatsPath, internalDNSRRLStatsHandler)
 	}
 	mux.Handle("PUT /certs/{domain}", certHandler)
 	mux.Handle("GET /certs/{domain}", certHandler)

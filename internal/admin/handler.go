@@ -64,6 +64,10 @@ type Handler struct {
 	cachePurgeFanout    CachePurgeFanout
 	originCAFanout      OriginCAFanout
 	cometFanout         CometFanout
+	dnsSecondarySyncer  DNSSecondarySyncer
+	dnsPoolHealth       DNSPoolHealthProvider
+	dnsRRLFanout        DNSRRLFanout
+	ddnsLimiter         *ddnsRateLimiter
 	originTLSInsecure   bool
 	nodeID              string
 	defaultNSDomain     string
@@ -204,6 +208,21 @@ func WithCometFanout(f CometFanout) Option {
 	return func(h *Handler) { h.cometFanout = f }
 }
 
+// WithDNSSecondarySyncer enables manual inbound AXFR/IXFR sync via POST /api/v1/dns/zones/{zone}/sync.
+func WithDNSSecondarySyncer(s DNSSecondarySyncer) Option {
+	return func(h *Handler) { h.dnsSecondarySyncer = s }
+}
+
+// WithDNSPoolHealthProvider attaches live endpoint health status to DNS Pool API responses.
+func WithDNSPoolHealthProvider(p DNSPoolHealthProvider) Option {
+	return func(h *Handler) { h.dnsPoolHealth = p }
+}
+
+// WithDNSRRLFanout enables cluster-wide DNS Response Rate Limiting telemetry fan-out.
+func WithDNSRRLFanout(f DNSRRLFanout) Option {
+	return func(h *Handler) { h.dnsRRLFanout = f }
+}
+
 // WithOriginTLSInsecure records whether FLARON_ORIGIN_TLS_INSECURE is enabled so
 // the Origin CAs UI can guide operators through zero-downtime private CA migration.
 func WithOriginTLSInsecure(insecure bool) Option {
@@ -212,9 +231,10 @@ func WithOriginTLSInsecure(insecure bool) Option {
 
 func NewHandler(store *config.Store, proposer RaftProposer, opts ...Option) *Handler {
 	h := &Handler{
-		store:    store,
-		proposer: proposer,
-		logger:   slog.Default(),
+		store:       store,
+		proposer:    proposer,
+		logger:      slog.Default(),
+		ddnsLimiter: newDDNSRateLimiter(),
 	}
 	for _, o := range opts {
 		o(h)
@@ -231,16 +251,41 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/me", h.requireAuth(h.handleGetMe))
 	mux.HandleFunc("PUT /api/v1/me/password", h.requireAuth(h.handleChangeOwnPassword))
 
-	// DNS Zones & Records
+	// DNS Zones, Records, DNSSEC, Pools, Tokens & RRL
 	mux.HandleFunc("GET /api/v1/dns/zones", h.requireAuth(h.handleListZones))
 	mux.HandleFunc("POST /api/v1/dns/zones", h.requireAuth(h.handleCreateZone))
 	mux.HandleFunc("GET /api/v1/dns/zones/{zone}", h.requireAuth(h.handleGetZone))
 	mux.HandleFunc("PATCH /api/v1/dns/zones/{zone}", h.requireAuth(h.handlePatchZone))
 	mux.HandleFunc("DELETE /api/v1/dns/zones/{zone}", h.requireAuth(h.requireAdmin(h.handleDeleteZone)))
+	mux.HandleFunc("POST /api/v1/dns/zones/{zone}/sync", h.requireAuth(h.requireAdmin(h.handleSyncZone)))
 	mux.HandleFunc("GET /api/v1/dns/zones/{zone}/records", h.requireAuth(h.handleListRecords))
 	mux.HandleFunc("POST /api/v1/dns/zones/{zone}/records", h.requireAuth(h.handleCreateRecord))
 	mux.HandleFunc("PUT /api/v1/dns/zones/{zone}/records/{name}/{type}", h.requireAuth(h.handleUpdateRecord))
 	mux.HandleFunc("DELETE /api/v1/dns/zones/{zone}/records/{name}/{type}", h.requireAuth(h.handleDeleteRecord))
+
+	mux.HandleFunc("GET /api/v1/dns/zones/{zone}/dnssec", h.requireAuth(h.handleGetZoneDNSSEC))
+	mux.HandleFunc("PUT /api/v1/dns/zones/{zone}/dnssec", h.requireAuth(h.requireAdmin(h.handleUpdateZoneDNSSEC)))
+	mux.HandleFunc("POST /api/v1/dns/zones/{zone}/dnssec/rollover", h.requireAuth(h.requireAdmin(h.handleRolloverZoneDNSSEC)))
+
+	mux.HandleFunc("GET /api/v1/dns/zones/{zone}/tokens", h.requireAuth(h.handleListDNSTokens))
+	mux.HandleFunc("POST /api/v1/dns/zones/{zone}/tokens", h.requireAuth(h.handleCreateDNSToken))
+	mux.HandleFunc("PUT /api/v1/dns/zones/{zone}/tokens/{id}", h.requireAuth(h.handleUpdateDNSToken))
+	mux.HandleFunc("DELETE /api/v1/dns/zones/{zone}/tokens/{id}", h.requireAuth(h.handleDeleteDNSToken))
+
+	mux.HandleFunc("GET /api/v1/dns/pools", h.requireAuth(h.handleListDNSPools))
+	mux.HandleFunc("POST /api/v1/dns/pools", h.requireAuth(h.requireAdmin(h.handleCreateDNSPool)))
+	mux.HandleFunc("GET /api/v1/dns/pools/{name}", h.requireAuth(h.handleGetDNSPool))
+	mux.HandleFunc("PUT /api/v1/dns/pools/{name}", h.requireAuth(h.requireAdmin(h.handleUpdateDNSPool)))
+	mux.HandleFunc("DELETE /api/v1/dns/pools/{name}", h.requireAuth(h.requireAdmin(h.handleDeleteDNSPool)))
+	mux.HandleFunc("GET /api/v1/dns/pools/{name}/health", h.requireAuth(h.handleGetDNSPoolHealth))
+
+	mux.HandleFunc("GET /api/v1/dns/rrl/stats", h.requireAuth(h.requireAdmin(h.handleDNSRRLStats)))
+
+	// Public Scoped Token DDNS & ACME DNS-01 Endpoints (token-auth + rate-limited)
+	mux.HandleFunc("GET /api/v1/ddns/update", h.handleDDNSUpdate)
+	mux.HandleFunc("POST /api/v1/ddns/update", h.handleDDNSUpdate)
+	mux.HandleFunc("POST /api/v1/ddns/acme/present", h.handleDDNSACMEPresent)
+	mux.HandleFunc("POST /api/v1/ddns/acme/cleanup", h.handleDDNSACMECleanup)
 
 	// Origins
 	mux.HandleFunc("GET /api/v1/origins", h.requireAuth(h.handleListOrigins))

@@ -57,6 +57,7 @@ type Manager struct {
 	bytesSaved  atomic.Int64
 	evictions   atomic.Int64
 
+	evictMu      sync.Mutex
 	evictTrigger chan struct{}
 	bgCtx        context.Context
 	bgCancel     context.CancelFunc

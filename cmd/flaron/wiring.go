@@ -59,6 +59,7 @@ var (
 	_ admin.NodeDrainController = (*clusterAdminFanout)(nil)
 	_ admin.CertStoreManager    = (*certStoreManagerAdapter)(nil)
 	_ admin.CometFanout         = (*cometFanoutAdapter)(nil)
+	_ admin.DNSRRLFanout        = (*dnsRRLFanoutAdapter)(nil)
 )
 
 // resolveTriState resolves a protobuf TriState with a boolean fallback.
@@ -751,25 +752,29 @@ type optionalServices struct {
 
 // adminExtraDeps bundles all platform subsystem handles wired into setupAdmin.
 type adminExtraDeps struct {
-	nodeID            string
-	sparkStore        *spark.Store
-	plasmaStore       *plasma.Store
-	nebulaStore       *nebulastore.Store
-	nebulaHinter      admin.NebulaHintQueuer
-	quasarCtrl        *quasarcontrol.Service
-	auditStore        *audit.Store
-	certManager       admin.CertStoreManager
-	fanoutAdapter     *clusterAdminFanout
-	analyticsFanout   *analytics.ClusterAnalyticsFanout
-	originCATrust     *proxy.OriginCATrustStore
-	originCAFanout    admin.OriginCAFanout
-	originTLSInsecure bool
-	cometMgr          *comet.Manager
-	cometFanout       admin.CometFanout
-	clusterRL         *shield.ClusterRateCoordinator
-	isDraining        func() bool
-	localPurge        func(string)
-	localPurgeAll     func()
+	nodeID             string
+	sparkStore         *spark.Store
+	plasmaStore        *plasma.Store
+	nebulaStore        *nebulastore.Store
+	nebulaHinter       admin.NebulaHintQueuer
+	quasarCtrl         *quasarcontrol.Service
+	auditStore         *audit.Store
+	certManager        admin.CertStoreManager
+	fanoutAdapter      *clusterAdminFanout
+	analyticsFanout    *analytics.ClusterAnalyticsFanout
+	originCATrust      *proxy.OriginCATrustStore
+	originCAFanout     admin.OriginCAFanout
+	originTLSInsecure  bool
+	cometMgr           *comet.Manager
+	cometFanout        admin.CometFanout
+	dnsHandler         *dns.Handler
+	dnsSecondarySyncer admin.DNSSecondarySyncer
+	dnsPoolHealth      admin.DNSPoolHealthProvider
+	dnsRRLFanout       admin.DNSRRLFanout
+	clusterRL          *shield.ClusterRateCoordinator
+	isDraining         func() bool
+	localPurge         func(string)
+	localPurgeAll      func()
 }
 
 // runtimeReloader fans out GlobalSettings and local EdgeNode updates across
@@ -1142,6 +1147,7 @@ const (
 	defaultAdminRateLimit         = 300
 	internalRLDeltasPath          = "/internal/shield/rl-deltas"
 	internalOriginCAsRejectedPath = "/internal/origin-cas/rejected"
+	internalDNSRRLStatsPath       = "/internal/dns/rrl-stats"
 	clusterRLSyncInterval         = 1500 * time.Millisecond
 	maxInternalRLDeltaBytes       = 2 << 20 // 2 MiB
 	clusterRLPushHTTPTimeout      = 2 * time.Second
@@ -1980,6 +1986,156 @@ func (f *cometFanoutAdapter) PurgeComet(ctx context.Context, profile, pathPrefix
 	}
 
 	return totalPurged, edges, nil
+}
+
+// raftZoneSyncApplier returns a dns.ZoneSyncApplier that commits inbound
+// secondary AXFR/IXFR zone sync payloads atomically through Raft.
+func raftZoneSyncApplier(node *cluster.Node) dns.ZoneSyncApplier {
+	return func(_ context.Context, payload *pb.DNSZoneSyncPayload) error {
+		if node == nil {
+			return fmt.Errorf("cluster node not initialized")
+		}
+		if !node.IsLeader() {
+			return fmt.Errorf("not raft leader")
+		}
+		raw, err := proto.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("marshal dns zone sync payload: %w", err)
+		}
+		return node.Apply(&pb.RaftLogEntry{
+			Type:    pb.EntryType_DNS_ZONE_SYNC_RECORDS,
+			Payload: raw,
+		}, 15*time.Second)
+	}
+}
+
+// newInternalDNSRRLStatsHandler serves GET /internal/dns/rrl-stats over mTLS :4648.
+func newInternalDNSRRLStatsHandler(h *dns.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var stats dns.RRLStats
+		if h != nil {
+			stats = h.RRLStats()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(stats)
+	})
+}
+
+// dnsRRLFanoutAdapter implements admin.DNSRRLFanout by querying local and peer
+// DNS RRL telemetry over internal mTLS :4648.
+type dnsRRLFanoutAdapter struct {
+	node        *cluster.Node
+	localNodeID string
+	handler     *dns.Handler
+	httpClient  *http.Client
+	scheme      string
+}
+
+func buildDNSRRLFanout(node *cluster.Node, localNodeID string, handler *dns.Handler, httpClient *http.Client, clusterTLS *cluster.TLSConfig) admin.DNSRRLFanout {
+	scheme := "http"
+	if clusterTLS != nil {
+		scheme = "https"
+	}
+	return &dnsRRLFanoutAdapter{
+		node:        node,
+		localNodeID: localNodeID,
+		handler:     handler,
+		httpClient:  httpClient,
+		scheme:      scheme,
+	}
+}
+
+func (f *dnsRRLFanoutAdapter) QueryDNSRRLStats(ctx context.Context, targetNode string) ([]admin.DNSRRLNodeStats, []admin.DNSRRLPeerError) {
+	targetNode = strings.TrimSpace(targetNode)
+	queryAll := targetNode == "" || targetNode == "all"
+
+	var (
+		mu         sync.Mutex
+		nodesOut   []admin.DNSRRLNodeStats
+		peerErrors []admin.DNSRRLPeerError
+	)
+
+	if f.handler != nil && (queryAll || targetNode == f.localNodeID) {
+		st := f.handler.RRLStats()
+		nodesOut = append(nodesOut, admin.DNSRRLNodeStats{
+			NodeID:  f.localNodeID,
+			Enabled: st.Enabled,
+			Dropped: st.Dropped,
+			Slipped: st.Slipped,
+			Allowed: st.Allowed,
+		})
+	}
+
+	if f.node != nil && f.httpClient != nil && (queryAll || targetNode != f.localNodeID) {
+		peers := f.node.Store().ListEdgeNodes()
+		var wg sync.WaitGroup
+		for _, peer := range peers {
+			if peer.Id == "" || peer.Id == f.localNodeID || peer.RaftAddress == "" {
+				continue
+			}
+			if !queryAll && peer.Id != targetNode {
+				continue
+			}
+			targetURL := fmt.Sprintf("%s://%s%s", f.scheme, cluster.InternalAddrFromRaft(peer.RaftAddress), internalDNSRRLStatsPath)
+			wg.Add(1)
+			go func(peerID, target string) {
+				defer wg.Done()
+				reqCtx, cancel := context.WithTimeout(ctx, cometFanoutHTTPTimeout)
+				defer cancel()
+				req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target, nil)
+				if err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.DNSRRLPeerError{NodeID: peerID, Error: err.Error()})
+					mu.Unlock()
+					return
+				}
+				resp, err := f.httpClient.Do(req)
+				if err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.DNSRRLPeerError{NodeID: peerID, Error: err.Error()})
+					mu.Unlock()
+					return
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.DNSRRLPeerError{NodeID: peerID, Error: fmt.Sprintf("HTTP %d", resp.StatusCode)})
+					mu.Unlock()
+					return
+				}
+				var st dns.RRLStats
+				if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&st); err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.DNSRRLPeerError{NodeID: peerID, Error: "decode response: " + err.Error()})
+					mu.Unlock()
+					return
+				}
+				mu.Lock()
+				nodesOut = append(nodesOut, admin.DNSRRLNodeStats{
+					NodeID:  peerID,
+					Enabled: st.Enabled,
+					Dropped: st.Dropped,
+					Slipped: st.Slipped,
+					Allowed: st.Allowed,
+				})
+				mu.Unlock()
+			}(peer.Id, targetURL)
+		}
+		wg.Wait()
+	}
+
+	sort.Slice(nodesOut, func(i, j int) bool {
+		return nodesOut[i].NodeID < nodesOut[j].NodeID
+	})
+	sort.Slice(peerErrors, func(i, j int) bool {
+		return peerErrors[i].NodeID < peerErrors[j].NodeID
+	})
+	return nodesOut, peerErrors
 }
 
 // startClusterRLSync periodically pushes local Shield rate-limit deltas to all
