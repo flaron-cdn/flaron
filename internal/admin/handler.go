@@ -376,9 +376,16 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("PUT /api/v1/settings", h.requireAuth(h.requireAdmin(h.handleUpdateSettings)))
 	mux.HandleFunc("POST /api/v1/settings/rotate-session-key", h.requireAuth(h.requireAdmin(h.handleRotateSessionKey)))
 
-	// Geo-Routing
+	// Geo-Routing & Edge Sovereignty
 	mux.HandleFunc("GET /api/v1/georouting", h.requireAuth(h.requireAdmin(h.handleGetGeoRouting)))
 	mux.HandleFunc("PUT /api/v1/georouting", h.requireAuth(h.requireAdmin(h.handleUpdateGeoRouting)))
+
+	mux.HandleFunc("GET /api/v1/sovereignty/groups", h.requireAuth(h.handleListSovereigntyGroups))
+	mux.HandleFunc("POST /api/v1/sovereignty/groups", h.requireAuth(h.requireAdmin(h.handleCreateSovereigntyGroup)))
+	mux.HandleFunc("GET /api/v1/sovereignty/groups/{id}", h.requireAuth(h.handleGetSovereigntyGroup))
+	mux.HandleFunc("PUT /api/v1/sovereignty/groups/{id}", h.requireAuth(h.requireAdmin(h.handleUpdateSovereigntyGroup)))
+	mux.HandleFunc("DELETE /api/v1/sovereignty/groups/{id}", h.requireAuth(h.requireAdmin(h.handleDeleteSovereigntyGroup)))
+	mux.HandleFunc("POST /api/v1/sovereignty/preview", h.requireAuth(h.handlePreviewSovereignty))
 
 	// Analytics, Security Telemetry, Dynamic Mitigations & Audit
 	mux.HandleFunc("GET /api/v1/analytics", h.requireAuth(h.handleAnalytics))

@@ -31,15 +31,16 @@ type CertStoreManager interface {
 }
 
 type CertResponse struct {
-	Domain        string   `json:"domain"`
-	SANs          []string `json:"sans,omitempty"`
-	NotBefore     string   `json:"not_before,omitempty"`
-	NotAfter      string   `json:"not_after,omitempty"`
-	Fingerprint   string   `json:"fingerprint,omitempty"`
-	Issuer        string   `json:"issuer,omitempty"`
-	Locked        bool     `json:"locked,omitempty"`
-	LockedByNode  string   `json:"locked_by_node,omitempty"`
-	LockExpiresAt string   `json:"lock_expires_at,omitempty"`
+	Domain        string               `json:"domain"`
+	SANs          []string             `json:"sans,omitempty"`
+	NotBefore     string               `json:"not_before,omitempty"`
+	NotAfter      string               `json:"not_after,omitempty"`
+	Fingerprint   string               `json:"fingerprint,omitempty"`
+	Issuer        string               `json:"issuer,omitempty"`
+	Locked        bool                 `json:"locked,omitempty"`
+	LockedByNode  string               `json:"locked_by_node,omitempty"`
+	LockExpiresAt string               `json:"lock_expires_at,omitempty"`
+	KeyResidency  *CertKeyResidencyDTO `json:"key_residency,omitempty"`
 }
 
 type CertUploadRequest struct {
@@ -84,6 +85,7 @@ func (h *Handler) certToResponse(c *pb.CertMetadata) CertResponse {
 		resp.Fingerprint = hex.EncodeToString(c.Sha256Fingerprint)
 	}
 	if h != nil && h.store != nil {
+		resp.KeyResidency = h.certKeyResidency(c.Domain)
 		if lock, ok := h.store.GetRenewalLock(c.Domain); ok {
 			if lock.ExpiresAt == nil || lock.ExpiresAt.AsTime().After(time.Now()) {
 				resp.Locked = true

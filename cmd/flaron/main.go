@@ -807,10 +807,11 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	dnsSetup := setupDNS(node, logger, geoReader, p.healthChecker, p.originCATrust, geoDNSHealthEnabled)
 	dnsSrv := dnsSetup.server
 
-	acmeMgr, err := setupACME(node, logger, cs, nodeID, dataDir, clusterTLS)
+	acmeSetup, err := setupACME(node, logger, cs, nodeID, dataDir, clusterTLS)
 	if err != nil {
 		return err
 	}
+	acmeMgr := acmeSetup.manager
 
 	auditStore, err := audit.Open(filepath.Join(dataDir, "audit.db"), audit.DefaultMaxEntries)
 	if err != nil {
@@ -838,6 +839,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	certMgrAdapter := &certStoreManagerAdapter{
 		store:   cs,
 		node:    node,
+		nodeID:  nodeID,
 		dist:    serveCertDist,
 		logger:  logger.With("component", "cert-manager"),
 		timeout: 10 * time.Second,
@@ -863,6 +865,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		dnsSecondarySyncer: dnsSetup.secondarySyncer,
 		dnsPoolHealth:      &dnsPoolHealthAdapter{mon: dnsSetup.poolHealthMon},
 		dnsRRLFanout:       dnsRRLFanout,
+		acmeLocalChallenge: acmeSetup.localChallenge,
 		clusterRL:          p.clusterRL,
 		isDraining:         p.proxySrv.IsDraining,
 		localPurge:         localPurgeFn,
@@ -880,7 +883,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		adminSrv.mux.Handle("POST /internal/spark/migrate", migrateHandler)
 	}
 
-	nebulaPuller, err := setupNebulaDist(g, ctx, adminSrv.mux, node, nebulaStore, logger, clusterTLS)
+	nebulaPuller, err := setupNebulaDist(g, ctx, adminSrv.mux, node, nodeID, nebulaStore, logger, clusterTLS)
 	if err != nil {
 		return err
 	}
@@ -928,6 +931,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		shieldVerifier:          p.shieldVerifier,
 		responseCache:           p.responseCache,
 		cometMgr:                p.cometMgr,
+		acmeChallengeSetter:     acmeSetup.challengeSetter,
 		probeInjector:           p.probeInjector,
 		analyticsEngine:         p.analyticsEngine,
 		acmeMgr:                 acmeMgr,
@@ -964,6 +968,23 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	}
 	node.FSM().SetGlobalSettingsChangeFunc(reloader.Apply)
 	node.FSM().SetEdgeNodeChangeFunc(reloader.ApplyEdgeNode)
+
+	// Wire active Edge Sovereignty residency reconciliation (scrubs restricted TLS keys
+	// and RAM/Comet caches immediately on startup and on every policy/geo mutation).
+	sovReconciler := newSovereigntyResidencyReconciler(
+		node.Store(),
+		nodeID,
+		cs,
+		p.responseCache,
+		p.cometMgr,
+		logger.With("component", "sovereignty-reconciler"),
+	)
+	sovReconciler.Reconcile()
+	node.FSM().SetSovereigntyChangeFunc(sovReconciler.Trigger)
+	g.Go(func() error {
+		sovReconciler.Run(ctx)
+		return nil
+	})
 
 	p.start(g, ctx, logger)
 	g.Go(func() error { return dnsSrv.Start(ctx) })
@@ -1483,7 +1504,11 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		originTLSInsecureVerify: originTLSInsecure,
 		ipv6EgressCapable:       ipv6EgressCapable,
 	}
-	certProvider := &proxyCertProvider{store: cs}
+	certProvider := &proxyCertProvider{
+		store:       cs,
+		cfgStore:    node.Store(),
+		localNodeID: nodeID,
+	}
 
 	initialAdminHost := strings.TrimSpace(os.Getenv("FLARON_ADMIN_HOST"))
 	if globalSettings != nil && strings.TrimSpace(globalSettings.AdminHost) != "" {
@@ -1500,6 +1525,7 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		Certs:                       certProvider,
 		OriginResolver:              domainStore,
 		OriginCATrust:               originCATrust,
+		Sovereignty:                 node.Store(),
 		AdminHost:                   initialAdminHost,
 		NodeID:                      nodeID,
 		Logger:                      logger.With("component", "proxy"),
@@ -1605,6 +1631,7 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		QuasarResolver: cometQuasar,
 		PeerResolver:   &cometPeerResolver{store: node.Store(), scheme: cometScheme},
 		PeerHTTPClient: peerHTTPClient,
+		Sovereignty:    node.Store(),
 		Logger:         logger.With("component", "comet"),
 	})
 	if err != nil {
@@ -1825,6 +1852,10 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 			Blobs:  nebulaStore,
 			Puller: nebulaPuller,
 			Hits:   nebulaHits,
+			AllowHost: func(domain string) bool {
+				allowed, _ := node.Store().IsNodeIDCompliantForDomain(domain, nodeID)
+				return allowed
+			},
 			Logger: logger.With("component", "nebula"),
 		})
 	}
@@ -1857,6 +1888,7 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		logger.With("component", "pipeline"),
 	)
 	httpsHandler = proxySrv.WithWebSocketRouter(httpsHandler, wsChain)
+	httpsHandler = proxy.SovereigntyMiddleware(node.Store(), nodeID, httpsHandler)
 
 	httpsAddr := envOr("FLARON_HTTPS_ADDR", "0.0.0.0:443")
 	httpAddr := envOr("FLARON_HTTP_ADDR", "0.0.0.0:80")
@@ -2279,12 +2311,24 @@ func setupDNS(node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader,
 	}
 }
 
-func setupACME(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, nodeID, dataDir string, clusterTLS *cluster.TLSConfig) (*acme.Manager, error) {
+type acmeRuntimeSetup struct {
+	manager         *acme.Manager
+	localChallenge  *acme.RaftChallengeProvider
+	challengeSetter acme.ChallengeSetter
+}
+
+func setupACME(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, nodeID, dataDir string, clusterTLS *cluster.TLSConfig) (*acmeRuntimeSetup, error) {
 	httpClient, err := clusterHTTPClient(clusterTLS)
 	if err != nil {
 		return nil, err
 	}
 	certDistributor := acme.NewHTTPDistributor(httpClient)
+
+	localCP := acme.NewRaftChallengeProvider(
+		node,
+		acme.WithZoneResolver(&storeZoneResolver{store: node.Store()}),
+	)
+	relayCP := acme.NewRelayingChallengeProvider(localCP, node, node.LeaderInternalAddress, httpClient)
 
 	// Precedence: Raft GlobalSettings > environment variable fallback.
 	gs := node.Store().GetGlobalSettings()
@@ -2302,11 +2346,7 @@ func setupACME(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, nod
 
 	var certIssuer acme.Issuer
 	if email != "" {
-		cp := acme.NewRaftChallengeProvider(
-			node,
-			acme.WithZoneResolver(&storeZoneResolver{store: node.Store()}),
-		)
-		provider := acme.NewLegoDNSProvider(cp)
+		provider := acme.NewLegoDNSProvider(relayCP)
 		accountKeyPath := envOr("FLARON_ACME_ACCOUNT_KEY_PATH", filepath.Join(dataDir, "acme-account.key"))
 		issuer, err := acme.NewLegoIssuer(acme.LegoIssuerConfig{
 			Email:          email,
@@ -2322,15 +2362,16 @@ func setupACME(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, nod
 			} else {
 				logger.Info("ACME issuer configured (production)", "email", email)
 			}
-			certIssuer = newDomainRoutingACMEIssuer(node, dataDir, email, staging, issuer)
+			certIssuer = newDomainRoutingACMEIssuer(node, dataDir, email, staging, issuer, relayCP)
 		}
 	} else {
 		certIssuer = acme.NewSelfSignedIssuer(365 * 24 * time.Hour)
 	}
 
 	selfSigned := acme.NewSelfSignedIssuer(365 * 24 * time.Hour)
+	peerLister := &raftPeerLister{node: node}
 
-	return acme.NewManager(acme.ManagerConfig{
+	mgr := acme.NewManager(acme.ManagerConfig{
 		NodeID:        nodeID,
 		Raft:          node,
 		CertMeta:      &storeCertMetaReader{store: node.Store()},
@@ -2340,9 +2381,16 @@ func setupACME(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, nod
 		Fallback:      selfSigned,
 		Domains:       &storeDomainLister{store: node.Store()},
 		PeerTransport: certDistributor,
-		PeerLister:    &raftPeerLister{node: node},
+		PeerLister:    peerLister,
+		NamedPeers:    peerLister,
+		Sovereignty:   &storeCertSovereigntyChecker{store: node.Store()},
 		Logger:        logger.With("component", "acme"),
-	}), nil
+	})
+	return &acmeRuntimeSetup{
+		manager:         mgr,
+		localChallenge:  localCP,
+		challengeSetter: relayCP,
+	}, nil
 }
 
 type adminSetup struct {
@@ -2650,7 +2698,18 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		knownNodes,
 	)
 
-	var certHandler http.Handler = cluster.RequireClusterPeerCN(acme.NewCertHandler(cs), knownNodes)
+	var certHandler http.Handler = cluster.RequireClusterPeerCN(
+		acme.NewCertHandler(cs, acme.WithCertSovereignty(extra.nodeID, &storeCertSovereigntyChecker{store: node.Store()})),
+		knownNodes,
+	)
+	var internalDelegatedIssueHandler http.Handler
+	if acmeMgr != nil {
+		internalDelegatedIssueHandler = cluster.RequireClusterPeerCN(acmeMgr.NewDelegatedIssueHandler(), knownNodes)
+	}
+	var internalDNSChallengeHandler http.Handler
+	if extra.acmeLocalChallenge != nil {
+		internalDNSChallengeHandler = cluster.RequireClusterPeerCN(acme.NewDNSChallengeRelayHandler(extra.acmeLocalChallenge, node), knownNodes)
+	}
 	var internalPurgeHandler http.Handler = cluster.RequireClusterPeerCN(
 		cache.NewInternalPurgeHandler(extra.localPurge, extra.localPurgeAll),
 		knownNodes,
@@ -2716,6 +2775,12 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		if internalDNSRRLStatsHandler != nil {
 			internalDNSRRLStatsHandler = pf.SilentDropHTTPMiddleware(internalDNSRRLStatsHandler)
 		}
+		if internalDelegatedIssueHandler != nil {
+			internalDelegatedIssueHandler = pf.SilentDropHTTPMiddleware(internalDelegatedIssueHandler)
+		}
+		if internalDNSChallengeHandler != nil {
+			internalDNSChallengeHandler = pf.SilentDropHTTPMiddleware(internalDNSChallengeHandler)
+		}
 	}
 
 	mux.Handle("/internal/join", joinChain)
@@ -2736,6 +2801,12 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	}
 	if internalDNSRRLStatsHandler != nil {
 		mux.Handle("GET "+internalDNSRRLStatsPath, internalDNSRRLStatsHandler)
+	}
+	if internalDelegatedIssueHandler != nil {
+		mux.Handle("POST "+acme.InternalDelegatedIssuePath, internalDelegatedIssueHandler)
+	}
+	if internalDNSChallengeHandler != nil {
+		mux.Handle("POST "+acme.InternalDNSChallengePath, internalDNSChallengeHandler)
 	}
 	mux.Handle("PUT /certs/{domain}", certHandler)
 	mux.Handle("GET /certs/{domain}", certHandler)
@@ -2881,7 +2952,7 @@ func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.Ser
 // cluster peer CN check, constructs a Puller with an mTLS-configured HTTP
 // client, wires the FSM nebula deployment callback to drive background
 // pulls, and schedules worker pool start/shutdown on the errgroup.
-func setupNebulaDist(g *errgroup.Group, ctx context.Context, mux *http.ServeMux, node *cluster.Node, store *nebulastore.Store, logger *slog.Logger, clusterTLS *cluster.TLSConfig) (*nebuladist.Puller, error) {
+func setupNebulaDist(g *errgroup.Group, ctx context.Context, mux *http.ServeMux, node *cluster.Node, nodeID string, store *nebulastore.Store, logger *slog.Logger, clusterTLS *cluster.TLSConfig) (*nebuladist.Puller, error) {
 	httpClient, err := clusterHTTPClient(clusterTLS)
 	if err != nil {
 		return nil, fmt.Errorf("nebula dist http client: %w", err)
@@ -2890,6 +2961,17 @@ func setupNebulaDist(g *errgroup.Group, ctx context.Context, mux *http.ServeMux,
 	distLogger := logger.With("component", "nebula-dist")
 	puller := nebuladist.New(store, httpClient, node, nebuladist.Options{
 		Logger: distLogger,
+		AllowDeploy: func(d *pb.NebulaDeployment) bool {
+			if d == nil || d.SiteId == "" {
+				return true
+			}
+			eff := node.Store().ResolveEffectiveSovereignty(d.SiteId)
+			if !eff.StrictCacheResidency() {
+				return true
+			}
+			allowed, _ := node.Store().IsNodeIDCompliantForDomain(d.SiteId, nodeID)
+			return allowed
+		},
 	})
 
 	node.FSM().SetNebulaChangeFunc(puller.OnDeploy)

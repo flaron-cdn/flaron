@@ -2,7 +2,7 @@
 // versions:
 // 	protoc-gen-go v1.36.12
 // 	protoc        v7.36.2
-// source: proto/config.proto
+// source: config.proto
 
 package pb
 
@@ -74,6 +74,8 @@ const (
 	EntryType_DNS_TOKEN_UPSERT          EntryType = 46
 	EntryType_DNS_TOKEN_DELETE          EntryType = 47
 	EntryType_DNS_ZONE_SYNC_RECORDS     EntryType = 48
+	EntryType_SOVEREIGNTY_GROUP_UPSERT  EntryType = 49
+	EntryType_SOVEREIGNTY_GROUP_DELETE  EntryType = 50
 )
 
 // Enum value maps for EntryType.
@@ -128,6 +130,8 @@ var (
 		46: "DNS_TOKEN_UPSERT",
 		47: "DNS_TOKEN_DELETE",
 		48: "DNS_ZONE_SYNC_RECORDS",
+		49: "SOVEREIGNTY_GROUP_UPSERT",
+		50: "SOVEREIGNTY_GROUP_DELETE",
 	}
 	EntryType_value = map[string]int32{
 		"ENTRY_TYPE_UNSPECIFIED":    0,
@@ -179,6 +183,8 @@ var (
 		"DNS_TOKEN_UPSERT":          46,
 		"DNS_TOKEN_DELETE":          47,
 		"DNS_ZONE_SYNC_RECORDS":     48,
+		"SOVEREIGNTY_GROUP_UPSERT":  49,
+		"SOVEREIGNTY_GROUP_DELETE":  50,
 	}
 )
 
@@ -193,11 +199,11 @@ func (x EntryType) String() string {
 }
 
 func (EntryType) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[0].Descriptor()
+	return file_config_proto_enumTypes[0].Descriptor()
 }
 
 func (EntryType) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[0]
+	return &file_config_proto_enumTypes[0]
 }
 
 func (x EntryType) Number() protoreflect.EnumNumber {
@@ -206,7 +212,7 @@ func (x EntryType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use EntryType.Descriptor instead.
 func (EntryType) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{0}
+	return file_config_proto_rawDescGZIP(), []int{0}
 }
 
 type TriState int32
@@ -242,11 +248,11 @@ func (x TriState) String() string {
 }
 
 func (TriState) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[1].Descriptor()
+	return file_config_proto_enumTypes[1].Descriptor()
 }
 
 func (TriState) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[1]
+	return &file_config_proto_enumTypes[1]
 }
 
 func (x TriState) Number() protoreflect.EnumNumber {
@@ -255,7 +261,7 @@ func (x TriState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use TriState.Descriptor instead.
 func (TriState) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{1}
+	return file_config_proto_rawDescGZIP(), []int{1}
 }
 
 type OriginTLSVerifyMode int32
@@ -294,11 +300,11 @@ func (x OriginTLSVerifyMode) String() string {
 }
 
 func (OriginTLSVerifyMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[2].Descriptor()
+	return file_config_proto_enumTypes[2].Descriptor()
 }
 
 func (OriginTLSVerifyMode) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[2]
+	return &file_config_proto_enumTypes[2]
 }
 
 func (x OriginTLSVerifyMode) Number() protoreflect.EnumNumber {
@@ -307,7 +313,7 @@ func (x OriginTLSVerifyMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use OriginTLSVerifyMode.Descriptor instead.
 func (OriginTLSVerifyMode) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{2}
+	return file_config_proto_rawDescGZIP(), []int{2}
 }
 
 type OriginCATrustPolicy int32
@@ -346,11 +352,11 @@ func (x OriginCATrustPolicy) String() string {
 }
 
 func (OriginCATrustPolicy) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[3].Descriptor()
+	return file_config_proto_enumTypes[3].Descriptor()
 }
 
 func (OriginCATrustPolicy) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[3]
+	return &file_config_proto_enumTypes[3]
 }
 
 func (x OriginCATrustPolicy) Number() protoreflect.EnumNumber {
@@ -359,7 +365,7 @@ func (x OriginCATrustPolicy) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use OriginCATrustPolicy.Descriptor instead.
 func (OriginCATrustPolicy) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{3}
+	return file_config_proto_rawDescGZIP(), []int{3}
 }
 
 type OriginHTTPProtocol int32
@@ -395,11 +401,11 @@ func (x OriginHTTPProtocol) String() string {
 }
 
 func (OriginHTTPProtocol) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[4].Descriptor()
+	return file_config_proto_enumTypes[4].Descriptor()
 }
 
 func (OriginHTTPProtocol) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[4]
+	return &file_config_proto_enumTypes[4]
 }
 
 func (x OriginHTTPProtocol) Number() protoreflect.EnumNumber {
@@ -408,7 +414,59 @@ func (x OriginHTTPProtocol) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use OriginHTTPProtocol.Descriptor instead.
 func (OriginHTTPProtocol) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{4}
+	return file_config_proto_rawDescGZIP(), []int{4}
+}
+
+type EdgeSovereigntyMode int32
+
+const (
+	EdgeSovereigntyMode_EDGE_SOVEREIGNTY_UNSPECIFIED  EdgeSovereigntyMode = 0 // Inherit from parent tier (Group -> Zone -> Global)
+	EdgeSovereigntyMode_EDGE_SOVEREIGNTY_ALLOW        EdgeSovereigntyMode = 1 // Only PoPs matching countries/continents/node_ids are permitted
+	EdgeSovereigntyMode_EDGE_SOVEREIGNTY_DENY         EdgeSovereigntyMode = 2 // All PoPs except those matching countries/continents/node_ids are permitted
+	EdgeSovereigntyMode_EDGE_SOVEREIGNTY_UNRESTRICTED EdgeSovereigntyMode = 3 // Explicit opt-out (overrides inherited Zone/Global policy)
+)
+
+// Enum value maps for EdgeSovereigntyMode.
+var (
+	EdgeSovereigntyMode_name = map[int32]string{
+		0: "EDGE_SOVEREIGNTY_UNSPECIFIED",
+		1: "EDGE_SOVEREIGNTY_ALLOW",
+		2: "EDGE_SOVEREIGNTY_DENY",
+		3: "EDGE_SOVEREIGNTY_UNRESTRICTED",
+	}
+	EdgeSovereigntyMode_value = map[string]int32{
+		"EDGE_SOVEREIGNTY_UNSPECIFIED":  0,
+		"EDGE_SOVEREIGNTY_ALLOW":        1,
+		"EDGE_SOVEREIGNTY_DENY":         2,
+		"EDGE_SOVEREIGNTY_UNRESTRICTED": 3,
+	}
+)
+
+func (x EdgeSovereigntyMode) Enum() *EdgeSovereigntyMode {
+	p := new(EdgeSovereigntyMode)
+	*p = x
+	return p
+}
+
+func (x EdgeSovereigntyMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (EdgeSovereigntyMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_config_proto_enumTypes[5].Descriptor()
+}
+
+func (EdgeSovereigntyMode) Type() protoreflect.EnumType {
+	return &file_config_proto_enumTypes[5]
+}
+
+func (x EdgeSovereigntyMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use EdgeSovereigntyMode.Descriptor instead.
+func (EdgeSovereigntyMode) EnumDescriptor() ([]byte, []int) {
+	return file_config_proto_rawDescGZIP(), []int{5}
 }
 
 type DNSPoolStrategy int32
@@ -447,11 +505,11 @@ func (x DNSPoolStrategy) String() string {
 }
 
 func (DNSPoolStrategy) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[5].Descriptor()
+	return file_config_proto_enumTypes[6].Descriptor()
 }
 
 func (DNSPoolStrategy) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[5]
+	return &file_config_proto_enumTypes[6]
 }
 
 func (x DNSPoolStrategy) Number() protoreflect.EnumNumber {
@@ -460,7 +518,7 @@ func (x DNSPoolStrategy) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DNSPoolStrategy.Descriptor instead.
 func (DNSPoolStrategy) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{5}
+	return file_config_proto_rawDescGZIP(), []int{6}
 }
 
 type DNSRecordType int32
@@ -538,11 +596,11 @@ func (x DNSRecordType) String() string {
 }
 
 func (DNSRecordType) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[6].Descriptor()
+	return file_config_proto_enumTypes[7].Descriptor()
 }
 
 func (DNSRecordType) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[6]
+	return &file_config_proto_enumTypes[7]
 }
 
 func (x DNSRecordType) Number() protoreflect.EnumNumber {
@@ -551,7 +609,7 @@ func (x DNSRecordType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DNSRecordType.Descriptor instead.
 func (DNSRecordType) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{6}
+	return file_config_proto_rawDescGZIP(), []int{7}
 }
 
 type UserRole int32
@@ -587,11 +645,11 @@ func (x UserRole) String() string {
 }
 
 func (UserRole) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[7].Descriptor()
+	return file_config_proto_enumTypes[8].Descriptor()
 }
 
 func (UserRole) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[7]
+	return &file_config_proto_enumTypes[8]
 }
 
 func (x UserRole) Number() protoreflect.EnumNumber {
@@ -600,7 +658,7 @@ func (x UserRole) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use UserRole.Descriptor instead.
 func (UserRole) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{7}
+	return file_config_proto_rawDescGZIP(), []int{8}
 }
 
 type APIKeyScope int32
@@ -642,11 +700,11 @@ func (x APIKeyScope) String() string {
 }
 
 func (APIKeyScope) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[8].Descriptor()
+	return file_config_proto_enumTypes[9].Descriptor()
 }
 
 func (APIKeyScope) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[8]
+	return &file_config_proto_enumTypes[9]
 }
 
 func (x APIKeyScope) Number() protoreflect.EnumNumber {
@@ -655,7 +713,7 @@ func (x APIKeyScope) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use APIKeyScope.Descriptor instead.
 func (APIKeyScope) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{8}
+	return file_config_proto_rawDescGZIP(), []int{9}
 }
 
 type RetentionState int32
@@ -694,11 +752,11 @@ func (x RetentionState) String() string {
 }
 
 func (RetentionState) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[9].Descriptor()
+	return file_config_proto_enumTypes[10].Descriptor()
 }
 
 func (RetentionState) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[9]
+	return &file_config_proto_enumTypes[10]
 }
 
 func (x RetentionState) Number() protoreflect.EnumNumber {
@@ -707,7 +765,7 @@ func (x RetentionState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RetentionState.Descriptor instead.
 func (RetentionState) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{9}
+	return file_config_proto_rawDescGZIP(), []int{10}
 }
 
 type ReplicationLevel int32
@@ -746,11 +804,11 @@ func (x ReplicationLevel) String() string {
 }
 
 func (ReplicationLevel) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[10].Descriptor()
+	return file_config_proto_enumTypes[11].Descriptor()
 }
 
 func (ReplicationLevel) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[10]
+	return &file_config_proto_enumTypes[11]
 }
 
 func (x ReplicationLevel) Number() protoreflect.EnumNumber {
@@ -759,7 +817,7 @@ func (x ReplicationLevel) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ReplicationLevel.Descriptor instead.
 func (ReplicationLevel) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{10}
+	return file_config_proto_rawDescGZIP(), []int{11}
 }
 
 type RaftLogEntry struct {
@@ -772,7 +830,7 @@ type RaftLogEntry struct {
 
 func (x *RaftLogEntry) Reset() {
 	*x = RaftLogEntry{}
-	mi := &file_proto_config_proto_msgTypes[0]
+	mi := &file_config_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -784,7 +842,7 @@ func (x *RaftLogEntry) String() string {
 func (*RaftLogEntry) ProtoMessage() {}
 
 func (x *RaftLogEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[0]
+	mi := &file_config_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -797,7 +855,7 @@ func (x *RaftLogEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RaftLogEntry.ProtoReflect.Descriptor instead.
 func (*RaftLogEntry) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{0}
+	return file_config_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *RaftLogEntry) GetType() EntryType {
@@ -810,6 +868,190 @@ func (x *RaftLogEntry) GetType() EntryType {
 func (x *RaftLogEntry) GetPayload() []byte {
 	if x != nil {
 		return x.Payload
+	}
+	return nil
+}
+
+type EdgeSovereigntyPolicy struct {
+	state                protoimpl.MessageState `protogen:"open.v1"`
+	Mode                 EdgeSovereigntyMode    `protobuf:"varint,1,opt,name=mode,proto3,enum=flaron.EdgeSovereigntyMode" json:"mode,omitempty"`
+	Countries            []string               `protobuf:"bytes,2,rep,name=countries,proto3" json:"countries,omitempty"`                                                        // ISO-3166 alpha-2 uppercase, e.g. ["DE", "NL"]
+	Continents           []string               `protobuf:"bytes,3,rep,name=continents,proto3" json:"continents,omitempty"`                                                      // AF, AN, AS, EU, NA, OC, SA
+	NodeIds              []string               `protobuf:"bytes,4,rep,name=node_ids,json=nodeIds,proto3" json:"node_ids,omitempty"`                                             // Explicit EdgeNode.id entries
+	StrictCertResidency  bool                   `protobuf:"varint,5,opt,name=strict_cert_residency,json=strictCertResidency,proto3" json:"strict_cert_residency,omitempty"`      // Never distribute TLS private keys to excluded PoPs; purge if present
+	StrictCacheResidency bool                   `protobuf:"varint,6,opt,name=strict_cache_residency,json=strictCacheResidency,proto3" json:"strict_cache_residency,omitempty"`   // Never cache or peer-pull RAM/Comet/Nebula objects on excluded PoPs
+	BlockedHttpStatus    int32                  `protobuf:"varint,7,opt,name=blocked_http_status,json=blockedHttpStatus,proto3" json:"blocked_http_status,omitempty"`            // HTTP status returned on direct hits to excluded PoPs (default: 451)
+	FailClosedUnknownGeo bool                   `protobuf:"varint,8,opt,name=fail_closed_unknown_geo,json=failClosedUnknownGeo,proto3" json:"fail_closed_unknown_geo,omitempty"` // Treat PoPs with blank country/continent as excluded when geo rules apply
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *EdgeSovereigntyPolicy) Reset() {
+	*x = EdgeSovereigntyPolicy{}
+	mi := &file_config_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EdgeSovereigntyPolicy) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EdgeSovereigntyPolicy) ProtoMessage() {}
+
+func (x *EdgeSovereigntyPolicy) ProtoReflect() protoreflect.Message {
+	mi := &file_config_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EdgeSovereigntyPolicy.ProtoReflect.Descriptor instead.
+func (*EdgeSovereigntyPolicy) Descriptor() ([]byte, []int) {
+	return file_config_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *EdgeSovereigntyPolicy) GetMode() EdgeSovereigntyMode {
+	if x != nil {
+		return x.Mode
+	}
+	return EdgeSovereigntyMode_EDGE_SOVEREIGNTY_UNSPECIFIED
+}
+
+func (x *EdgeSovereigntyPolicy) GetCountries() []string {
+	if x != nil {
+		return x.Countries
+	}
+	return nil
+}
+
+func (x *EdgeSovereigntyPolicy) GetContinents() []string {
+	if x != nil {
+		return x.Continents
+	}
+	return nil
+}
+
+func (x *EdgeSovereigntyPolicy) GetNodeIds() []string {
+	if x != nil {
+		return x.NodeIds
+	}
+	return nil
+}
+
+func (x *EdgeSovereigntyPolicy) GetStrictCertResidency() bool {
+	if x != nil {
+		return x.StrictCertResidency
+	}
+	return false
+}
+
+func (x *EdgeSovereigntyPolicy) GetStrictCacheResidency() bool {
+	if x != nil {
+		return x.StrictCacheResidency
+	}
+	return false
+}
+
+func (x *EdgeSovereigntyPolicy) GetBlockedHttpStatus() int32 {
+	if x != nil {
+		return x.BlockedHttpStatus
+	}
+	return 0
+}
+
+func (x *EdgeSovereigntyPolicy) GetFailClosedUnknownGeo() bool {
+	if x != nil {
+		return x.FailClosedUnknownGeo
+	}
+	return false
+}
+
+type SovereigntyPolicyGroup struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Description   string                 `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
+	Policy        *EdgeSovereigntyPolicy `protobuf:"bytes,4,opt,name=policy,proto3" json:"policy,omitempty"`
+	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	UpdatedAt     *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SovereigntyPolicyGroup) Reset() {
+	*x = SovereigntyPolicyGroup{}
+	mi := &file_config_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SovereigntyPolicyGroup) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SovereigntyPolicyGroup) ProtoMessage() {}
+
+func (x *SovereigntyPolicyGroup) ProtoReflect() protoreflect.Message {
+	mi := &file_config_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SovereigntyPolicyGroup.ProtoReflect.Descriptor instead.
+func (*SovereigntyPolicyGroup) Descriptor() ([]byte, []int) {
+	return file_config_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *SovereigntyPolicyGroup) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *SovereigntyPolicyGroup) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *SovereigntyPolicyGroup) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *SovereigntyPolicyGroup) GetPolicy() *EdgeSovereigntyPolicy {
+	if x != nil {
+		return x.Policy
+	}
+	return nil
+}
+
+func (x *SovereigntyPolicyGroup) GetCreatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return nil
+}
+
+func (x *SovereigntyPolicyGroup) GetUpdatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.UpdatedAt
 	}
 	return nil
 }
@@ -829,7 +1071,7 @@ type SecurityHeadersConfig struct {
 
 func (x *SecurityHeadersConfig) Reset() {
 	*x = SecurityHeadersConfig{}
-	mi := &file_proto_config_proto_msgTypes[1]
+	mi := &file_config_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -841,7 +1083,7 @@ func (x *SecurityHeadersConfig) String() string {
 func (*SecurityHeadersConfig) ProtoMessage() {}
 
 func (x *SecurityHeadersConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[1]
+	mi := &file_config_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -854,7 +1096,7 @@ func (x *SecurityHeadersConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SecurityHeadersConfig.ProtoReflect.Descriptor instead.
 func (*SecurityHeadersConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{1}
+	return file_config_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *SecurityHeadersConfig) GetEnabled() TriState {
@@ -943,13 +1185,15 @@ type DomainConfig struct {
 	SecurityHeaders     *SecurityHeadersConfig `protobuf:"bytes,29,opt,name=security_headers,json=securityHeaders,proto3" json:"security_headers,omitempty"`
 	CometProfile        string                 `protobuf:"bytes,30,opt,name=comet_profile,json=cometProfile,proto3" json:"comet_profile,omitempty"`
 	CometPathPrefixes   []string               `protobuf:"bytes,31,rep,name=comet_path_prefixes,json=cometPathPrefixes,proto3" json:"comet_path_prefixes,omitempty"`
+	Sovereignty         *EdgeSovereigntyPolicy `protobuf:"bytes,32,opt,name=sovereignty,proto3" json:"sovereignty,omitempty"`
+	SovereigntyGroupId  string                 `protobuf:"bytes,33,opt,name=sovereignty_group_id,json=sovereigntyGroupId,proto3" json:"sovereignty_group_id,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
 
 func (x *DomainConfig) Reset() {
 	*x = DomainConfig{}
-	mi := &file_proto_config_proto_msgTypes[2]
+	mi := &file_config_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -961,7 +1205,7 @@ func (x *DomainConfig) String() string {
 func (*DomainConfig) ProtoMessage() {}
 
 func (x *DomainConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[2]
+	mi := &file_config_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -974,7 +1218,7 @@ func (x *DomainConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DomainConfig.ProtoReflect.Descriptor instead.
 func (*DomainConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{2}
+	return file_config_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *DomainConfig) GetDomain() string {
@@ -1194,6 +1438,20 @@ func (x *DomainConfig) GetCometPathPrefixes() []string {
 	return nil
 }
 
+func (x *DomainConfig) GetSovereignty() *EdgeSovereigntyPolicy {
+	if x != nil {
+		return x.Sovereignty
+	}
+	return nil
+}
+
+func (x *DomainConfig) GetSovereigntyGroupId() string {
+	if x != nil {
+		return x.SovereigntyGroupId
+	}
+	return ""
+}
+
 type ExtraPort struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Port          int32                  `protobuf:"varint,1,opt,name=port,proto3" json:"port,omitempty"`
@@ -1205,7 +1463,7 @@ type ExtraPort struct {
 
 func (x *ExtraPort) Reset() {
 	*x = ExtraPort{}
-	mi := &file_proto_config_proto_msgTypes[3]
+	mi := &file_config_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1217,7 +1475,7 @@ func (x *ExtraPort) String() string {
 func (*ExtraPort) ProtoMessage() {}
 
 func (x *ExtraPort) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[3]
+	mi := &file_config_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1230,7 +1488,7 @@ func (x *ExtraPort) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExtraPort.ProtoReflect.Descriptor instead.
 func (*ExtraPort) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{3}
+	return file_config_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ExtraPort) GetPort() int32 {
@@ -1266,7 +1524,7 @@ type HealthCheckConfig struct {
 
 func (x *HealthCheckConfig) Reset() {
 	*x = HealthCheckConfig{}
-	mi := &file_proto_config_proto_msgTypes[4]
+	mi := &file_config_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1278,7 +1536,7 @@ func (x *HealthCheckConfig) String() string {
 func (*HealthCheckConfig) ProtoMessage() {}
 
 func (x *HealthCheckConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[4]
+	mi := &file_config_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1291,7 +1549,7 @@ func (x *HealthCheckConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthCheckConfig.ProtoReflect.Descriptor instead.
 func (*HealthCheckConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{4}
+	return file_config_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *HealthCheckConfig) GetPath() string {
@@ -1332,7 +1590,7 @@ type HaloUser struct {
 
 func (x *HaloUser) Reset() {
 	*x = HaloUser{}
-	mi := &file_proto_config_proto_msgTypes[5]
+	mi := &file_config_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1344,7 +1602,7 @@ func (x *HaloUser) String() string {
 func (*HaloUser) ProtoMessage() {}
 
 func (x *HaloUser) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[5]
+	mi := &file_config_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1357,7 +1615,7 @@ func (x *HaloUser) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HaloUser.ProtoReflect.Descriptor instead.
 func (*HaloUser) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{5}
+	return file_config_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *HaloUser) GetUsername() string {
@@ -1388,7 +1646,7 @@ type HaloConfig struct {
 
 func (x *HaloConfig) Reset() {
 	*x = HaloConfig{}
-	mi := &file_proto_config_proto_msgTypes[6]
+	mi := &file_config_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1400,7 +1658,7 @@ func (x *HaloConfig) String() string {
 func (*HaloConfig) ProtoMessage() {}
 
 func (x *HaloConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[6]
+	mi := &file_config_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1413,7 +1671,7 @@ func (x *HaloConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HaloConfig.ProtoReflect.Descriptor instead.
 func (*HaloConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{6}
+	return file_config_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *HaloConfig) GetEnabled() bool {
@@ -1491,7 +1749,7 @@ type ShieldConfig struct {
 
 func (x *ShieldConfig) Reset() {
 	*x = ShieldConfig{}
-	mi := &file_proto_config_proto_msgTypes[7]
+	mi := &file_config_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1503,7 +1761,7 @@ func (x *ShieldConfig) String() string {
 func (*ShieldConfig) ProtoMessage() {}
 
 func (x *ShieldConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[7]
+	mi := &file_config_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1516,7 +1774,7 @@ func (x *ShieldConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShieldConfig.ProtoReflect.Descriptor instead.
 func (*ShieldConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{7}
+	return file_config_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ShieldConfig) GetEnabled() bool {
@@ -1674,7 +1932,7 @@ type ShieldThemeConfig struct {
 
 func (x *ShieldThemeConfig) Reset() {
 	*x = ShieldThemeConfig{}
-	mi := &file_proto_config_proto_msgTypes[8]
+	mi := &file_config_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1686,7 +1944,7 @@ func (x *ShieldThemeConfig) String() string {
 func (*ShieldThemeConfig) ProtoMessage() {}
 
 func (x *ShieldThemeConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[8]
+	mi := &file_config_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1699,7 +1957,7 @@ func (x *ShieldThemeConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShieldThemeConfig.ProtoReflect.Descriptor instead.
 func (*ShieldThemeConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{8}
+	return file_config_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ShieldThemeConfig) GetTitle() string {
@@ -1810,7 +2068,7 @@ type ShieldAsset struct {
 
 func (x *ShieldAsset) Reset() {
 	*x = ShieldAsset{}
-	mi := &file_proto_config_proto_msgTypes[9]
+	mi := &file_config_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1822,7 +2080,7 @@ func (x *ShieldAsset) String() string {
 func (*ShieldAsset) ProtoMessage() {}
 
 func (x *ShieldAsset) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[9]
+	mi := &file_config_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1835,7 +2093,7 @@ func (x *ShieldAsset) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShieldAsset.ProtoReflect.Descriptor instead.
 func (*ShieldAsset) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{9}
+	return file_config_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ShieldAsset) GetContentType() string {
@@ -1867,7 +2125,7 @@ type ShieldAuthConfig struct {
 
 func (x *ShieldAuthConfig) Reset() {
 	*x = ShieldAuthConfig{}
-	mi := &file_proto_config_proto_msgTypes[10]
+	mi := &file_config_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1879,7 +2137,7 @@ func (x *ShieldAuthConfig) String() string {
 func (*ShieldAuthConfig) ProtoMessage() {}
 
 func (x *ShieldAuthConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[10]
+	mi := &file_config_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1892,7 +2150,7 @@ func (x *ShieldAuthConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShieldAuthConfig.ProtoReflect.Descriptor instead.
 func (*ShieldAuthConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{10}
+	return file_config_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ShieldAuthConfig) GetEnabled() bool {
@@ -1973,7 +2231,7 @@ type AuthVerifierRule struct {
 
 func (x *AuthVerifierRule) Reset() {
 	*x = AuthVerifierRule{}
-	mi := &file_proto_config_proto_msgTypes[11]
+	mi := &file_config_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1985,7 +2243,7 @@ func (x *AuthVerifierRule) String() string {
 func (*AuthVerifierRule) ProtoMessage() {}
 
 func (x *AuthVerifierRule) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[11]
+	mi := &file_config_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1998,7 +2256,7 @@ func (x *AuthVerifierRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuthVerifierRule.ProtoReflect.Descriptor instead.
 func (*AuthVerifierRule) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{11}
+	return file_config_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *AuthVerifierRule) GetName() string {
@@ -2145,7 +2403,7 @@ type ShieldRateLimitConfig struct {
 
 func (x *ShieldRateLimitConfig) Reset() {
 	*x = ShieldRateLimitConfig{}
-	mi := &file_proto_config_proto_msgTypes[12]
+	mi := &file_config_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2157,7 +2415,7 @@ func (x *ShieldRateLimitConfig) String() string {
 func (*ShieldRateLimitConfig) ProtoMessage() {}
 
 func (x *ShieldRateLimitConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[12]
+	mi := &file_config_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2170,7 +2428,7 @@ func (x *ShieldRateLimitConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShieldRateLimitConfig.ProtoReflect.Descriptor instead.
 func (*ShieldRateLimitConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{12}
+	return file_config_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ShieldRateLimitConfig) GetEnabled() bool {
@@ -2260,7 +2518,7 @@ type RateLimitTier struct {
 
 func (x *RateLimitTier) Reset() {
 	*x = RateLimitTier{}
-	mi := &file_proto_config_proto_msgTypes[13]
+	mi := &file_config_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2272,7 +2530,7 @@ func (x *RateLimitTier) String() string {
 func (*RateLimitTier) ProtoMessage() {}
 
 func (x *RateLimitTier) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[13]
+	mi := &file_config_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2285,7 +2543,7 @@ func (x *RateLimitTier) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RateLimitTier.ProtoReflect.Descriptor instead.
 func (*RateLimitTier) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{13}
+	return file_config_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *RateLimitTier) GetName() string {
@@ -2370,7 +2628,7 @@ type ShieldPoWConfig struct {
 
 func (x *ShieldPoWConfig) Reset() {
 	*x = ShieldPoWConfig{}
-	mi := &file_proto_config_proto_msgTypes[14]
+	mi := &file_config_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2382,7 +2640,7 @@ func (x *ShieldPoWConfig) String() string {
 func (*ShieldPoWConfig) ProtoMessage() {}
 
 func (x *ShieldPoWConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[14]
+	mi := &file_config_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2395,7 +2653,7 @@ func (x *ShieldPoWConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShieldPoWConfig.ProtoReflect.Descriptor instead.
 func (*ShieldPoWConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{14}
+	return file_config_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *ShieldPoWConfig) GetEnabled() bool {
@@ -2493,7 +2751,7 @@ type MitigationRule struct {
 
 func (x *MitigationRule) Reset() {
 	*x = MitigationRule{}
-	mi := &file_proto_config_proto_msgTypes[15]
+	mi := &file_config_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2505,7 +2763,7 @@ func (x *MitigationRule) String() string {
 func (*MitigationRule) ProtoMessage() {}
 
 func (x *MitigationRule) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[15]
+	mi := &file_config_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2518,7 +2776,7 @@ func (x *MitigationRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MitigationRule.ProtoReflect.Descriptor instead.
 func (*MitigationRule) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{15}
+	return file_config_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *MitigationRule) GetId() string {
@@ -2605,7 +2863,7 @@ type CachePolicyConfig struct {
 
 func (x *CachePolicyConfig) Reset() {
 	*x = CachePolicyConfig{}
-	mi := &file_proto_config_proto_msgTypes[16]
+	mi := &file_config_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2617,7 +2875,7 @@ func (x *CachePolicyConfig) String() string {
 func (*CachePolicyConfig) ProtoMessage() {}
 
 func (x *CachePolicyConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[16]
+	mi := &file_config_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2630,7 +2888,7 @@ func (x *CachePolicyConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CachePolicyConfig.ProtoReflect.Descriptor instead.
 func (*CachePolicyConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{16}
+	return file_config_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *CachePolicyConfig) GetCacheUnauthHtml() bool {
@@ -2686,7 +2944,7 @@ type CachePathRule struct {
 
 func (x *CachePathRule) Reset() {
 	*x = CachePathRule{}
-	mi := &file_proto_config_proto_msgTypes[17]
+	mi := &file_config_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2698,7 +2956,7 @@ func (x *CachePathRule) String() string {
 func (*CachePathRule) ProtoMessage() {}
 
 func (x *CachePathRule) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[17]
+	mi := &file_config_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2711,7 +2969,7 @@ func (x *CachePathRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CachePathRule.ProtoReflect.Descriptor instead.
 func (*CachePathRule) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{17}
+	return file_config_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *CachePathRule) GetPathPrefix() string {
@@ -2762,7 +3020,7 @@ type OriginServer struct {
 
 func (x *OriginServer) Reset() {
 	*x = OriginServer{}
-	mi := &file_proto_config_proto_msgTypes[18]
+	mi := &file_config_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2774,7 +3032,7 @@ func (x *OriginServer) String() string {
 func (*OriginServer) ProtoMessage() {}
 
 func (x *OriginServer) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[18]
+	mi := &file_config_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2787,7 +3045,7 @@ func (x *OriginServer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OriginServer.ProtoReflect.Descriptor instead.
 func (*OriginServer) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{18}
+	return file_config_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *OriginServer) GetName() string {
@@ -2944,13 +3202,15 @@ type ZoneConfig struct {
 	Transfer           *ZoneTransferConfig    `protobuf:"bytes,17,opt,name=transfer,proto3" json:"transfer,omitempty"`
 	Dnssec             *ZoneDNSSECConfig      `protobuf:"bytes,18,opt,name=dnssec,proto3" json:"dnssec,omitempty"`
 	RrlOverride        *DNSRRLConfig          `protobuf:"bytes,19,opt,name=rrl_override,json=rrlOverride,proto3" json:"rrl_override,omitempty"`
+	Sovereignty        *EdgeSovereigntyPolicy `protobuf:"bytes,20,opt,name=sovereignty,proto3" json:"sovereignty,omitempty"`
+	SovereigntyGroupId string                 `protobuf:"bytes,21,opt,name=sovereignty_group_id,json=sovereigntyGroupId,proto3" json:"sovereignty_group_id,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ZoneConfig) Reset() {
 	*x = ZoneConfig{}
-	mi := &file_proto_config_proto_msgTypes[19]
+	mi := &file_config_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2962,7 +3222,7 @@ func (x *ZoneConfig) String() string {
 func (*ZoneConfig) ProtoMessage() {}
 
 func (x *ZoneConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[19]
+	mi := &file_config_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2975,7 +3235,7 @@ func (x *ZoneConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ZoneConfig.ProtoReflect.Descriptor instead.
 func (*ZoneConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{19}
+	return file_config_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ZoneConfig) GetZone() string {
@@ -3111,6 +3371,20 @@ func (x *ZoneConfig) GetRrlOverride() *DNSRRLConfig {
 	return nil
 }
 
+func (x *ZoneConfig) GetSovereignty() *EdgeSovereigntyPolicy {
+	if x != nil {
+		return x.Sovereignty
+	}
+	return nil
+}
+
+func (x *ZoneConfig) GetSovereigntyGroupId() string {
+	if x != nil {
+		return x.SovereigntyGroupId
+	}
+	return ""
+}
+
 type DNSForwardRule struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	Subzone            string                 `protobuf:"bytes,1,opt,name=subzone,proto3" json:"subzone,omitempty"`
@@ -3125,7 +3399,7 @@ type DNSForwardRule struct {
 
 func (x *DNSForwardRule) Reset() {
 	*x = DNSForwardRule{}
-	mi := &file_proto_config_proto_msgTypes[20]
+	mi := &file_config_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3137,7 +3411,7 @@ func (x *DNSForwardRule) String() string {
 func (*DNSForwardRule) ProtoMessage() {}
 
 func (x *DNSForwardRule) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[20]
+	mi := &file_config_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3150,7 +3424,7 @@ func (x *DNSForwardRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DNSForwardRule.ProtoReflect.Descriptor instead.
 func (*DNSForwardRule) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{20}
+	return file_config_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *DNSForwardRule) GetSubzone() string {
@@ -3212,7 +3486,7 @@ type ZoneSecondaryConfig struct {
 
 func (x *ZoneSecondaryConfig) Reset() {
 	*x = ZoneSecondaryConfig{}
-	mi := &file_proto_config_proto_msgTypes[21]
+	mi := &file_config_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3224,7 +3498,7 @@ func (x *ZoneSecondaryConfig) String() string {
 func (*ZoneSecondaryConfig) ProtoMessage() {}
 
 func (x *ZoneSecondaryConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[21]
+	mi := &file_config_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3237,7 +3511,7 @@ func (x *ZoneSecondaryConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ZoneSecondaryConfig.ProtoReflect.Descriptor instead.
 func (*ZoneSecondaryConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{21}
+	return file_config_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *ZoneSecondaryConfig) GetEnabled() bool {
@@ -3316,7 +3590,7 @@ type ZoneTransferConfig struct {
 
 func (x *ZoneTransferConfig) Reset() {
 	*x = ZoneTransferConfig{}
-	mi := &file_proto_config_proto_msgTypes[22]
+	mi := &file_config_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3328,7 +3602,7 @@ func (x *ZoneTransferConfig) String() string {
 func (*ZoneTransferConfig) ProtoMessage() {}
 
 func (x *ZoneTransferConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[22]
+	mi := &file_config_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3341,7 +3615,7 @@ func (x *ZoneTransferConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ZoneTransferConfig.ProtoReflect.Descriptor instead.
 func (*ZoneTransferConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{22}
+	return file_config_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *ZoneTransferConfig) GetEnabled() bool {
@@ -3398,7 +3672,7 @@ type ZoneDNSSECConfig struct {
 
 func (x *ZoneDNSSECConfig) Reset() {
 	*x = ZoneDNSSECConfig{}
-	mi := &file_proto_config_proto_msgTypes[23]
+	mi := &file_config_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3410,7 +3684,7 @@ func (x *ZoneDNSSECConfig) String() string {
 func (*ZoneDNSSECConfig) ProtoMessage() {}
 
 func (x *ZoneDNSSECConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[23]
+	mi := &file_config_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3423,7 +3697,7 @@ func (x *ZoneDNSSECConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ZoneDNSSECConfig.ProtoReflect.Descriptor instead.
 func (*ZoneDNSSECConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{23}
+	return file_config_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *ZoneDNSSECConfig) GetEnabled() bool {
@@ -3519,7 +3793,7 @@ type DNSRRLConfig struct {
 
 func (x *DNSRRLConfig) Reset() {
 	*x = DNSRRLConfig{}
-	mi := &file_proto_config_proto_msgTypes[24]
+	mi := &file_config_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3531,7 +3805,7 @@ func (x *DNSRRLConfig) String() string {
 func (*DNSRRLConfig) ProtoMessage() {}
 
 func (x *DNSRRLConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[24]
+	mi := &file_config_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3544,7 +3818,7 @@ func (x *DNSRRLConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DNSRRLConfig.ProtoReflect.Descriptor instead.
 func (*DNSRRLConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{24}
+	return file_config_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *DNSRRLConfig) GetEnabled() TriState {
@@ -3619,7 +3893,7 @@ type DNSPoolEndpoint struct {
 
 func (x *DNSPoolEndpoint) Reset() {
 	*x = DNSPoolEndpoint{}
-	mi := &file_proto_config_proto_msgTypes[25]
+	mi := &file_config_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3631,7 +3905,7 @@ func (x *DNSPoolEndpoint) String() string {
 func (*DNSPoolEndpoint) ProtoMessage() {}
 
 func (x *DNSPoolEndpoint) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[25]
+	mi := &file_config_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3644,7 +3918,7 @@ func (x *DNSPoolEndpoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DNSPoolEndpoint.ProtoReflect.Descriptor instead.
 func (*DNSPoolEndpoint) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{25}
+	return file_config_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *DNSPoolEndpoint) GetId() string {
@@ -3720,7 +3994,7 @@ type DNSPoolHealthCheck struct {
 
 func (x *DNSPoolHealthCheck) Reset() {
 	*x = DNSPoolHealthCheck{}
-	mi := &file_proto_config_proto_msgTypes[26]
+	mi := &file_config_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3732,7 +4006,7 @@ func (x *DNSPoolHealthCheck) String() string {
 func (*DNSPoolHealthCheck) ProtoMessage() {}
 
 func (x *DNSPoolHealthCheck) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[26]
+	mi := &file_config_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3745,7 +4019,7 @@ func (x *DNSPoolHealthCheck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DNSPoolHealthCheck.ProtoReflect.Descriptor instead.
 func (*DNSPoolHealthCheck) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{26}
+	return file_config_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *DNSPoolHealthCheck) GetProtocol() string {
@@ -3827,7 +4101,7 @@ type DNSPool struct {
 
 func (x *DNSPool) Reset() {
 	*x = DNSPool{}
-	mi := &file_proto_config_proto_msgTypes[27]
+	mi := &file_config_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3839,7 +4113,7 @@ func (x *DNSPool) String() string {
 func (*DNSPool) ProtoMessage() {}
 
 func (x *DNSPool) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[27]
+	mi := &file_config_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3852,7 +4126,7 @@ func (x *DNSPool) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DNSPool.ProtoReflect.Descriptor instead.
 func (*DNSPool) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{27}
+	return file_config_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *DNSPool) GetName() string {
@@ -3932,7 +4206,7 @@ type DNSToken struct {
 
 func (x *DNSToken) Reset() {
 	*x = DNSToken{}
-	mi := &file_proto_config_proto_msgTypes[28]
+	mi := &file_config_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3944,7 +4218,7 @@ func (x *DNSToken) String() string {
 func (*DNSToken) ProtoMessage() {}
 
 func (x *DNSToken) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[28]
+	mi := &file_config_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3957,7 +4231,7 @@ func (x *DNSToken) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DNSToken.ProtoReflect.Descriptor instead.
 func (*DNSToken) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{28}
+	return file_config_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *DNSToken) GetId() string {
@@ -4064,7 +4338,7 @@ type DNSZoneSyncPayload struct {
 
 func (x *DNSZoneSyncPayload) Reset() {
 	*x = DNSZoneSyncPayload{}
-	mi := &file_proto_config_proto_msgTypes[29]
+	mi := &file_config_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4076,7 +4350,7 @@ func (x *DNSZoneSyncPayload) String() string {
 func (*DNSZoneSyncPayload) ProtoMessage() {}
 
 func (x *DNSZoneSyncPayload) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[29]
+	mi := &file_config_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4089,7 +4363,7 @@ func (x *DNSZoneSyncPayload) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DNSZoneSyncPayload.ProtoReflect.Descriptor instead.
 func (*DNSZoneSyncPayload) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{29}
+	return file_config_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *DNSZoneSyncPayload) GetZone() string {
@@ -4137,7 +4411,7 @@ type NameserverGroup struct {
 
 func (x *NameserverGroup) Reset() {
 	*x = NameserverGroup{}
-	mi := &file_proto_config_proto_msgTypes[30]
+	mi := &file_config_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4149,7 +4423,7 @@ func (x *NameserverGroup) String() string {
 func (*NameserverGroup) ProtoMessage() {}
 
 func (x *NameserverGroup) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[30]
+	mi := &file_config_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4162,7 +4436,7 @@ func (x *NameserverGroup) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NameserverGroup.ProtoReflect.Descriptor instead.
 func (*NameserverGroup) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{30}
+	return file_config_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *NameserverGroup) GetName() string {
@@ -4202,7 +4476,7 @@ type DNSRecord struct {
 
 func (x *DNSRecord) Reset() {
 	*x = DNSRecord{}
-	mi := &file_proto_config_proto_msgTypes[31]
+	mi := &file_config_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4214,7 +4488,7 @@ func (x *DNSRecord) String() string {
 func (*DNSRecord) ProtoMessage() {}
 
 func (x *DNSRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[31]
+	mi := &file_config_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4227,7 +4501,7 @@ func (x *DNSRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DNSRecord.ProtoReflect.Descriptor instead.
 func (*DNSRecord) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{31}
+	return file_config_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *DNSRecord) GetZone() string {
@@ -4400,7 +4674,7 @@ type CAARecord struct {
 
 func (x *CAARecord) Reset() {
 	*x = CAARecord{}
-	mi := &file_proto_config_proto_msgTypes[32]
+	mi := &file_config_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4412,7 +4686,7 @@ func (x *CAARecord) String() string {
 func (*CAARecord) ProtoMessage() {}
 
 func (x *CAARecord) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[32]
+	mi := &file_config_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4425,7 +4699,7 @@ func (x *CAARecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CAARecord.ProtoReflect.Descriptor instead.
 func (*CAARecord) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{32}
+	return file_config_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *CAARecord) GetFlags() uint32 {
@@ -4460,7 +4734,7 @@ type SVCBRecord struct {
 
 func (x *SVCBRecord) Reset() {
 	*x = SVCBRecord{}
-	mi := &file_proto_config_proto_msgTypes[33]
+	mi := &file_config_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4472,7 +4746,7 @@ func (x *SVCBRecord) String() string {
 func (*SVCBRecord) ProtoMessage() {}
 
 func (x *SVCBRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[33]
+	mi := &file_config_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4485,7 +4759,7 @@ func (x *SVCBRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SVCBRecord.ProtoReflect.Descriptor instead.
 func (*SVCBRecord) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{33}
+	return file_config_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *SVCBRecord) GetPriority() uint32 {
@@ -4521,7 +4795,7 @@ type TLSARecord struct {
 
 func (x *TLSARecord) Reset() {
 	*x = TLSARecord{}
-	mi := &file_proto_config_proto_msgTypes[34]
+	mi := &file_config_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4533,7 +4807,7 @@ func (x *TLSARecord) String() string {
 func (*TLSARecord) ProtoMessage() {}
 
 func (x *TLSARecord) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[34]
+	mi := &file_config_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4546,7 +4820,7 @@ func (x *TLSARecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TLSARecord.ProtoReflect.Descriptor instead.
 func (*TLSARecord) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{34}
+	return file_config_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *TLSARecord) GetUsage() uint32 {
@@ -4588,7 +4862,7 @@ type SSHFPRecord struct {
 
 func (x *SSHFPRecord) Reset() {
 	*x = SSHFPRecord{}
-	mi := &file_proto_config_proto_msgTypes[35]
+	mi := &file_config_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4600,7 +4874,7 @@ func (x *SSHFPRecord) String() string {
 func (*SSHFPRecord) ProtoMessage() {}
 
 func (x *SSHFPRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[35]
+	mi := &file_config_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4613,7 +4887,7 @@ func (x *SSHFPRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SSHFPRecord.ProtoReflect.Descriptor instead.
 func (*SSHFPRecord) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{35}
+	return file_config_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *SSHFPRecord) GetAlgorithm() uint32 {
@@ -4649,7 +4923,7 @@ type DNSRecordUpdate struct {
 
 func (x *DNSRecordUpdate) Reset() {
 	*x = DNSRecordUpdate{}
-	mi := &file_proto_config_proto_msgTypes[36]
+	mi := &file_config_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4661,7 +4935,7 @@ func (x *DNSRecordUpdate) String() string {
 func (*DNSRecordUpdate) ProtoMessage() {}
 
 func (x *DNSRecordUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[36]
+	mi := &file_config_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4674,7 +4948,7 @@ func (x *DNSRecordUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DNSRecordUpdate.ProtoReflect.Descriptor instead.
 func (*DNSRecordUpdate) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{36}
+	return file_config_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *DNSRecordUpdate) GetOldRecord() *DNSRecord {
@@ -4701,7 +4975,7 @@ type MXRecord struct {
 
 func (x *MXRecord) Reset() {
 	*x = MXRecord{}
-	mi := &file_proto_config_proto_msgTypes[37]
+	mi := &file_config_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4713,7 +4987,7 @@ func (x *MXRecord) String() string {
 func (*MXRecord) ProtoMessage() {}
 
 func (x *MXRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[37]
+	mi := &file_config_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4726,7 +5000,7 @@ func (x *MXRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MXRecord.ProtoReflect.Descriptor instead.
 func (*MXRecord) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{37}
+	return file_config_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *MXRecord) GetPriority() uint32 {
@@ -4755,7 +5029,7 @@ type SRVRecord struct {
 
 func (x *SRVRecord) Reset() {
 	*x = SRVRecord{}
-	mi := &file_proto_config_proto_msgTypes[38]
+	mi := &file_config_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4767,7 +5041,7 @@ func (x *SRVRecord) String() string {
 func (*SRVRecord) ProtoMessage() {}
 
 func (x *SRVRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[38]
+	mi := &file_config_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4780,7 +5054,7 @@ func (x *SRVRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SRVRecord.ProtoReflect.Descriptor instead.
 func (*SRVRecord) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{38}
+	return file_config_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *SRVRecord) GetPriority() uint32 {
@@ -4821,7 +5095,7 @@ type DYNARecord struct {
 
 func (x *DYNARecord) Reset() {
 	*x = DYNARecord{}
-	mi := &file_proto_config_proto_msgTypes[39]
+	mi := &file_config_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4833,7 +5107,7 @@ func (x *DYNARecord) String() string {
 func (*DYNARecord) ProtoMessage() {}
 
 func (x *DYNARecord) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[39]
+	mi := &file_config_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4846,7 +5120,7 @@ func (x *DYNARecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DYNARecord.ProtoReflect.Descriptor instead.
 func (*DYNARecord) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{39}
+	return file_config_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *DYNARecord) GetTargets() []*GeoTarget {
@@ -4875,7 +5149,7 @@ type GeoTarget struct {
 
 func (x *GeoTarget) Reset() {
 	*x = GeoTarget{}
-	mi := &file_proto_config_proto_msgTypes[40]
+	mi := &file_config_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4887,7 +5161,7 @@ func (x *GeoTarget) String() string {
 func (*GeoTarget) ProtoMessage() {}
 
 func (x *GeoTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[40]
+	mi := &file_config_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4900,7 +5174,7 @@ func (x *GeoTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GeoTarget.ProtoReflect.Descriptor instead.
 func (*GeoTarget) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{40}
+	return file_config_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *GeoTarget) GetDatacenter() string {
@@ -4965,7 +5239,7 @@ type EdgeNode struct {
 
 func (x *EdgeNode) Reset() {
 	*x = EdgeNode{}
-	mi := &file_proto_config_proto_msgTypes[41]
+	mi := &file_config_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4977,7 +5251,7 @@ func (x *EdgeNode) String() string {
 func (*EdgeNode) ProtoMessage() {}
 
 func (x *EdgeNode) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[41]
+	mi := &file_config_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4990,7 +5264,7 @@ func (x *EdgeNode) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EdgeNode.ProtoReflect.Descriptor instead.
 func (*EdgeNode) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{41}
+	return file_config_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *EdgeNode) GetId() string {
@@ -5168,7 +5442,7 @@ type CertMetadata struct {
 
 func (x *CertMetadata) Reset() {
 	*x = CertMetadata{}
-	mi := &file_proto_config_proto_msgTypes[42]
+	mi := &file_config_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5180,7 +5454,7 @@ func (x *CertMetadata) String() string {
 func (*CertMetadata) ProtoMessage() {}
 
 func (x *CertMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[42]
+	mi := &file_config_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5193,7 +5467,7 @@ func (x *CertMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CertMetadata.ProtoReflect.Descriptor instead.
 func (*CertMetadata) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{42}
+	return file_config_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *CertMetadata) GetDomain() string {
@@ -5250,7 +5524,7 @@ type CertRenewalLock struct {
 
 func (x *CertRenewalLock) Reset() {
 	*x = CertRenewalLock{}
-	mi := &file_proto_config_proto_msgTypes[43]
+	mi := &file_config_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5262,7 +5536,7 @@ func (x *CertRenewalLock) String() string {
 func (*CertRenewalLock) ProtoMessage() {}
 
 func (x *CertRenewalLock) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[43]
+	mi := &file_config_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5275,7 +5549,7 @@ func (x *CertRenewalLock) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CertRenewalLock.ProtoReflect.Descriptor instead.
 func (*CertRenewalLock) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{43}
+	return file_config_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *CertRenewalLock) GetDomain() string {
@@ -5316,7 +5590,7 @@ type GeoRoutingConfig struct {
 
 func (x *GeoRoutingConfig) Reset() {
 	*x = GeoRoutingConfig{}
-	mi := &file_proto_config_proto_msgTypes[44]
+	mi := &file_config_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5328,7 +5602,7 @@ func (x *GeoRoutingConfig) String() string {
 func (*GeoRoutingConfig) ProtoMessage() {}
 
 func (x *GeoRoutingConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[44]
+	mi := &file_config_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5341,7 +5615,7 @@ func (x *GeoRoutingConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GeoRoutingConfig.ProtoReflect.Descriptor instead.
 func (*GeoRoutingConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{44}
+	return file_config_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *GeoRoutingConfig) GetRules() []*GeoRoutingRule {
@@ -5370,7 +5644,7 @@ type GeoRoutingRule struct {
 
 func (x *GeoRoutingRule) Reset() {
 	*x = GeoRoutingRule{}
-	mi := &file_proto_config_proto_msgTypes[45]
+	mi := &file_config_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5382,7 +5656,7 @@ func (x *GeoRoutingRule) String() string {
 func (*GeoRoutingRule) ProtoMessage() {}
 
 func (x *GeoRoutingRule) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[45]
+	mi := &file_config_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5395,7 +5669,7 @@ func (x *GeoRoutingRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GeoRoutingRule.ProtoReflect.Descriptor instead.
 func (*GeoRoutingRule) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{45}
+	return file_config_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *GeoRoutingRule) GetContinent() string {
@@ -5439,7 +5713,7 @@ type WAFConfig struct {
 
 func (x *WAFConfig) Reset() {
 	*x = WAFConfig{}
-	mi := &file_proto_config_proto_msgTypes[46]
+	mi := &file_config_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5451,7 +5725,7 @@ func (x *WAFConfig) String() string {
 func (*WAFConfig) ProtoMessage() {}
 
 func (x *WAFConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[46]
+	mi := &file_config_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5464,7 +5738,7 @@ func (x *WAFConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WAFConfig.ProtoReflect.Descriptor instead.
 func (*WAFConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{46}
+	return file_config_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *WAFConfig) GetGlobalEnabled() bool {
@@ -5513,7 +5787,7 @@ type WAFExclusion struct {
 
 func (x *WAFExclusion) Reset() {
 	*x = WAFExclusion{}
-	mi := &file_proto_config_proto_msgTypes[47]
+	mi := &file_config_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5525,7 +5799,7 @@ func (x *WAFExclusion) String() string {
 func (*WAFExclusion) ProtoMessage() {}
 
 func (x *WAFExclusion) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[47]
+	mi := &file_config_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5538,7 +5812,7 @@ func (x *WAFExclusion) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WAFExclusion.ProtoReflect.Descriptor instead.
 func (*WAFExclusion) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{47}
+	return file_config_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *WAFExclusion) GetDomain() string {
@@ -5576,7 +5850,7 @@ type User struct {
 
 func (x *User) Reset() {
 	*x = User{}
-	mi := &file_proto_config_proto_msgTypes[48]
+	mi := &file_config_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5588,7 +5862,7 @@ func (x *User) String() string {
 func (*User) ProtoMessage() {}
 
 func (x *User) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[48]
+	mi := &file_config_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5601,7 +5875,7 @@ func (x *User) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use User.ProtoReflect.Descriptor instead.
 func (*User) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{48}
+	return file_config_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *User) GetUsername() string {
@@ -5664,7 +5938,7 @@ type APIKey struct {
 
 func (x *APIKey) Reset() {
 	*x = APIKey{}
-	mi := &file_proto_config_proto_msgTypes[49]
+	mi := &file_config_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5676,7 +5950,7 @@ func (x *APIKey) String() string {
 func (*APIKey) ProtoMessage() {}
 
 func (x *APIKey) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[49]
+	mi := &file_config_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5689,7 +5963,7 @@ func (x *APIKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use APIKey.ProtoReflect.Descriptor instead.
 func (*APIKey) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{49}
+	return file_config_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *APIKey) GetKeyId() string {
@@ -5789,13 +6063,14 @@ type GlobalSettings struct {
 	ProbeInjectEnabled           TriState               `protobuf:"varint,23,opt,name=probe_inject_enabled,json=probeInjectEnabled,proto3,enum=flaron.TriState" json:"probe_inject_enabled,omitempty"`
 	DefaultCometCacheMaxBytes    int64                  `protobuf:"varint,24,opt,name=default_comet_cache_max_bytes,json=defaultCometCacheMaxBytes,proto3" json:"default_comet_cache_max_bytes,omitempty"`
 	DnsRrl                       *DNSRRLConfig          `protobuf:"bytes,25,opt,name=dns_rrl,json=dnsRrl,proto3" json:"dns_rrl,omitempty"`
+	DefaultSovereignty           *EdgeSovereigntyPolicy `protobuf:"bytes,26,opt,name=default_sovereignty,json=defaultSovereignty,proto3" json:"default_sovereignty,omitempty"`
 	unknownFields                protoimpl.UnknownFields
 	sizeCache                    protoimpl.SizeCache
 }
 
 func (x *GlobalSettings) Reset() {
 	*x = GlobalSettings{}
-	mi := &file_proto_config_proto_msgTypes[50]
+	mi := &file_config_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5807,7 +6082,7 @@ func (x *GlobalSettings) String() string {
 func (*GlobalSettings) ProtoMessage() {}
 
 func (x *GlobalSettings) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[50]
+	mi := &file_config_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5820,7 +6095,7 @@ func (x *GlobalSettings) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GlobalSettings.ProtoReflect.Descriptor instead.
 func (*GlobalSettings) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{50}
+	return file_config_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *GlobalSettings) GetAdminEmail() string {
@@ -5998,6 +6273,13 @@ func (x *GlobalSettings) GetDnsRrl() *DNSRRLConfig {
 	return nil
 }
 
+func (x *GlobalSettings) GetDefaultSovereignty() *EdgeSovereigntyPolicy {
+	if x != nil {
+		return x.DefaultSovereignty
+	}
+	return nil
+}
+
 type AuroraCondition struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Field         string                 `protobuf:"bytes,1,opt,name=field,proto3" json:"field,omitempty"`
@@ -6010,7 +6292,7 @@ type AuroraCondition struct {
 
 func (x *AuroraCondition) Reset() {
 	*x = AuroraCondition{}
-	mi := &file_proto_config_proto_msgTypes[51]
+	mi := &file_config_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6022,7 +6304,7 @@ func (x *AuroraCondition) String() string {
 func (*AuroraCondition) ProtoMessage() {}
 
 func (x *AuroraCondition) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[51]
+	mi := &file_config_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6035,7 +6317,7 @@ func (x *AuroraCondition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuroraCondition.ProtoReflect.Descriptor instead.
 func (*AuroraCondition) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{51}
+	return file_config_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *AuroraCondition) GetField() string {
@@ -6095,7 +6377,7 @@ type AuroraAction struct {
 
 func (x *AuroraAction) Reset() {
 	*x = AuroraAction{}
-	mi := &file_proto_config_proto_msgTypes[52]
+	mi := &file_config_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6107,7 +6389,7 @@ func (x *AuroraAction) String() string {
 func (*AuroraAction) ProtoMessage() {}
 
 func (x *AuroraAction) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[52]
+	mi := &file_config_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6120,7 +6402,7 @@ func (x *AuroraAction) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuroraAction.ProtoReflect.Descriptor instead.
 func (*AuroraAction) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{52}
+	return file_config_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *AuroraAction) GetType() string {
@@ -6249,7 +6531,7 @@ type AuroraRule struct {
 
 func (x *AuroraRule) Reset() {
 	*x = AuroraRule{}
-	mi := &file_proto_config_proto_msgTypes[53]
+	mi := &file_config_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6261,7 +6543,7 @@ func (x *AuroraRule) String() string {
 func (*AuroraRule) ProtoMessage() {}
 
 func (x *AuroraRule) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[53]
+	mi := &file_config_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6274,7 +6556,7 @@ func (x *AuroraRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuroraRule.ProtoReflect.Descriptor instead.
 func (*AuroraRule) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{53}
+	return file_config_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *AuroraRule) GetId() string {
@@ -6329,7 +6611,7 @@ type AuroraRuleSet struct {
 
 func (x *AuroraRuleSet) Reset() {
 	*x = AuroraRuleSet{}
-	mi := &file_proto_config_proto_msgTypes[54]
+	mi := &file_config_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6341,7 +6623,7 @@ func (x *AuroraRuleSet) String() string {
 func (*AuroraRuleSet) ProtoMessage() {}
 
 func (x *AuroraRuleSet) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[54]
+	mi := &file_config_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6354,7 +6636,7 @@ func (x *AuroraRuleSet) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuroraRuleSet.ProtoReflect.Descriptor instead.
 func (*AuroraRuleSet) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{54}
+	return file_config_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *AuroraRuleSet) GetDomain() string {
@@ -6383,7 +6665,7 @@ type AuroraMapEntry struct {
 
 func (x *AuroraMapEntry) Reset() {
 	*x = AuroraMapEntry{}
-	mi := &file_proto_config_proto_msgTypes[55]
+	mi := &file_config_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6395,7 +6677,7 @@ func (x *AuroraMapEntry) String() string {
 func (*AuroraMapEntry) ProtoMessage() {}
 
 func (x *AuroraMapEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[55]
+	mi := &file_config_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6408,7 +6690,7 @@ func (x *AuroraMapEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuroraMapEntry.ProtoReflect.Descriptor instead.
 func (*AuroraMapEntry) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{55}
+	return file_config_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *AuroraMapEntry) GetId() string {
@@ -6467,7 +6749,7 @@ type FlareConfig struct {
 
 func (x *FlareConfig) Reset() {
 	*x = FlareConfig{}
-	mi := &file_proto_config_proto_msgTypes[56]
+	mi := &file_config_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6479,7 +6761,7 @@ func (x *FlareConfig) String() string {
 func (*FlareConfig) ProtoMessage() {}
 
 func (x *FlareConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[56]
+	mi := &file_config_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6492,7 +6774,7 @@ func (x *FlareConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlareConfig.ProtoReflect.Descriptor instead.
 func (*FlareConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{56}
+	return file_config_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *FlareConfig) GetId() string {
@@ -6639,7 +6921,7 @@ type FlareRoute struct {
 
 func (x *FlareRoute) Reset() {
 	*x = FlareRoute{}
-	mi := &file_proto_config_proto_msgTypes[57]
+	mi := &file_config_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6651,7 +6933,7 @@ func (x *FlareRoute) String() string {
 func (*FlareRoute) ProtoMessage() {}
 
 func (x *FlareRoute) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[57]
+	mi := &file_config_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6664,7 +6946,7 @@ func (x *FlareRoute) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlareRoute.ProtoReflect.Descriptor instead.
 func (*FlareRoute) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{57}
+	return file_config_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *FlareRoute) GetPath() string {
@@ -6713,7 +6995,7 @@ type FlareResourceLimits struct {
 
 func (x *FlareResourceLimits) Reset() {
 	*x = FlareResourceLimits{}
-	mi := &file_proto_config_proto_msgTypes[58]
+	mi := &file_config_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6725,7 +7007,7 @@ func (x *FlareResourceLimits) String() string {
 func (*FlareResourceLimits) ProtoMessage() {}
 
 func (x *FlareResourceLimits) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[58]
+	mi := &file_config_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6738,7 +7020,7 @@ func (x *FlareResourceLimits) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlareResourceLimits.ProtoReflect.Descriptor instead.
 func (*FlareResourceLimits) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{58}
+	return file_config_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *FlareResourceLimits) GetMaxMemoryBytes() int64 {
@@ -6867,7 +7149,7 @@ type NebulaConfig struct {
 
 func (x *NebulaConfig) Reset() {
 	*x = NebulaConfig{}
-	mi := &file_proto_config_proto_msgTypes[59]
+	mi := &file_config_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6879,7 +7161,7 @@ func (x *NebulaConfig) String() string {
 func (*NebulaConfig) ProtoMessage() {}
 
 func (x *NebulaConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[59]
+	mi := &file_config_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6892,7 +7174,7 @@ func (x *NebulaConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NebulaConfig.ProtoReflect.Descriptor instead.
 func (*NebulaConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{59}
+	return file_config_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *NebulaConfig) GetEnabled() bool {
@@ -6951,7 +7233,7 @@ type NebulaFile struct {
 
 func (x *NebulaFile) Reset() {
 	*x = NebulaFile{}
-	mi := &file_proto_config_proto_msgTypes[60]
+	mi := &file_config_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6963,7 +7245,7 @@ func (x *NebulaFile) String() string {
 func (*NebulaFile) ProtoMessage() {}
 
 func (x *NebulaFile) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[60]
+	mi := &file_config_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6976,7 +7258,7 @@ func (x *NebulaFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NebulaFile.ProtoReflect.Descriptor instead.
 func (*NebulaFile) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{60}
+	return file_config_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *NebulaFile) GetRequestPath() string {
@@ -7038,7 +7320,7 @@ type NebulaDeployment struct {
 
 func (x *NebulaDeployment) Reset() {
 	*x = NebulaDeployment{}
-	mi := &file_proto_config_proto_msgTypes[61]
+	mi := &file_config_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7050,7 +7332,7 @@ func (x *NebulaDeployment) String() string {
 func (*NebulaDeployment) ProtoMessage() {}
 
 func (x *NebulaDeployment) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[61]
+	mi := &file_config_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7063,7 +7345,7 @@ func (x *NebulaDeployment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NebulaDeployment.ProtoReflect.Descriptor instead.
 func (*NebulaDeployment) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{61}
+	return file_config_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *NebulaDeployment) GetManifestHash() string {
@@ -7142,7 +7424,7 @@ type NebulaRetentionEntry struct {
 
 func (x *NebulaRetentionEntry) Reset() {
 	*x = NebulaRetentionEntry{}
-	mi := &file_proto_config_proto_msgTypes[62]
+	mi := &file_config_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7154,7 +7436,7 @@ func (x *NebulaRetentionEntry) String() string {
 func (*NebulaRetentionEntry) ProtoMessage() {}
 
 func (x *NebulaRetentionEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[62]
+	mi := &file_config_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7167,7 +7449,7 @@ func (x *NebulaRetentionEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NebulaRetentionEntry.ProtoReflect.Descriptor instead.
 func (*NebulaRetentionEntry) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{62}
+	return file_config_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *NebulaRetentionEntry) GetContentHash() string {
@@ -7217,7 +7499,7 @@ type NebulaSiteRetention struct {
 
 func (x *NebulaSiteRetention) Reset() {
 	*x = NebulaSiteRetention{}
-	mi := &file_proto_config_proto_msgTypes[63]
+	mi := &file_config_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7229,7 +7511,7 @@ func (x *NebulaSiteRetention) String() string {
 func (*NebulaSiteRetention) ProtoMessage() {}
 
 func (x *NebulaSiteRetention) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[63]
+	mi := &file_config_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7242,7 +7524,7 @@ func (x *NebulaSiteRetention) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NebulaSiteRetention.ProtoReflect.Descriptor instead.
 func (*NebulaSiteRetention) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{63}
+	return file_config_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *NebulaSiteRetention) GetSiteId() string {
@@ -7283,7 +7565,7 @@ type ReplicationPolicy struct {
 
 func (x *ReplicationPolicy) Reset() {
 	*x = ReplicationPolicy{}
-	mi := &file_proto_config_proto_msgTypes[64]
+	mi := &file_config_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7295,7 +7577,7 @@ func (x *ReplicationPolicy) String() string {
 func (*ReplicationPolicy) ProtoMessage() {}
 
 func (x *ReplicationPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[64]
+	mi := &file_config_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7308,7 +7590,7 @@ func (x *ReplicationPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicationPolicy.ProtoReflect.Descriptor instead.
 func (*ReplicationPolicy) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{64}
+	return file_config_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *ReplicationPolicy) GetLevel() ReplicationLevel {
@@ -7338,7 +7620,7 @@ type BackendCredential struct {
 
 func (x *BackendCredential) Reset() {
 	*x = BackendCredential{}
-	mi := &file_proto_config_proto_msgTypes[65]
+	mi := &file_config_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7350,7 +7632,7 @@ func (x *BackendCredential) String() string {
 func (*BackendCredential) ProtoMessage() {}
 
 func (x *BackendCredential) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[65]
+	mi := &file_config_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7363,7 +7645,7 @@ func (x *BackendCredential) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackendCredential.ProtoReflect.Descriptor instead.
 func (*BackendCredential) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{65}
+	return file_config_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *BackendCredential) GetAccessKeyId() string {
@@ -7396,7 +7678,7 @@ type QuasarInternalBackend struct {
 
 func (x *QuasarInternalBackend) Reset() {
 	*x = QuasarInternalBackend{}
-	mi := &file_proto_config_proto_msgTypes[66]
+	mi := &file_config_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7408,7 +7690,7 @@ func (x *QuasarInternalBackend) String() string {
 func (*QuasarInternalBackend) ProtoMessage() {}
 
 func (x *QuasarInternalBackend) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[66]
+	mi := &file_config_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7421,7 +7703,7 @@ func (x *QuasarInternalBackend) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuasarInternalBackend.ProtoReflect.Descriptor instead.
 func (*QuasarInternalBackend) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{66}
+	return file_config_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *QuasarInternalBackend) GetNodeIds() []string {
@@ -7441,7 +7723,7 @@ type WebDAVBackend struct {
 
 func (x *WebDAVBackend) Reset() {
 	*x = WebDAVBackend{}
-	mi := &file_proto_config_proto_msgTypes[67]
+	mi := &file_config_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7453,7 +7735,7 @@ func (x *WebDAVBackend) String() string {
 func (*WebDAVBackend) ProtoMessage() {}
 
 func (x *WebDAVBackend) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[67]
+	mi := &file_config_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7466,7 +7748,7 @@ func (x *WebDAVBackend) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WebDAVBackend.ProtoReflect.Descriptor instead.
 func (*WebDAVBackend) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{67}
+	return file_config_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *WebDAVBackend) GetUrl() string {
@@ -7496,7 +7778,7 @@ type S3CompatBackend struct {
 
 func (x *S3CompatBackend) Reset() {
 	*x = S3CompatBackend{}
-	mi := &file_proto_config_proto_msgTypes[68]
+	mi := &file_config_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7508,7 +7790,7 @@ func (x *S3CompatBackend) String() string {
 func (*S3CompatBackend) ProtoMessage() {}
 
 func (x *S3CompatBackend) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[68]
+	mi := &file_config_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7521,7 +7803,7 @@ func (x *S3CompatBackend) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use S3CompatBackend.ProtoReflect.Descriptor instead.
 func (*S3CompatBackend) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{68}
+	return file_config_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *S3CompatBackend) GetEndpoint() string {
@@ -7580,7 +7862,7 @@ type BucketConfig struct {
 
 func (x *BucketConfig) Reset() {
 	*x = BucketConfig{}
-	mi := &file_proto_config_proto_msgTypes[69]
+	mi := &file_config_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7592,7 +7874,7 @@ func (x *BucketConfig) String() string {
 func (*BucketConfig) ProtoMessage() {}
 
 func (x *BucketConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[69]
+	mi := &file_config_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7605,7 +7887,7 @@ func (x *BucketConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BucketConfig.ProtoReflect.Descriptor instead.
 func (*BucketConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{69}
+	return file_config_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *BucketConfig) GetId() string {
@@ -7724,7 +8006,7 @@ type ObjectMetadata struct {
 
 func (x *ObjectMetadata) Reset() {
 	*x = ObjectMetadata{}
-	mi := &file_proto_config_proto_msgTypes[70]
+	mi := &file_config_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7736,7 +8018,7 @@ func (x *ObjectMetadata) String() string {
 func (*ObjectMetadata) ProtoMessage() {}
 
 func (x *ObjectMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[70]
+	mi := &file_config_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7749,7 +8031,7 @@ func (x *ObjectMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ObjectMetadata.ProtoReflect.Descriptor instead.
 func (*ObjectMetadata) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{70}
+	return file_config_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *ObjectMetadata) GetKey() string {
@@ -7826,7 +8108,7 @@ type QuasarClusterConfig struct {
 
 func (x *QuasarClusterConfig) Reset() {
 	*x = QuasarClusterConfig{}
-	mi := &file_proto_config_proto_msgTypes[71]
+	mi := &file_config_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7838,7 +8120,7 @@ func (x *QuasarClusterConfig) String() string {
 func (*QuasarClusterConfig) ProtoMessage() {}
 
 func (x *QuasarClusterConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[71]
+	mi := &file_config_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7851,7 +8133,7 @@ func (x *QuasarClusterConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuasarClusterConfig.ProtoReflect.Descriptor instead.
 func (*QuasarClusterConfig) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{71}
+	return file_config_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *QuasarClusterConfig) GetDefaultReplicationLevel() ReplicationLevel {
@@ -7886,7 +8168,7 @@ type QuasarListCursor struct {
 
 func (x *QuasarListCursor) Reset() {
 	*x = QuasarListCursor{}
-	mi := &file_proto_config_proto_msgTypes[72]
+	mi := &file_config_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7898,7 +8180,7 @@ func (x *QuasarListCursor) String() string {
 func (*QuasarListCursor) ProtoMessage() {}
 
 func (x *QuasarListCursor) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[72]
+	mi := &file_config_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7911,7 +8193,7 @@ func (x *QuasarListCursor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuasarListCursor.ProtoReflect.Descriptor instead.
 func (*QuasarListCursor) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{72}
+	return file_config_proto_rawDescGZIP(), []int{74}
 }
 
 func (x *QuasarListCursor) GetBucketId() string {
@@ -7954,7 +8236,7 @@ type BucketBinding struct {
 
 func (x *BucketBinding) Reset() {
 	*x = BucketBinding{}
-	mi := &file_proto_config_proto_msgTypes[73]
+	mi := &file_config_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7966,7 +8248,7 @@ func (x *BucketBinding) String() string {
 func (*BucketBinding) ProtoMessage() {}
 
 func (x *BucketBinding) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[73]
+	mi := &file_config_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7979,7 +8261,7 @@ func (x *BucketBinding) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BucketBinding.ProtoReflect.Descriptor instead.
 func (*BucketBinding) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{73}
+	return file_config_proto_rawDescGZIP(), []int{75}
 }
 
 func (x *BucketBinding) GetLogicalName() string {
@@ -8031,7 +8313,7 @@ type BucketCapability struct {
 
 func (x *BucketCapability) Reset() {
 	*x = BucketCapability{}
-	mi := &file_proto_config_proto_msgTypes[74]
+	mi := &file_config_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8043,7 +8325,7 @@ func (x *BucketCapability) String() string {
 func (*BucketCapability) ProtoMessage() {}
 
 func (x *BucketCapability) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[74]
+	mi := &file_config_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8056,7 +8338,7 @@ func (x *BucketCapability) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BucketCapability.ProtoReflect.Descriptor instead.
 func (*BucketCapability) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{74}
+	return file_config_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *BucketCapability) GetCanRead() bool {
@@ -8098,7 +8380,7 @@ type DomainSecret struct {
 
 func (x *DomainSecret) Reset() {
 	*x = DomainSecret{}
-	mi := &file_proto_config_proto_msgTypes[75]
+	mi := &file_config_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8110,7 +8392,7 @@ func (x *DomainSecret) String() string {
 func (*DomainSecret) ProtoMessage() {}
 
 func (x *DomainSecret) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[75]
+	mi := &file_config_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8123,7 +8405,7 @@ func (x *DomainSecret) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DomainSecret.ProtoReflect.Descriptor instead.
 func (*DomainSecret) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{75}
+	return file_config_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *DomainSecret) GetDomain() string {
@@ -8156,7 +8438,7 @@ type DomainSecretMap struct {
 
 func (x *DomainSecretMap) Reset() {
 	*x = DomainSecretMap{}
-	mi := &file_proto_config_proto_msgTypes[76]
+	mi := &file_config_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8168,7 +8450,7 @@ func (x *DomainSecretMap) String() string {
 func (*DomainSecretMap) ProtoMessage() {}
 
 func (x *DomainSecretMap) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[76]
+	mi := &file_config_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8181,7 +8463,7 @@ func (x *DomainSecretMap) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DomainSecretMap.ProtoReflect.Descriptor instead.
 func (*DomainSecretMap) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{76}
+	return file_config_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *DomainSecretMap) GetSecrets() map[string][]byte {
@@ -8203,7 +8485,7 @@ type AllowedPeer struct {
 
 func (x *AllowedPeer) Reset() {
 	*x = AllowedPeer{}
-	mi := &file_proto_config_proto_msgTypes[77]
+	mi := &file_config_proto_msgTypes[79]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8215,7 +8497,7 @@ func (x *AllowedPeer) String() string {
 func (*AllowedPeer) ProtoMessage() {}
 
 func (x *AllowedPeer) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[77]
+	mi := &file_config_proto_msgTypes[79]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8228,7 +8510,7 @@ func (x *AllowedPeer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AllowedPeer.ProtoReflect.Descriptor instead.
 func (*AllowedPeer) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{77}
+	return file_config_proto_rawDescGZIP(), []int{79}
 }
 
 func (x *AllowedPeer) GetIp() string {
@@ -8277,7 +8559,7 @@ type TrustedOriginCA struct {
 
 func (x *TrustedOriginCA) Reset() {
 	*x = TrustedOriginCA{}
-	mi := &file_proto_config_proto_msgTypes[78]
+	mi := &file_config_proto_msgTypes[80]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8289,7 +8571,7 @@ func (x *TrustedOriginCA) String() string {
 func (*TrustedOriginCA) ProtoMessage() {}
 
 func (x *TrustedOriginCA) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[78]
+	mi := &file_config_proto_msgTypes[80]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8302,7 +8584,7 @@ func (x *TrustedOriginCA) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrustedOriginCA.ProtoReflect.Descriptor instead.
 func (*TrustedOriginCA) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{78}
+	return file_config_proto_rawDescGZIP(), []int{80}
 }
 
 func (x *TrustedOriginCA) GetId() string {
@@ -8402,7 +8684,7 @@ type CometProfile struct {
 
 func (x *CometProfile) Reset() {
 	*x = CometProfile{}
-	mi := &file_proto_config_proto_msgTypes[79]
+	mi := &file_config_proto_msgTypes[81]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8414,7 +8696,7 @@ func (x *CometProfile) String() string {
 func (*CometProfile) ProtoMessage() {}
 
 func (x *CometProfile) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[79]
+	mi := &file_config_proto_msgTypes[81]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8427,7 +8709,7 @@ func (x *CometProfile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CometProfile.ProtoReflect.Descriptor instead.
 func (*CometProfile) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{79}
+	return file_config_proto_rawDescGZIP(), []int{81}
 }
 
 func (x *CometProfile) GetName() string {
@@ -8588,21 +8870,22 @@ type Snapshot struct {
 	NebulaRetention   map[string]*NebulaSiteRetention `protobuf:"bytes,21,rep,name=nebula_retention,json=nebulaRetention,proto3" json:"nebula_retention,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Quasar v1.1 fields. config.pb.go reflects these after protoc regeneration;
 	// until then store/fsm use protowire to append/parse these as unknown fields.
-	QuasarBuckets       map[string]*BucketConfig    `protobuf:"bytes,22,rep,name=quasar_buckets,json=quasarBuckets,proto3" json:"quasar_buckets,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	QuasarClusterConfig *QuasarClusterConfig        `protobuf:"bytes,23,opt,name=quasar_cluster_config,json=quasarClusterConfig,proto3" json:"quasar_cluster_config,omitempty"`
-	AllowedPeers        map[string]*AllowedPeer     `protobuf:"bytes,24,rep,name=allowed_peers,json=allowedPeers,proto3" json:"allowed_peers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	Mitigations         map[string]*MitigationRule  `protobuf:"bytes,25,rep,name=mitigations,proto3" json:"mitigations,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	TrustedOriginCas    map[string]*TrustedOriginCA `protobuf:"bytes,26,rep,name=trusted_origin_cas,json=trustedOriginCas,proto3" json:"trusted_origin_cas,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	CometProfiles       map[string]*CometProfile    `protobuf:"bytes,27,rep,name=comet_profiles,json=cometProfiles,proto3" json:"comet_profiles,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	DnsPools            map[string]*DNSPool         `protobuf:"bytes,28,rep,name=dns_pools,json=dnsPools,proto3" json:"dns_pools,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	DnsTokens           map[string]*DNSToken        `protobuf:"bytes,29,rep,name=dns_tokens,json=dnsTokens,proto3" json:"dns_tokens,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	QuasarBuckets       map[string]*BucketConfig           `protobuf:"bytes,22,rep,name=quasar_buckets,json=quasarBuckets,proto3" json:"quasar_buckets,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	QuasarClusterConfig *QuasarClusterConfig               `protobuf:"bytes,23,opt,name=quasar_cluster_config,json=quasarClusterConfig,proto3" json:"quasar_cluster_config,omitempty"`
+	AllowedPeers        map[string]*AllowedPeer            `protobuf:"bytes,24,rep,name=allowed_peers,json=allowedPeers,proto3" json:"allowed_peers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Mitigations         map[string]*MitigationRule         `protobuf:"bytes,25,rep,name=mitigations,proto3" json:"mitigations,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	TrustedOriginCas    map[string]*TrustedOriginCA        `protobuf:"bytes,26,rep,name=trusted_origin_cas,json=trustedOriginCas,proto3" json:"trusted_origin_cas,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	CometProfiles       map[string]*CometProfile           `protobuf:"bytes,27,rep,name=comet_profiles,json=cometProfiles,proto3" json:"comet_profiles,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	DnsPools            map[string]*DNSPool                `protobuf:"bytes,28,rep,name=dns_pools,json=dnsPools,proto3" json:"dns_pools,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	DnsTokens           map[string]*DNSToken               `protobuf:"bytes,29,rep,name=dns_tokens,json=dnsTokens,proto3" json:"dns_tokens,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	SovereigntyGroups   map[string]*SovereigntyPolicyGroup `protobuf:"bytes,30,rep,name=sovereignty_groups,json=sovereigntyGroups,proto3" json:"sovereignty_groups,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
 
 func (x *Snapshot) Reset() {
 	*x = Snapshot{}
-	mi := &file_proto_config_proto_msgTypes[80]
+	mi := &file_config_proto_msgTypes[82]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8614,7 +8897,7 @@ func (x *Snapshot) String() string {
 func (*Snapshot) ProtoMessage() {}
 
 func (x *Snapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[80]
+	mi := &file_config_proto_msgTypes[82]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8627,7 +8910,7 @@ func (x *Snapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Snapshot.ProtoReflect.Descriptor instead.
 func (*Snapshot) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{80}
+	return file_config_proto_rawDescGZIP(), []int{82}
 }
 
 func (x *Snapshot) GetDomains() map[string]*DomainConfig {
@@ -8833,14 +9116,41 @@ func (x *Snapshot) GetDnsTokens() map[string]*DNSToken {
 	return nil
 }
 
-var File_proto_config_proto protoreflect.FileDescriptor
+func (x *Snapshot) GetSovereigntyGroups() map[string]*SovereigntyPolicyGroup {
+	if x != nil {
+		return x.SovereigntyGroups
+	}
+	return nil
+}
 
-const file_proto_config_proto_rawDesc = "" +
+var File_config_proto protoreflect.FileDescriptor
+
+const file_config_proto_rawDesc = "" +
 	"\n" +
-	"\x12proto/config.proto\x12\x06flaron\x1a\x1fgoogle/protobuf/timestamp.proto\"O\n" +
+	"\fconfig.proto\x12\x06flaron\x1a\x1fgoogle/protobuf/timestamp.proto\"O\n" +
 	"\fRaftLogEntry\x12%\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x11.flaron.EntryTypeR\x04type\x12\x18\n" +
-	"\apayload\x18\x02 \x01(\fR\apayload\"\xf0\x02\n" +
+	"\apayload\x18\x02 \x01(\fR\apayload\"\xf2\x02\n" +
+	"\x15EdgeSovereigntyPolicy\x12/\n" +
+	"\x04mode\x18\x01 \x01(\x0e2\x1b.flaron.EdgeSovereigntyModeR\x04mode\x12\x1c\n" +
+	"\tcountries\x18\x02 \x03(\tR\tcountries\x12\x1e\n" +
+	"\n" +
+	"continents\x18\x03 \x03(\tR\n" +
+	"continents\x12\x19\n" +
+	"\bnode_ids\x18\x04 \x03(\tR\anodeIds\x122\n" +
+	"\x15strict_cert_residency\x18\x05 \x01(\bR\x13strictCertResidency\x124\n" +
+	"\x16strict_cache_residency\x18\x06 \x01(\bR\x14strictCacheResidency\x12.\n" +
+	"\x13blocked_http_status\x18\a \x01(\x05R\x11blockedHttpStatus\x125\n" +
+	"\x17fail_closed_unknown_geo\x18\b \x01(\bR\x14failClosedUnknownGeo\"\x8b\x02\n" +
+	"\x16SovereigntyPolicyGroup\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
+	"\vdescription\x18\x03 \x01(\tR\vdescription\x125\n" +
+	"\x06policy\x18\x04 \x01(\v2\x1d.flaron.EdgeSovereigntyPolicyR\x06policy\x129\n" +
+	"\n" +
+	"created_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
+	"\n" +
+	"updated_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"\xf0\x02\n" +
 	"\x15SecurityHeadersConfig\x12*\n" +
 	"\aenabled\x18\x01 \x01(\x0e2\x10.flaron.TriStateR\aenabled\x12/\n" +
 	"\x14hsts_max_age_seconds\x18\x02 \x01(\x05R\x11hstsMaxAgeSeconds\x12H\n" +
@@ -8848,7 +9158,7 @@ const file_proto_config_proto_rawDesc = "" +
 	"\fhsts_preload\x18\x04 \x01(\x0e2\x10.flaron.TriStateR\vhstsPreload\x12&\n" +
 	"\x0fx_frame_options\x18\x05 \x01(\tR\rxFrameOptions\x12'\n" +
 	"\x0freferrer_policy\x18\x06 \x01(\tR\x0ereferrerPolicy\x12*\n" +
-	"\anosniff\x18\a \x01(\x0e2\x10.flaron.TriStateR\anosniff\"\x85\v\n" +
+	"\anosniff\x18\a \x01(\x0e2\x10.flaron.TriStateR\anosniff\"\xf8\v\n" +
 	"\fDomainConfig\x12\x16\n" +
 	"\x06domain\x18\x01 \x01(\tR\x06domain\x12\x16\n" +
 	"\x06origin\x18\x02 \x01(\tR\x06origin\x12\x1c\n" +
@@ -8886,7 +9196,9 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x10waf_custom_rules\x18\x1c \x03(\tR\x0ewafCustomRules\x12H\n" +
 	"\x10security_headers\x18\x1d \x01(\v2\x1d.flaron.SecurityHeadersConfigR\x0fsecurityHeaders\x12#\n" +
 	"\rcomet_profile\x18\x1e \x01(\tR\fcometProfile\x12.\n" +
-	"\x13comet_path_prefixes\x18\x1f \x03(\tR\x11cometPathPrefixes\"\\\n" +
+	"\x13comet_path_prefixes\x18\x1f \x03(\tR\x11cometPathPrefixes\x12?\n" +
+	"\vsovereignty\x18  \x01(\v2\x1d.flaron.EdgeSovereigntyPolicyR\vsovereignty\x120\n" +
+	"\x14sovereignty_group_id\x18! \x01(\tR\x12sovereigntyGroupId\"\\\n" +
 	"\tExtraPort\x12\x12\n" +
 	"\x04port\x18\x01 \x01(\x05R\x04port\x12\x1a\n" +
 	"\bprotocol\x18\x02 \x01(\tR\bprotocol\x12\x1f\n" +
@@ -9085,7 +9397,7 @@ const file_proto_config_proto_rawDesc = "" +
 	"\rhttp_protocol\x18\x10 \x01(\x0e2\x1a.flaron.OriginHTTPProtocolR\fhttpProtocol\x127\n" +
 	"\x0eipv6_preferred\x18\x11 \x01(\x0e2\x10.flaron.TriStateR\ripv6Preferred\x12$\n" +
 	"\x0emax_body_bytes\x18\x12 \x01(\x03R\fmaxBodyBytes\x12<\n" +
-	"\fhealth_check\x18\x13 \x01(\v2\x19.flaron.HealthCheckConfigR\vhealthCheck\"\x88\x06\n" +
+	"\fhealth_check\x18\x13 \x01(\v2\x19.flaron.HealthCheckConfigR\vhealthCheck\"\xfb\x06\n" +
 	"\n" +
 	"ZoneConfig\x12\x12\n" +
 	"\x04zone\x18\x01 \x01(\tR\x04zone\x12\x1d\n" +
@@ -9110,7 +9422,9 @@ const file_proto_config_proto_rawDesc = "" +
 	"\tsecondary\x18\x10 \x01(\v2\x1b.flaron.ZoneSecondaryConfigR\tsecondary\x126\n" +
 	"\btransfer\x18\x11 \x01(\v2\x1a.flaron.ZoneTransferConfigR\btransfer\x120\n" +
 	"\x06dnssec\x18\x12 \x01(\v2\x18.flaron.ZoneDNSSECConfigR\x06dnssec\x127\n" +
-	"\frrl_override\x18\x13 \x01(\v2\x14.flaron.DNSRRLConfigR\vrrlOverride\"\xed\x01\n" +
+	"\frrl_override\x18\x13 \x01(\v2\x14.flaron.DNSRRLConfigR\vrrlOverride\x12?\n" +
+	"\vsovereignty\x18\x14 \x01(\v2\x1d.flaron.EdgeSovereigntyPolicyR\vsovereignty\x120\n" +
+	"\x14sovereignty_group_id\x18\x15 \x01(\tR\x12sovereigntyGroupId\"\xed\x01\n" +
 	"\x0eDNSForwardRule\x12\x18\n" +
 	"\asubzone\x18\x01 \x01(\tR\asubzone\x12)\n" +
 	"\x10upstream_servers\x18\x02 \x03(\tR\x0fupstreamServers\x121\n" +
@@ -9371,8 +9685,7 @@ const file_proto_config_proto_rawDesc = "" +
 	"\rallowed_sites\x18\b \x03(\tR\fallowedSites\x12.\n" +
 	"\x13fetch_allowed_hosts\x18\t \x03(\tR\x11fetchAllowedHosts\x127\n" +
 	"\x18fetch_max_response_bytes\x18\n" +
-	" \x01(\x03R\x15fetchMaxResponseBytes\"\xdf\n" +
-	"\n" +
+	" \x01(\x03R\x15fetchMaxResponseBytes\"\xaf\v\n" +
 	"\x0eGlobalSettings\x12\x1f\n" +
 	"\vadmin_email\x18\x01 \x01(\tR\n" +
 	"adminEmail\x12\x1f\n" +
@@ -9403,7 +9716,8 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x13proxy_cache_enabled\x18\x16 \x01(\x0e2\x10.flaron.TriStateR\x11proxyCacheEnabled\x12B\n" +
 	"\x14probe_inject_enabled\x18\x17 \x01(\x0e2\x10.flaron.TriStateR\x12probeInjectEnabled\x12@\n" +
 	"\x1ddefault_comet_cache_max_bytes\x18\x18 \x01(\x03R\x19defaultCometCacheMaxBytes\x12-\n" +
-	"\adns_rrl\x18\x19 \x01(\v2\x14.flaron.DNSRRLConfigR\x06dnsRrl\"q\n" +
+	"\adns_rrl\x18\x19 \x01(\v2\x14.flaron.DNSRRLConfigR\x06dnsRrl\x12N\n" +
+	"\x13default_sovereignty\x18\x1a \x01(\v2\x1d.flaron.EdgeSovereigntyPolicyR\x12defaultSovereignty\"q\n" +
 	"\x0fAuroraCondition\x12\x14\n" +
 	"\x05field\x18\x01 \x01(\tR\x05field\x12\x1a\n" +
 	"\boperator\x18\x02 \x01(\tR\boperator\x12\x14\n" +
@@ -9684,7 +9998,7 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x12cors_allow_origins\x18\x13 \x03(\tR\x10corsAllowOrigins\x1aD\n" +
 	"\x16CustomErrorBodiesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x05R\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xfc\x1c\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xba\x1e\n" +
 	"\bSnapshot\x127\n" +
 	"\adomains\x18\x01 \x03(\v2\x1d.flaron.Snapshot.DomainsEntryR\adomains\x127\n" +
 	"\aorigins\x18\x02 \x03(\v2\x1d.flaron.Snapshot.OriginsEntryR\aorigins\x12;\n" +
@@ -9722,7 +10036,8 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x0ecomet_profiles\x18\x1b \x03(\v2#.flaron.Snapshot.CometProfilesEntryR\rcometProfiles\x12;\n" +
 	"\tdns_pools\x18\x1c \x03(\v2\x1e.flaron.Snapshot.DnsPoolsEntryR\bdnsPools\x12>\n" +
 	"\n" +
-	"dns_tokens\x18\x1d \x03(\v2\x1f.flaron.Snapshot.DnsTokensEntryR\tdnsTokens\x1aP\n" +
+	"dns_tokens\x18\x1d \x03(\v2\x1f.flaron.Snapshot.DnsTokensEntryR\tdnsTokens\x12V\n" +
+	"\x12sovereignty_groups\x18\x1e \x03(\v2'.flaron.Snapshot.SovereigntyGroupsEntryR\x11sovereigntyGroups\x1aP\n" +
 	"\fDomainsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12*\n" +
 	"\x05value\x18\x02 \x01(\v2\x14.flaron.DomainConfigR\x05value:\x028\x01\x1aP\n" +
@@ -9786,7 +10101,10 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\v2\x0f.flaron.DNSPoolR\x05value:\x028\x01\x1aN\n" +
 	"\x0eDnsTokensEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12&\n" +
-	"\x05value\x18\x02 \x01(\v2\x10.flaron.DNSTokenR\x05value:\x028\x01*\xd3\b\n" +
+	"\x05value\x18\x02 \x01(\v2\x10.flaron.DNSTokenR\x05value:\x028\x01\x1ad\n" +
+	"\x16SovereigntyGroupsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x124\n" +
+	"\x05value\x18\x02 \x01(\v2\x1e.flaron.SovereigntyPolicyGroupR\x05value:\x028\x01*\x8f\t\n" +
 	"\tEntryType\x12\x1a\n" +
 	"\x16ENTRY_TYPE_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rCONFIG_UPDATE\x10\x01\x12\x11\n" +
@@ -9838,7 +10156,9 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x0fDNS_POOL_DELETE\x10-\x12\x14\n" +
 	"\x10DNS_TOKEN_UPSERT\x10.\x12\x14\n" +
 	"\x10DNS_TOKEN_DELETE\x10/\x12\x19\n" +
-	"\x15DNS_ZONE_SYNC_RECORDS\x100*T\n" +
+	"\x15DNS_ZONE_SYNC_RECORDS\x100\x12\x1c\n" +
+	"\x18SOVEREIGNTY_GROUP_UPSERT\x101\x12\x1c\n" +
+	"\x18SOVEREIGNTY_GROUP_DELETE\x102*T\n" +
 	"\bTriState\x12\x19\n" +
 	"\x15TRI_STATE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11TRI_STATE_ENABLED\x10\x01\x12\x16\n" +
@@ -9856,7 +10176,12 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x12OriginHTTPProtocol\x12\x14\n" +
 	"\x10ORIGIN_HTTP_AUTO\x10\x00\x12\x13\n" +
 	"\x0fORIGIN_HTTP_1_1\x10\x01\x12\x11\n" +
-	"\rORIGIN_HTTP_2\x10\x02*~\n" +
+	"\rORIGIN_HTTP_2\x10\x02*\x91\x01\n" +
+	"\x13EdgeSovereigntyMode\x12 \n" +
+	"\x1cEDGE_SOVEREIGNTY_UNSPECIFIED\x10\x00\x12\x1a\n" +
+	"\x16EDGE_SOVEREIGNTY_ALLOW\x10\x01\x12\x19\n" +
+	"\x15EDGE_SOVEREIGNTY_DENY\x10\x02\x12!\n" +
+	"\x1dEDGE_SOVEREIGNTY_UNRESTRICTED\x10\x03*~\n" +
 	"\x0fDNSPoolStrategy\x12!\n" +
 	"\x1dDNS_POOL_STRATEGY_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11DNS_POOL_WEIGHTED\x10\x01\x12\x15\n" +
@@ -9906,324 +10231,337 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x0fREPLICATION_ONE\x10\x03B1Z/github.com/flaron-cdn/flaron/internal/config/pbb\x06proto3"
 
 var (
-	file_proto_config_proto_rawDescOnce sync.Once
-	file_proto_config_proto_rawDescData []byte
+	file_config_proto_rawDescOnce sync.Once
+	file_config_proto_rawDescData []byte
 )
 
-func file_proto_config_proto_rawDescGZIP() []byte {
-	file_proto_config_proto_rawDescOnce.Do(func() {
-		file_proto_config_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_proto_config_proto_rawDesc), len(file_proto_config_proto_rawDesc)))
+func file_config_proto_rawDescGZIP() []byte {
+	file_config_proto_rawDescOnce.Do(func() {
+		file_config_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_config_proto_rawDesc), len(file_config_proto_rawDesc)))
 	})
-	return file_proto_config_proto_rawDescData
+	return file_config_proto_rawDescData
 }
 
-var file_proto_config_proto_enumTypes = make([]protoimpl.EnumInfo, 11)
-var file_proto_config_proto_msgTypes = make([]protoimpl.MessageInfo, 114)
-var file_proto_config_proto_goTypes = []any{
-	(EntryType)(0),                // 0: flaron.EntryType
-	(TriState)(0),                 // 1: flaron.TriState
-	(OriginTLSVerifyMode)(0),      // 2: flaron.OriginTLSVerifyMode
-	(OriginCATrustPolicy)(0),      // 3: flaron.OriginCATrustPolicy
-	(OriginHTTPProtocol)(0),       // 4: flaron.OriginHTTPProtocol
-	(DNSPoolStrategy)(0),          // 5: flaron.DNSPoolStrategy
-	(DNSRecordType)(0),            // 6: flaron.DNSRecordType
-	(UserRole)(0),                 // 7: flaron.UserRole
-	(APIKeyScope)(0),              // 8: flaron.APIKeyScope
-	(RetentionState)(0),           // 9: flaron.RetentionState
-	(ReplicationLevel)(0),         // 10: flaron.ReplicationLevel
-	(*RaftLogEntry)(nil),          // 11: flaron.RaftLogEntry
-	(*SecurityHeadersConfig)(nil), // 12: flaron.SecurityHeadersConfig
-	(*DomainConfig)(nil),          // 13: flaron.DomainConfig
-	(*ExtraPort)(nil),             // 14: flaron.ExtraPort
-	(*HealthCheckConfig)(nil),     // 15: flaron.HealthCheckConfig
-	(*HaloUser)(nil),              // 16: flaron.HaloUser
-	(*HaloConfig)(nil),            // 17: flaron.HaloConfig
-	(*ShieldConfig)(nil),          // 18: flaron.ShieldConfig
-	(*ShieldThemeConfig)(nil),     // 19: flaron.ShieldThemeConfig
-	(*ShieldAsset)(nil),           // 20: flaron.ShieldAsset
-	(*ShieldAuthConfig)(nil),      // 21: flaron.ShieldAuthConfig
-	(*AuthVerifierRule)(nil),      // 22: flaron.AuthVerifierRule
-	(*ShieldRateLimitConfig)(nil), // 23: flaron.ShieldRateLimitConfig
-	(*RateLimitTier)(nil),         // 24: flaron.RateLimitTier
-	(*ShieldPoWConfig)(nil),       // 25: flaron.ShieldPoWConfig
-	(*MitigationRule)(nil),        // 26: flaron.MitigationRule
-	(*CachePolicyConfig)(nil),     // 27: flaron.CachePolicyConfig
-	(*CachePathRule)(nil),         // 28: flaron.CachePathRule
-	(*OriginServer)(nil),          // 29: flaron.OriginServer
-	(*ZoneConfig)(nil),            // 30: flaron.ZoneConfig
-	(*DNSForwardRule)(nil),        // 31: flaron.DNSForwardRule
-	(*ZoneSecondaryConfig)(nil),   // 32: flaron.ZoneSecondaryConfig
-	(*ZoneTransferConfig)(nil),    // 33: flaron.ZoneTransferConfig
-	(*ZoneDNSSECConfig)(nil),      // 34: flaron.ZoneDNSSECConfig
-	(*DNSRRLConfig)(nil),          // 35: flaron.DNSRRLConfig
-	(*DNSPoolEndpoint)(nil),       // 36: flaron.DNSPoolEndpoint
-	(*DNSPoolHealthCheck)(nil),    // 37: flaron.DNSPoolHealthCheck
-	(*DNSPool)(nil),               // 38: flaron.DNSPool
-	(*DNSToken)(nil),              // 39: flaron.DNSToken
-	(*DNSZoneSyncPayload)(nil),    // 40: flaron.DNSZoneSyncPayload
-	(*NameserverGroup)(nil),       // 41: flaron.NameserverGroup
-	(*DNSRecord)(nil),             // 42: flaron.DNSRecord
-	(*CAARecord)(nil),             // 43: flaron.CAARecord
-	(*SVCBRecord)(nil),            // 44: flaron.SVCBRecord
-	(*TLSARecord)(nil),            // 45: flaron.TLSARecord
-	(*SSHFPRecord)(nil),           // 46: flaron.SSHFPRecord
-	(*DNSRecordUpdate)(nil),       // 47: flaron.DNSRecordUpdate
-	(*MXRecord)(nil),              // 48: flaron.MXRecord
-	(*SRVRecord)(nil),             // 49: flaron.SRVRecord
-	(*DYNARecord)(nil),            // 50: flaron.DYNARecord
-	(*GeoTarget)(nil),             // 51: flaron.GeoTarget
-	(*EdgeNode)(nil),              // 52: flaron.EdgeNode
-	(*CertMetadata)(nil),          // 53: flaron.CertMetadata
-	(*CertRenewalLock)(nil),       // 54: flaron.CertRenewalLock
-	(*GeoRoutingConfig)(nil),      // 55: flaron.GeoRoutingConfig
-	(*GeoRoutingRule)(nil),        // 56: flaron.GeoRoutingRule
-	(*WAFConfig)(nil),             // 57: flaron.WAFConfig
-	(*WAFExclusion)(nil),          // 58: flaron.WAFExclusion
-	(*User)(nil),                  // 59: flaron.User
-	(*APIKey)(nil),                // 60: flaron.APIKey
-	(*GlobalSettings)(nil),        // 61: flaron.GlobalSettings
-	(*AuroraCondition)(nil),       // 62: flaron.AuroraCondition
-	(*AuroraAction)(nil),          // 63: flaron.AuroraAction
-	(*AuroraRule)(nil),            // 64: flaron.AuroraRule
-	(*AuroraRuleSet)(nil),         // 65: flaron.AuroraRuleSet
-	(*AuroraMapEntry)(nil),        // 66: flaron.AuroraMapEntry
-	(*FlareConfig)(nil),           // 67: flaron.FlareConfig
-	(*FlareRoute)(nil),            // 68: flaron.FlareRoute
-	(*FlareResourceLimits)(nil),   // 69: flaron.FlareResourceLimits
-	(*NebulaConfig)(nil),          // 70: flaron.NebulaConfig
-	(*NebulaFile)(nil),            // 71: flaron.NebulaFile
-	(*NebulaDeployment)(nil),      // 72: flaron.NebulaDeployment
-	(*NebulaRetentionEntry)(nil),  // 73: flaron.NebulaRetentionEntry
-	(*NebulaSiteRetention)(nil),   // 74: flaron.NebulaSiteRetention
-	(*ReplicationPolicy)(nil),     // 75: flaron.ReplicationPolicy
-	(*BackendCredential)(nil),     // 76: flaron.BackendCredential
-	(*QuasarInternalBackend)(nil), // 77: flaron.QuasarInternalBackend
-	(*WebDAVBackend)(nil),         // 78: flaron.WebDAVBackend
-	(*S3CompatBackend)(nil),       // 79: flaron.S3CompatBackend
-	(*BucketConfig)(nil),          // 80: flaron.BucketConfig
-	(*ObjectMetadata)(nil),        // 81: flaron.ObjectMetadata
-	(*QuasarClusterConfig)(nil),   // 82: flaron.QuasarClusterConfig
-	(*QuasarListCursor)(nil),      // 83: flaron.QuasarListCursor
-	(*BucketBinding)(nil),         // 84: flaron.BucketBinding
-	(*BucketCapability)(nil),      // 85: flaron.BucketCapability
-	(*DomainSecret)(nil),          // 86: flaron.DomainSecret
-	(*DomainSecretMap)(nil),       // 87: flaron.DomainSecretMap
-	(*AllowedPeer)(nil),           // 88: flaron.AllowedPeer
-	(*TrustedOriginCA)(nil),       // 89: flaron.TrustedOriginCA
-	(*CometProfile)(nil),          // 90: flaron.CometProfile
-	(*Snapshot)(nil),              // 91: flaron.Snapshot
-	nil,                           // 92: flaron.ShieldThemeConfig.AssetsEntry
-	nil,                           // 93: flaron.SVCBRecord.ParamsEntry
-	nil,                           // 94: flaron.AuroraAction.HeadersEntry
-	nil,                           // 95: flaron.AuroraAction.ClaimsEntry
-	nil,                           // 96: flaron.AuroraAction.ConfigEntry
-	nil,                           // 97: flaron.AuroraMapEntry.EntriesEntry
-	nil,                           // 98: flaron.FlareConfig.EnvEntry
-	nil,                           // 99: flaron.NebulaConfig.ErrorPagesEntry
-	nil,                           // 100: flaron.NebulaSiteRetention.EntriesEntry
-	nil,                           // 101: flaron.ObjectMetadata.CustomMetadataEntry
-	nil,                           // 102: flaron.DomainSecretMap.SecretsEntry
-	nil,                           // 103: flaron.CometProfile.CustomErrorBodiesEntry
-	nil,                           // 104: flaron.Snapshot.DomainsEntry
-	nil,                           // 105: flaron.Snapshot.OriginsEntry
-	nil,                           // 106: flaron.Snapshot.DnsZonesEntry
-	nil,                           // 107: flaron.Snapshot.EdgeNodesEntry
-	nil,                           // 108: flaron.Snapshot.CertMetadataEntry
-	nil,                           // 109: flaron.Snapshot.UsersEntry
-	nil,                           // 110: flaron.Snapshot.ApiKeysEntry
-	nil,                           // 111: flaron.Snapshot.RenewalLocksEntry
-	nil,                           // 112: flaron.Snapshot.NameserverGroupsEntry
-	nil,                           // 113: flaron.Snapshot.AuroraRuleSetsEntry
-	nil,                           // 114: flaron.Snapshot.FlaresEntry
-	nil,                           // 115: flaron.Snapshot.DomainSecretsEntry
-	nil,                           // 116: flaron.Snapshot.NebulaDeploymentsEntry
-	nil,                           // 117: flaron.Snapshot.NebulaRetentionEntry
-	nil,                           // 118: flaron.Snapshot.QuasarBucketsEntry
-	nil,                           // 119: flaron.Snapshot.AllowedPeersEntry
-	nil,                           // 120: flaron.Snapshot.MitigationsEntry
-	nil,                           // 121: flaron.Snapshot.TrustedOriginCasEntry
-	nil,                           // 122: flaron.Snapshot.CometProfilesEntry
-	nil,                           // 123: flaron.Snapshot.DnsPoolsEntry
-	nil,                           // 124: flaron.Snapshot.DnsTokensEntry
-	(*timestamppb.Timestamp)(nil), // 125: google.protobuf.Timestamp
+var file_config_proto_enumTypes = make([]protoimpl.EnumInfo, 12)
+var file_config_proto_msgTypes = make([]protoimpl.MessageInfo, 117)
+var file_config_proto_goTypes = []any{
+	(EntryType)(0),                 // 0: flaron.EntryType
+	(TriState)(0),                  // 1: flaron.TriState
+	(OriginTLSVerifyMode)(0),       // 2: flaron.OriginTLSVerifyMode
+	(OriginCATrustPolicy)(0),       // 3: flaron.OriginCATrustPolicy
+	(OriginHTTPProtocol)(0),        // 4: flaron.OriginHTTPProtocol
+	(EdgeSovereigntyMode)(0),       // 5: flaron.EdgeSovereigntyMode
+	(DNSPoolStrategy)(0),           // 6: flaron.DNSPoolStrategy
+	(DNSRecordType)(0),             // 7: flaron.DNSRecordType
+	(UserRole)(0),                  // 8: flaron.UserRole
+	(APIKeyScope)(0),               // 9: flaron.APIKeyScope
+	(RetentionState)(0),            // 10: flaron.RetentionState
+	(ReplicationLevel)(0),          // 11: flaron.ReplicationLevel
+	(*RaftLogEntry)(nil),           // 12: flaron.RaftLogEntry
+	(*EdgeSovereigntyPolicy)(nil),  // 13: flaron.EdgeSovereigntyPolicy
+	(*SovereigntyPolicyGroup)(nil), // 14: flaron.SovereigntyPolicyGroup
+	(*SecurityHeadersConfig)(nil),  // 15: flaron.SecurityHeadersConfig
+	(*DomainConfig)(nil),           // 16: flaron.DomainConfig
+	(*ExtraPort)(nil),              // 17: flaron.ExtraPort
+	(*HealthCheckConfig)(nil),      // 18: flaron.HealthCheckConfig
+	(*HaloUser)(nil),               // 19: flaron.HaloUser
+	(*HaloConfig)(nil),             // 20: flaron.HaloConfig
+	(*ShieldConfig)(nil),           // 21: flaron.ShieldConfig
+	(*ShieldThemeConfig)(nil),      // 22: flaron.ShieldThemeConfig
+	(*ShieldAsset)(nil),            // 23: flaron.ShieldAsset
+	(*ShieldAuthConfig)(nil),       // 24: flaron.ShieldAuthConfig
+	(*AuthVerifierRule)(nil),       // 25: flaron.AuthVerifierRule
+	(*ShieldRateLimitConfig)(nil),  // 26: flaron.ShieldRateLimitConfig
+	(*RateLimitTier)(nil),          // 27: flaron.RateLimitTier
+	(*ShieldPoWConfig)(nil),        // 28: flaron.ShieldPoWConfig
+	(*MitigationRule)(nil),         // 29: flaron.MitigationRule
+	(*CachePolicyConfig)(nil),      // 30: flaron.CachePolicyConfig
+	(*CachePathRule)(nil),          // 31: flaron.CachePathRule
+	(*OriginServer)(nil),           // 32: flaron.OriginServer
+	(*ZoneConfig)(nil),             // 33: flaron.ZoneConfig
+	(*DNSForwardRule)(nil),         // 34: flaron.DNSForwardRule
+	(*ZoneSecondaryConfig)(nil),    // 35: flaron.ZoneSecondaryConfig
+	(*ZoneTransferConfig)(nil),     // 36: flaron.ZoneTransferConfig
+	(*ZoneDNSSECConfig)(nil),       // 37: flaron.ZoneDNSSECConfig
+	(*DNSRRLConfig)(nil),           // 38: flaron.DNSRRLConfig
+	(*DNSPoolEndpoint)(nil),        // 39: flaron.DNSPoolEndpoint
+	(*DNSPoolHealthCheck)(nil),     // 40: flaron.DNSPoolHealthCheck
+	(*DNSPool)(nil),                // 41: flaron.DNSPool
+	(*DNSToken)(nil),               // 42: flaron.DNSToken
+	(*DNSZoneSyncPayload)(nil),     // 43: flaron.DNSZoneSyncPayload
+	(*NameserverGroup)(nil),        // 44: flaron.NameserverGroup
+	(*DNSRecord)(nil),              // 45: flaron.DNSRecord
+	(*CAARecord)(nil),              // 46: flaron.CAARecord
+	(*SVCBRecord)(nil),             // 47: flaron.SVCBRecord
+	(*TLSARecord)(nil),             // 48: flaron.TLSARecord
+	(*SSHFPRecord)(nil),            // 49: flaron.SSHFPRecord
+	(*DNSRecordUpdate)(nil),        // 50: flaron.DNSRecordUpdate
+	(*MXRecord)(nil),               // 51: flaron.MXRecord
+	(*SRVRecord)(nil),              // 52: flaron.SRVRecord
+	(*DYNARecord)(nil),             // 53: flaron.DYNARecord
+	(*GeoTarget)(nil),              // 54: flaron.GeoTarget
+	(*EdgeNode)(nil),               // 55: flaron.EdgeNode
+	(*CertMetadata)(nil),           // 56: flaron.CertMetadata
+	(*CertRenewalLock)(nil),        // 57: flaron.CertRenewalLock
+	(*GeoRoutingConfig)(nil),       // 58: flaron.GeoRoutingConfig
+	(*GeoRoutingRule)(nil),         // 59: flaron.GeoRoutingRule
+	(*WAFConfig)(nil),              // 60: flaron.WAFConfig
+	(*WAFExclusion)(nil),           // 61: flaron.WAFExclusion
+	(*User)(nil),                   // 62: flaron.User
+	(*APIKey)(nil),                 // 63: flaron.APIKey
+	(*GlobalSettings)(nil),         // 64: flaron.GlobalSettings
+	(*AuroraCondition)(nil),        // 65: flaron.AuroraCondition
+	(*AuroraAction)(nil),           // 66: flaron.AuroraAction
+	(*AuroraRule)(nil),             // 67: flaron.AuroraRule
+	(*AuroraRuleSet)(nil),          // 68: flaron.AuroraRuleSet
+	(*AuroraMapEntry)(nil),         // 69: flaron.AuroraMapEntry
+	(*FlareConfig)(nil),            // 70: flaron.FlareConfig
+	(*FlareRoute)(nil),             // 71: flaron.FlareRoute
+	(*FlareResourceLimits)(nil),    // 72: flaron.FlareResourceLimits
+	(*NebulaConfig)(nil),           // 73: flaron.NebulaConfig
+	(*NebulaFile)(nil),             // 74: flaron.NebulaFile
+	(*NebulaDeployment)(nil),       // 75: flaron.NebulaDeployment
+	(*NebulaRetentionEntry)(nil),   // 76: flaron.NebulaRetentionEntry
+	(*NebulaSiteRetention)(nil),    // 77: flaron.NebulaSiteRetention
+	(*ReplicationPolicy)(nil),      // 78: flaron.ReplicationPolicy
+	(*BackendCredential)(nil),      // 79: flaron.BackendCredential
+	(*QuasarInternalBackend)(nil),  // 80: flaron.QuasarInternalBackend
+	(*WebDAVBackend)(nil),          // 81: flaron.WebDAVBackend
+	(*S3CompatBackend)(nil),        // 82: flaron.S3CompatBackend
+	(*BucketConfig)(nil),           // 83: flaron.BucketConfig
+	(*ObjectMetadata)(nil),         // 84: flaron.ObjectMetadata
+	(*QuasarClusterConfig)(nil),    // 85: flaron.QuasarClusterConfig
+	(*QuasarListCursor)(nil),       // 86: flaron.QuasarListCursor
+	(*BucketBinding)(nil),          // 87: flaron.BucketBinding
+	(*BucketCapability)(nil),       // 88: flaron.BucketCapability
+	(*DomainSecret)(nil),           // 89: flaron.DomainSecret
+	(*DomainSecretMap)(nil),        // 90: flaron.DomainSecretMap
+	(*AllowedPeer)(nil),            // 91: flaron.AllowedPeer
+	(*TrustedOriginCA)(nil),        // 92: flaron.TrustedOriginCA
+	(*CometProfile)(nil),           // 93: flaron.CometProfile
+	(*Snapshot)(nil),               // 94: flaron.Snapshot
+	nil,                            // 95: flaron.ShieldThemeConfig.AssetsEntry
+	nil,                            // 96: flaron.SVCBRecord.ParamsEntry
+	nil,                            // 97: flaron.AuroraAction.HeadersEntry
+	nil,                            // 98: flaron.AuroraAction.ClaimsEntry
+	nil,                            // 99: flaron.AuroraAction.ConfigEntry
+	nil,                            // 100: flaron.AuroraMapEntry.EntriesEntry
+	nil,                            // 101: flaron.FlareConfig.EnvEntry
+	nil,                            // 102: flaron.NebulaConfig.ErrorPagesEntry
+	nil,                            // 103: flaron.NebulaSiteRetention.EntriesEntry
+	nil,                            // 104: flaron.ObjectMetadata.CustomMetadataEntry
+	nil,                            // 105: flaron.DomainSecretMap.SecretsEntry
+	nil,                            // 106: flaron.CometProfile.CustomErrorBodiesEntry
+	nil,                            // 107: flaron.Snapshot.DomainsEntry
+	nil,                            // 108: flaron.Snapshot.OriginsEntry
+	nil,                            // 109: flaron.Snapshot.DnsZonesEntry
+	nil,                            // 110: flaron.Snapshot.EdgeNodesEntry
+	nil,                            // 111: flaron.Snapshot.CertMetadataEntry
+	nil,                            // 112: flaron.Snapshot.UsersEntry
+	nil,                            // 113: flaron.Snapshot.ApiKeysEntry
+	nil,                            // 114: flaron.Snapshot.RenewalLocksEntry
+	nil,                            // 115: flaron.Snapshot.NameserverGroupsEntry
+	nil,                            // 116: flaron.Snapshot.AuroraRuleSetsEntry
+	nil,                            // 117: flaron.Snapshot.FlaresEntry
+	nil,                            // 118: flaron.Snapshot.DomainSecretsEntry
+	nil,                            // 119: flaron.Snapshot.NebulaDeploymentsEntry
+	nil,                            // 120: flaron.Snapshot.NebulaRetentionEntry
+	nil,                            // 121: flaron.Snapshot.QuasarBucketsEntry
+	nil,                            // 122: flaron.Snapshot.AllowedPeersEntry
+	nil,                            // 123: flaron.Snapshot.MitigationsEntry
+	nil,                            // 124: flaron.Snapshot.TrustedOriginCasEntry
+	nil,                            // 125: flaron.Snapshot.CometProfilesEntry
+	nil,                            // 126: flaron.Snapshot.DnsPoolsEntry
+	nil,                            // 127: flaron.Snapshot.DnsTokensEntry
+	nil,                            // 128: flaron.Snapshot.SovereigntyGroupsEntry
+	(*timestamppb.Timestamp)(nil),  // 129: google.protobuf.Timestamp
 }
-var file_proto_config_proto_depIdxs = []int32{
+var file_config_proto_depIdxs = []int32{
 	0,   // 0: flaron.RaftLogEntry.type:type_name -> flaron.EntryType
-	1,   // 1: flaron.SecurityHeadersConfig.enabled:type_name -> flaron.TriState
-	1,   // 2: flaron.SecurityHeadersConfig.hsts_include_subdomains:type_name -> flaron.TriState
-	1,   // 3: flaron.SecurityHeadersConfig.hsts_preload:type_name -> flaron.TriState
-	1,   // 4: flaron.SecurityHeadersConfig.nosniff:type_name -> flaron.TriState
-	14,  // 5: flaron.DomainConfig.extra_ports:type_name -> flaron.ExtraPort
-	15,  // 6: flaron.DomainConfig.health_check:type_name -> flaron.HealthCheckConfig
-	125, // 7: flaron.DomainConfig.created_at:type_name -> google.protobuf.Timestamp
-	125, // 8: flaron.DomainConfig.updated_at:type_name -> google.protobuf.Timestamp
-	17,  // 9: flaron.DomainConfig.halo:type_name -> flaron.HaloConfig
-	70,  // 10: flaron.DomainConfig.nebula:type_name -> flaron.NebulaConfig
-	84,  // 11: flaron.DomainConfig.bucket_bindings:type_name -> flaron.BucketBinding
-	18,  // 12: flaron.DomainConfig.shield:type_name -> flaron.ShieldConfig
-	27,  // 13: flaron.DomainConfig.cache_policy:type_name -> flaron.CachePolicyConfig
-	1,   // 14: flaron.DomainConfig.acme_staging:type_name -> flaron.TriState
-	12,  // 15: flaron.DomainConfig.security_headers:type_name -> flaron.SecurityHeadersConfig
-	16,  // 16: flaron.HaloConfig.users:type_name -> flaron.HaloUser
-	19,  // 17: flaron.ShieldConfig.theme:type_name -> flaron.ShieldThemeConfig
-	21,  // 18: flaron.ShieldConfig.auth:type_name -> flaron.ShieldAuthConfig
-	23,  // 19: flaron.ShieldConfig.rate_limit:type_name -> flaron.ShieldRateLimitConfig
-	25,  // 20: flaron.ShieldConfig.pow:type_name -> flaron.ShieldPoWConfig
-	92,  // 21: flaron.ShieldThemeConfig.assets:type_name -> flaron.ShieldThemeConfig.AssetsEntry
-	22,  // 22: flaron.ShieldAuthConfig.rules:type_name -> flaron.AuthVerifierRule
-	24,  // 23: flaron.ShieldRateLimitConfig.tiers:type_name -> flaron.RateLimitTier
-	28,  // 24: flaron.CachePolicyConfig.path_rules:type_name -> flaron.CachePathRule
-	2,   // 25: flaron.OriginServer.tls_verify_mode:type_name -> flaron.OriginTLSVerifyMode
-	3,   // 26: flaron.OriginServer.ca_trust_policy:type_name -> flaron.OriginCATrustPolicy
-	4,   // 27: flaron.OriginServer.http_protocol:type_name -> flaron.OriginHTTPProtocol
-	1,   // 28: flaron.OriginServer.ipv6_preferred:type_name -> flaron.TriState
-	15,  // 29: flaron.OriginServer.health_check:type_name -> flaron.HealthCheckConfig
-	55,  // 30: flaron.ZoneConfig.geo_routing_override:type_name -> flaron.GeoRoutingConfig
-	31,  // 31: flaron.ZoneConfig.forward_rules:type_name -> flaron.DNSForwardRule
-	32,  // 32: flaron.ZoneConfig.secondary:type_name -> flaron.ZoneSecondaryConfig
-	33,  // 33: flaron.ZoneConfig.transfer:type_name -> flaron.ZoneTransferConfig
-	34,  // 34: flaron.ZoneConfig.dnssec:type_name -> flaron.ZoneDNSSECConfig
-	35,  // 35: flaron.ZoneConfig.rrl_override:type_name -> flaron.DNSRRLConfig
-	1,   // 36: flaron.DNSRRLConfig.enabled:type_name -> flaron.TriState
-	2,   // 37: flaron.DNSPoolHealthCheck.tls_verify_mode:type_name -> flaron.OriginTLSVerifyMode
-	5,   // 38: flaron.DNSPool.strategy:type_name -> flaron.DNSPoolStrategy
-	36,  // 39: flaron.DNSPool.endpoints:type_name -> flaron.DNSPoolEndpoint
-	37,  // 40: flaron.DNSPool.health_check:type_name -> flaron.DNSPoolHealthCheck
-	42,  // 41: flaron.DNSZoneSyncPayload.records:type_name -> flaron.DNSRecord
-	6,   // 42: flaron.DNSRecord.type:type_name -> flaron.DNSRecordType
-	48,  // 43: flaron.DNSRecord.mx:type_name -> flaron.MXRecord
-	49,  // 44: flaron.DNSRecord.srv:type_name -> flaron.SRVRecord
-	50,  // 45: flaron.DNSRecord.dyna:type_name -> flaron.DYNARecord
-	43,  // 46: flaron.DNSRecord.caa:type_name -> flaron.CAARecord
-	44,  // 47: flaron.DNSRecord.svcb:type_name -> flaron.SVCBRecord
-	45,  // 48: flaron.DNSRecord.tlsa:type_name -> flaron.TLSARecord
-	46,  // 49: flaron.DNSRecord.sshfp:type_name -> flaron.SSHFPRecord
-	93,  // 50: flaron.SVCBRecord.params:type_name -> flaron.SVCBRecord.ParamsEntry
-	42,  // 51: flaron.DNSRecordUpdate.old_record:type_name -> flaron.DNSRecord
-	42,  // 52: flaron.DNSRecordUpdate.new_record:type_name -> flaron.DNSRecord
-	51,  // 53: flaron.DYNARecord.targets:type_name -> flaron.GeoTarget
-	125, // 54: flaron.EdgeNode.joined_at:type_name -> google.protobuf.Timestamp
-	1,   // 55: flaron.EdgeNode.cache_enabled:type_name -> flaron.TriState
-	1,   // 56: flaron.EdgeNode.ipv6_egress_capable:type_name -> flaron.TriState
-	1,   // 57: flaron.EdgeNode.speed_probes_enabled:type_name -> flaron.TriState
-	1,   // 58: flaron.EdgeNode.webrtc_probes_enabled:type_name -> flaron.TriState
-	1,   // 59: flaron.EdgeNode.rum_collection_enabled:type_name -> flaron.TriState
-	1,   // 60: flaron.EdgeNode.fetch_proxy_enabled:type_name -> flaron.TriState
-	1,   // 61: flaron.EdgeNode.comet_enabled:type_name -> flaron.TriState
-	1,   // 62: flaron.EdgeNode.comet_shield_eligible:type_name -> flaron.TriState
-	125, // 63: flaron.CertMetadata.not_before:type_name -> google.protobuf.Timestamp
-	125, // 64: flaron.CertMetadata.not_after:type_name -> google.protobuf.Timestamp
-	125, // 65: flaron.CertRenewalLock.locked_at:type_name -> google.protobuf.Timestamp
-	125, // 66: flaron.CertRenewalLock.expires_at:type_name -> google.protobuf.Timestamp
-	56,  // 67: flaron.GeoRoutingConfig.rules:type_name -> flaron.GeoRoutingRule
-	58,  // 68: flaron.WAFConfig.exclusions:type_name -> flaron.WAFExclusion
-	7,   // 69: flaron.User.role:type_name -> flaron.UserRole
-	125, // 70: flaron.User.created_at:type_name -> google.protobuf.Timestamp
-	125, // 71: flaron.User.last_login:type_name -> google.protobuf.Timestamp
-	8,   // 72: flaron.APIKey.scopes:type_name -> flaron.APIKeyScope
-	125, // 73: flaron.APIKey.created_at:type_name -> google.protobuf.Timestamp
-	125, // 74: flaron.APIKey.last_used:type_name -> google.protobuf.Timestamp
-	2,   // 75: flaron.GlobalSettings.default_origin_tls_verify_mode:type_name -> flaron.OriginTLSVerifyMode
-	1,   // 76: flaron.GlobalSettings.geodns_health_check_enabled:type_name -> flaron.TriState
-	1,   // 77: flaron.GlobalSettings.proxy_cache_enabled:type_name -> flaron.TriState
-	1,   // 78: flaron.GlobalSettings.probe_inject_enabled:type_name -> flaron.TriState
-	35,  // 79: flaron.GlobalSettings.dns_rrl:type_name -> flaron.DNSRRLConfig
-	94,  // 80: flaron.AuroraAction.headers:type_name -> flaron.AuroraAction.HeadersEntry
-	95,  // 81: flaron.AuroraAction.claims:type_name -> flaron.AuroraAction.ClaimsEntry
-	96,  // 82: flaron.AuroraAction.config:type_name -> flaron.AuroraAction.ConfigEntry
-	62,  // 83: flaron.AuroraRule.conditions:type_name -> flaron.AuroraCondition
-	63,  // 84: flaron.AuroraRule.actions:type_name -> flaron.AuroraAction
-	64,  // 85: flaron.AuroraRuleSet.rules:type_name -> flaron.AuroraRule
-	97,  // 86: flaron.AuroraMapEntry.entries:type_name -> flaron.AuroraMapEntry.EntriesEntry
-	68,  // 87: flaron.FlareConfig.routes:type_name -> flaron.FlareRoute
-	69,  // 88: flaron.FlareConfig.limits:type_name -> flaron.FlareResourceLimits
-	98,  // 89: flaron.FlareConfig.env:type_name -> flaron.FlareConfig.EnvEntry
-	99,  // 90: flaron.NebulaConfig.error_pages:type_name -> flaron.NebulaConfig.ErrorPagesEntry
-	71,  // 91: flaron.NebulaDeployment.files:type_name -> flaron.NebulaFile
-	125, // 92: flaron.NebulaDeployment.deployed_at:type_name -> google.protobuf.Timestamp
-	9,   // 93: flaron.NebulaRetentionEntry.state:type_name -> flaron.RetentionState
-	125, // 94: flaron.NebulaRetentionEntry.first_seen_at:type_name -> google.protobuf.Timestamp
-	125, // 95: flaron.NebulaRetentionEntry.deprecated_at:type_name -> google.protobuf.Timestamp
-	100, // 96: flaron.NebulaSiteRetention.entries:type_name -> flaron.NebulaSiteRetention.EntriesEntry
-	10,  // 97: flaron.ReplicationPolicy.level:type_name -> flaron.ReplicationLevel
-	76,  // 98: flaron.WebDAVBackend.credential:type_name -> flaron.BackendCredential
-	76,  // 99: flaron.S3CompatBackend.credential:type_name -> flaron.BackendCredential
-	77,  // 100: flaron.BucketConfig.quasar_internal:type_name -> flaron.QuasarInternalBackend
-	78,  // 101: flaron.BucketConfig.webdav:type_name -> flaron.WebDAVBackend
-	79,  // 102: flaron.BucketConfig.s3_compat:type_name -> flaron.S3CompatBackend
-	75,  // 103: flaron.BucketConfig.replication:type_name -> flaron.ReplicationPolicy
-	125, // 104: flaron.BucketConfig.created_at:type_name -> google.protobuf.Timestamp
-	125, // 105: flaron.BucketConfig.updated_at:type_name -> google.protobuf.Timestamp
-	125, // 106: flaron.ObjectMetadata.created_at:type_name -> google.protobuf.Timestamp
-	125, // 107: flaron.ObjectMetadata.updated_at:type_name -> google.protobuf.Timestamp
-	101, // 108: flaron.ObjectMetadata.custom_metadata:type_name -> flaron.ObjectMetadata.CustomMetadataEntry
-	10,  // 109: flaron.QuasarClusterConfig.default_replication_level:type_name -> flaron.ReplicationLevel
-	85,  // 110: flaron.BucketBinding.capabilities:type_name -> flaron.BucketCapability
-	102, // 111: flaron.DomainSecretMap.secrets:type_name -> flaron.DomainSecretMap.SecretsEntry
-	103, // 112: flaron.CometProfile.custom_error_bodies:type_name -> flaron.CometProfile.CustomErrorBodiesEntry
-	104, // 113: flaron.Snapshot.domains:type_name -> flaron.Snapshot.DomainsEntry
-	105, // 114: flaron.Snapshot.origins:type_name -> flaron.Snapshot.OriginsEntry
-	106, // 115: flaron.Snapshot.dns_zones:type_name -> flaron.Snapshot.DnsZonesEntry
-	42,  // 116: flaron.Snapshot.dns_records:type_name -> flaron.DNSRecord
-	107, // 117: flaron.Snapshot.edge_nodes:type_name -> flaron.Snapshot.EdgeNodesEntry
-	55,  // 118: flaron.Snapshot.geo_routing:type_name -> flaron.GeoRoutingConfig
-	108, // 119: flaron.Snapshot.cert_metadata:type_name -> flaron.Snapshot.CertMetadataEntry
-	57,  // 120: flaron.Snapshot.waf_config:type_name -> flaron.WAFConfig
-	109, // 121: flaron.Snapshot.users:type_name -> flaron.Snapshot.UsersEntry
-	110, // 122: flaron.Snapshot.api_keys:type_name -> flaron.Snapshot.ApiKeysEntry
-	61,  // 123: flaron.Snapshot.global_settings:type_name -> flaron.GlobalSettings
-	111, // 124: flaron.Snapshot.renewal_locks:type_name -> flaron.Snapshot.RenewalLocksEntry
-	112, // 125: flaron.Snapshot.nameserver_groups:type_name -> flaron.Snapshot.NameserverGroupsEntry
-	113, // 126: flaron.Snapshot.aurora_rule_sets:type_name -> flaron.Snapshot.AuroraRuleSetsEntry
-	66,  // 127: flaron.Snapshot.aurora_maps:type_name -> flaron.AuroraMapEntry
-	114, // 128: flaron.Snapshot.flares:type_name -> flaron.Snapshot.FlaresEntry
-	115, // 129: flaron.Snapshot.domain_secrets:type_name -> flaron.Snapshot.DomainSecretsEntry
-	116, // 130: flaron.Snapshot.nebula_deployments:type_name -> flaron.Snapshot.NebulaDeploymentsEntry
-	117, // 131: flaron.Snapshot.nebula_retention:type_name -> flaron.Snapshot.NebulaRetentionEntry
-	118, // 132: flaron.Snapshot.quasar_buckets:type_name -> flaron.Snapshot.QuasarBucketsEntry
-	82,  // 133: flaron.Snapshot.quasar_cluster_config:type_name -> flaron.QuasarClusterConfig
-	119, // 134: flaron.Snapshot.allowed_peers:type_name -> flaron.Snapshot.AllowedPeersEntry
-	120, // 135: flaron.Snapshot.mitigations:type_name -> flaron.Snapshot.MitigationsEntry
-	121, // 136: flaron.Snapshot.trusted_origin_cas:type_name -> flaron.Snapshot.TrustedOriginCasEntry
-	122, // 137: flaron.Snapshot.comet_profiles:type_name -> flaron.Snapshot.CometProfilesEntry
-	123, // 138: flaron.Snapshot.dns_pools:type_name -> flaron.Snapshot.DnsPoolsEntry
-	124, // 139: flaron.Snapshot.dns_tokens:type_name -> flaron.Snapshot.DnsTokensEntry
-	20,  // 140: flaron.ShieldThemeConfig.AssetsEntry.value:type_name -> flaron.ShieldAsset
-	73,  // 141: flaron.NebulaSiteRetention.EntriesEntry.value:type_name -> flaron.NebulaRetentionEntry
-	13,  // 142: flaron.Snapshot.DomainsEntry.value:type_name -> flaron.DomainConfig
-	29,  // 143: flaron.Snapshot.OriginsEntry.value:type_name -> flaron.OriginServer
-	30,  // 144: flaron.Snapshot.DnsZonesEntry.value:type_name -> flaron.ZoneConfig
-	52,  // 145: flaron.Snapshot.EdgeNodesEntry.value:type_name -> flaron.EdgeNode
-	53,  // 146: flaron.Snapshot.CertMetadataEntry.value:type_name -> flaron.CertMetadata
-	59,  // 147: flaron.Snapshot.UsersEntry.value:type_name -> flaron.User
-	60,  // 148: flaron.Snapshot.ApiKeysEntry.value:type_name -> flaron.APIKey
-	54,  // 149: flaron.Snapshot.RenewalLocksEntry.value:type_name -> flaron.CertRenewalLock
-	41,  // 150: flaron.Snapshot.NameserverGroupsEntry.value:type_name -> flaron.NameserverGroup
-	65,  // 151: flaron.Snapshot.AuroraRuleSetsEntry.value:type_name -> flaron.AuroraRuleSet
-	67,  // 152: flaron.Snapshot.FlaresEntry.value:type_name -> flaron.FlareConfig
-	87,  // 153: flaron.Snapshot.DomainSecretsEntry.value:type_name -> flaron.DomainSecretMap
-	72,  // 154: flaron.Snapshot.NebulaDeploymentsEntry.value:type_name -> flaron.NebulaDeployment
-	74,  // 155: flaron.Snapshot.NebulaRetentionEntry.value:type_name -> flaron.NebulaSiteRetention
-	80,  // 156: flaron.Snapshot.QuasarBucketsEntry.value:type_name -> flaron.BucketConfig
-	88,  // 157: flaron.Snapshot.AllowedPeersEntry.value:type_name -> flaron.AllowedPeer
-	26,  // 158: flaron.Snapshot.MitigationsEntry.value:type_name -> flaron.MitigationRule
-	89,  // 159: flaron.Snapshot.TrustedOriginCasEntry.value:type_name -> flaron.TrustedOriginCA
-	90,  // 160: flaron.Snapshot.CometProfilesEntry.value:type_name -> flaron.CometProfile
-	38,  // 161: flaron.Snapshot.DnsPoolsEntry.value:type_name -> flaron.DNSPool
-	39,  // 162: flaron.Snapshot.DnsTokensEntry.value:type_name -> flaron.DNSToken
-	163, // [163:163] is the sub-list for method output_type
-	163, // [163:163] is the sub-list for method input_type
-	163, // [163:163] is the sub-list for extension type_name
-	163, // [163:163] is the sub-list for extension extendee
-	0,   // [0:163] is the sub-list for field type_name
+	5,   // 1: flaron.EdgeSovereigntyPolicy.mode:type_name -> flaron.EdgeSovereigntyMode
+	13,  // 2: flaron.SovereigntyPolicyGroup.policy:type_name -> flaron.EdgeSovereigntyPolicy
+	129, // 3: flaron.SovereigntyPolicyGroup.created_at:type_name -> google.protobuf.Timestamp
+	129, // 4: flaron.SovereigntyPolicyGroup.updated_at:type_name -> google.protobuf.Timestamp
+	1,   // 5: flaron.SecurityHeadersConfig.enabled:type_name -> flaron.TriState
+	1,   // 6: flaron.SecurityHeadersConfig.hsts_include_subdomains:type_name -> flaron.TriState
+	1,   // 7: flaron.SecurityHeadersConfig.hsts_preload:type_name -> flaron.TriState
+	1,   // 8: flaron.SecurityHeadersConfig.nosniff:type_name -> flaron.TriState
+	17,  // 9: flaron.DomainConfig.extra_ports:type_name -> flaron.ExtraPort
+	18,  // 10: flaron.DomainConfig.health_check:type_name -> flaron.HealthCheckConfig
+	129, // 11: flaron.DomainConfig.created_at:type_name -> google.protobuf.Timestamp
+	129, // 12: flaron.DomainConfig.updated_at:type_name -> google.protobuf.Timestamp
+	20,  // 13: flaron.DomainConfig.halo:type_name -> flaron.HaloConfig
+	73,  // 14: flaron.DomainConfig.nebula:type_name -> flaron.NebulaConfig
+	87,  // 15: flaron.DomainConfig.bucket_bindings:type_name -> flaron.BucketBinding
+	21,  // 16: flaron.DomainConfig.shield:type_name -> flaron.ShieldConfig
+	30,  // 17: flaron.DomainConfig.cache_policy:type_name -> flaron.CachePolicyConfig
+	1,   // 18: flaron.DomainConfig.acme_staging:type_name -> flaron.TriState
+	15,  // 19: flaron.DomainConfig.security_headers:type_name -> flaron.SecurityHeadersConfig
+	13,  // 20: flaron.DomainConfig.sovereignty:type_name -> flaron.EdgeSovereigntyPolicy
+	19,  // 21: flaron.HaloConfig.users:type_name -> flaron.HaloUser
+	22,  // 22: flaron.ShieldConfig.theme:type_name -> flaron.ShieldThemeConfig
+	24,  // 23: flaron.ShieldConfig.auth:type_name -> flaron.ShieldAuthConfig
+	26,  // 24: flaron.ShieldConfig.rate_limit:type_name -> flaron.ShieldRateLimitConfig
+	28,  // 25: flaron.ShieldConfig.pow:type_name -> flaron.ShieldPoWConfig
+	95,  // 26: flaron.ShieldThemeConfig.assets:type_name -> flaron.ShieldThemeConfig.AssetsEntry
+	25,  // 27: flaron.ShieldAuthConfig.rules:type_name -> flaron.AuthVerifierRule
+	27,  // 28: flaron.ShieldRateLimitConfig.tiers:type_name -> flaron.RateLimitTier
+	31,  // 29: flaron.CachePolicyConfig.path_rules:type_name -> flaron.CachePathRule
+	2,   // 30: flaron.OriginServer.tls_verify_mode:type_name -> flaron.OriginTLSVerifyMode
+	3,   // 31: flaron.OriginServer.ca_trust_policy:type_name -> flaron.OriginCATrustPolicy
+	4,   // 32: flaron.OriginServer.http_protocol:type_name -> flaron.OriginHTTPProtocol
+	1,   // 33: flaron.OriginServer.ipv6_preferred:type_name -> flaron.TriState
+	18,  // 34: flaron.OriginServer.health_check:type_name -> flaron.HealthCheckConfig
+	58,  // 35: flaron.ZoneConfig.geo_routing_override:type_name -> flaron.GeoRoutingConfig
+	34,  // 36: flaron.ZoneConfig.forward_rules:type_name -> flaron.DNSForwardRule
+	35,  // 37: flaron.ZoneConfig.secondary:type_name -> flaron.ZoneSecondaryConfig
+	36,  // 38: flaron.ZoneConfig.transfer:type_name -> flaron.ZoneTransferConfig
+	37,  // 39: flaron.ZoneConfig.dnssec:type_name -> flaron.ZoneDNSSECConfig
+	38,  // 40: flaron.ZoneConfig.rrl_override:type_name -> flaron.DNSRRLConfig
+	13,  // 41: flaron.ZoneConfig.sovereignty:type_name -> flaron.EdgeSovereigntyPolicy
+	1,   // 42: flaron.DNSRRLConfig.enabled:type_name -> flaron.TriState
+	2,   // 43: flaron.DNSPoolHealthCheck.tls_verify_mode:type_name -> flaron.OriginTLSVerifyMode
+	6,   // 44: flaron.DNSPool.strategy:type_name -> flaron.DNSPoolStrategy
+	39,  // 45: flaron.DNSPool.endpoints:type_name -> flaron.DNSPoolEndpoint
+	40,  // 46: flaron.DNSPool.health_check:type_name -> flaron.DNSPoolHealthCheck
+	45,  // 47: flaron.DNSZoneSyncPayload.records:type_name -> flaron.DNSRecord
+	7,   // 48: flaron.DNSRecord.type:type_name -> flaron.DNSRecordType
+	51,  // 49: flaron.DNSRecord.mx:type_name -> flaron.MXRecord
+	52,  // 50: flaron.DNSRecord.srv:type_name -> flaron.SRVRecord
+	53,  // 51: flaron.DNSRecord.dyna:type_name -> flaron.DYNARecord
+	46,  // 52: flaron.DNSRecord.caa:type_name -> flaron.CAARecord
+	47,  // 53: flaron.DNSRecord.svcb:type_name -> flaron.SVCBRecord
+	48,  // 54: flaron.DNSRecord.tlsa:type_name -> flaron.TLSARecord
+	49,  // 55: flaron.DNSRecord.sshfp:type_name -> flaron.SSHFPRecord
+	96,  // 56: flaron.SVCBRecord.params:type_name -> flaron.SVCBRecord.ParamsEntry
+	45,  // 57: flaron.DNSRecordUpdate.old_record:type_name -> flaron.DNSRecord
+	45,  // 58: flaron.DNSRecordUpdate.new_record:type_name -> flaron.DNSRecord
+	54,  // 59: flaron.DYNARecord.targets:type_name -> flaron.GeoTarget
+	129, // 60: flaron.EdgeNode.joined_at:type_name -> google.protobuf.Timestamp
+	1,   // 61: flaron.EdgeNode.cache_enabled:type_name -> flaron.TriState
+	1,   // 62: flaron.EdgeNode.ipv6_egress_capable:type_name -> flaron.TriState
+	1,   // 63: flaron.EdgeNode.speed_probes_enabled:type_name -> flaron.TriState
+	1,   // 64: flaron.EdgeNode.webrtc_probes_enabled:type_name -> flaron.TriState
+	1,   // 65: flaron.EdgeNode.rum_collection_enabled:type_name -> flaron.TriState
+	1,   // 66: flaron.EdgeNode.fetch_proxy_enabled:type_name -> flaron.TriState
+	1,   // 67: flaron.EdgeNode.comet_enabled:type_name -> flaron.TriState
+	1,   // 68: flaron.EdgeNode.comet_shield_eligible:type_name -> flaron.TriState
+	129, // 69: flaron.CertMetadata.not_before:type_name -> google.protobuf.Timestamp
+	129, // 70: flaron.CertMetadata.not_after:type_name -> google.protobuf.Timestamp
+	129, // 71: flaron.CertRenewalLock.locked_at:type_name -> google.protobuf.Timestamp
+	129, // 72: flaron.CertRenewalLock.expires_at:type_name -> google.protobuf.Timestamp
+	59,  // 73: flaron.GeoRoutingConfig.rules:type_name -> flaron.GeoRoutingRule
+	61,  // 74: flaron.WAFConfig.exclusions:type_name -> flaron.WAFExclusion
+	8,   // 75: flaron.User.role:type_name -> flaron.UserRole
+	129, // 76: flaron.User.created_at:type_name -> google.protobuf.Timestamp
+	129, // 77: flaron.User.last_login:type_name -> google.protobuf.Timestamp
+	9,   // 78: flaron.APIKey.scopes:type_name -> flaron.APIKeyScope
+	129, // 79: flaron.APIKey.created_at:type_name -> google.protobuf.Timestamp
+	129, // 80: flaron.APIKey.last_used:type_name -> google.protobuf.Timestamp
+	2,   // 81: flaron.GlobalSettings.default_origin_tls_verify_mode:type_name -> flaron.OriginTLSVerifyMode
+	1,   // 82: flaron.GlobalSettings.geodns_health_check_enabled:type_name -> flaron.TriState
+	1,   // 83: flaron.GlobalSettings.proxy_cache_enabled:type_name -> flaron.TriState
+	1,   // 84: flaron.GlobalSettings.probe_inject_enabled:type_name -> flaron.TriState
+	38,  // 85: flaron.GlobalSettings.dns_rrl:type_name -> flaron.DNSRRLConfig
+	13,  // 86: flaron.GlobalSettings.default_sovereignty:type_name -> flaron.EdgeSovereigntyPolicy
+	97,  // 87: flaron.AuroraAction.headers:type_name -> flaron.AuroraAction.HeadersEntry
+	98,  // 88: flaron.AuroraAction.claims:type_name -> flaron.AuroraAction.ClaimsEntry
+	99,  // 89: flaron.AuroraAction.config:type_name -> flaron.AuroraAction.ConfigEntry
+	65,  // 90: flaron.AuroraRule.conditions:type_name -> flaron.AuroraCondition
+	66,  // 91: flaron.AuroraRule.actions:type_name -> flaron.AuroraAction
+	67,  // 92: flaron.AuroraRuleSet.rules:type_name -> flaron.AuroraRule
+	100, // 93: flaron.AuroraMapEntry.entries:type_name -> flaron.AuroraMapEntry.EntriesEntry
+	71,  // 94: flaron.FlareConfig.routes:type_name -> flaron.FlareRoute
+	72,  // 95: flaron.FlareConfig.limits:type_name -> flaron.FlareResourceLimits
+	101, // 96: flaron.FlareConfig.env:type_name -> flaron.FlareConfig.EnvEntry
+	102, // 97: flaron.NebulaConfig.error_pages:type_name -> flaron.NebulaConfig.ErrorPagesEntry
+	74,  // 98: flaron.NebulaDeployment.files:type_name -> flaron.NebulaFile
+	129, // 99: flaron.NebulaDeployment.deployed_at:type_name -> google.protobuf.Timestamp
+	10,  // 100: flaron.NebulaRetentionEntry.state:type_name -> flaron.RetentionState
+	129, // 101: flaron.NebulaRetentionEntry.first_seen_at:type_name -> google.protobuf.Timestamp
+	129, // 102: flaron.NebulaRetentionEntry.deprecated_at:type_name -> google.protobuf.Timestamp
+	103, // 103: flaron.NebulaSiteRetention.entries:type_name -> flaron.NebulaSiteRetention.EntriesEntry
+	11,  // 104: flaron.ReplicationPolicy.level:type_name -> flaron.ReplicationLevel
+	79,  // 105: flaron.WebDAVBackend.credential:type_name -> flaron.BackendCredential
+	79,  // 106: flaron.S3CompatBackend.credential:type_name -> flaron.BackendCredential
+	80,  // 107: flaron.BucketConfig.quasar_internal:type_name -> flaron.QuasarInternalBackend
+	81,  // 108: flaron.BucketConfig.webdav:type_name -> flaron.WebDAVBackend
+	82,  // 109: flaron.BucketConfig.s3_compat:type_name -> flaron.S3CompatBackend
+	78,  // 110: flaron.BucketConfig.replication:type_name -> flaron.ReplicationPolicy
+	129, // 111: flaron.BucketConfig.created_at:type_name -> google.protobuf.Timestamp
+	129, // 112: flaron.BucketConfig.updated_at:type_name -> google.protobuf.Timestamp
+	129, // 113: flaron.ObjectMetadata.created_at:type_name -> google.protobuf.Timestamp
+	129, // 114: flaron.ObjectMetadata.updated_at:type_name -> google.protobuf.Timestamp
+	104, // 115: flaron.ObjectMetadata.custom_metadata:type_name -> flaron.ObjectMetadata.CustomMetadataEntry
+	11,  // 116: flaron.QuasarClusterConfig.default_replication_level:type_name -> flaron.ReplicationLevel
+	88,  // 117: flaron.BucketBinding.capabilities:type_name -> flaron.BucketCapability
+	105, // 118: flaron.DomainSecretMap.secrets:type_name -> flaron.DomainSecretMap.SecretsEntry
+	106, // 119: flaron.CometProfile.custom_error_bodies:type_name -> flaron.CometProfile.CustomErrorBodiesEntry
+	107, // 120: flaron.Snapshot.domains:type_name -> flaron.Snapshot.DomainsEntry
+	108, // 121: flaron.Snapshot.origins:type_name -> flaron.Snapshot.OriginsEntry
+	109, // 122: flaron.Snapshot.dns_zones:type_name -> flaron.Snapshot.DnsZonesEntry
+	45,  // 123: flaron.Snapshot.dns_records:type_name -> flaron.DNSRecord
+	110, // 124: flaron.Snapshot.edge_nodes:type_name -> flaron.Snapshot.EdgeNodesEntry
+	58,  // 125: flaron.Snapshot.geo_routing:type_name -> flaron.GeoRoutingConfig
+	111, // 126: flaron.Snapshot.cert_metadata:type_name -> flaron.Snapshot.CertMetadataEntry
+	60,  // 127: flaron.Snapshot.waf_config:type_name -> flaron.WAFConfig
+	112, // 128: flaron.Snapshot.users:type_name -> flaron.Snapshot.UsersEntry
+	113, // 129: flaron.Snapshot.api_keys:type_name -> flaron.Snapshot.ApiKeysEntry
+	64,  // 130: flaron.Snapshot.global_settings:type_name -> flaron.GlobalSettings
+	114, // 131: flaron.Snapshot.renewal_locks:type_name -> flaron.Snapshot.RenewalLocksEntry
+	115, // 132: flaron.Snapshot.nameserver_groups:type_name -> flaron.Snapshot.NameserverGroupsEntry
+	116, // 133: flaron.Snapshot.aurora_rule_sets:type_name -> flaron.Snapshot.AuroraRuleSetsEntry
+	69,  // 134: flaron.Snapshot.aurora_maps:type_name -> flaron.AuroraMapEntry
+	117, // 135: flaron.Snapshot.flares:type_name -> flaron.Snapshot.FlaresEntry
+	118, // 136: flaron.Snapshot.domain_secrets:type_name -> flaron.Snapshot.DomainSecretsEntry
+	119, // 137: flaron.Snapshot.nebula_deployments:type_name -> flaron.Snapshot.NebulaDeploymentsEntry
+	120, // 138: flaron.Snapshot.nebula_retention:type_name -> flaron.Snapshot.NebulaRetentionEntry
+	121, // 139: flaron.Snapshot.quasar_buckets:type_name -> flaron.Snapshot.QuasarBucketsEntry
+	85,  // 140: flaron.Snapshot.quasar_cluster_config:type_name -> flaron.QuasarClusterConfig
+	122, // 141: flaron.Snapshot.allowed_peers:type_name -> flaron.Snapshot.AllowedPeersEntry
+	123, // 142: flaron.Snapshot.mitigations:type_name -> flaron.Snapshot.MitigationsEntry
+	124, // 143: flaron.Snapshot.trusted_origin_cas:type_name -> flaron.Snapshot.TrustedOriginCasEntry
+	125, // 144: flaron.Snapshot.comet_profiles:type_name -> flaron.Snapshot.CometProfilesEntry
+	126, // 145: flaron.Snapshot.dns_pools:type_name -> flaron.Snapshot.DnsPoolsEntry
+	127, // 146: flaron.Snapshot.dns_tokens:type_name -> flaron.Snapshot.DnsTokensEntry
+	128, // 147: flaron.Snapshot.sovereignty_groups:type_name -> flaron.Snapshot.SovereigntyGroupsEntry
+	23,  // 148: flaron.ShieldThemeConfig.AssetsEntry.value:type_name -> flaron.ShieldAsset
+	76,  // 149: flaron.NebulaSiteRetention.EntriesEntry.value:type_name -> flaron.NebulaRetentionEntry
+	16,  // 150: flaron.Snapshot.DomainsEntry.value:type_name -> flaron.DomainConfig
+	32,  // 151: flaron.Snapshot.OriginsEntry.value:type_name -> flaron.OriginServer
+	33,  // 152: flaron.Snapshot.DnsZonesEntry.value:type_name -> flaron.ZoneConfig
+	55,  // 153: flaron.Snapshot.EdgeNodesEntry.value:type_name -> flaron.EdgeNode
+	56,  // 154: flaron.Snapshot.CertMetadataEntry.value:type_name -> flaron.CertMetadata
+	62,  // 155: flaron.Snapshot.UsersEntry.value:type_name -> flaron.User
+	63,  // 156: flaron.Snapshot.ApiKeysEntry.value:type_name -> flaron.APIKey
+	57,  // 157: flaron.Snapshot.RenewalLocksEntry.value:type_name -> flaron.CertRenewalLock
+	44,  // 158: flaron.Snapshot.NameserverGroupsEntry.value:type_name -> flaron.NameserverGroup
+	68,  // 159: flaron.Snapshot.AuroraRuleSetsEntry.value:type_name -> flaron.AuroraRuleSet
+	70,  // 160: flaron.Snapshot.FlaresEntry.value:type_name -> flaron.FlareConfig
+	90,  // 161: flaron.Snapshot.DomainSecretsEntry.value:type_name -> flaron.DomainSecretMap
+	75,  // 162: flaron.Snapshot.NebulaDeploymentsEntry.value:type_name -> flaron.NebulaDeployment
+	77,  // 163: flaron.Snapshot.NebulaRetentionEntry.value:type_name -> flaron.NebulaSiteRetention
+	83,  // 164: flaron.Snapshot.QuasarBucketsEntry.value:type_name -> flaron.BucketConfig
+	91,  // 165: flaron.Snapshot.AllowedPeersEntry.value:type_name -> flaron.AllowedPeer
+	29,  // 166: flaron.Snapshot.MitigationsEntry.value:type_name -> flaron.MitigationRule
+	92,  // 167: flaron.Snapshot.TrustedOriginCasEntry.value:type_name -> flaron.TrustedOriginCA
+	93,  // 168: flaron.Snapshot.CometProfilesEntry.value:type_name -> flaron.CometProfile
+	41,  // 169: flaron.Snapshot.DnsPoolsEntry.value:type_name -> flaron.DNSPool
+	42,  // 170: flaron.Snapshot.DnsTokensEntry.value:type_name -> flaron.DNSToken
+	14,  // 171: flaron.Snapshot.SovereigntyGroupsEntry.value:type_name -> flaron.SovereigntyPolicyGroup
+	172, // [172:172] is the sub-list for method output_type
+	172, // [172:172] is the sub-list for method input_type
+	172, // [172:172] is the sub-list for extension type_name
+	172, // [172:172] is the sub-list for extension extendee
+	0,   // [0:172] is the sub-list for field type_name
 }
 
-func init() { file_proto_config_proto_init() }
-func file_proto_config_proto_init() {
-	if File_proto_config_proto != nil {
+func init() { file_config_proto_init() }
+func file_config_proto_init() {
+	if File_config_proto != nil {
 		return
 	}
-	file_proto_config_proto_msgTypes[31].OneofWrappers = []any{
+	file_config_proto_msgTypes[33].OneofWrappers = []any{
 		(*DNSRecord_Value)(nil),
 		(*DNSRecord_Mx)(nil),
 		(*DNSRecord_Srv)(nil),
@@ -10233,7 +10571,7 @@ func file_proto_config_proto_init() {
 		(*DNSRecord_Tlsa)(nil),
 		(*DNSRecord_Sshfp)(nil),
 	}
-	file_proto_config_proto_msgTypes[69].OneofWrappers = []any{
+	file_config_proto_msgTypes[71].OneofWrappers = []any{
 		(*BucketConfig_QuasarInternal)(nil),
 		(*BucketConfig_Webdav)(nil),
 		(*BucketConfig_S3Compat)(nil),
@@ -10242,18 +10580,18 @@ func file_proto_config_proto_init() {
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_config_proto_rawDesc), len(file_proto_config_proto_rawDesc)),
-			NumEnums:      11,
-			NumMessages:   114,
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_config_proto_rawDesc), len(file_config_proto_rawDesc)),
+			NumEnums:      12,
+			NumMessages:   117,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
-		GoTypes:           file_proto_config_proto_goTypes,
-		DependencyIndexes: file_proto_config_proto_depIdxs,
-		EnumInfos:         file_proto_config_proto_enumTypes,
-		MessageInfos:      file_proto_config_proto_msgTypes,
+		GoTypes:           file_config_proto_goTypes,
+		DependencyIndexes: file_config_proto_depIdxs,
+		EnumInfos:         file_config_proto_enumTypes,
+		MessageInfos:      file_config_proto_msgTypes,
 	}.Build()
-	File_proto_config_proto = out.File
-	file_proto_config_proto_goTypes = nil
-	file_proto_config_proto_depIdxs = nil
+	File_config_proto = out.File
+	file_config_proto_goTypes = nil
+	file_config_proto_depIdxs = nil
 }

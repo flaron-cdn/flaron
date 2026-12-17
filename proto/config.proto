@@ -58,6 +58,8 @@ enum EntryType {
   DNS_TOKEN_UPSERT = 46;
   DNS_TOKEN_DELETE = 47;
   DNS_ZONE_SYNC_RECORDS = 48;
+  SOVEREIGNTY_GROUP_UPSERT = 49;
+  SOVEREIGNTY_GROUP_DELETE = 50;
 }
 
 message RaftLogEntry {
@@ -91,6 +93,35 @@ enum OriginHTTPProtocol {
   ORIGIN_HTTP_AUTO = 0;
   ORIGIN_HTTP_1_1 = 1;
   ORIGIN_HTTP_2 = 2;
+}
+
+// --- Edge Sovereignty & Jurisdiction Policy ---
+
+enum EdgeSovereigntyMode {
+  EDGE_SOVEREIGNTY_UNSPECIFIED = 0;  // Inherit from parent tier (Group -> Zone -> Global)
+  EDGE_SOVEREIGNTY_ALLOW = 1;        // Only PoPs matching countries/continents/node_ids are permitted
+  EDGE_SOVEREIGNTY_DENY = 2;         // All PoPs except those matching countries/continents/node_ids are permitted
+  EDGE_SOVEREIGNTY_UNRESTRICTED = 3; // Explicit opt-out (overrides inherited Zone/Global policy)
+}
+
+message EdgeSovereigntyPolicy {
+  EdgeSovereigntyMode mode = 1;
+  repeated string countries = 2;    // ISO-3166 alpha-2 uppercase, e.g. ["DE", "NL"]
+  repeated string continents = 3;   // AF, AN, AS, EU, NA, OC, SA
+  repeated string node_ids = 4;     // Explicit EdgeNode.id entries
+  bool strict_cert_residency = 5;   // Never distribute TLS private keys to excluded PoPs; purge if present
+  bool strict_cache_residency = 6;  // Never cache or peer-pull RAM/Comet/Nebula objects on excluded PoPs
+  int32 blocked_http_status = 7;    // HTTP status returned on direct hits to excluded PoPs (default: 451)
+  bool fail_closed_unknown_geo = 8; // Treat PoPs with blank country/continent as excluded when geo rules apply
+}
+
+message SovereigntyPolicyGroup {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  EdgeSovereigntyPolicy policy = 4;
+  google.protobuf.Timestamp created_at = 5;
+  google.protobuf.Timestamp updated_at = 6;
 }
 
 // --- Domain / Proxy Config ---
@@ -141,6 +172,8 @@ message DomainConfig {
   SecurityHeadersConfig security_headers = 29;
   string comet_profile = 30;
   repeated string comet_path_prefixes = 31;
+  EdgeSovereigntyPolicy sovereignty = 32;
+  string sovereignty_group_id = 33;
 }
 
 message ExtraPort {
@@ -384,6 +417,8 @@ message ZoneConfig {
   ZoneTransferConfig transfer = 17;
   ZoneDNSSECConfig dnssec = 18;
   DNSRRLConfig rrl_override = 19;
+  EdgeSovereigntyPolicy sovereignty = 20;
+  string sovereignty_group_id = 21;
 }
 
 message DNSForwardRule {
@@ -748,6 +783,7 @@ message GlobalSettings {
   TriState probe_inject_enabled = 23;
   int64 default_comet_cache_max_bytes = 24;
   DNSRRLConfig dns_rrl = 25;
+  EdgeSovereigntyPolicy default_sovereignty = 26;
 }
 
 // --- Aurora Rules Engine ---
@@ -1109,4 +1145,5 @@ message Snapshot {
   map<string, CometProfile> comet_profiles = 27;
   map<string, DNSPool> dns_pools = 28;
   map<string, DNSToken> dns_tokens = 29;
+  map<string, SovereigntyPolicyGroup> sovereignty_groups = 30;
 }

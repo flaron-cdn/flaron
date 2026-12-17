@@ -43,38 +43,41 @@ type BucketBindingDTO struct {
 }
 
 type DomainResponse struct {
-	Domain                     string               `json:"domain"`
-	Origin                     string               `json:"origin"`
-	Websocket                  bool                 `json:"websocket,omitempty"`
-	WafEnabled                 bool                 `json:"waf_enabled,omitempty"`
-	WafParanoiaLevel           int32                `json:"waf_paranoia_level,omitempty"`
-	WafDetectionOnly           bool                 `json:"waf_detection_only,omitempty"`
-	WafMaxBodyBytes            int64                `json:"waf_max_body_bytes,omitempty"`
-	WafCustomRules             []string             `json:"waf_custom_rules,omitempty"`
-	CacheEnabled               bool                 `json:"cache_enabled,omitempty"`
-	ProbeInject                bool                 `json:"probe_inject,omitempty"`
-	ProbeInjectExcludePrefixes []string             `json:"probe_inject_exclude_prefixes,omitempty"`
-	MaxBodyBytes               int64                `json:"max_body_bytes,omitempty"`
-	ProxyTimeoutSeconds        int32                `json:"proxy_timeout_seconds,omitempty"`
-	AcmeStaging                string               `json:"acme_staging,omitempty"`
-	SecurityHeaders            *SecurityHeadersDTO  `json:"security_headers,omitempty"`
-	Ipv6Preferred              bool                 `json:"ipv6_preferred,omitempty"`
-	RedirectTo                 string               `json:"redirect_to,omitempty"`
-	RedirectStatus             int32                `json:"redirect_status,omitempty"`
-	Wildcard                   bool                 `json:"wildcard,omitempty"`
-	ExtraPorts                 []ExtraPortResponse  `json:"extra_ports,omitempty"`
-	HealthCheck                *HealthCheckResponse `json:"health_check,omitempty"`
-	AllowedEdges               []string             `json:"allowed_edges,omitempty"`
-	BucketBindings             []BucketBindingDTO   `json:"bucket_bindings,omitempty"`
-	ShieldEnabled              bool                 `json:"shield_enabled,omitempty"`
-	ShieldMode                 string               `json:"shield_mode,omitempty"`
-	HaloEnabled                bool                 `json:"halo_enabled,omitempty"`
-	NebulaEnabled              bool                 `json:"nebula_enabled,omitempty"`
-	CometProfile               string               `json:"comet_profile,omitempty"`
-	CometPathPrefixes          []string             `json:"comet_path_prefixes,omitempty"`
-	HasCert                    bool                 `json:"has_cert,omitempty"`
-	CreatedAt                  string               `json:"created_at,omitempty"`
-	UpdatedAt                  string               `json:"updated_at,omitempty"`
+	Domain                     string                          `json:"domain"`
+	Origin                     string                          `json:"origin"`
+	Websocket                  bool                            `json:"websocket,omitempty"`
+	WafEnabled                 bool                            `json:"waf_enabled,omitempty"`
+	WafParanoiaLevel           int32                           `json:"waf_paranoia_level,omitempty"`
+	WafDetectionOnly           bool                            `json:"waf_detection_only,omitempty"`
+	WafMaxBodyBytes            int64                           `json:"waf_max_body_bytes,omitempty"`
+	WafCustomRules             []string                        `json:"waf_custom_rules,omitempty"`
+	CacheEnabled               bool                            `json:"cache_enabled,omitempty"`
+	ProbeInject                bool                            `json:"probe_inject,omitempty"`
+	ProbeInjectExcludePrefixes []string                        `json:"probe_inject_exclude_prefixes,omitempty"`
+	MaxBodyBytes               int64                           `json:"max_body_bytes,omitempty"`
+	ProxyTimeoutSeconds        int32                           `json:"proxy_timeout_seconds,omitempty"`
+	AcmeStaging                string                          `json:"acme_staging,omitempty"`
+	SecurityHeaders            *SecurityHeadersDTO             `json:"security_headers,omitempty"`
+	Ipv6Preferred              bool                            `json:"ipv6_preferred,omitempty"`
+	RedirectTo                 string                          `json:"redirect_to,omitempty"`
+	RedirectStatus             int32                           `json:"redirect_status,omitempty"`
+	Wildcard                   bool                            `json:"wildcard,omitempty"`
+	ExtraPorts                 []ExtraPortResponse             `json:"extra_ports,omitempty"`
+	HealthCheck                *HealthCheckResponse            `json:"health_check,omitempty"`
+	AllowedEdges               []string                        `json:"allowed_edges,omitempty"`
+	BucketBindings             []BucketBindingDTO              `json:"bucket_bindings,omitempty"`
+	ShieldEnabled              bool                            `json:"shield_enabled,omitempty"`
+	ShieldMode                 string                          `json:"shield_mode,omitempty"`
+	HaloEnabled                bool                            `json:"halo_enabled,omitempty"`
+	NebulaEnabled              bool                            `json:"nebula_enabled,omitempty"`
+	CometProfile               string                          `json:"comet_profile,omitempty"`
+	CometPathPrefixes          []string                        `json:"comet_path_prefixes,omitempty"`
+	Sovereignty                *EdgeSovereigntyPolicyDTO       `json:"sovereignty,omitempty"`
+	SovereigntyGroupID         string                          `json:"sovereignty_group_id,omitempty"`
+	EffectiveSovereignty       *EffectiveSovereigntySummaryDTO `json:"effective_sovereignty,omitempty"`
+	HasCert                    bool                            `json:"has_cert,omitempty"`
+	CreatedAt                  string                          `json:"created_at,omitempty"`
+	UpdatedAt                  string                          `json:"updated_at,omitempty"`
 }
 
 type ExtraPortRequest struct {
@@ -91,30 +94,33 @@ type HealthCheckRequest struct {
 }
 
 type DomainRequest struct {
-	Domain                     string              `json:"domain"`
-	Origin                     string              `json:"origin"`
-	Websocket                  bool                `json:"websocket"`
-	WafEnabled                 bool                `json:"waf_enabled"`
-	WafParanoiaLevel           int32               `json:"waf_paranoia_level"`
-	WafDetectionOnly           bool                `json:"waf_detection_only"`
-	WafMaxBodyBytes            int64               `json:"waf_max_body_bytes,omitempty"`
-	WafCustomRules             []string            `json:"waf_custom_rules,omitempty"`
-	CacheEnabled               bool                `json:"cache_enabled"`
-	ProbeInject                bool                `json:"probe_inject"`
-	ProbeInjectExcludePrefixes []string            `json:"probe_inject_exclude_prefixes"`
-	MaxBodyBytes               int64               `json:"max_body_bytes"`
-	ProxyTimeoutSeconds        int32               `json:"proxy_timeout_seconds,omitempty"`
-	AcmeStaging                string              `json:"acme_staging,omitempty"`
-	SecurityHeaders            *SecurityHeadersDTO `json:"security_headers,omitempty"`
-	Ipv6Preferred              bool                `json:"ipv6_preferred"`
-	RedirectTo                 string              `json:"redirect_to"`
-	RedirectStatus             int32               `json:"redirect_status"`
-	ExtraPorts                 []ExtraPortRequest  `json:"extra_ports"`
-	HealthCheck                *HealthCheckRequest `json:"health_check"`
-	AllowedEdges               []string            `json:"allowed_edges"`
-	BucketBindings             []BucketBindingDTO  `json:"bucket_bindings,omitempty"`
-	CometProfile               string              `json:"comet_profile,omitempty"`
-	CometPathPrefixes          []string            `json:"comet_path_prefixes,omitempty"`
+	Domain                     string                    `json:"domain"`
+	Origin                     string                    `json:"origin"`
+	Websocket                  bool                      `json:"websocket"`
+	WafEnabled                 bool                      `json:"waf_enabled"`
+	WafParanoiaLevel           int32                     `json:"waf_paranoia_level"`
+	WafDetectionOnly           bool                      `json:"waf_detection_only"`
+	WafMaxBodyBytes            int64                     `json:"waf_max_body_bytes,omitempty"`
+	WafCustomRules             []string                  `json:"waf_custom_rules,omitempty"`
+	CacheEnabled               bool                      `json:"cache_enabled"`
+	ProbeInject                bool                      `json:"probe_inject"`
+	ProbeInjectExcludePrefixes []string                  `json:"probe_inject_exclude_prefixes"`
+	MaxBodyBytes               int64                     `json:"max_body_bytes"`
+	ProxyTimeoutSeconds        int32                     `json:"proxy_timeout_seconds,omitempty"`
+	AcmeStaging                string                    `json:"acme_staging,omitempty"`
+	SecurityHeaders            *SecurityHeadersDTO       `json:"security_headers,omitempty"`
+	Ipv6Preferred              bool                      `json:"ipv6_preferred"`
+	RedirectTo                 string                    `json:"redirect_to"`
+	RedirectStatus             int32                     `json:"redirect_status"`
+	ExtraPorts                 []ExtraPortRequest        `json:"extra_ports"`
+	HealthCheck                *HealthCheckRequest       `json:"health_check"`
+	AllowedEdges               []string                  `json:"allowed_edges"`
+	BucketBindings             []BucketBindingDTO        `json:"bucket_bindings,omitempty"`
+	CometProfile               string                    `json:"comet_profile,omitempty"`
+	CometPathPrefixes          []string                  `json:"comet_path_prefixes,omitempty"`
+	Sovereignty                *EdgeSovereigntyPolicyDTO `json:"sovereignty,omitempty"`
+	SovereigntyGroupID         string                    `json:"sovereignty_group_id,omitempty"`
+	ForceEmptyFleet            bool                      `json:"force_empty_fleet,omitempty"`
 }
 
 type BulkDomainUpdateRequest struct {
@@ -159,6 +165,9 @@ func (h *Handler) domainToResponse(d *pb.DomainConfig) DomainResponse {
 		NebulaEnabled:              d.GetNebula().GetEnabled(),
 		CometProfile:               d.CometProfile,
 		CometPathPrefixes:          d.CometPathPrefixes,
+		Sovereignty:                sovereigntyPolicyToDTO(d.Sovereignty),
+		SovereigntyGroupID:         d.SovereigntyGroupId,
+		EffectiveSovereignty:       h.effectiveSovereigntyForDomain(d),
 	}
 	if h != nil && h.store != nil {
 		_, resp.HasCert = h.store.GetCertMeta(d.Domain)
@@ -278,6 +287,10 @@ func domainFromRequest(req *DomainRequest) (*pb.DomainConfig, error) {
 	if err := validateDomainWAFCustomRules(req.WafCustomRules); err != nil {
 		return nil, err
 	}
+	sovereignty, err := sovereigntyPolicyFromDTO(req.Sovereignty)
+	if err != nil {
+		return nil, err
+	}
 
 	cometProfile := strings.ToLower(strings.TrimSpace(req.CometProfile))
 	var cometPrefixes []string
@@ -322,6 +335,8 @@ func domainFromRequest(req *DomainRequest) (*pb.DomainConfig, error) {
 		AllowedEdges:               req.AllowedEdges,
 		CometProfile:               cometProfile,
 		CometPathPrefixes:          cometPrefixes,
+		Sovereignty:                sovereignty,
+		SovereigntyGroupId:         strings.TrimSpace(req.SovereigntyGroupID),
 	}
 
 	if len(req.ExtraPorts) > 0 {
@@ -425,6 +440,10 @@ func (h *Handler) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "admin role required to configure waf_custom_rules")
 			return
 		}
+		if (req.Sovereignty != nil && strings.TrimSpace(req.Sovereignty.Mode) != "") || strings.TrimSpace(req.SovereigntyGroupID) != "" {
+			writeError(w, http.StatusForbidden, "admin role required to configure sovereignty policy")
+			return
+		}
 		if req.Origin != "" {
 			if _, ok := h.store.GetOrigin(req.Origin); !ok {
 				writeError(w, http.StatusBadRequest, "origin must reference an existing named origin")
@@ -442,6 +461,15 @@ func (h *Handler) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 	if domain.CometProfile != "" {
 		if _, ok := h.store.GetCometProfile(domain.CometProfile); !ok {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("comet_profile %q not found", domain.CometProfile))
+			return
+		}
+	}
+	if _, err := validateSovereigntyGroupRef(h.store, domain.SovereigntyGroupId); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if effPol, err := h.effectivePolicyForCheck(domain.Sovereignty, domain.SovereigntyGroupId); err == nil {
+		if !h.checkZeroCompliantGuard(w, effPol, req.ForceEmptyFleet) {
 			return
 		}
 	}
@@ -504,6 +532,21 @@ func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "admin role required to modify waf_custom_rules")
 			return
 		}
+		if req.Sovereignty != nil {
+			parsedSov, sovErr := sovereigntyPolicyFromDTO(req.Sovereignty)
+			if sovErr != nil {
+				writeError(w, http.StatusBadRequest, sovErr.Error())
+				return
+			}
+			if !sovereigntyPoliciesEqual(parsedSov, existing.Sovereignty) {
+				writeError(w, http.StatusForbidden, "admin role required to modify sovereignty policy")
+				return
+			}
+		}
+		if gid := strings.TrimSpace(req.SovereigntyGroupID); gid != "" && gid != existing.SovereigntyGroupId {
+			writeError(w, http.StatusForbidden, "admin role required to modify sovereignty_group_id")
+			return
+		}
 		if req.Origin != "" && req.Origin != existing.Origin {
 			if _, ok := h.store.GetOrigin(req.Origin); !ok {
 				writeError(w, http.StatusBadRequest, "origin must reference an existing named origin")
@@ -532,9 +575,22 @@ func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	if !info.IsAdmin() {
 		domain.ExtraPorts = existing.ExtraPorts
+		domain.Sovereignty = existing.Sovereignty
+		domain.SovereigntyGroupId = existing.SovereigntyGroupId
 	}
 	if req.WafCustomRules == nil || !info.IsAdmin() {
 		domain.WafCustomRules = existing.WafCustomRules
+	}
+	if info.IsAdmin() {
+		if _, err := validateSovereigntyGroupRef(h.store, domain.SovereigntyGroupId); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if effPol, err := h.effectivePolicyForCheck(domain.Sovereignty, domain.SovereigntyGroupId); err == nil {
+			if !h.checkZeroCompliantGuard(w, effPol, req.ForceEmptyFleet) {
+				return
+			}
+		}
 	}
 	domain.Shield = existing.Shield
 	domain.CachePolicy = existing.CachePolicy

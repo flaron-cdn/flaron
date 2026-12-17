@@ -95,7 +95,7 @@
 					label: 'DNS & Routing',
 					href: '/dns',
 					icon: Network,
-					matchPrefixes: ['/nameservers', '/georouting']
+					matchPrefixes: ['/nameservers', '/georouting', '/sovereignty']
 				},
 				{ label: 'TLS Certificates', href: '/certs', icon: Lock }
 			]
@@ -191,6 +191,7 @@
 			{ label: 'DNS Failover Pools', href: '/dns/pools' },
 			{ label: 'Nameserver Groups', href: '/nameservers' },
 			{ label: 'Geo-Routing Policies', href: '/georouting', adminOnly: true },
+			{ label: 'Edge Sovereignty', href: '/sovereignty' },
 			{ label: 'Edge Functions (Flares)', href: '/flares' },
 			{ label: 'Object Storage (Quasar)', href: '/quasar' },
 			{ label: 'Media Cache (Comet)', href: '/comet' },

@@ -28,7 +28,8 @@
 		{ id: 'zones', label: 'DNS Zones', href: '/dns' },
 		{ id: 'pools', label: 'Failover Pools', href: '/dns/pools' },
 		{ id: 'nameservers', label: 'Nameserver Groups', href: '/nameservers' },
-		{ id: 'georouting', label: 'Geo-Routing Policy', href: '/georouting' }
+		{ id: 'georouting', label: 'Geo-Routing Policy', href: '/georouting' },
+		{ id: 'sovereignty', label: 'Edge Sovereignty', href: '/sovereignty' }
 	];
 
 	let loading = $state(true);

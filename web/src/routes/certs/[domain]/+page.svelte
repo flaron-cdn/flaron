@@ -2,13 +2,14 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { RefreshCw, Trash2, Lock, Unlock, Copy, Check, ExternalLink } from 'lucide-svelte';
+	import { RefreshCw, Trash2, Lock, Unlock, Copy, Check, ExternalLink, ShieldCheck, AlertTriangle } from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { daysUntil, formatDateTime, splitLinesOrCommas } from '$lib/format';
 	import { Badge, Modal, PageHeader } from '$lib/components';
+	import type { CertKeyResidency } from '$lib/types';
 
 	interface CertDetail {
 		domain: string;
@@ -20,6 +21,7 @@
 		locked?: boolean;
 		locked_by_node?: string;
 		lock_expires_at?: string;
+		key_residency?: CertKeyResidency | null;
 	}
 
 	let domain = $derived(decodeURIComponent(page.params.domain ?? ''));
@@ -145,6 +147,12 @@
 					Renewal Locked
 				</Badge>
 			{/if}
+			{#if cert?.key_residency?.strict}
+				<Badge variant="primary" mono>
+					<ShieldCheck class="h-3 w-3" />
+					Key Residency: {cert.key_residency.compliant_count}/{cert.key_residency.total_nodes} PoPs
+				</Badge>
+			{/if}
 		{/snippet}
 		{#snippet actions()}
 			<a href="/domains/{enc(domain)}" class="btn btn-secondary">
@@ -180,6 +188,20 @@
 			<a href="/certs" class="btn btn-secondary mt-4">Back to TLS Certificates</a>
 		</div>
 	{:else}
+		{#if cert.key_residency?.wildcard_overlap_warning}
+			<div
+				class="flex items-start gap-2.5 rounded-xl border px-4 py-3 text-sm"
+				style="background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);"
+				role="alert"
+			>
+				<AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" />
+				<div>
+					<p class="font-semibold">Wildcard Certificate Key-Scope Warning</p>
+					<p class="mt-0.5 text-xs">{cert.key_residency.wildcard_overlap_warning}</p>
+				</div>
+			</div>
+		{/if}
+
 		<div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
 			<div class="card">
 				<div class="card-header">
@@ -237,6 +259,44 @@
 						{/if}
 					</div>
 				</div>
+
+				{#if cert.key_residency}
+					<div class="card">
+						<div class="card-header">
+							<h2 class="flex items-center gap-2 text-sm font-semibold">
+								<ShieldCheck class="h-4 w-4" style="color: var(--accent-text);" />
+								TLS Private Key Residency
+							</h2>
+							<Badge variant={cert.key_residency.strict ? 'primary' : 'neutral'}>
+								{cert.key_residency.strict ? 'Strict Residency' : 'Standard'}
+							</Badge>
+						</div>
+						<div class="card-body space-y-2.5 text-sm">
+							<div class="flex justify-between gap-4 border-b pb-2" style="border-color: var(--border);">
+								<span style="color: var(--text-muted);">Compliant PoPs</span>
+								<span class="font-mono font-medium">
+									{cert.key_residency.compliant_count} / {cert.key_residency.total_nodes}
+								</span>
+							</div>
+							<div class="flex justify-between gap-4 border-b pb-2" style="border-color: var(--border);">
+								<span style="color: var(--text-muted);">Excluded PoPs</span>
+								<span class="font-mono">{cert.key_residency.excluded_count}</span>
+							</div>
+							<div class="flex justify-between gap-4">
+								<span style="color: var(--text-muted);">Policy Source</span>
+								<span class="font-mono text-xs">{cert.key_residency.source}</span>
+							</div>
+							{#if cert.key_residency.strict}
+								<p class="pt-1 text-xs" style="color: var(--text-muted);">
+									Private keys are never issued on, distributed to, or stored on excluded PoPs.
+									<a href="/sovereignty" class="ml-1 font-medium underline" style="color: var(--accent-text);">
+										Manage Edge Sovereignty →
+									</a>
+								</p>
+							{/if}
+						</div>
+					</div>
+				{/if}
 
 				{#if cert.locked}
 					<div class="card" style="border-color: var(--warning-text);">

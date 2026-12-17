@@ -169,22 +169,24 @@ func ensureAdminHostCert(cs *certstore.Store, adminHost string, logger *slog.Log
 // production ACME Lego issuer based on DomainConfig.AcmeStaging (TriState),
 // falling back to the cluster default staging mode.
 type domainRoutingACMEIssuer struct {
-	node           *cluster.Node
-	dataDir        string
-	email          string
-	defaultStaging bool
+	node            *cluster.Node
+	dataDir         string
+	email           string
+	defaultStaging  bool
+	challengeSetter acme.ChallengeSetter
 
 	mu            sync.Mutex
 	prodIssuer    acme.Issuer
 	stagingIssuer acme.Issuer
 }
 
-func newDomainRoutingACMEIssuer(node *cluster.Node, dataDir, email string, defaultStaging bool, initialIssuer acme.Issuer) *domainRoutingACMEIssuer {
+func newDomainRoutingACMEIssuer(node *cluster.Node, dataDir, email string, defaultStaging bool, initialIssuer acme.Issuer, challengeSetter acme.ChallengeSetter) *domainRoutingACMEIssuer {
 	r := &domainRoutingACMEIssuer{
-		node:           node,
-		dataDir:        dataDir,
-		email:          email,
-		defaultStaging: defaultStaging,
+		node:            node,
+		dataDir:         dataDir,
+		email:           email,
+		defaultStaging:  defaultStaging,
+		challengeSetter: challengeSetter,
 	}
 	if defaultStaging {
 		r.stagingIssuer = initialIssuer
@@ -205,10 +207,13 @@ func (r *domainRoutingACMEIssuer) issuerForMode(staging bool) (acme.Issuer, erro
 		return r.prodIssuer, nil
 	}
 
-	cp := acme.NewRaftChallengeProvider(
-		r.node,
-		acme.WithZoneResolver(&storeZoneResolver{store: r.node.Store()}),
-	)
+	cp := r.challengeSetter
+	if cp == nil {
+		cp = acme.NewRaftChallengeProvider(
+			r.node,
+			acme.WithZoneResolver(&storeZoneResolver{store: r.node.Store()}),
+		)
+	}
 	provider := acme.NewLegoDNSProvider(cp)
 	keyPath := os.Getenv("FLARON_ACME_ACCOUNT_KEY_PATH")
 	if keyPath == "" {
@@ -596,6 +601,7 @@ func buildClusterFanout(node *cluster.Node, nodeID string, httpClient *http.Clie
 type certStoreManagerAdapter struct {
 	store   *certstore.Store
 	node    *cluster.Node
+	nodeID  string
 	dist    acme.PeerTransport
 	logger  *slog.Logger
 	timeout time.Duration
@@ -615,12 +621,30 @@ func (c *certStoreManagerAdapter) ImportPEM(ctx context.Context, domain string, 
 	}
 
 	bundle := &certstore.CertBundle{
-		CertPEM: certPEM,
-		KeyPEM:  keyPEM,
+		CertPEM: append([]byte(nil), certPEM...),
+		KeyPEM:  append([]byte(nil), keyPEM...),
 	}
-	fp, err := c.store.Put(domain, bundle)
-	if err != nil {
-		return nil, fmt.Errorf("store certificate: %w", err)
+
+	eff := c.node.Store().ResolveEffectiveSovereignty(domain)
+	strict := eff.StrictCertResidency()
+	localID := c.nodeID
+	if localID == "" && c.node != nil {
+		localID = c.node.LocalID()
+	}
+	localAllowed := true
+	if strict && localID != "" {
+		localAllowed, _ = c.node.Store().IsNodeIDCompliantForDomain(domain, localID)
+	}
+
+	var fp []byte
+	if localAllowed {
+		var putErr error
+		fp, putErr = c.store.Put(domain, bundle)
+		if putErr != nil {
+			return nil, fmt.Errorf("store certificate: %w", putErr)
+		}
+	} else {
+		fp = bundle.Fingerprint()
 	}
 	if len(fp) == 0 {
 		sum := sha256.Sum256(leaf.Raw)
@@ -645,6 +669,38 @@ func (c *certStoreManagerAdapter) ImportPEM(ctx context.Context, domain string, 
 		Issuer:            issuer,
 	}
 
+	// Push to peer edges over :4648 — strictly filtering to compliant peers when strict cert residency is active.
+	var pushedCompliant int
+	if c.dist != nil {
+		if strict {
+			for peerID, peerAddr := range c.node.PeerInternalAddresses() {
+				if allowed, _ := c.node.Store().IsNodeIDCompliantForDomain(domain, peerID); !allowed {
+					continue
+				}
+				if pushErr := c.dist.PushCert(ctx, peerAddr, domain, bundle); pushErr != nil {
+					c.logger.Warn("failed to push uploaded cert to compliant peer", "domain", domain, "peer", peerID, "error", pushErr)
+				} else {
+					pushedCompliant++
+				}
+			}
+		} else {
+			for _, peerAddr := range c.node.PeerAddresses() {
+				if pushErr := c.dist.PushCert(ctx, peerAddr, domain, bundle); pushErr != nil {
+					c.logger.Warn("failed to push uploaded cert to peer", "domain", domain, "peer", peerAddr, "error", pushErr)
+				}
+			}
+		}
+	}
+
+	if !localAllowed {
+		for i := range bundle.KeyPEM {
+			bundle.KeyPEM[i] = 0
+		}
+		if pushedCompliant == 0 {
+			return nil, fmt.Errorf("strict cert residency excludes this node (%s) for %s and pushing to compliant peers failed", localID, domain)
+		}
+	}
+
 	payload, err := proto.Marshal(meta)
 	if err != nil {
 		return nil, fmt.Errorf("marshal cert metadata: %w", err)
@@ -654,15 +710,6 @@ func (c *certStoreManagerAdapter) ImportPEM(ctx context.Context, domain string, 
 		Payload: payload,
 	}, c.timeout); err != nil {
 		return nil, fmt.Errorf("propose cert metadata: %w", err)
-	}
-
-	// Best-effort push to all peer edges over :4648.
-	if c.dist != nil {
-		for _, peerAddr := range c.node.PeerAddresses() {
-			if pushErr := c.dist.PushCert(ctx, peerAddr, domain, bundle); pushErr != nil {
-				c.logger.Warn("failed to push uploaded cert to peer", "domain", domain, "peer", peerAddr, "error", pushErr)
-			}
-		}
 	}
 
 	return meta, nil
@@ -771,6 +818,7 @@ type adminExtraDeps struct {
 	dnsSecondarySyncer admin.DNSSecondarySyncer
 	dnsPoolHealth      admin.DNSPoolHealthProvider
 	dnsRRLFanout       admin.DNSRRLFanout
+	acmeLocalChallenge *acme.RaftChallengeProvider
 	clusterRL          *shield.ClusterRateCoordinator
 	isDraining         func() bool
 	localPurge         func(string)
@@ -793,6 +841,7 @@ type runtimeReloader struct {
 	shieldVerifier          *shield.OriginVerifier
 	responseCache           *cache.Cache
 	cometMgr                *comet.Manager
+	acmeChallengeSetter     acme.ChallengeSetter
 	probeInjector           *dynamicProbeInjector
 	analyticsEngine         *analytics.Engine
 	acmeMgr                 *acme.Manager
@@ -973,10 +1022,13 @@ func (r *runtimeReloader) Apply(g *pb.GlobalSettings) {
 		stagingChanged := !r.lastAcmeStagingSet || r.lastAcmeStaging != g.AcmeStaging
 		emailChanged := email != "" && email != r.lastAcmeEmail
 		if email != "" && (stagingChanged || emailChanged) {
-			cp := acme.NewRaftChallengeProvider(
-				r.node,
-				acme.WithZoneResolver(&storeZoneResolver{store: r.node.Store()}),
-			)
+			cp := r.acmeChallengeSetter
+			if cp == nil {
+				cp = acme.NewRaftChallengeProvider(
+					r.node,
+					acme.WithZoneResolver(&storeZoneResolver{store: r.node.Store()}),
+				)
+			}
 			provider := acme.NewLegoDNSProvider(cp)
 			accountKeyPath := envOr("FLARON_ACME_ACCOUNT_KEY_PATH", filepath.Join(r.dataDir, "acme-account.key"))
 			issuer, err := acme.NewLegoIssuer(acme.LegoIssuerConfig{
@@ -987,7 +1039,7 @@ func (r *runtimeReloader) Apply(g *pb.GlobalSettings) {
 			if err != nil {
 				r.logger.Warn("failed to hot-reload ACME issuer from global settings", "staging", g.AcmeStaging, "error", err)
 			} else {
-				r.acmeMgr.SetIssuer(newDomainRoutingACMEIssuer(r.node, r.dataDir, email, g.AcmeStaging, issuer))
+				r.acmeMgr.SetIssuer(newDomainRoutingACMEIssuer(r.node, r.dataDir, email, g.AcmeStaging, issuer, cp))
 				r.lastAcmeStagingSet = true
 				r.lastAcmeStaging = g.AcmeStaging
 				r.lastAcmeEmail = email
@@ -2193,4 +2245,125 @@ func startClusterRLSync(ctx context.Context, node *cluster.Node, localNodeID str
 			wg.Wait()
 		}
 	}
+}
+
+// sovereigntyResidencyReconciler actively scrubs restricted TLS private keys and
+// cached payloads (RAM edge cache & Comet disk cache) whenever sovereignty policies
+// or edge node geography metadata change via Raft FSM.
+type sovereigntyResidencyReconciler struct {
+	store         *config.Store
+	localNodeID   string
+	certStore     *certstore.Store
+	responseCache *cache.Cache
+	cometMgr      *comet.Manager
+	logger        *slog.Logger
+	triggerCh     chan struct{}
+}
+
+func newSovereigntyResidencyReconciler(
+	store *config.Store,
+	localNodeID string,
+	certStore *certstore.Store,
+	responseCache *cache.Cache,
+	cometMgr *comet.Manager,
+	logger *slog.Logger,
+) *sovereigntyResidencyReconciler {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &sovereigntyResidencyReconciler{
+		store:         store,
+		localNodeID:   localNodeID,
+		certStore:     certStore,
+		responseCache: responseCache,
+		cometMgr:      cometMgr,
+		logger:        logger,
+		triggerCh:     make(chan struct{}, 1),
+	}
+}
+
+// Trigger schedules a non-blocking residency reconciliation pass (coalesced).
+func (r *sovereigntyResidencyReconciler) Trigger() {
+	if r == nil {
+		return
+	}
+	select {
+	case r.triggerCh <- struct{}{}:
+	default:
+	}
+}
+
+// Run processes coalesced reconciliation triggers until ctx is cancelled.
+func (r *sovereigntyResidencyReconciler) Run(ctx context.Context) {
+	if r == nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.triggerCh:
+			r.Reconcile()
+		}
+	}
+}
+
+// Reconcile immediately scrubs any locally stored TLS private keys and cached
+// responses/media for domains whose effective sovereignty policy excludes localNodeID.
+func (r *sovereigntyResidencyReconciler) Reconcile() (certsPurged int, ramPurged int, cometPurged int) {
+	if r == nil || r.store == nil || r.localNodeID == "" {
+		return 0, 0, 0
+	}
+
+	// 1. Strict TLS Private Key Residency scrub.
+	if r.certStore != nil {
+		for _, dom := range r.certStore.ListDomains() {
+			eff := r.store.ResolveEffectiveSovereignty(dom)
+			if !eff.StrictCertResidency() {
+				continue
+			}
+			allowed, _ := r.store.IsNodeIDCompliantForDomain(dom, r.localNodeID)
+			if allowed {
+				continue
+			}
+			existed, err := r.certStore.PurgeAndScrub(dom)
+			if err != nil {
+				r.logger.Warn("sovereignty cert purge failed", "domain", dom, "node_id", r.localNodeID, "error", err)
+				continue
+			}
+			if existed {
+				certsPurged++
+				r.logger.Info("sovereignty_cert_purged",
+					"domain", dom,
+					"node_id", r.localNodeID,
+					"policy_source", eff.SourceLabel,
+				)
+			}
+		}
+	}
+
+	// 2. Strict RAM edge-cache residency purge.
+	if r.responseCache != nil {
+		ramPurged = r.responseCache.PurgeMatching(func(host string) bool {
+			eff := r.store.ResolveEffectiveSovereignty(host)
+			if !eff.StrictCacheResidency() {
+				return false
+			}
+			allowed, _ := r.store.IsNodeIDCompliantForDomain(host, r.localNodeID)
+			return !allowed
+		})
+		if ramPurged > 0 {
+			r.logger.Info("sovereignty_ram_cache_purged", "entries", ramPurged, "node_id", r.localNodeID)
+		}
+	}
+
+	// 3. Strict Comet disk-cache residency purge.
+	if r.cometMgr != nil {
+		cometPurged = int(r.cometMgr.PurgeExcludedDomains())
+		if cometPurged > 0 {
+			r.logger.Info("sovereignty_comet_cache_purged", "entries", cometPurged, "node_id", r.localNodeID)
+		}
+	}
+
+	return certsPurged, ramPurged, cometPurged
 }

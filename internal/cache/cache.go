@@ -301,6 +301,28 @@ func (c *Cache) Purge(host string) {
 	}
 }
 
+// PurgeMatching removes every cached entry whose host satisfies match(host).
+// Returns the number of evicted entries. Used by edge sovereignty reconciliation
+// to scrub RAM cache entries when this node becomes excluded for a domain.
+func (c *Cache) PurgeMatching(match func(host string) bool) int {
+	if match == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	removed := 0
+	for elem := c.order.Front(); elem != nil; {
+		next := elem.Next()
+		e := elem.Value.(*entry)
+		if match(e.host) {
+			c.removeLocked(elem)
+			removed++
+		}
+		elem = next
+	}
+	return removed
+}
+
 // PurgeAll removes every entry from the cache.
 func (c *Cache) PurgeAll() {
 	c.mu.Lock()

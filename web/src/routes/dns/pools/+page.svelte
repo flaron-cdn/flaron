@@ -10,7 +10,8 @@
 		{ id: 'nameservers', label: 'Nameserver Groups', href: '/nameservers' },
 		...(authStore.isAdmin
 			? [{ id: 'georouting', label: 'Geo-Routing Policy', href: '/georouting' }]
-			: [])
+			: []),
+		{ id: 'sovereignty', label: 'Edge Sovereignty', href: '/sovereignty' }
 	]);
 </script>
 

@@ -1859,3 +1859,32 @@ func TestCache_SkipFuncBypassesRAMCache(t *testing.T) {
 			recMiss.Header().Get(headerCacheStatus), recHit.Header().Get(headerCacheStatus))
 	}
 }
+
+func TestCache_PurgeMatchingSelectivelyEvictsExcludedHosts(t *testing.T) {
+	c := New(DefaultConfig())
+	defer c.Close()
+
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/css")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_, _ = w.Write([]byte("body{}"))
+	})
+	h := wrapWithPipeline(c, &mockCacheChecker{}, origin)
+
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "https://excluded.example.test/a.css", nil))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "https://kept.example.test/a.css", nil))
+
+	removed := c.PurgeMatching(func(host string) bool { return host == "excluded.example.test" })
+	if removed != 1 {
+		t.Fatalf("PurgeMatching removed = %d, want 1", removed)
+	}
+
+	recEx := httptest.NewRecorder()
+	h.ServeHTTP(recEx, httptest.NewRequest(http.MethodGet, "https://excluded.example.test/a.css", nil))
+	recKept := httptest.NewRecorder()
+	h.ServeHTTP(recKept, httptest.NewRequest(http.MethodGet, "https://kept.example.test/a.css", nil))
+	if recEx.Header().Get(headerCacheStatus) != statusMISS || recKept.Header().Get(headerCacheStatus) != statusHIT {
+		t.Fatalf("unexpected post-purge statuses: excluded=%q kept=%q",
+			recEx.Header().Get(headerCacheStatus), recKept.Header().Get(headerCacheStatus))
+	}
+}

@@ -70,47 +70,53 @@ type DNSRRLConfigDTO struct {
 
 // ZoneResponse is the JSON representation of a DNS zone.
 type ZoneResponse struct {
-	Zone               string              `json:"zone"`
-	PrimaryNs          string              `json:"primary_ns,omitempty"`
-	AdminEmail         string              `json:"admin_email,omitempty"`
-	Serial             uint32              `json:"serial,omitempty"`
-	Refresh            uint32              `json:"refresh,omitempty"`
-	Retry              uint32              `json:"retry,omitempty"`
-	Expire             uint32              `json:"expire,omitempty"`
-	MinTTL             uint32              `json:"min_ttl,omitempty"`
-	Nameservers        []string            `json:"nameservers,omitempty"`
-	NameserverGroup    string              `json:"nameserver_group,omitempty"`
-	DefaultTTL         uint32              `json:"default_ttl,omitempty"`
-	DefaultDatacenter  string              `json:"default_datacenter,omitempty"`
-	GeoRoutingOverride *GeoRoutingResponse `json:"geo_routing_override,omitempty"`
-	CnameFlattening    bool                `json:"cname_flattening,omitempty"`
-	ForwardRules       []DNSForwardRuleDTO `json:"forward_rules,omitempty"`
-	Secondary          *ZoneSecondaryDTO   `json:"secondary,omitempty"`
-	Transfer           *ZoneTransferDTO    `json:"transfer,omitempty"`
-	RRLOverride        *DNSRRLConfigDTO    `json:"rrl_override,omitempty"`
-	DNSSECEnabled      bool                `json:"dnssec_enabled,omitempty"`
+	Zone                 string                          `json:"zone"`
+	PrimaryNs            string                          `json:"primary_ns,omitempty"`
+	AdminEmail           string                          `json:"admin_email,omitempty"`
+	Serial               uint32                          `json:"serial,omitempty"`
+	Refresh              uint32                          `json:"refresh,omitempty"`
+	Retry                uint32                          `json:"retry,omitempty"`
+	Expire               uint32                          `json:"expire,omitempty"`
+	MinTTL               uint32                          `json:"min_ttl,omitempty"`
+	Nameservers          []string                        `json:"nameservers,omitempty"`
+	NameserverGroup      string                          `json:"nameserver_group,omitempty"`
+	DefaultTTL           uint32                          `json:"default_ttl,omitempty"`
+	DefaultDatacenter    string                          `json:"default_datacenter,omitempty"`
+	GeoRoutingOverride   *GeoRoutingResponse             `json:"geo_routing_override,omitempty"`
+	CnameFlattening      bool                            `json:"cname_flattening,omitempty"`
+	ForwardRules         []DNSForwardRuleDTO             `json:"forward_rules,omitempty"`
+	Secondary            *ZoneSecondaryDTO               `json:"secondary,omitempty"`
+	Transfer             *ZoneTransferDTO                `json:"transfer,omitempty"`
+	RRLOverride          *DNSRRLConfigDTO                `json:"rrl_override,omitempty"`
+	DNSSECEnabled        bool                            `json:"dnssec_enabled,omitempty"`
+	Sovereignty          *EdgeSovereigntyPolicyDTO       `json:"sovereignty,omitempty"`
+	SovereigntyGroupID   string                          `json:"sovereignty_group_id,omitempty"`
+	EffectiveSovereignty *EffectiveSovereigntySummaryDTO `json:"effective_sovereignty,omitempty"`
 }
 
 // ZoneRequest is the JSON input for creating a DNS zone.
 type ZoneRequest struct {
-	Zone               string              `json:"zone"`
-	PrimaryNs          string              `json:"primary_ns"`
-	AdminEmail         string              `json:"admin_email"`
-	Serial             uint32              `json:"serial"`
-	Refresh            uint32              `json:"refresh"`
-	Retry              uint32              `json:"retry"`
-	Expire             uint32              `json:"expire"`
-	MinTTL             uint32              `json:"min_ttl"`
-	Nameservers        []string            `json:"nameservers"`
-	NameserverGroup    string              `json:"nameserver_group"`
-	DefaultTTL         uint32              `json:"default_ttl,omitempty"`
-	DefaultDatacenter  string              `json:"default_datacenter,omitempty"`
-	GeoRoutingOverride *GeoRoutingRequest  `json:"geo_routing_override,omitempty"`
-	CnameFlattening    bool                `json:"cname_flattening,omitempty"`
-	ForwardRules       []DNSForwardRuleDTO `json:"forward_rules,omitempty"`
-	Secondary          *ZoneSecondaryDTO   `json:"secondary,omitempty"`
-	Transfer           *ZoneTransferDTO    `json:"transfer,omitempty"`
-	RRLOverride        *DNSRRLConfigDTO    `json:"rrl_override,omitempty"`
+	Zone               string                    `json:"zone"`
+	PrimaryNs          string                    `json:"primary_ns"`
+	AdminEmail         string                    `json:"admin_email"`
+	Serial             uint32                    `json:"serial"`
+	Refresh            uint32                    `json:"refresh"`
+	Retry              uint32                    `json:"retry"`
+	Expire             uint32                    `json:"expire"`
+	MinTTL             uint32                    `json:"min_ttl"`
+	Nameservers        []string                  `json:"nameservers"`
+	NameserverGroup    string                    `json:"nameserver_group"`
+	DefaultTTL         uint32                    `json:"default_ttl,omitempty"`
+	DefaultDatacenter  string                    `json:"default_datacenter,omitempty"`
+	GeoRoutingOverride *GeoRoutingRequest        `json:"geo_routing_override,omitempty"`
+	CnameFlattening    bool                      `json:"cname_flattening,omitempty"`
+	ForwardRules       []DNSForwardRuleDTO       `json:"forward_rules,omitempty"`
+	Secondary          *ZoneSecondaryDTO         `json:"secondary,omitempty"`
+	Transfer           *ZoneTransferDTO          `json:"transfer,omitempty"`
+	RRLOverride        *DNSRRLConfigDTO          `json:"rrl_override,omitempty"`
+	Sovereignty        *EdgeSovereigntyPolicyDTO `json:"sovereignty,omitempty"`
+	SovereigntyGroupID string                    `json:"sovereignty_group_id,omitempty"`
+	ForceEmptyFleet    bool                      `json:"force_empty_fleet,omitempty"`
 }
 
 // GeoTargetDTO represents a single datacenter target inside a DYNA record.
@@ -534,26 +540,29 @@ func dnsRRLToDTO(c *pb.DNSRRLConfig) *DNSRRLConfigDTO {
 	return dto
 }
 
-func zoneToResponse(z *pb.ZoneConfig) ZoneResponse {
+func (h *Handler) zoneToResponse(z *pb.ZoneConfig) ZoneResponse {
 	resp := ZoneResponse{
-		Zone:              z.Zone,
-		PrimaryNs:         z.PrimaryNs,
-		AdminEmail:        z.AdminEmail,
-		Serial:            z.Serial,
-		Refresh:           z.Refresh,
-		Retry:             z.Retry,
-		Expire:            z.Expire,
-		MinTTL:            z.MinTtl,
-		Nameservers:       z.Nameservers,
-		NameserverGroup:   z.NameserverGroup,
-		DefaultTTL:        z.DefaultTtl,
-		DefaultDatacenter: z.DefaultDatacenter,
-		CnameFlattening:   z.CnameFlattening,
-		ForwardRules:      dnsForwardRulesToDTO(z.ForwardRules),
-		Secondary:         zoneSecondaryToDTO(z.Secondary),
-		Transfer:          zoneTransferToDTO(z.Transfer),
-		RRLOverride:       dnsRRLToDTO(z.RrlOverride),
-		DNSSECEnabled:     z.GetDnssec().GetEnabled(),
+		Zone:                 z.Zone,
+		PrimaryNs:            z.PrimaryNs,
+		AdminEmail:           z.AdminEmail,
+		Serial:               z.Serial,
+		Refresh:              z.Refresh,
+		Retry:                z.Retry,
+		Expire:               z.Expire,
+		MinTTL:               z.MinTtl,
+		Nameservers:          z.Nameservers,
+		NameserverGroup:      z.NameserverGroup,
+		DefaultTTL:           z.DefaultTtl,
+		DefaultDatacenter:    z.DefaultDatacenter,
+		CnameFlattening:      z.CnameFlattening,
+		ForwardRules:         dnsForwardRulesToDTO(z.ForwardRules),
+		Secondary:            zoneSecondaryToDTO(z.Secondary),
+		Transfer:             zoneTransferToDTO(z.Transfer),
+		RRLOverride:          dnsRRLToDTO(z.RrlOverride),
+		DNSSECEnabled:        z.GetDnssec().GetEnabled(),
+		Sovereignty:          sovereigntyPolicyToDTO(z.Sovereignty),
+		SovereigntyGroupID:   z.SovereigntyGroupId,
+		EffectiveSovereignty: h.effectiveSovereigntyForZone(z),
 	}
 	if z.GeoRoutingOverride != nil && (z.GeoRoutingOverride.DefaultDatacenter != "" || len(z.GeoRoutingOverride.Rules) > 0) {
 		gr := geoRoutingToResponse(z.GeoRoutingOverride)
@@ -671,7 +680,7 @@ func (h *Handler) handleListZones(w http.ResponseWriter, r *http.Request) {
 	result := make([]ZoneResponse, 0, len(zones))
 	for _, z := range zones {
 		if info.CanAccessDomain(z.Zone) {
-			result = append(result, zoneToResponse(z))
+			result = append(result, h.zoneToResponse(z))
 		}
 	}
 	writeJSON(w, http.StatusOK, result)
@@ -689,7 +698,7 @@ func (h *Handler) handleGetZone(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "zone not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, zoneToResponse(z))
+	writeJSON(w, http.StatusOK, h.zoneToResponse(z))
 }
 
 func (h *Handler) handleCreateZone(w http.ResponseWriter, r *http.Request) {
@@ -713,8 +722,9 @@ func (h *Handler) handleCreateZone(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "access denied for zone")
 		return
 	}
-	if !info.IsAdmin() && (len(req.ForwardRules) > 0 || req.Secondary != nil || req.Transfer != nil || req.RRLOverride != nil) {
-		writeError(w, http.StatusForbidden, "admin role required to configure forwarding, transfers, secondary sync, or RRL")
+	if !info.IsAdmin() && (len(req.ForwardRules) > 0 || req.Secondary != nil || req.Transfer != nil || req.RRLOverride != nil ||
+		(req.Sovereignty != nil && strings.TrimSpace(req.Sovereignty.Mode) != "") || strings.TrimSpace(req.SovereigntyGroupID) != "") {
+		writeError(w, http.StatusForbidden, "admin role required to configure forwarding, transfers, secondary sync, RRL, or sovereignty")
 		return
 	}
 
@@ -743,6 +753,21 @@ func (h *Handler) handleCreateZone(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	sovereignty, err := sovereigntyPolicyFromDTO(req.Sovereignty)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sovGroupID, err := validateSovereigntyGroupRef(h.store, req.SovereigntyGroupID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if effPol, err := h.effectivePolicyForCheck(sovereignty, sovGroupID); err == nil {
+		if !h.checkZeroCompliantGuard(w, effPol, req.ForceEmptyFleet) {
+			return
+		}
+	}
 
 	zone := &pb.ZoneConfig{
 		Zone:               req.Zone,
@@ -763,6 +788,8 @@ func (h *Handler) handleCreateZone(w http.ResponseWriter, r *http.Request) {
 		Secondary:          secondary,
 		Transfer:           transfer,
 		RrlOverride:        rrlOverride,
+		Sovereignty:        sovereignty,
+		SovereigntyGroupId: sovGroupID,
 	}
 
 	if zone.NameserverGroup != "" {
@@ -784,7 +811,7 @@ func (h *Handler) handleCreateZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, zoneToResponse(zone))
+	writeJSON(w, http.StatusCreated, h.zoneToResponse(zone))
 }
 
 func (h *Handler) handleListRecords(w http.ResponseWriter, r *http.Request) {
@@ -1006,23 +1033,26 @@ func (h *Handler) populateZoneDefaults(zone *pb.ZoneConfig) {
 
 // ZonePatchRequest supports partial updates to zone configuration.
 type ZonePatchRequest struct {
-	PrimaryNs          *string             `json:"primary_ns,omitempty"`
-	AdminEmail         *string             `json:"admin_email,omitempty"`
-	Serial             *uint32             `json:"serial,omitempty"`
-	Refresh            *uint32             `json:"refresh,omitempty"`
-	Retry              *uint32             `json:"retry,omitempty"`
-	Expire             *uint32             `json:"expire,omitempty"`
-	MinTTL             *uint32             `json:"min_ttl,omitempty"`
-	NameserverGroup    *string             `json:"nameserver_group,omitempty"`
-	Nameservers        []string            `json:"nameservers,omitempty"`
-	DefaultTTL         *uint32             `json:"default_ttl,omitempty"`
-	DefaultDatacenter  *string             `json:"default_datacenter,omitempty"`
-	GeoRoutingOverride *GeoRoutingRequest  `json:"geo_routing_override,omitempty"`
-	CnameFlattening    *bool               `json:"cname_flattening,omitempty"`
-	ForwardRules       []DNSForwardRuleDTO `json:"forward_rules,omitempty"`
-	Secondary          *ZoneSecondaryDTO   `json:"secondary,omitempty"`
-	Transfer           *ZoneTransferDTO    `json:"transfer,omitempty"`
-	RRLOverride        *DNSRRLConfigDTO    `json:"rrl_override,omitempty"`
+	PrimaryNs          *string                   `json:"primary_ns,omitempty"`
+	AdminEmail         *string                   `json:"admin_email,omitempty"`
+	Serial             *uint32                   `json:"serial,omitempty"`
+	Refresh            *uint32                   `json:"refresh,omitempty"`
+	Retry              *uint32                   `json:"retry,omitempty"`
+	Expire             *uint32                   `json:"expire,omitempty"`
+	MinTTL             *uint32                   `json:"min_ttl,omitempty"`
+	NameserverGroup    *string                   `json:"nameserver_group,omitempty"`
+	Nameservers        []string                  `json:"nameservers,omitempty"`
+	DefaultTTL         *uint32                   `json:"default_ttl,omitempty"`
+	DefaultDatacenter  *string                   `json:"default_datacenter,omitempty"`
+	GeoRoutingOverride *GeoRoutingRequest        `json:"geo_routing_override,omitempty"`
+	CnameFlattening    *bool                     `json:"cname_flattening,omitempty"`
+	ForwardRules       []DNSForwardRuleDTO       `json:"forward_rules,omitempty"`
+	Secondary          *ZoneSecondaryDTO         `json:"secondary,omitempty"`
+	Transfer           *ZoneTransferDTO          `json:"transfer,omitempty"`
+	RRLOverride        *DNSRRLConfigDTO          `json:"rrl_override,omitempty"`
+	Sovereignty        *EdgeSovereigntyPolicyDTO `json:"sovereignty,omitempty"`
+	SovereigntyGroupID *string                   `json:"sovereignty_group_id,omitempty"`
+	ForceEmptyFleet    bool                      `json:"force_empty_fleet,omitempty"`
 }
 
 func (h *Handler) handlePatchZone(w http.ResponseWriter, r *http.Request) {
@@ -1061,8 +1091,10 @@ func (h *Handler) handlePatchZone(w http.ResponseWriter, r *http.Request) {
 	_, hasSecondaryKey := rawFields["secondary"]
 	_, hasTransferKey := rawFields["transfer"]
 	_, hasRRLKey := rawFields["rrl_override"]
-	if !info.IsAdmin() && (hasForwardKey || hasSecondaryKey || hasTransferKey || hasRRLKey) {
-		writeError(w, http.StatusForbidden, "admin role required to modify forwarding, transfers, secondary sync, or RRL")
+	_, hasSovKey := rawFields["sovereignty"]
+	_, hasSovGrpKey := rawFields["sovereignty_group_id"]
+	if !info.IsAdmin() && (hasForwardKey || hasSecondaryKey || hasTransferKey || hasRRLKey || hasSovKey || hasSovGrpKey) {
+		writeError(w, http.StatusForbidden, "admin role required to modify forwarding, transfers, secondary sync, RRL, or sovereignty")
 		return
 	}
 
@@ -1140,6 +1172,31 @@ func (h *Handler) handlePatchZone(w http.ResponseWriter, r *http.Request) {
 		}
 		updated.RrlOverride = rrl
 	}
+	if hasSovKey {
+		sov, err := sovereigntyPolicyFromDTO(req.Sovereignty)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		updated.Sovereignty = sov
+	}
+	if hasSovGrpKey && req.SovereigntyGroupID != nil {
+		gid, err := validateSovereigntyGroupRef(h.store, *req.SovereigntyGroupID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		updated.SovereigntyGroupId = gid
+	} else if hasSovGrpKey {
+		updated.SovereigntyGroupId = ""
+	}
+	if hasSovKey || hasSovGrpKey {
+		if effPol, err := h.effectivePolicyForCheck(updated.Sovereignty, updated.SovereigntyGroupId); err == nil {
+			if !h.checkZeroCompliantGuard(w, effPol, req.ForceEmptyFleet) {
+				return
+			}
+		}
+	}
 	// Always preserve DNSSEC state managed via dedicated /dnssec endpoints.
 	updated.Dnssec = existing.Dnssec
 	if err := h.applyNameserverPatch(updated, req); err != nil {
@@ -1162,7 +1219,7 @@ func (h *Handler) handlePatchZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, zoneToResponse(updated))
+	writeJSON(w, http.StatusOK, h.zoneToResponse(updated))
 }
 
 func (h *Handler) applyNameserverPatch(zone *pb.ZoneConfig, req ZonePatchRequest) error {

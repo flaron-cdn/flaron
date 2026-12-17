@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/proxy"
 	quasarbackend "github.com/flaron-cdn/flaron/internal/quasar/backend"
@@ -75,6 +76,13 @@ type PeerResolver interface {
 	ListPeers() []PeerNode
 }
 
+// SovereigntyChecker evaluates effective edge sovereignty policies for domains
+// and edge nodes. *config.Store satisfies this interface directly.
+type SovereigntyChecker interface {
+	ResolveEffectiveSovereignty(domainName string) config.EffectiveSovereignty
+	IsNodeIDCompliantForDomain(domainName, nodeID string) (bool, config.EffectiveSovereignty)
+}
+
 // DomainBinding associates a domain (and optional path prefixes) with a CometProfile.
 type DomainBinding struct {
 	Domain       string
@@ -102,6 +110,7 @@ type Config struct {
 	QuasarResolver QuasarResolver
 	PeerResolver   PeerResolver
 	PeerHTTPClient *http.Client
+	Sovereignty    SovereigntyChecker
 
 	EvictInterval    time.Duration
 	DisableSSRFCheck bool // test-only escape hatch for httptest servers on 127.0.0.1
@@ -142,6 +151,7 @@ type Stats struct {
 type CacheEntry struct {
 	Key          string    `json:"key"`
 	Profile      string    `json:"profile"`
+	Domain       string    `json:"domain,omitempty"`
 	Path         string    `json:"path"`
 	ContentType  string    `json:"content_type"`
 	ETag         string    `json:"etag"`
@@ -154,6 +164,7 @@ type CacheEntry struct {
 
 type negEntry struct {
 	profile   string
+	domain    string
 	path      string
 	status    int
 	expiresAt time.Time

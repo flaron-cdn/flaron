@@ -488,6 +488,35 @@ func (n *Node) PeerAddresses() []string {
 	return addrs
 }
 
+// PeerInternalAddresses returns a map of NodeID -> internal :4648 HTTP address
+// for all other members in the Raft configuration.
+func (n *Node) PeerInternalAddresses() map[string]string {
+	future := n.raft.GetConfiguration()
+	if err := future.Error(); err != nil {
+		return nil
+	}
+	localID := n.config.NodeID
+	peers := make(map[string]string)
+	for _, srv := range future.Configuration().Servers {
+		id := string(srv.ID)
+		if id == localID {
+			continue
+		}
+		peers[id] = InternalAddrFromRaft(string(srv.Address))
+	}
+	return peers
+}
+
+// LeaderInternalAddress returns the current Raft leader's internal :4648 HTTP address,
+// or "" if no leader is currently known.
+func (n *Node) LeaderInternalAddress() string {
+	addr := n.LeaderAddress()
+	if addr == "" {
+		return ""
+	}
+	return InternalAddrFromRaft(addr)
+}
+
 // KnownNodeIDSet returns a NodeIDLister that reports whether a given node ID
 // identifies an active member in the current Raft configuration. Self-registered
 // EdgeNode records are intentionally excluded so removed/revoked peers cannot

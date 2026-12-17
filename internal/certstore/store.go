@@ -119,8 +119,18 @@ func (s *Store) Put(domain string, bundle *CertBundle) ([]byte, error) {
 		return nil, fmt.Errorf("write key: %w", err)
 	}
 
-	s.certs[normDomain] = bundle
+	s.certs[normDomain] = cloneBundle(bundle)
 	return bundle.Fingerprint(), nil
+}
+
+func cloneBundle(b *CertBundle) *CertBundle {
+	if b == nil {
+		return nil
+	}
+	return &CertBundle{
+		CertPEM: append([]byte(nil), b.CertPEM...),
+		KeyPEM:  append([]byte(nil), b.KeyPEM...),
+	}
 }
 
 // Get returns a cert bundle from the in-memory cache.
@@ -131,19 +141,19 @@ func (s *Store) Get(domain string) (*CertBundle, error) {
 	defer s.mu.RUnlock()
 
 	if b, ok := s.certs[domain]; ok {
-		return b, nil
+		return cloneBundle(b), nil
 	}
 
 	norm := strings.TrimSuffix(strings.ToLower(domain), ".")
 	if norm != domain {
 		if b, ok := s.certs[norm]; ok {
-			return b, nil
+			return cloneBundle(b), nil
 		}
 	}
 
 	if wc, ok := wildcardCandidate(norm); ok {
 		if b, found := s.certs[wc]; found {
-			return b, nil
+			return cloneBundle(b), nil
 		}
 	}
 
@@ -242,6 +252,72 @@ func (s *Store) Delete(domain string) error {
 	_ = os.Remove(filepath.Join(s.dir, safeName+".cert.enc"))
 	_ = os.Remove(filepath.Join(s.dir, safeName+".key.enc"))
 	return nil
+}
+
+// PurgeAndScrub removes a domain's certificate and private key from memory and disk,
+// zeroing the in-memory private key buffer and performing a best-effort zero-overwrite
+// on the encrypted key file before unlinking. Returns true if any material existed.
+func (s *Store) PurgeAndScrub(domain string) (bool, error) {
+	normDomain, err := ValidateDomain(domain)
+	if err != nil {
+		return false, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var existed bool
+	for _, k := range []string{normDomain, domain} {
+		if b, ok := s.certs[k]; ok {
+			existed = true
+			if b != nil {
+				for i := range b.KeyPEM {
+					b.KeyPEM[i] = 0
+				}
+			}
+			delete(s.certs, k)
+		}
+	}
+
+	safeName := safeDomainName(normDomain)
+	certPath := filepath.Join(s.dir, safeName+".cert.enc")
+	keyPath := filepath.Join(s.dir, safeName+".key.enc")
+
+	if scrubbed := scrubAndRemoveFile(keyPath); scrubbed {
+		existed = true
+	}
+	if err := os.Remove(certPath); err == nil {
+		existed = true
+	}
+	return existed, nil
+}
+
+func scrubAndRemoveFile(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	if size := info.Size(); size > 0 {
+		if f, openErr := os.OpenFile(path, os.O_WRONLY, 0o600); openErr == nil {
+			zeros := make([]byte, min(size, 64*1024))
+			var remaining = size
+			for remaining > 0 {
+				chunk := zeros
+				if remaining < int64(len(chunk)) {
+					chunk = zeros[:remaining]
+				}
+				n, wErr := f.Write(chunk)
+				if wErr != nil || n == 0 {
+					break
+				}
+				remaining -= int64(n)
+			}
+			_ = f.Sync()
+			_ = f.Close()
+		}
+	}
+	_ = os.Remove(path)
+	return true
 }
 
 // ListDomains returns all domains with stored certs.

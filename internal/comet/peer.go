@@ -26,15 +26,22 @@ const (
 )
 
 // selectShieldPeers chooses up to maxPeerAttempts candidate peers for a given
-// (profile, key) pair using deterministic Rendezvous (HRW) hashing so edges
-// converge on the same shield peer for a given object.
-func (m *Manager) selectShieldPeers(profile *pb.CometProfile, key string) []PeerNode {
+// (profile, host, key) using deterministic Rendezvous (HRW) hashing so edges
+// converge on the same shield peer for a given object. When strict cache
+// residency applies to host, excluded peers are strictly omitted.
+func (m *Manager) selectShieldPeers(profile *pb.CometProfile, host, key string) []PeerNode {
 	if profile == nil || !profile.PeerShieldEnabled || m.peerResolver == nil || m.peerClient == nil {
 		return nil
 	}
 	allPeers := m.peerResolver.ListPeers()
 	if len(allPeers) == 0 {
 		return nil
+	}
+
+	enforceSov := false
+	if m.sovereignty != nil && host != "" {
+		eff := m.sovereignty.ResolveEffectiveSovereignty(host)
+		enforceSov = eff.StrictCacheResidency()
 	}
 
 	var explicitSet map[string]struct{}
@@ -63,6 +70,11 @@ func (m *Manager) selectShieldPeers(profile *pb.CometProfile, key string) []Peer
 			}
 		} else if !peer.ShieldEligible {
 			continue
+		}
+		if enforceSov {
+			if allowed, _ := m.sovereignty.IsNodeIDCompliantForDomain(host, peer.ID); !allowed {
+				continue
+			}
 		}
 		h := sha256.Sum256([]byte(key + "\x00" + peer.ID))
 		candidates = append(candidates, scoredPeer{peer: peer, hash: h})
@@ -98,8 +110,8 @@ func peerBaseURL(addr string) string {
 // pullFromPeers attempts to fetch a cached blob from eligible peer shield nodes
 // over the cluster mTLS client before hitting upstream egress. Returns nil if
 // no peer holds a fresh copy.
-func (m *Manager) pullFromPeers(ctx context.Context, profile *pb.CometProfile, key string) *fetchResult {
-	peers := m.selectShieldPeers(profile, key)
+func (m *Manager) pullFromPeers(ctx context.Context, profile *pb.CometProfile, host, key string) *fetchResult {
+	peers := m.selectShieldPeers(profile, host, key)
 	if len(peers) == 0 {
 		return nil
 	}
@@ -205,6 +217,31 @@ func (m *Manager) ServeInternalBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Enforce strict cache residency on peer-shield pulls: reject excluded
+	// callers identified via mTLS peer certificate CN with 403 Forbidden.
+	if m.sovereignty != nil {
+		domainsToCheck := m.domainsForEntry(entry)
+		callerPeerID := extractPeerNodeID(r)
+		for _, dom := range domainsToCheck {
+			eff := m.sovereignty.ResolveEffectiveSovereignty(dom)
+			if !eff.StrictCacheResidency() {
+				continue
+			}
+			if m.nodeID != "" {
+				if localOK, _ := m.sovereignty.IsNodeIDCompliantForDomain(dom, m.nodeID); !localOK {
+					http.Error(w, "forbidden by edge sovereignty policy", http.StatusForbidden)
+					return
+				}
+			}
+			if callerPeerID != "" {
+				if peerOK, _ := m.sovereignty.IsNodeIDCompliantForDomain(dom, callerPeerID); !peerOK {
+					http.Error(w, "peer excluded by edge sovereignty policy", http.StatusForbidden)
+					return
+				}
+			}
+		}
+	}
+
 	m.store.TouchAccess(key, entry.LastAccessAt, now)
 
 	ct := entry.ContentType
@@ -282,4 +319,41 @@ func (m *Manager) ServeInternalPurge(w http.ResponseWriter, r *http.Request) {
 		PathPrefix:    req.PathPrefix,
 		PurgedEntries: purged,
 	})
+}
+
+func (m *Manager) domainsForEntry(entry *CacheEntry) []string {
+	if entry == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	if entry.Domain != "" {
+		d := normalizeDomainKey(entry.Domain)
+		if d != "" {
+			seen[d] = struct{}{}
+			out = append(out, d)
+		}
+	}
+	if entry.Profile != "" {
+		bindings := *m.bindings.Load()
+		for dom, b := range bindings {
+			if b.Profile == entry.Profile {
+				if _, ok := seen[dom]; !ok {
+					seen[dom] = struct{}{}
+					out = append(out, dom)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func extractPeerNodeID(r *http.Request) string {
+	if r == nil || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+		return ""
+	}
+	cn := strings.TrimSpace(r.TLS.PeerCertificates[0].Subject.CommonName)
+	cn = strings.TrimSuffix(cn, ".flaron.internal")
+	cn = strings.TrimPrefix(cn, "flaron-")
+	return strings.TrimSpace(cn)
 }

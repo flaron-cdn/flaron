@@ -25,6 +25,7 @@
 		StatCard
 	} from '$lib/components';
 	import type { ColumnDef, FacetChip, SectionTabItem } from '$lib/components';
+	import type { CertKeyResidency } from '$lib/types';
 
 	interface CertRow extends Record<string, unknown> {
 		domain: string;
@@ -36,6 +37,7 @@
 		locked?: boolean;
 		locked_by_node?: string;
 		lock_expires_at?: string;
+		key_residency?: CertKeyResidency | null;
 	}
 
 	interface RenewalLockItem {
@@ -268,7 +270,8 @@
 		{ id: 'valid', label: 'Valid', predicate: (r) => certStatus(r) === 'valid' },
 		{ id: 'expiring', label: 'Expiring <14d', predicate: (r) => certStatus(r) === 'expiring' },
 		{ id: 'expired', label: 'Expired', predicate: (r) => certStatus(r) === 'expired' },
-		{ id: 'locked', label: 'Locked', predicate: (r) => isLocked(r) }
+		{ id: 'locked', label: 'Locked', predicate: (r) => isLocked(r) },
+		{ id: 'residency', label: 'Strict Residency', predicate: (r) => Boolean(r.key_residency?.strict) }
 	];
 
 	let validCount = $derived(certs.filter((c) => certStatus(c) === 'valid').length);
@@ -499,6 +502,24 @@
 							<Lock class="h-3 w-3" />
 							Locked
 						</Badge>
+					{/if}
+					{#if row.key_residency?.strict}
+						<span
+							title="Strict TLS Private Key Residency ({row.key_residency.source}): {row.key_residency.compliant_count} compliant, {row.key_residency.excluded_count} excluded PoP(s)"
+						>
+							<Badge variant="primary" mono>
+								<ShieldCheck class="h-3 w-3" />
+								Key Residency: {row.key_residency.compliant_count}/{row.key_residency.total_nodes} PoPs
+							</Badge>
+						</span>
+					{/if}
+					{#if row.key_residency?.wildcard_overlap_warning}
+						<span title={row.key_residency.wildcard_overlap_warning}>
+							<Badge variant="warning">
+								<AlertTriangle class="h-3 w-3" />
+								Wildcard Overlap
+							</Badge>
+						</span>
 					{/if}
 				</div>
 			</td>

@@ -64,6 +64,9 @@ type Options struct {
 	// immediately, subsequent attempts wait the previous backoff value.
 	// Default {0, 100ms, 400ms} (three attempts per peer).
 	Backoff []time.Duration
+	// AllowDeploy optionally filters which deployments this node is permitted
+	// to pull blobs for (used to enforce strict cache residency on excluded PoPs).
+	AllowDeploy func(d *pb.NebulaDeployment) bool
 	// Logger is used for warn/info messages. nil discards.
 	Logger *slog.Logger
 }
@@ -231,6 +234,9 @@ func (p *Puller) PullSync(ctx context.Context, hash string) error {
 // Enqueue.
 func (p *Puller) OnDeploy(entryType pb.EntryType, d *pb.NebulaDeployment) {
 	if d == nil {
+		return
+	}
+	if p.opts.AllowDeploy != nil && !p.opts.AllowDeploy(d) {
 		return
 	}
 	for _, f := range d.Files {

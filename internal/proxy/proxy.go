@@ -124,6 +124,7 @@ type Config struct {
 	Certs                       CertProvider
 	OriginResolver              OriginResolver
 	OriginCATrust               *OriginCATrustStore
+	Sovereignty                 SovereigntyChecker
 	AdminHost                   string
 	NodeID                      string
 	Logger                      *slog.Logger
@@ -151,6 +152,7 @@ type Server struct {
 	certs                       CertProvider
 	originResolver              OriginResolver
 	originCATrust               *OriginCATrustStore
+	sovereignty                 SovereigntyChecker
 	adminHostMu                 sync.RWMutex
 	adminHost                   string
 	nodeID                      string
@@ -183,6 +185,7 @@ func New(cfg Config) (*Server, error) {
 		certs:                       cfg.Certs,
 		originResolver:              cfg.OriginResolver,
 		originCATrust:               cfg.OriginCATrust,
+		sovereignty:                 cfg.Sovereignty,
 		adminHost:                   myhttp.NormalizeHost(cfg.AdminHost),
 		nodeID:                      cfg.NodeID,
 		logger:                      cfg.Logger,
@@ -379,6 +382,9 @@ func (s *Server) dialOriginContextWithTimeout(dialTimeout time.Duration) func(co
 
 func (s *Server) HTTPSHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if enforceSovereigntyHTTP(w, r, s.sovereignty, s.nodeID) {
+			return
+		}
 		if state := pipeline.FromContext(r.Context()); state != nil {
 			state.MarkCurrent("proxy")
 		}
@@ -481,6 +487,9 @@ func (s *Server) WithWebSocketBypass(inner http.Handler) http.Handler {
 // Non-WS requests always flow through inner.
 func (s *Server) WithWebSocketRouter(inner http.Handler, wsHandler http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if enforceSovereigntyHTTP(w, r, s.sovereignty, s.nodeID) {
+			return
+		}
 		if !myhttp.IsWebSocketUpgrade(r) {
 			inner.ServeHTTP(w, r)
 			return
@@ -547,6 +556,9 @@ func (s *Server) HTTPHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if state := pipeline.FromContext(r.Context()); state != nil {
 			state.MarkCurrent("proxy")
+		}
+		if enforceSovereigntyHTTP(w, r, s.sovereignty, s.nodeID) {
+			return
 		}
 		host := myhttp.NormalizeHost(r.Host)
 		if strings.EqualFold(host, healthEdgeInternalHost) {

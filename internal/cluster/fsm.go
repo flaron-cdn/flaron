@@ -107,6 +107,10 @@ type DNSTokenChangeFunc func()
 // secondary records change or are restored from a snapshot.
 type DNSZoneChangeFunc func(zone string)
 
+// SovereigntyChangeFunc is called by the FSM whenever any sovereignty group, domain,
+// zone, global setting, or edge node changes or is restored from a snapshot.
+type SovereigntyChangeFunc func()
+
 type fsmCallbacks struct {
 	onAuroraChange              AuroraChangeFunc
 	onAuroraMapChange           AuroraMapChangeFunc
@@ -132,6 +136,7 @@ type fsmCallbacks struct {
 	onDNSPoolChange             DNSPoolChangeFunc
 	onDNSTokenChange            DNSTokenChangeFunc
 	onDNSZoneChange             DNSZoneChangeFunc
+	onSovereigntyChange         SovereigntyChangeFunc
 }
 
 // FSM implements raft.FSM backed by a config.Store.
@@ -328,6 +333,14 @@ func (f *FSM) SetDNSZoneChangeFunc(fn DNSZoneChangeFunc) {
 	f.cbMu.Unlock()
 }
 
+// SetSovereigntyChangeFunc sets a callback invoked whenever sovereignty policy state
+// (groups, domains, zones, global defaults, or edge node geo metadata) changes or restores.
+func (f *FSM) SetSovereigntyChangeFunc(fn SovereigntyChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onSovereigntyChange = fn
+	f.cbMu.Unlock()
+}
+
 func (f *FSM) Store() *config.Store {
 	return f.store
 }
@@ -433,6 +446,10 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 		err = f.applyDNSTokenDelete(entry.Payload)
 	case pb.EntryType_DNS_ZONE_SYNC_RECORDS:
 		err = f.applyDNSZoneSyncRecords(entry.Payload)
+	case pb.EntryType_SOVEREIGNTY_GROUP_UPSERT:
+		err = f.applySovereigntyGroupUpsert(entry.Payload)
+	case pb.EntryType_SOVEREIGNTY_GROUP_DELETE:
+		err = f.applySovereigntyGroupDelete(entry.Payload)
 	default:
 		// Rolling upgrade safety: an old binary must skip entry types introduced
 		// in a newer binary rather than wedge the FSM.
@@ -574,6 +591,9 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 			cbs.onDNSZoneChange(z)
 		}
 	}
+	if cbs.onSovereigntyChange != nil {
+		cbs.onSovereigntyChange()
+	}
 	f.logger.Info("restored snapshot", "raft_index", snap.RaftIndex, "domains", len(snap.Domains), "quasar_buckets", len(f.store.ListBuckets()))
 	return nil
 }
@@ -626,6 +646,9 @@ func (f *FSM) applyConfigUpdate(payload []byte) error {
 		} else if oldHadCachePolicy {
 			cbs.onCachePolicyChange(d.Domain, nil)
 		}
+	}
+	if cbs.onSovereigntyChange != nil {
+		cbs.onSovereigntyChange()
 	}
 	f.logger.Info("domain updated", "domain", d.Domain)
 	return nil
@@ -702,6 +725,9 @@ func (f *FSM) applyDNSZoneChange(payload []byte) error {
 		if cbs.onDNSZoneChange != nil {
 			cbs.onDNSZoneChange(z.Zone)
 		}
+		if cbs.onSovereigntyChange != nil {
+			cbs.onSovereigntyChange()
+		}
 		f.logger.Info("dns zone deleted", "zone", z.Zone)
 		return nil
 	}
@@ -709,6 +735,9 @@ func (f *FSM) applyDNSZoneChange(payload []byte) error {
 	f.store.SetDNSZone(&z)
 	if cbs.onDNSZoneChange != nil {
 		cbs.onDNSZoneChange(z.Zone)
+	}
+	if cbs.onSovereigntyChange != nil {
+		cbs.onSovereigntyChange()
 	}
 	f.logger.Info("dns zone updated", "zone", z.Zone)
 	return nil
@@ -742,6 +771,9 @@ func (f *FSM) applyDomainDelete(payload []byte) error {
 	}
 	if cbs.onDomainDelete != nil {
 		cbs.onDomainDelete(d.Domain)
+	}
+	if cbs.onSovereigntyChange != nil {
+		cbs.onSovereigntyChange()
 	}
 	f.logger.Info("domain deleted", "domain", d.Domain)
 	return nil
@@ -845,6 +877,9 @@ func (f *FSM) applyNodeJoin(payload []byte) error {
 	if cbs.onEdgeNodeChange != nil {
 		cbs.onEdgeNodeChange(&n)
 	}
+	if cbs.onSovereigntyChange != nil {
+		cbs.onSovereigntyChange()
+	}
 	f.logger.Info("node joined", "id", n.Id, "location", n.Location)
 	return nil
 }
@@ -858,6 +893,9 @@ func (f *FSM) applyNodeLeave(payload []byte) error {
 	f.store.DeleteEdgeNode(n.Id)
 	if cbs.onPeerAllowlistChange != nil {
 		cbs.onPeerAllowlistChange()
+	}
+	if cbs.onSovereigntyChange != nil {
+		cbs.onSovereigntyChange()
 	}
 	f.logger.Info("node left", "id", n.Id)
 	return nil
@@ -928,6 +966,9 @@ func (f *FSM) applyGlobalSettingsUpdate(payload []byte) error {
 	f.store.SetGlobalSettings(&g)
 	if cbs.onGlobalSettingsChange != nil {
 		cbs.onGlobalSettingsChange(&g)
+	}
+	if cbs.onSovereigntyChange != nil {
+		cbs.onSovereigntyChange()
 	}
 	f.logger.Info("global settings updated")
 	return nil
@@ -1714,6 +1755,53 @@ func (f *FSM) applyDNSZoneSyncRecords(payload []byte) error {
 		"records", len(syncPayload.Records),
 		"error", syncPayload.SyncError,
 	)
+	return nil
+}
+
+func (f *FSM) applySovereigntyGroupUpsert(payload []byte) error {
+	cbs := f.callbacks()
+	var g pb.SovereigntyPolicyGroup
+	if err := proto.Unmarshal(payload, &g); err != nil {
+		return fmt.Errorf("unmarshal sovereignty group: %w", err)
+	}
+	if g.Id == "" {
+		return fmt.Errorf("sovereignty group missing id")
+	}
+	now := timestamppb.Now()
+	if existing, ok := f.store.GetSovereigntyGroup(g.Id); ok && existing.CreatedAt != nil && g.CreatedAt == nil {
+		g.CreatedAt = existing.CreatedAt
+	}
+	if g.CreatedAt == nil {
+		g.CreatedAt = now
+	}
+	if g.UpdatedAt == nil {
+		g.UpdatedAt = now
+	}
+	if g.Policy != nil {
+		g.Policy = config.NormalizeSovereigntyPolicy(g.Policy)
+	}
+	f.store.SetSovereigntyGroup(&g)
+	if cbs.onSovereigntyChange != nil {
+		cbs.onSovereigntyChange()
+	}
+	f.logger.Info("sovereignty group updated", "id", g.Id, "name", g.Name)
+	return nil
+}
+
+func (f *FSM) applySovereigntyGroupDelete(payload []byte) error {
+	cbs := f.callbacks()
+	var g pb.SovereigntyPolicyGroup
+	if err := proto.Unmarshal(payload, &g); err != nil {
+		return fmt.Errorf("unmarshal sovereignty group delete: %w", err)
+	}
+	if g.Id == "" {
+		return fmt.Errorf("sovereignty group delete missing id")
+	}
+	f.store.DeleteSovereigntyGroup(g.Id)
+	if cbs.onSovereigntyChange != nil {
+		cbs.onSovereigntyChange()
+	}
+	f.logger.Info("sovereignty group deleted", "id", g.Id)
 	return nil
 }
 

@@ -13,58 +13,61 @@ import (
 
 // SettingsRequest is the JSON input for updating global settings.
 type SettingsRequest struct {
-	AdminEmail                   string           `json:"admin_email"`
-	DefaultTTL                   uint32           `json:"default_ttl"`
-	DefaultMaxBodyBytes          int64            `json:"default_max_body_bytes"`
-	ProxyTimeoutSeconds          int32            `json:"proxy_timeout_seconds"`
-	SessionTTLHours              int32            `json:"session_ttl_hours"`
-	AdminRateLimit               int32            `json:"admin_rate_limit"`
-	AuthLockoutThreshold         int32            `json:"auth_lockout_threshold"`
-	AuthLockoutMinutes           int32            `json:"auth_lockout_minutes"`
-	SpeedProbeIntervalSeconds    int32            `json:"speed_probe_interval_seconds"`
-	HealthCheckIntervalSeconds   int32            `json:"health_check_interval_seconds"`
-	MetricsRollupIntervalSeconds int32            `json:"metrics_rollup_interval_seconds"`
-	WebRTCSessionTimeoutSeconds  int32            `json:"webrtc_session_timeout_seconds"`
-	FetchProxyMaxResponseBytes   int64            `json:"fetch_proxy_max_response_bytes"`
-	AcmeStaging                  bool             `json:"acme_staging"`
-	DefaultOriginTLSVerifyMode   string           `json:"default_origin_tls_verify_mode,omitempty"`
-	AdminHost                    string           `json:"admin_host,omitempty"`
-	NSDomain                     string           `json:"ns_domain,omitempty"`
-	ProbeHost                    string           `json:"probe_host,omitempty"`
-	FetchProxyAllowedHosts       []string         `json:"fetch_proxy_allowed_hosts,omitempty"`
-	GeoDNSHealthCheckEnabled     string           `json:"geodns_health_check_enabled,omitempty"`
-	ProxyCacheEnabled            string           `json:"proxy_cache_enabled,omitempty"`
-	ProbeInjectEnabled           string           `json:"probe_inject_enabled,omitempty"`
-	DefaultCometCacheMaxBytes    int64            `json:"default_comet_cache_max_bytes,omitempty"`
-	DNSRRL                       *DNSRRLConfigDTO `json:"dns_rrl,omitempty"`
+	AdminEmail                   string                    `json:"admin_email"`
+	DefaultTTL                   uint32                    `json:"default_ttl"`
+	DefaultMaxBodyBytes          int64                     `json:"default_max_body_bytes"`
+	ProxyTimeoutSeconds          int32                     `json:"proxy_timeout_seconds"`
+	SessionTTLHours              int32                     `json:"session_ttl_hours"`
+	AdminRateLimit               int32                     `json:"admin_rate_limit"`
+	AuthLockoutThreshold         int32                     `json:"auth_lockout_threshold"`
+	AuthLockoutMinutes           int32                     `json:"auth_lockout_minutes"`
+	SpeedProbeIntervalSeconds    int32                     `json:"speed_probe_interval_seconds"`
+	HealthCheckIntervalSeconds   int32                     `json:"health_check_interval_seconds"`
+	MetricsRollupIntervalSeconds int32                     `json:"metrics_rollup_interval_seconds"`
+	WebRTCSessionTimeoutSeconds  int32                     `json:"webrtc_session_timeout_seconds"`
+	FetchProxyMaxResponseBytes   int64                     `json:"fetch_proxy_max_response_bytes"`
+	AcmeStaging                  bool                      `json:"acme_staging"`
+	DefaultOriginTLSVerifyMode   string                    `json:"default_origin_tls_verify_mode,omitempty"`
+	AdminHost                    string                    `json:"admin_host,omitempty"`
+	NSDomain                     string                    `json:"ns_domain,omitempty"`
+	ProbeHost                    string                    `json:"probe_host,omitempty"`
+	FetchProxyAllowedHosts       []string                  `json:"fetch_proxy_allowed_hosts,omitempty"`
+	GeoDNSHealthCheckEnabled     string                    `json:"geodns_health_check_enabled,omitempty"`
+	ProxyCacheEnabled            string                    `json:"proxy_cache_enabled,omitempty"`
+	ProbeInjectEnabled           string                    `json:"probe_inject_enabled,omitempty"`
+	DefaultCometCacheMaxBytes    int64                     `json:"default_comet_cache_max_bytes,omitempty"`
+	DNSRRL                       *DNSRRLConfigDTO          `json:"dns_rrl,omitempty"`
+	DefaultSovereignty           *EdgeSovereigntyPolicyDTO `json:"default_sovereignty,omitempty"`
+	ForceEmptyFleet              bool                      `json:"force_empty_fleet,omitempty"`
 }
 
 // SettingsResponse is the JSON representation of global settings.
 type SettingsResponse struct {
-	AdminEmail                   string           `json:"admin_email"`
-	DefaultTTL                   uint32           `json:"default_ttl"`
-	DefaultMaxBodyBytes          int64            `json:"default_max_body_bytes,omitempty"`
-	ProxyTimeoutSeconds          int32            `json:"proxy_timeout_seconds"`
-	SessionTTLHours              int32            `json:"session_ttl_hours"`
-	AdminRateLimit               int32            `json:"admin_rate_limit"`
-	AuthLockoutThreshold         int32            `json:"auth_lockout_threshold,omitempty"`
-	AuthLockoutMinutes           int32            `json:"auth_lockout_minutes,omitempty"`
-	SpeedProbeIntervalSeconds    int32            `json:"speed_probe_interval_seconds,omitempty"`
-	HealthCheckIntervalSeconds   int32            `json:"health_check_interval_seconds,omitempty"`
-	MetricsRollupIntervalSeconds int32            `json:"metrics_rollup_interval_seconds,omitempty"`
-	WebRTCSessionTimeoutSeconds  int32            `json:"webrtc_session_timeout_seconds,omitempty"`
-	FetchProxyMaxResponseBytes   int64            `json:"fetch_proxy_max_response_bytes,omitempty"`
-	AcmeStaging                  bool             `json:"acme_staging,omitempty"`
-	DefaultOriginTLSVerifyMode   string           `json:"default_origin_tls_verify_mode,omitempty"`
-	AdminHost                    string           `json:"admin_host,omitempty"`
-	NSDomain                     string           `json:"ns_domain,omitempty"`
-	ProbeHost                    string           `json:"probe_host,omitempty"`
-	FetchProxyAllowedHosts       []string         `json:"fetch_proxy_allowed_hosts,omitempty"`
-	GeoDNSHealthCheckEnabled     string           `json:"geodns_health_check_enabled,omitempty"`
-	ProxyCacheEnabled            string           `json:"proxy_cache_enabled,omitempty"`
-	ProbeInjectEnabled           string           `json:"probe_inject_enabled,omitempty"`
-	DefaultCometCacheMaxBytes    int64            `json:"default_comet_cache_max_bytes,omitempty"`
-	DNSRRL                       *DNSRRLConfigDTO `json:"dns_rrl,omitempty"`
+	AdminEmail                   string                    `json:"admin_email"`
+	DefaultTTL                   uint32                    `json:"default_ttl"`
+	DefaultMaxBodyBytes          int64                     `json:"default_max_body_bytes,omitempty"`
+	ProxyTimeoutSeconds          int32                     `json:"proxy_timeout_seconds"`
+	SessionTTLHours              int32                     `json:"session_ttl_hours"`
+	AdminRateLimit               int32                     `json:"admin_rate_limit"`
+	AuthLockoutThreshold         int32                     `json:"auth_lockout_threshold,omitempty"`
+	AuthLockoutMinutes           int32                     `json:"auth_lockout_minutes,omitempty"`
+	SpeedProbeIntervalSeconds    int32                     `json:"speed_probe_interval_seconds,omitempty"`
+	HealthCheckIntervalSeconds   int32                     `json:"health_check_interval_seconds,omitempty"`
+	MetricsRollupIntervalSeconds int32                     `json:"metrics_rollup_interval_seconds,omitempty"`
+	WebRTCSessionTimeoutSeconds  int32                     `json:"webrtc_session_timeout_seconds,omitempty"`
+	FetchProxyMaxResponseBytes   int64                     `json:"fetch_proxy_max_response_bytes,omitempty"`
+	AcmeStaging                  bool                      `json:"acme_staging,omitempty"`
+	DefaultOriginTLSVerifyMode   string                    `json:"default_origin_tls_verify_mode,omitempty"`
+	AdminHost                    string                    `json:"admin_host,omitempty"`
+	NSDomain                     string                    `json:"ns_domain,omitempty"`
+	ProbeHost                    string                    `json:"probe_host,omitempty"`
+	FetchProxyAllowedHosts       []string                  `json:"fetch_proxy_allowed_hosts,omitempty"`
+	GeoDNSHealthCheckEnabled     string                    `json:"geodns_health_check_enabled,omitempty"`
+	ProxyCacheEnabled            string                    `json:"proxy_cache_enabled,omitempty"`
+	ProbeInjectEnabled           string                    `json:"probe_inject_enabled,omitempty"`
+	DefaultCometCacheMaxBytes    int64                     `json:"default_comet_cache_max_bytes,omitempty"`
+	DNSRRL                       *DNSRRLConfigDTO          `json:"dns_rrl,omitempty"`
+	DefaultSovereignty           *EdgeSovereigntyPolicyDTO `json:"default_sovereignty,omitempty"`
 }
 
 func settingsToResponse(g *pb.GlobalSettings) SettingsResponse {
@@ -96,6 +99,7 @@ func settingsToResponse(g *pb.GlobalSettings) SettingsResponse {
 		ProbeInjectEnabled:           formatTriState(g.ProbeInjectEnabled),
 		DefaultCometCacheMaxBytes:    g.DefaultCometCacheMaxBytes,
 		DNSRRL:                       dnsRRLToDTO(g.DnsRrl),
+		DefaultSovereignty:           sovereigntyPolicyToDTO(g.DefaultSovereignty),
 	}
 }
 
@@ -165,6 +169,14 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	defaultSov, err := sovereigntyPolicyFromDTO(req.DefaultSovereignty)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !h.checkZeroCompliantGuard(w, defaultSov, req.ForceEmptyFleet) {
+		return
+	}
 
 	// Preserve the session signing key from existing settings — it must only
 	// be rotated via POST /api/v1/settings/rotate-session-key.
@@ -198,6 +210,7 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		ProbeInjectEnabled:           probeInject,
 		DefaultCometCacheMaxBytes:    req.DefaultCometCacheMaxBytes,
 		DnsRrl:                       dnsRRL,
+		DefaultSovereignty:           defaultSov,
 		SessionSigningKey:            signingKey,
 	}
 

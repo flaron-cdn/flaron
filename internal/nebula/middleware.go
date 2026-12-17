@@ -48,11 +48,12 @@ type HitRecorder interface {
 
 // MiddlewareConfig configures the Nebula middleware.
 type MiddlewareConfig struct {
-	Config ConfigReader
-	Blobs  BlobOpener
-	Puller BlobPuller
-	Hits   HitRecorder
-	Logger *slog.Logger
+	Config    ConfigReader
+	Blobs     BlobOpener
+	Puller    BlobPuller
+	Hits      HitRecorder
+	AllowHost func(domain string) bool
+	Logger    *slog.Logger
 }
 
 // fileIndex is a per-deployment cache of RequestPath → NebulaFile for O(1) lookups.
@@ -63,11 +64,12 @@ type fileIndex struct {
 
 // Middleware serves Nebula static assets and registers error page hooks.
 type Middleware struct {
-	config ConfigReader
-	blobs  BlobOpener
-	puller BlobPuller
-	hits   HitRecorder
-	logger *slog.Logger
+	config    ConfigReader
+	blobs     BlobOpener
+	puller    BlobPuller
+	hits      HitRecorder
+	allowHost func(domain string) bool
+	logger    *slog.Logger
 
 	mu      sync.RWMutex
 	indices map[string]*fileIndex // domain → file index, invalidated on manifest change
@@ -80,11 +82,12 @@ func NewMiddleware(cfg MiddlewareConfig) *Middleware {
 		logger = slog.Default()
 	}
 	return &Middleware{
-		config: cfg.Config,
-		blobs:  cfg.Blobs,
-		puller: cfg.Puller,
-		hits:   cfg.Hits,
-		logger: logger,
+		config:    cfg.Config,
+		blobs:     cfg.Blobs,
+		puller:    cfg.Puller,
+		hits:      cfg.Hits,
+		allowHost: cfg.AllowHost,
+		logger:    logger,
 	}
 }
 
@@ -100,6 +103,10 @@ const (
 func (m *Middleware) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		domain := strings.TrimSuffix(strings.ToLower(myhttp.StripPort(r.Host)), ".")
+		if m.allowHost != nil && !m.allowHost(domain) {
+			next.ServeHTTP(w, r)
+			return
+		}
 
 		domCfg, ok := m.config.GetDomain(domain)
 		if !ok || domCfg.Nebula == nil || !domCfg.Nebula.Enabled {

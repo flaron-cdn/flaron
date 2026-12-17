@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
-	import { Plus, Trash2, Save } from 'lucide-svelte';
+	import { onMount, untrack } from 'svelte';
+	import { Plus, Trash2, Save, Info } from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
+	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import {
 		formatBytes,
@@ -18,15 +19,18 @@
 		DurationInput,
 		FilterableMultiSelect,
 		FilterableSelect,
+		SovereigntyPolicyEditor,
 		ToggleSwitch,
 		type SelectOption
 	} from '$lib/components';
 	import type {
 		DomainConfig,
 		EdgeNode,
+		EdgeSovereigntyPolicy,
 		ExtraPort,
 		OriginServer,
 		SecurityHeadersConfig,
+		SovereigntyPolicyGroup,
 		TriState
 	} from '$lib/types';
 
@@ -43,7 +47,15 @@
 	let saving = $state(false);
 	let error = $state('');
 	let advancedOpen = $state(false);
+	let sovereigntyOpen = $state(false);
 	let secHeadersOpen = $state(false);
+
+	// Edge Sovereignty state
+	let sovereigntyGroups = $state<SovereigntyPolicyGroup[]>([]);
+	let sovereigntyPolicy = $state<EdgeSovereigntyPolicy | null>(null);
+	let sovereigntyGroupId = $state('');
+	let sovereigntyForceEmpty = $state(false);
+	let sovereigntyBlocked = $state(false);
 
 	let isRedirect = $state(false);
 	let origin = $state('');
@@ -168,6 +180,8 @@
 			proxyTimeoutSeconds: Number(proxyTimeoutSeconds) || 0,
 			acmeStaging,
 			allowedEdges: [...allowedEdges].sort(),
+			sovereigntyPolicy,
+			sovereigntyGroupId: sovereigntyGroupId.trim(),
 			extraPorts: extraPorts.map((p) => ({
 				port: Number(p.port) || 0,
 				origin_port: Number(p.origin_port) || 0,
@@ -195,6 +209,14 @@
 		proxyTimeoutSeconds = d.proxy_timeout_seconds ?? 0;
 		acmeStaging = (d.acme_staging as TriState) ?? '';
 		allowedEdges = [...(d.allowed_edges ?? [])];
+		sovereigntyGroupId = d.sovereignty_group_id ?? '';
+		sovereigntyPolicy = d.sovereignty ? { ...d.sovereignty } : null;
+		sovereigntyForceEmpty = false;
+		sovereigntyOpen = Boolean(
+			d.sovereignty_group_id ||
+				(d.sovereignty && d.sovereignty.mode) ||
+				(d.allowed_edges && d.allowed_edges.length > 0)
+		);
 		extraPorts = (d.extra_ports ?? []).map((ep) => ({
 			port: ep.port,
 			origin_port: ep.origin_port ?? 0,
@@ -218,6 +240,17 @@
 		initialSnapshot = serializeForm();
 	}
 
+	onMount(() => {
+		api
+			.get<SovereigntyPolicyGroup[]>('/api/v1/sovereignty/groups')
+			.then((res) => {
+				sovereigntyGroups = Array.isArray(res) ? res : [];
+			})
+			.catch(() => {
+				sovereigntyGroups = [];
+			});
+	});
+
 	$effect(() => {
 		const d = domain;
 		untrack(() => hydrate(d));
@@ -229,6 +262,28 @@
 		onDirtyChange?.(dirty);
 	});
 
+	let hasExplicitSovereignty = $derived(
+		Boolean(sovereigntyGroupId.trim() || (sovereigntyPolicy && sovereigntyPolicy.mode))
+	);
+
+	let sovereigntySummary = $derived.by(() => {
+		if (sovereigntyGroupId.trim()) {
+			const g = sovereigntyGroups.find((x) => x.id === sovereigntyGroupId.trim());
+			return g
+				? `Group: ${g.name} (${g.compliant_count}/${g.total_nodes} PoPs)`
+				: `Group: ${sovereigntyGroupId}`;
+		}
+		if (sovereigntyPolicy?.mode === 'allow') return 'Custom Allow Rule';
+		if (sovereigntyPolicy?.mode === 'deny') return 'Custom Exclude (Deny) Rule';
+		if (sovereigntyPolicy?.mode === 'unrestricted') return 'Explicitly Unrestricted';
+		if (allowedEdges.length > 0) return `Legacy: ${allowedEdges.length} pinned edge(s)`;
+		const eff = domain.effective_sovereignty;
+		if (eff && eff.source !== 'unrestricted') {
+			return `${eff.source_label} · ${eff.compliant_count}/${eff.total_nodes} PoPs`;
+		}
+		return 'Inherit (Unrestricted)';
+	});
+
 	let advancedSummary = $derived.by(() => {
 		const parts: string[] = [];
 		parts.push(maxBodyBytes > 0 ? `Max body ${formatBytes(maxBodyBytes)}` : 'Default body limit');
@@ -237,7 +292,6 @@
 		else if (acmeStaging === 'disabled') parts.push('ACME Prod');
 		if (ipv6Preferred) parts.push('IPv6 preferred');
 		if (probeInject) parts.push('RUM probe ON');
-		if (allowedEdges.length > 0) parts.push(`${allowedEdges.length} pinned edge(s)`);
 		if (extraPorts.length > 0) parts.push(`${extraPorts.length} extra port(s)`);
 		if (hcPath.trim()) parts.push(`Health check ${hcPath.trim()}`);
 		return parts.join(' · ');
@@ -258,6 +312,10 @@
 		error = '';
 		if (isRedirect && !redirectTo.trim()) {
 			error = 'Redirect destination URL is required.';
+			return;
+		}
+		if (authStore.isAdmin && sovereigntyBlocked) {
+			error = 'This sovereignty policy leaves 0 compliant PoPs. Confirm the zero-PoP override checkbox or widen the policy before saving.';
 			return;
 		}
 		saving = true;
@@ -292,6 +350,13 @@
 					})),
 				bucket_bindings: domain.bucket_bindings ?? []
 			};
+			if (authStore.isAdmin) {
+				payload.sovereignty_group_id = sovereigntyGroupId.trim();
+				payload.sovereignty = sovereigntyGroupId.trim() ? null : sovereigntyPolicy;
+				if (sovereigntyForceEmpty) {
+					payload.force_empty_fleet = true;
+				}
+			}
 			if (hcPath.trim()) {
 				payload.health_check = {
 					path: hcPath.trim(),
@@ -341,7 +406,12 @@
 				{#if dirty}
 					<Badge variant="warning">Unsaved changes</Badge>
 				{/if}
-				<button type="button" class="btn btn-sm btn-primary" disabled={saving || !dirty} onclick={save}>
+				<button
+					type="button"
+					class="btn btn-sm btn-primary"
+					disabled={saving || !dirty || (authStore.isAdmin && sovereigntyBlocked)}
+					onclick={save}
+				>
 					<Save class="h-3.5 w-3.5" />
 					<span>{saving ? 'Saving…' : 'Save Routing'}</span>
 				</button>
@@ -495,20 +565,6 @@
 					</div>
 				{/if}
 
-				<!-- Allowed Edge Nodes -->
-				<div>
-					<label class="label" for="rt-edges">
-						Restrict to Specific Edge Nodes (leave empty to serve from all nodes)
-					</label>
-					<FilterableMultiSelect
-						id="rt-edges"
-						mono
-						placeholder="All edge nodes (default)"
-						bind:selected={allowedEdges}
-						options={edgeOptions}
-					/>
-				</div>
-
 				<!-- Extra Ports -->
 				<div>
 					<div class="mb-2 flex items-center justify-between gap-2">
@@ -611,6 +667,66 @@
 						<DurationInput id="rt-hc-timeout" label="Probe Timeout" bind:value={hcTimeout} min={1} />
 					</div>
 				</div>
+			</div>
+		</CollapsibleSection>
+
+		<!-- Edge Sovereignty & Placement -->
+		<CollapsibleSection
+			title="Edge Sovereignty &amp; Placement"
+			subtitle="Control which jurisdictions and edge PoPs may serve traffic, cache objects, and hold TLS private keys for this site."
+			summary={sovereigntySummary}
+			summaryTone={hasExplicitSovereignty ? 'primary' : allowedEdges.length > 0 ? 'warning' : 'neutral'}
+			bind:open={sovereigntyOpen}
+		>
+			<div class="space-y-4">
+				{#if !authStore.isAdmin}
+					<div
+						class="flex items-center gap-2 rounded-lg border px-3 py-2 text-xs"
+						style="background: var(--bg-raised); border-color: var(--border); color: var(--text-muted);"
+					>
+						<Info class="h-3.5 w-3.5 shrink-0" />
+						<span>Edge sovereignty and placement policies can only be modified by cluster administrators.</span>
+					</div>
+				{/if}
+
+				<SovereigntyPolicyEditor
+					scope="domain"
+					bind:policy={sovereigntyPolicy}
+					bind:groupId={sovereigntyGroupId}
+					bind:forceEmptyFleet={sovereigntyForceEmpty}
+					bind:zeroCompliantBlocked={sovereigntyBlocked}
+					groups={sovereigntyGroups}
+					{edges}
+					domainName={domain.domain}
+					effectiveSummary={domain.effective_sovereignty ?? null}
+					disabled={!authStore.isAdmin}
+					idPrefix="rt-sov"
+				/>
+
+				{#if allowedEdges.length > 0 && !hasExplicitSovereignty}
+					<div
+						class="space-y-2.5 rounded-xl border p-3.5"
+						style="background: var(--bg-raised); border-color: var(--warning-text);"
+					>
+						<div class="flex flex-wrap items-center gap-2 text-xs" style="color: var(--warning-text);">
+							<Badge variant="warning">Legacy Pinned Edge Nodes</Badge>
+							<span>
+								Legacy Pinned Edge Nodes active ({allowedEdges.length} node{allowedEdges.length === 1 ? '' : 's'}) — saving a Sovereignty policy supersedes it.
+							</span>
+						</div>
+						<div>
+							<label class="label text-xs" for="rt-edges">Legacy Allowed Edge Nodes</label>
+							<FilterableMultiSelect
+								id="rt-edges"
+								mono
+								disabled={!authStore.isAdmin}
+								placeholder="All edge nodes"
+								bind:selected={allowedEdges}
+								options={edgeOptions}
+							/>
+						</div>
+					</div>
+				{/if}
 			</div>
 		</CollapsibleSection>
 
