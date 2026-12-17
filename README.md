@@ -7,145 +7,127 @@
 
 # Flaron
 
-## What is Flaron
+Flaron is a single Go binary that replaces an entire edge CDN stack. It combines authoritative GeoDNS (with DNSSEC and failover pools), an HTTP/2 reverse proxy, a Coraza WAF, bot protection (Shield), RAM and disk media caching (Comet), automatic TLS certificates, static hosting (Nebula), object storage (Quasar), edge rules and WASM functions (Aurora & Flares), privacy-preserving analytics, and a SvelteKit 5 admin UI—all backed by embedded Raft consensus with no external database.
 
-Flaron is a single Go binary that replaces an entire edge CDN infrastructure. It combines authoritative GeoDNS, HTTPS reverse proxy, WAF, response caching, automatic TLS certificate management, real-time analytics, and an admin interface - all backed by Raft consensus clustering with no external database. Deploy the same binary to nodes on every continent and they form a self-sufficient cluster that serves traffic, replicates configuration, and manages certificates automatically.
+Deploy the same binary to nodes anywhere in the world. They form an encrypted, self-healing cluster that serves traffic from local state even during network partitions.
 
-## Features
+![Flaron Overview Dashboard](docs/images/ui-overview.png)
 
-- **Authoritative DNS** - GeoDNS with continent and country-level routing, full zone management (A, AAAA, MX, CNAME, TXT, SRV, and more)
-- **HTTPS reverse proxy** - HTTP/1.1 and WebSocket passthrough, gzip compression, configurable upstreams with health checks
-- **Web Application Firewall** - Coraza v3 engine with per-domain configuration, detection-only mode, paranoia levels, hot reload without restart
-- **Response caching** - LRU cache respecting origin Cache-Control headers, per-domain toggle, cache status headers
-- **Automatic TLS certificates** - ACME DNS-01 via Let's Encrypt, no external DNS API needed (Flaron is the DNS server), self-signed fallback on first boot
-- **Real-time analytics** - 4-tier time-bucketed aggregation (1min/5min/1hr/1day), per-domain and geographic breakdowns, bbolt-persisted
-- **Admin interface** - Server-rendered UI with HTMX and SSE live updates, REST API, domain-scoped user access, API key management
-- **Raft consensus clustering** - Linearizable config replication across all nodes, automatic leader election, tolerates minority node failures
-- **Zero external dependencies** - No database server, no Redis, no message queue. Everything is embedded. A node starts serving traffic from local state before it even contacts its peers.
+## Features at a Glance
 
-## Quick start
+| Area | Capability |
+| :--- | :--- |
+| **Authoritative DNS** | 16 record types (`A`, `AAAA`, `CNAME`, `ALIAS` apex flattening, `DYNA` GeoDNS, `POOL`, `CAA`, `HTTPS`/`SVCB`, `MX`, `TXT`, `SRV`, `NS`, `PTR`, `TLSA`, `SSHFP`), online DNSSEC (ECDSA/Ed25519 + NSEC3), health-checked failover pools, AXFR/IXFR secondary & primary sync, subzone forwarding, DNS RRL, and scoped DDNS/ACME tokens. |
+| **Edge Proxy & TLS** | HTTP/2 + HTTP/1.1 + WebSocket + SSE proxy, gzip compression, automatic ACME DNS-01 TLS (zero external DNS API needed), **Per-Origin TLS Verification** (`strict` / `permissive_warn` / `insecure`), and **Trusted Private Origin CAs** with pinning. |
+| **Media Disk Cache (Comet)** | 3-tier pull-through disk cache (`Local SSD → mTLS Peer-Shield → Ordered Origin/S3 Pool`) with native HTTP `Range` streaming, tee-write on miss, negative caching, and per-node disk quotas. |
+| **RAM Edge Cache** | Auth-aware in-memory LRU cache with singleflight coalescing, stale-while-revalidate, per-path rules, and cluster-wide purge fan-out. |
+| **Bot Protection (Shield) & WAF** | Embedded Coraza v3 OWASP CRS WAF + declarative Shield engine (JS PoW challenges, JA4 & headless scoring, logged-in auth bypass, cluster-synced rate limits, dynamic mitigations, Under Attack Mode) + **Halo** gateway auth. |
+| **Edge Sovereignty** | Jurisdiction-based `ALLOW` / `DENY` policies by country, continent, or node ID (inheritable from Zones & Policy Groups), enforced across GeoDNS, HTTP `451`, Comet/RAM cache isolation, and **Strict TLS Private Key Residency**. |
+| **Build at the Edge** | **Static Hosting (Nebula)**, **Edge Rules & Lookup Tables (Aurora)**, **WASM Edge Functions (Flares)**, **Local & CRDT Gossip KV (Spark & Plasma)**, and **Object Storage (Quasar)** with S3/WebDAV/internal backends. |
+| **Analytics & Reports** | 4-tier bbolt-persisted metrics (`1m` / `5m` / `1h` / `1d`), daily-salted HyperLogLog unique visitors (zero IP PII on disk), Edge Node Utilisation breakdown, p50/p95/p99 latency histograms, RAM + Comet bytes saved, exact error drill-down, and CSV/JSON export. |
+| **Admin UI & Live Config** | Embedded **SvelteKit 5** SPA + SSE live updates + full REST API (180+ endpoints, OpenAPI 3.1), domain-scoped RBAC, and **6-tier live Raft configuration** (zero restarts to tune origins, sites, zones, or nodes). |
 
-### Initialize the first node
+![Inside Flaron: Edge Request Pipeline](docs/images/infographic-edge-pipeline.png)
+
+## Edge Sovereignty & Analytics
+
+Flaron gives operators real control over where traffic and private keys live—and clear visibility into every site and PoP without storing visitor IP PII.
+
+![3-Layer Edge Sovereignty & Strict Key Residency](docs/images/infographic-edge-sovereignty.png)
+
+![Flaron Traffic & Analytics Reports](docs/images/ui-analytics.png)
+
+## Quick Start
+
+### 1. Bootstrap the First Node
+
+Set a minimal host environment (mTLS certificates are required for multi-node clusters; use `FLARON_CLUSTER_INSECURE=true` only for single-node local testing):
 
 ```sh
-export FLARON_NODE_ID=edge-syd
+export FLARON_NODE_ID=edge-pop-1
 export FLARON_NODE_SECRET=$(openssl rand -hex 32)
-export FLARON_CONFIG=config.yaml
+export FLARON_PUBLIC_IP=198.51.100.10
+export FLARON_TLS_CERT=/etc/flaron/node.crt
+export FLARON_TLS_KEY=/etc/flaron/node.key
+export FLARON_CA_CERT=/etc/flaron/ca.crt
+export FLARON_ADMIN_HOST=admin.example.com
+export FLARON_ADMIN_USER=admin
+export FLARON_ADMIN_PASS='change-me-now'
 
 flaron init
 ```
 
-The first node bootstraps a single-node Raft cluster, imports configuration from the YAML file, issues self-signed certificates for all domains, and begins serving traffic immediately. ACME replaces self-signed certs with Let's Encrypt certificates in the background.
+The first node elects itself Raft leader, creates the initial admin account, and starts serving. Everything else—sites, origins, DNS zones, Comet profiles, Shield rules, sovereignty policies, and node limits—can be managed live in the Admin UI or REST API with zero restarts.
 
-### Join additional nodes
+### 2. Join Additional Nodes
+
+Authorize the new node's IP in **Edge Nodes → Onboard Node** (or via `POST /api/v1/cluster/allowed-peers`), then start it:
 
 ```sh
-export FLARON_NODE_ID=edge-ams
+export FLARON_NODE_ID=edge-pop-2
 export FLARON_NODE_SECRET=$(openssl rand -hex 32)
-export FLARON_PEERS=edge-syd.example.com:4647
-export FLARON_PUBLIC_IP=198.51.100.3
-export FLARON_LOCATION=amsterdam
+export FLARON_PUBLIC_IP=198.51.100.20
+export FLARON_PEERS=198.51.100.10:4647
+export FLARON_TLS_CERT=/etc/flaron/node.crt
+export FLARON_TLS_KEY=/etc/flaron/node.key
+export FLARON_CA_CERT=/etc/flaron/ca.crt
 
 flaron join
 ```
 
-New nodes receive the full cluster state via Raft snapshot, self-register in the edge-node registry (so they appear in GeoDNS responses), and begin serving traffic once caught up. `FLARON_PUBLIC_IP` is required: without it the node will not register itself in the edge registry.
+New nodes stream the Raft snapshot, auto-detect their GeoIP region, pull permitted certificates over mTLS `:4648`, and enter GeoDNS rotation automatically.
 
-### Serve (restart an existing node)
+### 3. Restart an Existing Node
 
 ```sh
 flaron serve
 ```
 
-A node that already has local state starts serving immediately from its persisted configuration, then reconnects to the cluster and replays any missed log entries.
+## Ports
 
-## Architecture
+| Port | Protocol | Exposure | Purpose |
+| :--- | :--- | :--- | :--- |
+| **53** | UDP + TCP | Public | Authoritative GeoDNS, DNSSEC, AXFR/IXFR, NOTIFY |
+| **80** | TCP | Public | HTTP→HTTPS redirect & `health.edge.internal` drain probe |
+| **443** | TCP | Public | HTTPS edge proxy (`h2`/`http1.1`, WebSocket, SSE) + host-routed Admin UI (`FLARON_ADMIN_HOST`) |
+| **4647** | TCP | Peers only | Raft consensus transport (mTLS + 0-byte silent-drop allowlist) |
+| **4648** | TCP | Peers only | Internal mTLS RPC (cert sync, Comet peer-shield, analytics fan-out, `/health`, `/metrics`) |
+| **4649** | TCP + UDP | Peers only | Plasma CRDT KV gossip (AES-256 + 0-byte silent-drop allowlist) |
+| **10000** | UDP | Optional | WebRTC network-probe ICE mux (when enabled) |
 
-```
-                        ┌─────────────────────────────────┐
-                        │          flaron binary           │
-                        │                                  │
-   :53 UDP/TCP ────────►│  DNS Server (miekg/dns v2)       │
-                        │       GeoDNS routing             │
-                        │                                  │
-   :443 HTTPS ─────────►│  WAF ─► Cache ─► Proxy ─► Origin │
-   :80  HTTP redirect   │  (Coraza)  (LRU)  (stdlib)       │
-                        │                                  │
-   :4647 TCP (mTLS) ───►│  Raft Consensus (hashicorp/raft) │
-                        │       bbolt config store         │
-                        │                                  │
-   :4648 HTTP ─────────►│  Admin UI + API + Health         │
-                        │  Analytics + Metrics             │
-                        └─────────────────────────────────┘
-```
+## Documentation
 
-### Design principles
+- [Getting Started](docs/getting-started.md) — Install, bootstrap, and route your first site
+- [Architecture](docs/architecture.md) — Single-binary pipeline, Raft vs. local state, and 1 GiB node footprint
+- [Configuration](docs/configuration.md) — Minimal `flaron.env` bootstrap vs. 6-tier live Raft configuration
+- [Authoritative DNS](docs/dns.md) — 16 record types, Failover Pools, DNSSEC, AXFR/IXFR, RRL, DDNS & ACME tokens
+- [Edge Features](docs/edge-features.md) — Comet media cache, Shield bot protection, Halo, Aurora, Flares, Nebula & Quasar
+- [Edge Sovereignty](docs/sovereignty.md) — Jurisdiction rules, GeoDNS steering, HTTP `451`, cache & private-key residency
+- [Analytics & Reports](docs/analytics.md) — Privacy-preserving HLL uniques, PoP utilisation, latency, and CSV/JSON export
+- [Security](docs/security.md) — mTLS, silent-drop peer allowlist, per-origin TLS/CAs, Coraza WAF, and RBAC
+- [Clustering](docs/clustering.md) & [Operations](docs/operations.md) — Onboarding, draining, backups, monitoring, and runbooks
+- [Admin API Guide](docs/admin-api.md) & [OpenAPI 3.1 Spec](docs/openapi.yaml) — Full machine-verified REST API reference
 
-**Single binary, single process.** Every subsystem runs as a goroutine tree under a shared errgroup. Context cancellation triggers coordinated graceful shutdown with Raft leadership transfer.
+## Building from Source
 
-**Consensus for correctness.** Domain configs, DNS zones, TLS cert metadata, WAF rules, and user accounts are replicated via Raft. If two nodes disagreeing would cause user-visible inconsistency, it's consensus data. Local observations (analytics, cache, health checks) stay local.
-
-**No external state.** Configuration is stored in bbolt (the storage engine behind etcd). Reads hit an in-memory config layer for sub-microsecond lookups. The Raft log is the single source of truth - no external database to provision, back up, or lose.
-
-**Fault isolation.** A WAF panic cannot crash DNS. A Raft transport error does not stop request serving. Subsystems are independent goroutine trees. A partitioned node continues serving traffic with its last-known configuration.
-
-**Certificate management without external DNS APIs.** Flaron is its own authoritative DNS server, so ACME DNS-01 challenges are served directly from the Raft-replicated zone data. The leader coordinates issuance; private keys are distributed out-of-band via mTLS and stored encrypted per-node. Key material never enters the Raft log.
-
-## Configuration
-
-Flaron is configured through environment variables.
-
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `FLARON_NODE_ID` | Yes | Unique identifier for this node (e.g., `edge-syd`) |
-| `FLARON_NODE_SECRET` | Yes | Node-local encryption key for certificate storage. Never replicated. |
-| `FLARON_CONFIG` | Init only | Path to YAML config file for initial cluster bootstrap |
-| `FLARON_PEERS` | Join only | Comma-separated list of existing peer addresses (`host:4647`) |
-| `FLARON_DATA_DIR` | No | Data directory (default: `/var/lib/flaron`) |
-| `FLARON_ADMIN_SECRET` | No | Admin session signing key (falls back to `FLARON_NODE_SECRET`) |
-
-### Ports
-
-| Port | Protocol | Purpose |
-|------|----------|---------|
-| 53 | UDP + TCP | Authoritative DNS |
-| 80 | HTTP | HTTPS redirect |
-| 443 | HTTPS | Reverse proxy (WAF, cache, proxy chain) |
-| 4647 | TCP | Raft transport (mTLS, peer nodes only) |
-| 4648 | HTTP | Admin UI, API, health, metrics |
-
-Binding to privileged ports (53, 80, 443) uses `CAP_NET_BIND_SERVICE` via systemd.
-
-## Building from source
+Requires **Go 1.26+** (and Node 20+ if rebuilding the embedded SvelteKit UI under `web/`).
 
 ```sh
 git clone https://github.com/flaron-cdn/flaron.git
 cd flaron
-go build -o flaron ./cmd/flaron
+go build -tags coraza.disabled_operators.inspectFile -o flaron ./cmd/flaron
+go test -tags coraza.disabled_operators.inspectFile -race ./...
 ```
 
-Requires Go 1.23 or later.
+## License — Why BSL?
 
-### Running tests
+Flaron exists so individuals, communities, non-profits, and small businesses can run real global edge infrastructure without Big-CDN lock-in, enterprise paywalls, or sudden plan rug-pulls. We use the [Business Source License 1.1](LICENSE) (BSL 1.1) to fund development honestly from large enterprises and managed CDN resellers while keeping Flaron free for everyone else—with **no license keys, no telemetry, and no phoning home**, and an **irrevocable automatic conversion to AGPL-3.0 three years after every release**.
 
-```sh
-go test ./...
-```
+| Use Case | License |
+| :--- | :--- |
+| **Personal use (any scale), communities, non-profits, education, OSS projects, & small businesses** | **Free** (honor-system self-assessment — no keys or telemetry) |
+| **Evaluation (any org size, any purpose)** | **Free for 90 days** from first use |
+| **Large-enterprise production OR hosted / managed CDN / reseller offerings** | **Commercial license** (`licensing@flaron.dev`) |
+| **Flare client SDKs** (`flare-rs`, `flare-go`, `flare-as`, `flare-zig`, `flare-c`, `flare-cpp`) | **MIT** (unrestricted) |
 
-## License
-
-Flaron server is licensed under the [Business Source License 1.1](LICENSE) (BSL 1.1), with Atikayda Pty Ltd as the licensor. Each release converts to AGPL-3.0 three years after its release date.
-
-All client SDKs (flare-rs, flare-go, flare-as, flare-zig, flare-c, flare-cpp) are MIT licensed.
-
-## Contributing
-
-Contributions are welcome. Please open an issue to discuss significant changes before submitting a pull request.
-
-When submitting code:
-
-1. Fork the repository and create a branch from `main`
-2. Write tests for new functionality
-3. Ensure `go test ./...` passes
-4. Keep commits focused - one logical change per commit
-5. Open a pull request with a clear description of what changed and why
+Read the plain-English breakdown in **[LICENSING.md](LICENSING.md)** (and the legally binding text in [LICENSE](LICENSE)).

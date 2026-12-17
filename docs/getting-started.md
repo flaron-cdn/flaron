@@ -1,231 +1,99 @@
----
-title: "Getting Started with Flaron"
-description: "Install Flaron, bootstrap your first node, add a domain, and verify everything works."
-difficulty: "beginner"
-tags:
-  - "installation"
-  - "quickstart"
-  - "bootstrap"
----
-
 # Getting Started with Flaron
 
-Flaron is a self-hosted edge CDN built as a single Go binary that handles DNS, HTTPS proxying, TLS certificates, WAF, caching, and analytics. This guide walks you through installing it, bootstrapping your first node, adding a domain, and verifying traffic flows.
+Install Flaron, bootstrap your first node, open the Admin UI, and serve your first proxied site in under five minutes.
 
-## What You'll Need
+## Requirements
 
-- A Linux server (Debian 12+ recommended) with a public IPv4 address
-- Root or sudo access
-- Ports 53 (DNS), 80 (HTTP redirect), 443 (HTTPS), 4647 (Raft), and 4648 (admin) available
-- A domain name with NS records pointing to your server's IP
-- 2 GB RAM minimum (4 GB recommended)
+- **OS:** Linux (`amd64` or `arm64`, Debian 12+ / Ubuntu 22.04+ recommended)
+- **Resources:** 1 GiB RAM minimum (`GOMEMLIMIT=700MiB` recommended on 1 GiB VPS nodes); 2–4 GiB recommended for heavy WAF + Comet disk caching
+- **Ports:** `53` (UDP+TCP DNS), `80` (HTTP), `443` (HTTPS), `4647` (Raft mTLS), `4648` (Internal mTLS), `4649` (TCP+UDP Plasma Gossip)
+- **Domain:** Delegate NS records for your zone to your edge node IPs to use built-in authoritative DNS and automatic ACME DNS-01 TLS
 
-## 1. Install the Binary
+## 1. Install Flaron
 
-Flaron ships as a `.deb` package. Download the latest release and install it:
+Install the `.deb` package or build from source (`Go 1.26+`):
 
-```bash
-dpkg -i flaron_0.2.0_amd64.deb
-```
+```sh
+# From .deb release
+sudo dpkg -i flaron_linux_amd64.deb
 
-This installs:
-
-- `/usr/local/bin/flaron`: the binary
-- `/etc/flaron/`: configuration directory
-- `/var/lib/flaron/`: data directory (bbolt databases, certificates, GeoIP)
-- A systemd unit file for the `flaron` service
-- A dedicated `flaron` system user
-
-Verify the installation:
-
-```bash(no-numbers)
+# Or build from source
+go build -tags coraza.disabled_operators.inspectFile -o /usr/local/bin/flaron ./cmd/flaron
 flaron version
 ```
 
-```text
-flaron v0.2.0 linux/amd64
-```
+## 2. Create Minimal Host Config (`/etc/flaron/flaron.env`)
 
-## 2. Prepare the Environment File
+Operational settings (sites, origins, DNS zones, cache quotas, log levels, sovereignty) live in Raft and hot-reload from the Admin UI. Your host env file only needs bootstrap identity, secrets, bind addresses, and mTLS certificates:
 
-Flaron reads its configuration from environment variables. Create `/etc/flaron/flaron.env`:
-
-```bash
-FLARON_NODE_ID=edge-1
-FLARON_NODE_SECRET=<generate with: openssl rand -hex 32>
+```sh
+# /etc/flaron/flaron.env (chmod 0600)
+FLARON_NODE_ID=edge-pop-1
+FLARON_NODE_SECRET=<openssl rand -hex 32>
+FLARON_PUBLIC_IP=198.51.100.10
 FLARON_DATA_DIR=/var/lib/flaron
-FLARON_LOG_LEVEL=info
-FLARON_LOG_FORMAT=json
+
+# Cluster mTLS (required for production; see docs/security.md)
+FLARON_TLS_CERT=/etc/flaron/node.crt
+FLARON_TLS_KEY=/etc/flaron/node.key
+FLARON_CA_CERT=/etc/flaron/ca.crt
+
+# Host-route the Admin UI on HTTPS :443
+FLARON_ADMIN_HOST=admin.example.com
+
+# Optional: GeoIP databases (city + ASN)
+FLARON_GEOIP_PATH=/var/lib/flaron/GeoLite2-City.mmdb
+FLARON_GEOIP_ASN_DB=/var/lib/flaron/GeoLite2-ASN.mmdb
+
+# Initial admin account (used once during `flaron init`)
+FLARON_ADMIN_USER=admin
+FLARON_ADMIN_PASS=change-this-password
 ```
 
-`FLARON_NODE_ID` is a short, unique name for this node (e.g., `edge-1`, `edge-us-east`). `FLARON_NODE_SECRET` is a 32-byte hex string used to encrypt TLS private keys at rest. Generate one and keep it safe.
+> **Single-node local dev without mTLS:** Omit `FLARON_TLS_*` and set `FLARON_CLUSTER_INSECURE=true` with `FLARON_INTERNAL_ADDR=127.0.0.1:4648`. Never use insecure mode on a public multi-node cluster.
 
-> [!IMPORTANT]
-> The node secret encrypts all domain private keys on this node. If you lose it, you lose access to the encrypted certificates. Back it up securely.
+> **Protect `FLARON_NODE_SECRET`:** It encrypts domain TLS private keys at rest on this node and never enters Raft. Back it up securely.
 
-See [Configuration Reference](configuration.md) for the full list of environment variables.
+## 3. Bootstrap and Start
 
-## 3. Create the Import Config
-
-Flaron bootstraps from a YAML config file that defines your origins, domains, DNS zones, and initial admin user. Create `import.yaml`:
-
-```yaml
-admin_email: admin@example.com
-prefer_ipv6_origins: true
-
-users:
-  - username: admin
-    password: your-secure-password-here
-    role: admin
-    allowed_domains: "*"
-
-origin_servers:
-  web:
-    v4: 203.0.113.10
-    v6: 2001:db8::10
-
-edge_ips:
-  primary: 198.51.100.1
-edge_ips_v6:
-  primary: 2001:db8:1::1
-
-use_central_nameservers: true
-central_ns_domain: example.com
-dns_ttl: 300
-
-proxy_domains:
-  web:
-    - domain: app.example.com
-      origin: 203.0.113.10
-      websocket: false
-
-dns_zones:
-  example.com:
-    proxied: true
+```sh
+# One-time single-node cluster bootstrap (optionally add FLARON_CONFIG=/etc/flaron/import.yaml)
+set -a && source /etc/flaron/flaron.env && set +a
+flaron init
 ```
 
-The `origin_servers` section maps friendly names to upstream IP addresses. The `proxy_domains` section tells Flaron which hostnames to proxy and where to send the traffic. The `dns_zones` section defines which zones Flaron serves authoritatively.
+Once `flaron init` logs `flaron started`, stop it (`Ctrl+C`) and enable the systemd service for ongoing restarts (`flaron serve`):
 
-## 4. Bootstrap the First Node
-
-Run `flaron init` to create a single-node Raft cluster and import your config:
-
-```bash(no-numbers)
-FLARON_CONFIG=import.yaml flaron init
+```sh
+sudo systemctl enable --now flaron
+sudo systemctl status flaron
 ```
 
-This does several things:
+## 4. Open the Admin UI & Add Your First Site
 
-1. Starts a single-node Raft cluster (the node elects itself leader)
-2. Imports all origins, domains, DNS zones, and records from the YAML file
-3. Generates self-signed TLS certificates for every domain (so HTTPS works immediately)
-4. Begins listening on all ports
+1. Visit **`https://admin.example.com`** (or `http://127.0.0.1:4648` in local dev) and sign in with `FLARON_ADMIN_USER` / `FLARON_ADMIN_PASS`.
+2. Go to **Settings & Access → Cluster Settings** and set your **Administrator / ACME Email** so Let's Encrypt automatically upgrades self-signed certs to trusted TLS certificates.
+3. Go to **DNS & Routing → DNS Zones** and create `example.com`.
+4. Go to **Backend Origins** and add your origin server (e.g., `origin-web` → `203.0.113.10:443`, TLS verify mode `Strict`).
+5. Go to **Sites & Domains** and add `app.example.com` pointing to `origin-web`. Flaron automatically creates GeoDNS records, issues an immediate self-signed cert, and upgrades it via ACME DNS-01 in the background.
 
-> [!TIP]
-> Self-signed certificates are temporary. Flaron's ACME subsystem will automatically replace them with Let's Encrypt certificates via DNS-01 challenges. This typically takes a few minutes per domain.
+## 5. Verify Traffic & Health
 
-## 5. Start the Service
+```sh
+# Authoritative DNS
+dig @198.51.100.10 app.example.com A +short
 
-If you bootstrapped manually, enable and start the systemd service:
+# Edge health probe (returns 200 OK, or 503 when draining)
+curl -H "Host: health.edge.internal" http://198.51.100.10/
 
-```bash
-systemctl enable flaron
-systemctl start flaron
+# Live HTTPS proxy
+curl -I https://app.example.com/
 ```
 
-Watch the logs to confirm startup:
+## Next Steps
 
-```bash(no-numbers)
-journalctl -u flaron --no-pager -f
-```
-
-You should see:
-
-```text
-"listening on :53"
-"listening on :443"
-"listening on :80"
-"subsystems started"
-```
-
-## 6. Verify It Works
-
-### Health Check
-
-```bash(no-numbers)
-curl -s localhost:4648/health | jq .
-```
-
-```json(compact)
-{
-  "status": "healthy",
-  "raft": {
-    "state": "Leader",
-    "voters": 1
-  }
-}
-```
-
-### DNS Resolution
-
-If you've configured `app.example.com` in your import config:
-
-```bash(no-numbers)
-dig @localhost app.example.com A +short
-```
-
-This should return the edge IP you configured in `edge_ips`.
-
-### HTTPS Proxy
-
-```bash(no-numbers)
-curl -sk --resolve "app.example.com:443:127.0.0.1" \
-  -o /dev/null -w "%{http_code}" \
-  "https://app.example.com/"
-```
-
-A `200` means the request was proxied to your origin and returned successfully. You'll see a TLS warning because the certificate is still self-signed. This resolves automatically once ACME issuance completes.
-
-### Admin UI
-
-Access the admin interface via SSH tunnel (port 4648 is not exposed publicly by default):
-
-```bash(no-numbers)
-ssh -L 4648:localhost:4648 root@your-server-ip
-```
-
-Then open `http://localhost:4648` in your browser and log in with the credentials from your import config.
-
-## 7. Add a Domain via the Admin API
-
-Once the cluster is running, you can add domains without touching config files. From the node (or via SSH tunnel):
-
-```bash
-curl -X POST http://localhost:4648/api/v1/domains \
-  -H "Content-Type: application/json" \
-  -H "X-Flaron-Admin: 1" \
-  -H "Cookie: __Host-session=<your-session-cookie>" \
-  -d '{
-    "domain": "blog.example.com",
-    "origin": "203.0.113.10",
-    "websocket": false,
-    "waf_enabled": true,
-    "cache_enabled": true
-  }'
-```
-
-The change replicates via Raft to all cluster nodes within seconds. Flaron automatically:
-
-- Creates GeoDNS records for the new domain
-- Issues a self-signed cert (HTTPS works immediately)
-- Begins ACME DNS-01 issuance for a Let's Encrypt cert
-- Distributes the real cert to all nodes once issued
-
-## What's Next
-
-- **[Clustering](clustering.md)**: Add more nodes for fault tolerance and geographic distribution
-- **[Configuration](configuration.md)**: Full reference for all environment variables and feature flags
-- **[Architecture](architecture.md)**: How Flaron's subsystems fit together
-- **[Security](security.md)**: mTLS, WAF, cert management, and admin auth
-- **[Admin API](admin-api.md)**: Full API reference for programmatic management
-- **[Operations](operations.md)**: Day-to-day operations, monitoring, backup, and upgrades
+- Join more PoPs across continents: [Clustering](clustering.md)
+- Tune live Raft settings without SSH: [Configuration](configuration.md)
+- Enable DNSSEC, Failover Pools & DDNS: [Authoritative DNS](dns.md)
+- Add Comet disk media caching & Shield bot defense: [Edge Features](edge-features.md)
+- Restrict traffic & TLS keys by jurisdiction: [Edge Sovereignty](sovereignty.md)

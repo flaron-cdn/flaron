@@ -1,322 +1,118 @@
----
-title: "Configuration Reference"
-description: "All environment variables, feature flags, configurable limits, and the YAML import schema for Flaron."
-difficulty: "intermediate"
-tags:
-  - "configuration"
-  - "environment"
-  - "feature-flags"
-  - "yaml"
----
-
 # Configuration Reference
 
-Flaron is configured through environment variables, loaded from an environment file at startup. Runtime configuration (domains, DNS zones, WAF rules) is managed through the admin API and replicated via Raft.
+Flaron separates **immutable host bootstrap settings** (`flaron.env` — identity, secrets, bind ports, mTLS cert paths, local file paths) from **live Raft-replicated settings** (sites, origins, nodes, zones, pools, Comet, Shield, WAF, sovereignty, cluster defaults).
 
-## Environment Variables
+You almost never need to SSH into edge nodes after initial setup: operational changes made in the Admin UI or REST API propagate across every PoP in milliseconds with **zero restarts**.
 
-Set these in the environment file (default: `/etc/flaron/flaron.env`). The systemd unit reads this file via `EnvironmentFile=`.
+![6-Tier Configuration Granularity & Live Inheritance](images/infographic-config-inheritance.png)
 
-### Required
+## 1. Live 6-Tier Configuration Inheritance
 
-| Variable | Description | Example |
-|----------|-------------|---------|
-| `FLARON_NODE_ID` | Unique identifier for this node | `edge-1` |
-| `FLARON_NODE_SECRET` | 32-byte hex string for encrypting TLS private keys at rest (NaCl secretbox). Generate with `openssl rand -hex 32`. | `a1b2c3...` |
+Every behavioral setting resolves from narrowest scope to widest (`0`, `""`, or `unspecified` means **"Inherit from parent tier"**):
 
-### Networking
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `FLARON_RAFT_BIND` | `0.0.0.0:4647` | Raft transport bind address |
-| `FLARON_RAFT_ADVERTISE` | (none) | Advertised Raft address (public IP:4647). Required for multi-node clusters where the bind address differs from the reachable address. |
-| `FLARON_HTTPS_ADDR` | `0.0.0.0:443` | HTTPS proxy bind address |
-| `FLARON_HTTP_ADDR` | `0.0.0.0:80` | HTTP redirect bind address |
-| `FLARON_DNS_ADDR` | `0.0.0.0:53` | DNS server bind address (UDP + TCP) |
-| `FLARON_INTERNAL_ADDR` | `0.0.0.0:4648` | Internal API / admin UI bind address |
-| `FLARON_PEERS` | (none) | Comma-separated peer Raft addresses for joining an existing cluster. Only used with `flaron join`. Example: `10.0.0.2:4647,10.0.0.3:4647` |
-
-### Paths
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `FLARON_DATA_DIR` | `/var/lib/flaron` | Base directory for bbolt databases, encrypted certs, and local state |
-| `FLARON_CONFIG` | (none) | Path to YAML config file. Only used with `flaron init` for bootstrap. |
-| `FLARON_GEOIP_PATH` | `/var/lib/flaron/geoip/GeoLite2-City.mmdb` | Path to MaxMind GeoIP2 database |
-| `FLARON_CRS_PATH` | `/var/lib/flaron/crs/` | Path to OWASP CRS v4 rules directory |
-| `FLARON_TLS_CERT` | `/etc/flaron/node.crt` | Path to this node's TLS certificate (signed by cluster CA) |
-| `FLARON_TLS_KEY` | `/etc/flaron/node.key` | Path to this node's TLS private key |
-| `FLARON_CA_CERT` | `/etc/flaron/ca.crt` | Path to the cluster CA certificate |
-
-### Logging
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `FLARON_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, `error` |
-| `FLARON_LOG_FORMAT` | `json` | Log output format: `json` or `text` |
-
-### Node Identity
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `FLARON_PUBLIC_IP` | (none) | **Required for edge nodes.** Public IPv4 address for this edge node. Used for self-registration in the cluster edge registry (feeds GeoDNS A records) and WebRTC ICE candidates. If unset, the node will not appear in DNS. |
-| `FLARON_PUBLIC_IPV6` | (none) | Public IPv6 address for this edge node. Used for GeoDNS AAAA record registration. Must be a valid IPv6 literal. |
-| `FLARON_LOCATION` | (none) | Edge node location name (e.g., `sydney`, `toronto`). Used for admin UI display and geographic identification. |
-| `FLARON_CONTINENT` | (none) | Two-letter continent code (e.g., `OC`, `NA`, `EU`). Used for GeoDNS routing decisions. |
-| `FLARON_COUNTRY` | (none) | Two-letter country code (e.g., `AU`, `US`, `DE`). Used for GeoDNS routing decisions. |
-
-> [!NOTE]
-> At startup, each node self-registers via `POST /internal/cluster/register` (mTLS-authenticated). The leader applies a `NODE_JOIN` Raft entry with the node's identity + public IPs + location + cert CN. Followers 307-redirect to the leader. Registration retries with exponential backoff (±10% jitter) until it succeeds or the process exits.
-
-### Admin
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `FLARON_ADMIN_SECRET` | Falls back to `FLARON_NODE_SECRET` | Signing key for admin session cookies (HMAC-SHA256). Set a separate value if you want session invalidation independent of the node secret. |
-| `FLARON_ADMIN_HOST` | (none) | Hostname for admin UI routing on port 443 (e.g., `admin.example.com`). When set, the admin UI is accessible via the main HTTPS listener in addition to port 4648. |
-| `FLARON_ADMIN_USER` | (none) | Bootstrap admin username. Only used during `flaron init`. |
-| `FLARON_ADMIN_PASS` | (none) | Bootstrap admin password. Only used during `flaron init`. |
-
-### DNS and Probes
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `FLARON_NS_DOMAIN` | (none) | Default NS domain for auto-populated zones (e.g., `example.com` → creates `ns1.example.com` through `ns4.example.com` NS records). |
-| `FLARON_PROBE_HOST` | (none) | Hostname for speed probe script injection (e.g., `speed.example.com`). Sets the `src` attribute of the injected `<script>` tag. |
-| `FLARON_ACME_EMAIL` | (none) | Email address for ACME (Let's Encrypt) account registration. Required for production certificate issuance. |
-| `FLARON_ACME_STAGING` | `false` | Use Let's Encrypt staging environment. Set to `true` for testing. |
-| `FLARON_WEBRTC_UDP_PORT` | `10000` | UDP port for WebRTC ICE mux. Only relevant when `ENABLE_WEBRTC_PROBES=true`. |
-
-### Certificate Import
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `FLARON_IMPORT_CERTS_DIR` | (none) | Directory containing PEM cert/key files to import on startup (used with `flaron serve`). |
-| `FLARON_CERT_IMPORT_DIR` | (none) | Alias for `FLARON_IMPORT_CERTS_DIR` (used with `flaron import-certs`). |
-
-### Fetch Proxy
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `FLARON_FETCH_PROXY_ALLOWED_HOSTS` | `*` | Comma-separated host allowlist for the fetch proxy. Supports exact hostnames, subdomain matching (e.g., `example.com` also allows `sub.example.com`), and `*` for all hosts. |
-
-## Feature Flags
-
-Feature flags are set as environment variables. All default to enabled except `FLARON_ACME_STAGING` (see Admin section above).
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `ENABLE_GEODNS_HEALTH_CHECK` | Enabled | Health-checked DNS responses. When enabled, unhealthy edge nodes are deprioritized in GeoDNS answers. Disable to serve all nodes regardless of health. |
-| `ENABLE_PROXY_CACHE` | Enabled | Response caching for safe static assets. Per-domain control is available in the domain config. |
-| `ENABLE_WAF` | Enabled | Global WAF enable. Per-domain WAF control (enable/disable, paranoia level, detection-only mode) is configured via the admin API. |
-| `ENABLE_PROBE_INJECT` | Enabled | Probe.js injection into HTML responses. Per-domain toggle available in config. |
-| `ENABLE_SPEED_PROBES` | Enabled | Speed probe runner that measures TCP latency to 130+ world capitals. |
-| `ENABLE_RUM_COLLECTION` | Enabled | Real User Metrics beacon collection endpoint. |
-| `ENABLE_WEBRTC_PROBES` | Enabled | WebRTC signaling endpoint for network quality probes. |
-| `ENABLE_FETCH_PROXY` | Enabled | Authenticated HTTP fetch proxy for making requests from the edge node's geographic perspective. |
-
-Set a flag to `true` to enable or `false` to disable:
-
-```bash
-ENABLE_WAF=false
-FLARON_ACME_STAGING=true
+```text
+Site / Zone / Bucket / Flare Override (Tier 5 / Tier 6)
+  → Backend Origin Override (Tier 4) or Edge Node Override (Tier 2)
+    → Cluster Default in Raft (Tier 3: GlobalSettings / WAFConfig / GeoRouting / Quasar)
+      → Host flaron.env Fallback (backwards compatibility)
+        → Safe Compiled Default (fail-closed for security controls)
 ```
 
-## Configurable Limits
+### Where Each Tier Lives in the Admin UI
 
-These are set at compile time or via the Raft config store (admin API). They are not environment variables.
+| Tier | Scope | Admin UI Location | Examples |
+| :--- | :--- | :--- | :--- |
+| **Tier 1** | Host Bootstrap (`flaron.env`) | Server filesystem | `FLARON_NODE_ID`, `FLARON_*_SECRET`, bind addrs, mTLS cert paths, `FLARON_DATA_DIR`, `GOMEMLIMIT` |
+| **Tier 2** | Per-Edge-Node (`EdgeNode`) | **Edge Nodes (`/nodes`) → Configure Node** | Region (`location`/`continent`/`country`), persisted `draining`, `ipv6_egress_capable`, live `log_level`, RAM cache quota & toggle, Comet SSD quota & toggle, speed/WebRTC/RUM/fetch-proxy toggles |
+| **Tier 3** | Cluster Defaults (`GlobalSettings`, `WAFConfig`, `GeoRoutingConfig`, `QuasarClusterConfig`) | **Settings & Access (`/settings`)**, **Global WAF (`/waf`)**, **Geo-Routing (`/georouting`)**, **Quasar (`/quasar`)** | Default origin TLS verify mode, admin/ACME email, ACME staging default, admin host, default NS domain, probe host, default DNS TTL, proxy timeout, max body size, DNS RRL, fetch proxy allowlist, session/lockout security, default sovereignty |
+| **Tier 4** | Per-Origin (`OriginServer`) | **Backend Origins (`/origins/[name]`)** | `tls_verify_mode` (`strict`/`permissive_warn`/`insecure`), `ca_trust_policy` & `trusted_ca_ids[]`, `http_protocol` (`auto`/`http1_1`/`http2`), dial/TLS/response-header/idle timeouts, `max_idle_conns_per_host`, `ipv6_preferred`, `max_body_bytes`, origin health check |
+| **Tier 5** | Per-Site (`DomainConfig`) | **Sites & Domains (`/domains/[domain]`)** | Proxy timeout, max body bytes, ACME staging override, WAF enabled/paranoia/detection-only/max-body/custom-rules, Security Headers override, Cache Policy, Shield, Halo, Nebula, Comet binding, Edge Sovereignty |
+| **Tier 6** | Subsystem Scoped | **DNS Zones**, **Quasar Buckets**, **Flares**, **API Keys** | `ZoneConfig.{default_ttl, default_datacenter, geo_routing_override, rrl_override, dnssec, sovereignty}`, `BucketConfig.{replication, max_object_bytes}`, `APIKey` & `FlareResourceLimits` fetch allowlists/caps |
 
-| Limit | Default | Description |
-|-------|---------|-------------|
-| Raft heartbeat timeout | 1500 ms | Cross-continent latency tolerance |
-| Raft election timeout | 3000 ms | Time before triggering new election |
-| ACME renewal window | 30 days | Days before expiry to trigger renewal |
-| Cache max entry size | 100 MB | Maximum size of a single cached response |
-| Cache total size | 512 MB | Maximum total cache size (LRU eviction) |
-| Request body max size | 10 MB | Default max request body. Overridable per domain (e.g., 16 GB for container registries). |
-| Proxy timeout | 30 s | Origin connection + response timeout |
-| Admin session TTL | 4 hours | Session cookie lifetime |
-| Admin rate limit | 20 req/min | Per-user rate limit on admin API |
-| Auth lockout threshold | 10 failures | Consecutive failures before lockout |
-| Auth lockout duration | 15 min | How long a locked-out user must wait |
-| Speed probe interval | 5 min | Time between connectivity probes |
-| Health check interval | 30 s | Time between origin health checks |
-| Health check timeout | 10 s | Timeout for individual health check probe |
-| Health check failures | 3 | Consecutive failures before marking origin unhealthy |
-| Analytics flush interval | 1 min | How often analytics accumulator flushes to tier 0 |
-| Analytics persistence | 5 min | How often analytics are persisted to bbolt |
-| WebRTC session timeout | 30 s | Max duration of a WebRTC probe session |
-| Fetch proxy max response | 50 MB | Max response body for fetch proxy |
-| Fetch proxy timeout | 30 s | Timeout for fetch proxy requests |
+---
 
-## YAML Import Schema
+## 2. Host Bootstrap Environment Variables (Tier 1 — Keep in `flaron.env`)
 
-The import config file is used with `flaron init` to bootstrap the first node. After bootstrap, all changes are made via the admin API.
+### Identity & Secrets
 
-### Top-Level Fields
+| Variable | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `FLARON_NODE_ID` | Yes | — | Unique node identifier (must match mTLS peer cert CN prefix). |
+| `FLARON_NODE_SECRET` | Yes | — | Node-local symmetric key encrypting `certstore` & `secrets` at rest. Never replicated. |
+| `FLARON_ADMIN_SECRET` | No | `FLARON_NODE_SECRET` | Initial HMAC fallback for admin sessions (until rotated in Raft) and gossip secret fallback. |
+| `FLARON_SHIELD_SECRET` | No | `FLARON_NODE_SECRET` | Shared cluster HMAC secret for cross-edge Shield cookies and daily-salted HLL analytics. |
+| `FLARON_GOSSIP_SECRET` | No | `ADMIN` → `NODE_SECRET` | AES-256 encryption key for Plasma memberlist gossip (`:4649`). |
+| `FLARON_JOIN_TOKEN` | No | `""` | Pre-shared bearer token required by `/internal/join` when joining new nodes. |
+| `FLARON_ADMIN_USER` | `init` only | `""` | Initial admin username created during `flaron init`. |
+| `FLARON_ADMIN_PASS` | `init` only | `""` | Initial admin password (bcrypt-hashed into Raft) during `flaron init`. |
 
-```yaml
-admin_email: admin@example.com        # Required. Used for ACME account registration.
-prefer_ipv6_origins: true              # Prefer IPv6 when connecting to origins.
+### Cluster mTLS & Pre-Raft Network Gate
 
-users:                                 # Initial admin users.
-  - username: admin
-    password: secure-password
-    role: admin                        # "admin" (full access) or "operator" (domain-scoped)
-    allowed_domains: "*"               # "*" for all domains, or comma-separated list
+| Variable | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `FLARON_TLS_CERT` | Yes* | — | Path to this node's mTLS certificate PEM (CN = `<node_id>.flaron.internal`). |
+| `FLARON_TLS_KEY` | Yes* | — | Path to this node's mTLS private key PEM. |
+| `FLARON_CA_CERT` | Yes* | — | Path to the cluster internal CA certificate PEM. |
+| `FLARON_CLUSTER_INSECURE` | No | `false` | Opt-out of mTLS for local single-node dev only (fails closed if unset and certs missing). |
+| `FLARON_PEER_ALLOWLIST_ENABLED` | No | `true` | Enforce 0-byte silent-drop IP allowlist on `:4647`, `:4648`, and `:4649` before TLS/Raft. |
 
-origin_servers:                        # Named origin servers.
-  web:
-    v4: 203.0.113.10
-    v6: 2001:db8::10
+### Network Bind, Advertise & Public IPs
 
-extra_cert_domains:                    # Additional domains to issue certs for (not proxied).
-  - proxy.example.com
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `FLARON_PUBLIC_IP` | `""` | Public IPv4 for edge self-registration, GeoDNS, PeerFilter, and WebRTC NAT 1:1. |
+| `FLARON_PUBLIC_IPV6` | `""` | Public IPv6 for edge self-registration, GeoDNS, PeerFilter, and IPv6 egress detection. |
+| `FLARON_RAFT_BIND` | `0.0.0.0:4647` | Raft TCP bind address. |
+| `FLARON_RAFT_ADVERTISE` | derived | Public/NAT Raft address advertised to peers. |
+| `FLARON_PEERS` | `""` | Comma-separated bootstrap peer Raft addresses (`host:4647`) for `flaron join` & PeerFilter seed. |
+| `FLARON_INTERNAL_ADDR` | `127.0.0.1:4648` | Internal mTLS HTTP RPC listener (non-loopback bind refuses to start without mTLS). |
+| `FLARON_GOSSIP_BIND` | `0.0.0.0:4649` | Plasma memberlist gossip TCP+UDP bind address. |
+| `FLARON_GOSSIP_ADVERTISE` | derived | Public/NAT gossip address advertised to peers. |
+| `FLARON_HTTPS_ADDR` | `0.0.0.0:443` | Edge HTTPS proxy listener address. |
+| `FLARON_HTTP_ADDR` | `0.0.0.0:80` | Edge HTTP redirect & `health.edge.internal` listener address. |
+| `FLARON_DNS_ADDR` | `0.0.0.0:53` | Authoritative UDP+TCP DNS listener address. |
+| `FLARON_WEBRTC_UDP_PORT` | `10000` | Host UDP port for WebRTC ICE probe mux. |
 
-edge_ips:                              # Edge node IPv4 addresses for GeoDNS (keyed by location).
-  sydney: 198.51.100.1
-  toronto: 198.51.100.2
-edge_ips_v6:                           # Edge node IPv6 addresses.
-  sydney: 2001:db8:1::1
-  toronto: 2001:db8:2::1
+### Local Filesystem, Logging Format & Runtime
 
-use_central_nameservers: true          # Use shared NS records (ns1-4.<central_ns_domain>).
-central_ns_domain: example.com         # Domain for central nameserver records.
-dns_ttl: 300                           # Default DNS TTL in seconds.
-```
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `FLARON_DATA_DIR` | `/var/lib/flaron` | Local disk directory for Raft BoltDB, certs, analytics, audit, Spark, Comet, Nebula, Quasar. |
+| `FLARON_GEOIP_PATH` | `""` | Path to `GeoLite2-City.mmdb` (hot-watched automatically on file updates). |
+| `FLARON_GEOIP_ASN_DB` | sibling of `GEOIP_PATH` | Path to `GeoLite2-ASN.mmdb` for ASN attribution and Shield mitigations. |
+| `FLARON_CRS_PATH` | `""` | Directory of OWASP Coraza CRS `.conf` rules. |
+| `FLARON_ACME_ACCOUNT_KEY_PATH` | `<dataDir>/acme-account.key` | Local PEM file persisting the Let's Encrypt account ECDSA key. |
+| `FLARON_LOG_FORMAT` | `json` | Log format: `json` or `text`. |
+| `FLARON_CONFIG` | `""` | One-shot YAML import file applied during `flaron init`. |
+| `FLARON_IMPORT_CERTS_DIR` | `""` | One-shot PEM certificate directory imported on `flaron serve` startup. |
+| `FLARON_CERT_IMPORT_DIR` | `""` | Env alias for `flaron import-certs --dir=...` (also accepts `--force`). |
+| `NOTIFY_SOCKET` | *(systemd)* | Systemd `Type=notify` readiness socket (managed automatically by systemd). |
+| `GOMEMLIMIT` / `GOGC` | Go runtime | Standard Go GC memory soft-limit (e.g., `GOMEMLIMIT=700MiB` on 1 GiB PoPs). |
 
-### Proxy Domains
+---
 
-Domains are grouped by origin server name:
+## 3. Env-as-Fallback Variables (Prefer Live Raft Config in Admin UI)
 
-```yaml
-proxy_domains:
-  web:                                 # Origin group name (matches origin_servers key)
-    - domain: app.example.com          # Required. Hostname to proxy.
-      origin: 203.0.113.10             # Required. Origin IP or hostname.
-      websocket: false                 # Enable WebSocket passthrough.
-      waf: true                        # Enable WAF for this domain. Omit to use global default.
-      cache: true                      # Enable response cache. Omit to use global default.
-      probe_inject: true               # Enable probe.js injection. Omit to use global default.
-      max_body_size: 10MB              # Max request body size. Supports MB/GB suffixes.
-      redirect_to: ""                  # If set, redirects all requests to this URL (301).
-      extra_ports:                     # Additional ports to proxy (e.g., Matrix federation).
-        - 8448
-      allowed_edges:                   # Restrict which edges serve this domain. Empty = all.
-        - sydney
-```
+All 25 operational env vars below remain **100% backwards-compatible** as bootstrap fallbacks when the corresponding Raft setting is unset (`0` / `""` / `unspecified`), but should be managed live in the Admin UI rather than per-host env files:
 
-### DNS Zones
-
-```yaml
-dns_zones:
-  example.com:
-    proxied: true                      # Auto-create GeoDNS A/AAAA records for proxied domains.
-    ns_domain: example.com             # Zone-specific nameserver domain (overrides central).
-    subdomains:                        # Additional subdomains to create GeoDNS records for.
-      - www
-    extra_records:                     # Raw extra records in "name type value" format.
-      - "@ MX 10 mail.example.com."
-    root_a:                            # Static A records for zone apex.
-      - 203.0.113.10
-    root_aaaa:                         # Static AAAA records for zone apex.
-      - 2001:db8::10
-    a_records:                         # Static A records for subdomains.
-      mail:
-        - 203.0.113.20
-    aaaa_records:                      # Static AAAA records for subdomains.
-      mail:
-        - 2001:db8::20
-    cname_records:                     # CNAME records.
-      www: example.com
-```
-
-### Example Minimal Config
-
-```yaml
-admin_email: admin@example.com
-
-users:
-  - username: admin
-    password: change-me-immediately
-    role: admin
-    allowed_domains: "*"
-
-origin_servers:
-  web:
-    v4: 203.0.113.10
-
-edge_ips:
-  primary: 198.51.100.1
-
-dns_ttl: 300
-
-proxy_domains:
-  web:
-    - domain: app.example.com
-      origin: 203.0.113.10
-      websocket: false
-
-dns_zones:
-  example.com:
-    proxied: true
-```
-
-## Systemd Unit
-
-The default systemd unit runs Flaron with security hardening:
-
-```ini
-[Unit]
-Description=Flaron Edge Node
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=notify
-ExecStart=/usr/local/bin/flaron serve
-EnvironmentFile=/etc/flaron/flaron.env
-Restart=on-failure
-RestartSec=5s
-LimitNOFILE=65536
-
-# Run as dedicated user with only the capabilities needed
-User=flaron
-Group=flaron
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-NoNewPrivileges=true
-
-# Filesystem hardening
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/var/lib/flaron
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Notable settings:
-
-- `Type=notify`: Flaron uses sd_notify to signal readiness after all listeners are up
-- `User=flaron` / `Group=flaron`: runs as a dedicated system user, never as root
-- `AmbientCapabilities=CAP_NET_BIND_SERVICE`: allows binding to ports below 1024 (53, 80, 443) without running as root
-- `ProtectSystem=strict`: mounts the filesystem read-only except for explicitly allowed paths
-- `ReadWritePaths=/var/lib/flaron`: the only writable directory
-- `Restart=on-failure` with `RestartSec=5s`: automatic restart on crash
-- `LimitNOFILE=65536`: sufficient file descriptors for a proxy handling many connections
-
-## Firewall Ports
-
-| Port | Protocol | Direction | Purpose |
-|------|----------|-----------|---------|
-| 22 | TCP | Inbound | SSH (management) |
-| 53 | UDP+TCP | Inbound | DNS |
-| 80 | TCP | Inbound | HTTP redirect to HTTPS |
-| 443 | TCP | Inbound | HTTPS proxy |
-| 4647 | TCP | Peer nodes | Raft transport (mTLS) |
-| 4648 | TCP | Localhost / peers | Admin API, health, metrics |
-| 10000 | UDP | Inbound | WebRTC probes (optional) |
-
-> [!WARNING]
-> Port 4648 serves the admin API. Do not expose it to the public internet. Access it via SSH tunnel, VPN, or restrict to peer node IPs and localhost.
+| Legacy Env Var | Live Raft Replacement | Admin UI Location |
+| :--- | :--- | :--- |
+| `FLARON_ORIGIN_TLS_INSECURE` | `OriginServer.tls_verify_mode` ← `GlobalSettings.default_origin_tls_verify_mode` | `/origins/[name]` & `/settings` |
+| `FLARON_ADMIN_HOST` | `GlobalSettings.admin_host` | `/settings` → *Admin Security* |
+| `FLARON_NS_DOMAIN` | `GlobalSettings.ns_domain` | `/settings` & `/nameservers` |
+| `FLARON_PROBE_HOST` | `GlobalSettings.probe_host` | `/settings` → *Advanced* |
+| `FLARON_ACME_EMAIL` | `GlobalSettings.admin_email` | `/settings` → *Core Cluster Defaults* |
+| `FLARON_ACME_STAGING` | `DomainConfig.acme_staging` ← `GlobalSettings.acme_staging` | `/domains/[domain]` & `/settings` |
+| `FLARON_WAF_MAX_BODY_BYTES` | `DomainConfig.waf_max_body_bytes` ← `WAFConfig.default_max_body_bytes` | `/domains/[domain]?tab=waf` & `/waf` |
+| `FLARON_FETCH_PROXY_ALLOWED_HOSTS` | `GlobalSettings.fetch_proxy_allowed_hosts[]` | `/settings` → *Advanced* |
+| `FLARON_DRAIN_ON_START` | `EdgeNode.draining` (persisted in Raft) | `/nodes` → *Drain / Resume* |
+| `FLARON_LOCATION` / `FLARON_CONTINENT` / `FLARON_COUNTRY` | `EdgeNode.{location, continent, country}` (GeoIP auto-detected) | `/nodes` → *Configure Node* |
+| `FLARON_LOG_LEVEL` | `EdgeNode.log_level` (live `slog.LevelVar`) | `/nodes` → *Configure Node* |
+| `FLARON_CACHE_MAX_BYTES` / `FLARON_CACHE_MAX_ENTRY_BYTES` | `EdgeNode.cache_max_bytes` / `cache_max_entry_bytes` | `/nodes` → *Configure Node* |
+| `FLARON_COMET_CACHE_MAX_BYTES` | `EdgeNode.comet_cache_max_bytes` | `/nodes` → *Configure Node* |
+| `ENABLE_WAF` | `WAFConfig.global_enabled` + `DomainConfig.waf_enabled` | `/waf` & `/domains/[domain]?tab=waf` |
+| `ENABLE_PROXY_CACHE` | `EdgeNode.cache_enabled` ← `GlobalSettings.proxy_cache_enabled` | `/nodes` & `/settings` |
+| `ENABLE_COMET` | `EdgeNode.comet_enabled` | `/nodes` → *Configure Node* |
+| `ENABLE_PROBE_INJECT` | `GlobalSettings.probe_inject_enabled` + `DomainConfig.probe_inject` | `/settings` & `/domains/[domain]` |
+| `ENABLE_GEODNS_HEALTH_CHECK` | `GlobalSettings.geodns_health_check_enabled` | `/settings` & `/georouting` |
+| `ENABLE_SPEED_PROBES` / `ENABLE_WEBRTC_PROBES` / `ENABLE_RUM_COLLECTION` / `ENABLE_FETCH_PROXY` | `EdgeNode.{speed_probes, webrtc_probes, rum_collection, fetch_proxy}_enabled` | `/nodes` → *Configure Node* |
