@@ -190,6 +190,15 @@
 			{:else if zone?.rrl_override?.enabled === 'disabled'}
 				<Badge variant="neutral">RRL Exempt</Badge>
 			{/if}
+			{#if zone?.sovereignty_group_id || (zone?.sovereignty?.mode && zone.sovereignty.mode !== 'unrestricted')}
+				<Badge variant="warning">
+					Sovereignty{zone.effective_sovereignty
+						? `: ${zone.effective_sovereignty.compliant_count}/${zone.effective_sovereignty.total_nodes}`
+						: ''}
+				</Badge>
+			{:else if zone?.sovereignty?.mode === 'unrestricted'}
+				<Badge variant="neutral">Sovereignty: Unrestricted</Badge>
+			{/if}
 		{/snippet}
 		{#snippet actions()}
 			{#if !loading && !notFound}

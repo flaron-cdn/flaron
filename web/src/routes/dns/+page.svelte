@@ -111,7 +111,8 @@
 		},
 		...(authStore.isAdmin
 			? [{ id: 'georouting', label: 'Geo-Routing Policy', href: '/georouting' }]
-			: [])
+			: []),
+		{ id: 'sovereignty', label: 'Edge Sovereignty', href: '/sovereignty' }
 	]);
 
 	let nsGroupOptions = $derived<SelectOption[]>([
@@ -322,6 +323,9 @@
 	function zonePostureBadges(z: ZoneRow): Array<{ label: string; variant: 'success' | 'primary' | 'warning' | 'neutral' }> {
 		const badges: Array<{ label: string; variant: 'success' | 'primary' | 'warning' | 'neutral' }> = [];
 		if (z.dnssec_enabled) badges.push({ label: 'DNSSEC', variant: 'success' });
+		if (z.sovereignty_group_id || (z.sovereignty?.mode && z.sovereignty.mode !== 'unrestricted')) {
+			badges.push({ label: 'Sovereignty', variant: 'warning' });
+		}
 		if (z.secondary?.enabled) badges.push({ label: 'Secondary', variant: 'warning' });
 		if (z.cname_flattening) badges.push({ label: 'Flatten', variant: 'primary' });
 		if (z.rrl_override?.enabled === 'enabled') badges.push({ label: 'RRL', variant: 'neutral' });

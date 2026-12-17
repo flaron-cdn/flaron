@@ -46,6 +46,7 @@ type Store struct {
 	cometProfiles       map[string]*pb.CometProfile
 	dnsPools            map[string]*pb.DNSPool
 	dnsTokens           map[string]*pb.DNSToken
+	sovereigntyGroups   map[string]*pb.SovereigntyPolicyGroup
 	raftIndex           uint64
 }
 
@@ -76,6 +77,7 @@ func NewStore() *Store {
 		cometProfiles:     make(map[string]*pb.CometProfile),
 		dnsPools:          make(map[string]*pb.DNSPool),
 		dnsTokens:         make(map[string]*pb.DNSToken),
+		sovereigntyGroups: make(map[string]*pb.SovereigntyPolicyGroup),
 	}
 }
 
@@ -1152,6 +1154,7 @@ func (s *Store) Snapshot() *pb.Snapshot {
 		CometProfiles:       make(map[string]*pb.CometProfile, len(s.cometProfiles)),
 		DnsPools:            make(map[string]*pb.DNSPool, len(s.dnsPools)),
 		DnsTokens:           make(map[string]*pb.DNSToken, len(s.dnsTokens)),
+		SovereigntyGroups:   make(map[string]*pb.SovereigntyPolicyGroup, len(s.sovereigntyGroups)),
 		GlobalSettings:      s.global,
 		RaftIndex:           s.raftIndex,
 		SchemaVersion:       1,
@@ -1222,6 +1225,9 @@ func (s *Store) Snapshot() *pb.Snapshot {
 	}
 	for k, v := range s.dnsTokens {
 		snap.DnsTokens[k] = v
+	}
+	for k, v := range s.sovereigntyGroups {
+		snap.SovereigntyGroups[k] = v
 	}
 	if len(s.domainSecrets) > 0 {
 		snap.DomainSecrets = make(map[string]*pb.DomainSecretMap, len(s.domainSecrets))
@@ -1459,6 +1465,21 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 			continue
 		}
 		s.dnsTokens[cp.Id] = cp
+	}
+
+	s.sovereigntyGroups = make(map[string]*pb.SovereigntyPolicyGroup, len(snap.SovereigntyGroups))
+	for k, v := range snap.SovereigntyGroups {
+		if v == nil {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.SovereigntyPolicyGroup)
+		if cp.Id == "" {
+			cp.Id = k
+		}
+		if cp.Id == "" {
+			continue
+		}
+		s.sovereigntyGroups[cp.Id] = cp
 	}
 
 	s.global = snap.GlobalSettings
@@ -1941,4 +1962,51 @@ func (s *Store) DeleteDNSToken(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.dnsTokens, id)
+}
+
+// --- SovereigntyPolicyGroup CRUD ---
+
+// GetSovereigntyGroup returns a cloned SovereigntyPolicyGroup by ID.
+func (s *Store) GetSovereigntyGroup(id string) (*pb.SovereigntyPolicyGroup, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	g, ok := s.sovereigntyGroups[id]
+	if !ok || g == nil {
+		return nil, false
+	}
+	return proto.Clone(g).(*pb.SovereigntyPolicyGroup), true
+}
+
+// ListSovereigntyGroups returns all SovereigntyPolicyGroups sorted by ID.
+func (s *Store) ListSovereigntyGroups() []*pb.SovereigntyPolicyGroup {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.SovereigntyPolicyGroup, 0, len(s.sovereigntyGroups))
+	for _, g := range s.sovereigntyGroups {
+		if g != nil {
+			result = append(result, proto.Clone(g).(*pb.SovereigntyPolicyGroup))
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Id < result[j].Id
+	})
+	return result
+}
+
+// SetSovereigntyGroup stores or updates a SovereigntyPolicyGroup.
+func (s *Store) SetSovereigntyGroup(g *pb.SovereigntyPolicyGroup) {
+	if g == nil || g.Id == "" {
+		return
+	}
+	cp := proto.Clone(g).(*pb.SovereigntyPolicyGroup)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sovereigntyGroups[cp.Id] = cp
+}
+
+// DeleteSovereigntyGroup removes a SovereigntyPolicyGroup by ID.
+func (s *Store) DeleteSovereigntyGroup(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sovereigntyGroups, id)
 }

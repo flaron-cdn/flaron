@@ -1,10 +1,96 @@
-// Complete TypeScript contracts matching Flaron Admin REST API & SSE (#120, #322, #379, #453)
+// Complete TypeScript contracts matching Flaron Admin REST API & SSE (#120, #322, #379, #453, #480)
 
 export type TriState = '' | 'enabled' | 'disabled';
 export type OriginTLSVerifyMode = '' | 'strict' | 'permissive_warn' | 'insecure';
 export type OriginCATrustPolicy = '' | 'system_and_cluster' | 'pinned_only' | 'system_only';
 export type OriginHTTPProtocol = '' | 'auto' | 'http1' | 'http2';
 export type LogLevel = '' | 'debug' | 'info' | 'warn' | 'error';
+export type EdgeSovereigntyMode = '' | 'allow' | 'deny' | 'unrestricted';
+
+export interface EdgeSovereigntyPolicy {
+	mode: EdgeSovereigntyMode;
+	countries?: string[];
+	continents?: string[];
+	node_ids?: string[];
+	strict_cert_residency?: boolean;
+	strict_cache_residency?: boolean;
+	blocked_http_status?: number;
+	fail_closed_unknown_geo?: boolean;
+}
+
+export interface SovereigntyNodeSummary {
+	id: string;
+	location?: string;
+	country?: string;
+	continent?: string;
+	healthy: boolean;
+	reason?: string;
+}
+
+export interface EffectiveSovereigntySummary {
+	source:
+		| 'domain'
+		| 'domain_group'
+		| 'legacy_allowed_edges'
+		| 'zone'
+		| 'zone_group'
+		| 'global'
+		| 'unrestricted'
+		| string;
+	source_label: string;
+	group_id?: string;
+	group_name?: string;
+	policy: EdgeSovereigntyPolicy;
+	compliant_count: number;
+	excluded_count: number;
+	total_nodes: number;
+	wildcard_overlap_warning?: string;
+}
+
+export interface SovereigntyPolicyGroup {
+	id: string;
+	name: string;
+	description?: string;
+	policy: EdgeSovereigntyPolicy;
+	compliant_count: number;
+	excluded_count: number;
+	total_nodes: number;
+	domains?: string[];
+	zones?: string[];
+	created_at?: string;
+	updated_at?: string;
+}
+
+export interface SovereigntyPreviewRequest {
+	policy?: EdgeSovereigntyPolicy | null;
+	group_id?: string;
+	domain?: string;
+	zone?: string;
+}
+
+export interface SovereigntyPreviewResponse {
+	source: string;
+	source_label: string;
+	policy: EdgeSovereigntyPolicy;
+	compliant_nodes: SovereigntyNodeSummary[];
+	excluded_nodes: SovereigntyNodeSummary[];
+	compliant_count: number;
+	excluded_count: number;
+	healthy_compliant_count: number;
+	total_nodes: number;
+	affected_domains?: string[];
+	warnings?: string[];
+	wildcard_overlap_warning?: string;
+}
+
+export interface CertKeyResidency {
+	strict: boolean;
+	compliant_count: number;
+	excluded_count: number;
+	total_nodes: number;
+	source: string;
+	wildcard_overlap_warning?: string;
+}
 
 export interface SecurityHeadersConfig {
 	enabled?: TriState;
@@ -156,6 +242,9 @@ export interface DomainConfig {
 	extra_ports?: ExtraPort[];
 	health_check?: HealthCheckConfig;
 	allowed_edges?: string[];
+	sovereignty?: EdgeSovereigntyPolicy | null;
+	sovereignty_group_id?: string;
+	effective_sovereignty?: EffectiveSovereigntySummary | null;
 	bucket_bindings?: BucketBinding[];
 	shield_enabled?: boolean;
 	shield_mode?: string;
@@ -613,6 +702,9 @@ export interface DNSZone {
 	transfer?: ZoneTransferConfig | null;
 	rrl_override?: DNSRRLConfig | null;
 	dnssec_enabled?: boolean;
+	sovereignty?: EdgeSovereigntyPolicy | null;
+	sovereignty_group_id?: string;
+	effective_sovereignty?: EffectiveSovereigntySummary | null;
 }
 
 export interface GeoTarget {
@@ -674,6 +766,7 @@ export interface CertInfo {
 	not_after?: string;
 	fingerprint?: string;
 	issuer?: string;
+	key_residency?: CertKeyResidency | null;
 }
 
 export interface CertRenewalLock {
@@ -991,6 +1084,7 @@ export interface GlobalSettings {
 	probe_inject_enabled?: TriState;
 	default_comet_cache_max_bytes?: number;
 	dns_rrl?: DNSRRLConfig | null;
+	default_sovereignty?: EdgeSovereigntyPolicy | null;
 }
 
 export interface AdminUser {

@@ -105,14 +105,32 @@ func (d *HTTPDistributor) PullCert(ctx context.Context, peerAddr string, domain 
 	return bundle, nil
 }
 
-// CertHandler serves the HTTP endpoints for cert push/pull between peers.
-type CertHandler struct {
-	store *certstore.Store
-	mux   *http.ServeMux
+// CertHandlerOption configures optional CertHandler behavior.
+type CertHandlerOption func(*CertHandler)
+
+// WithCertSovereignty enforces strict TLS private key residency on PUT/GET /certs/{domain}.
+func WithCertSovereignty(localNodeID string, checker SovereigntyPolicyChecker) CertHandlerOption {
+	return func(h *CertHandler) {
+		h.localNodeID = localNodeID
+		h.sovereignty = checker
+	}
 }
 
-func NewCertHandler(store *certstore.Store) *CertHandler {
+// CertHandler serves the HTTP endpoints for cert push/pull between peers.
+type CertHandler struct {
+	store       *certstore.Store
+	localNodeID string
+	sovereignty SovereigntyPolicyChecker
+	mux         *http.ServeMux
+}
+
+func NewCertHandler(store *certstore.Store, opts ...CertHandlerOption) *CertHandler {
 	h := &CertHandler{store: store}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
 	h.mux = http.NewServeMux()
 	h.mux.HandleFunc("PUT /certs/{domain}", h.handlePush)
 	h.mux.HandleFunc("GET /certs/{domain}", h.handlePull)
@@ -131,6 +149,12 @@ func (h *CertHandler) handlePush(w http.ResponseWriter, r *http.Request) {
 	normDomain, err := certstore.ValidateDomain(domain)
 	if err != nil {
 		http.Error(w, "invalid domain", http.StatusBadRequest)
+		return
+	}
+
+	if h.sovereignty != nil && h.sovereignty.StrictCertResidency(normDomain) &&
+		!h.sovereignty.AllowsCertNode(normDomain, h.localNodeID) {
+		http.Error(w, "sovereignty policy excludes this edge node from holding certificate private key", http.StatusForbidden)
 		return
 	}
 
@@ -159,6 +183,21 @@ func (h *CertHandler) handlePush(w http.ResponseWriter, r *http.Request) {
 
 func (h *CertHandler) handlePull(w http.ResponseWriter, r *http.Request) {
 	domain := r.PathValue("domain")
+
+	if h.sovereignty != nil {
+		normDomain, err := certstore.ValidateDomain(domain)
+		if err != nil {
+			http.Error(w, "invalid domain", http.StatusBadRequest)
+			return
+		}
+		if h.sovereignty.StrictCertResidency(normDomain) {
+			peerID := PeerIDFromRequest(r)
+			if peerID == "" || !h.sovereignty.AllowsCertNode(normDomain, peerID) {
+				http.Error(w, "sovereignty policy excludes requesting peer from certificate private key", http.StatusForbidden)
+				return
+			}
+		}
+	}
 
 	bundle, err := h.store.Get(domain)
 	if err != nil {

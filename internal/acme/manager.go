@@ -31,6 +31,9 @@ type ManagerConfig struct {
 	Domains           DomainLister
 	PeerTransport     PeerTransport
 	PeerLister        PeerLister
+	NamedPeers        NamedPeerLister
+	Sovereignty       SovereigntyPolicyChecker
+	Delegator         DelegatedIssuerClient
 	Logger            *slog.Logger
 	PullRetryInterval time.Duration // 0 uses default (30s)
 }
@@ -48,6 +51,9 @@ type Manager struct {
 	domains           DomainLister
 	transport         PeerTransport
 	peers             PeerLister
+	namedPeers        NamedPeerLister
+	sovereignty       SovereigntyPolicyChecker
+	delegator         DelegatedIssuerClient
 	logger            *slog.Logger
 	trigger           chan struct{}
 	pullRetryInterval time.Duration
@@ -62,6 +68,18 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if retryInterval == 0 {
 		retryInterval = pullRetryInterval
 	}
+	delegator := cfg.Delegator
+	if delegator == nil {
+		if d, ok := cfg.PeerTransport.(DelegatedIssuerClient); ok {
+			delegator = d
+		}
+	}
+	namedPeers := cfg.NamedPeers
+	if namedPeers == nil {
+		if np, ok := cfg.PeerLister.(NamedPeerLister); ok {
+			namedPeers = np
+		}
+	}
 	return &Manager{
 		nodeID:            cfg.NodeID,
 		raft:              cfg.Raft,
@@ -73,6 +91,9 @@ func NewManager(cfg ManagerConfig) *Manager {
 		domains:           cfg.Domains,
 		transport:         cfg.PeerTransport,
 		peers:             cfg.PeerLister,
+		namedPeers:        namedPeers,
+		sovereignty:       cfg.Sovereignty,
+		delegator:         delegator,
 		logger:            logger,
 		trigger:           make(chan struct{}, 1),
 		pullRetryInterval: retryInterval,
@@ -132,6 +153,14 @@ func (m *Manager) RenewDomain(ctx context.Context, domain string, sans []string)
 }
 
 func (m *Manager) issueWithIssuer(ctx context.Context, domain string, sans []string, iss Issuer) error {
+	// If strict cert residency excludes this Raft leader, NEVER generate or store the
+	// private key locally — delegate issuance to a compliant peer over mTLS :4648.
+	if m.sovereignty != nil && m.sovereignty.StrictCertResidency(domain) &&
+		!m.sovereignty.AllowsCertNode(domain, m.nodeID) {
+		useFallback := m.fallback != nil && iss == m.fallback
+		return m.delegateIssueToCompliantPeer(ctx, domain, sans, useFallback)
+	}
+
 	bundle, err := iss.Issue(ctx, domain, sans)
 	if err != nil {
 		return fmt.Errorf("issue cert for %s: %w", domain, err)
@@ -352,11 +381,21 @@ func (m *Manager) PullMissingCerts(ctx context.Context) error {
 			continue
 		}
 
+		if m.sovereignty != nil && m.sovereignty.StrictCertResidency(meta.Domain) &&
+			!m.sovereignty.AllowsCertNode(meta.Domain, m.nodeID) {
+			continue
+		}
+
 		if _, err := m.certStore.Get(meta.Domain); err == nil {
 			continue
 		}
 
-		if err := m.pullFromPeer(ctx, meta, peers); err != nil {
+		domainPeers := m.peerAddressesForDomain(meta.Domain)
+		if len(domainPeers) == 0 {
+			continue
+		}
+
+		if err := m.pullFromPeer(ctx, meta, domainPeers); err != nil {
 			m.logger.Error("failed to pull cert", "domain", meta.Domain, "error", err)
 		}
 	}
@@ -372,6 +411,10 @@ func (m *Manager) hasMissingCerts() bool {
 	var certDomains int
 	for _, meta := range metas {
 		if strings.HasPrefix(meta.Domain, "_lock:") {
+			continue
+		}
+		if m.sovereignty != nil && m.sovereignty.StrictCertResidency(meta.Domain) &&
+			!m.sovereignty.AllowsCertNode(meta.Domain, m.nodeID) {
 			continue
 		}
 		certDomains++
@@ -451,11 +494,16 @@ func (m *Manager) pushAllCertsToPeers(ctx context.Context) {
 
 	var pushErrors int
 	for _, domain := range domains {
+		if m.sovereignty != nil && m.sovereignty.StrictCertResidency(domain) &&
+			!m.sovereignty.AllowsCertNode(domain, m.nodeID) {
+			continue
+		}
 		bundle, err := m.certStore.Get(domain)
 		if err != nil {
 			continue
 		}
-		for _, peer := range peers {
+		targetPeers := m.peerAddressesForDomain(domain)
+		for _, peer := range targetPeers {
 			if err := m.transport.PushCert(ctx, peer, domain, bundle); err != nil {
 				m.logger.Warn("failed to push cert to peer", "domain", domain, "peer", peer, "error", err)
 				pushErrors++
@@ -525,46 +573,12 @@ func (m *Manager) releaseLock(ctx context.Context, domain string) error {
 }
 
 func (m *Manager) publishCertMetadata(ctx context.Context, domain string, sans []string, bundle *certstore.CertBundle, fingerprint []byte) error {
-	notBefore := time.Now()
-	notAfter := notBefore.Add(90 * 24 * time.Hour)
-	issuer := "unknown"
-
-	block, _ := pem.Decode(bundle.CertPEM)
-	if block != nil {
-		if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
-			notBefore = cert.NotBefore
-			notAfter = cert.NotAfter
-			issuer = cert.Issuer.CommonName
-			if issuer == "" && len(cert.Issuer.Organization) > 0 {
-				issuer = cert.Issuer.Organization[0]
-			}
-		}
-	}
-
-	meta := &pb.CertMetadata{
-		Domain:            domain,
-		Sans:              sans,
-		NotBefore:         timestamppb.New(notBefore),
-		NotAfter:          timestamppb.New(notAfter),
-		Sha256Fingerprint: fingerprint,
-		Issuer:            issuer,
-	}
-
-	payload, err := proto.Marshal(meta)
-	if err != nil {
-		return fmt.Errorf("marshal metadata: %w", err)
-	}
-
-	entry := &pb.RaftLogEntry{
-		Type:    pb.EntryType_CERT_METADATA,
-		Payload: payload,
-	}
-
-	return m.raft.Apply(entry, raftTimeout)
+	meta := BuildCertMetadata(domain, sans, bundle, fingerprint)
+	return m.publishCertMetadataProto(meta)
 }
 
 func (m *Manager) distributeToPeers(ctx context.Context, domain string, bundle *certstore.CertBundle) {
-	peers := m.peers.PeerAddresses()
+	peers := m.peerAddressesForDomain(domain)
 	for _, peer := range peers {
 		if err := m.transport.PushCert(ctx, peer, domain, bundle); err != nil {
 			m.logger.Error("failed to push cert to peer", "peer", peer, "domain", domain, "error", err)

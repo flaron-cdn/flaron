@@ -698,8 +698,7 @@ func (h *Handler) handleDYNA(m *dns.Msg, zoneClean string, record *pb.DNSRecord,
 	if autoEdgeTargets {
 		targets = h.edgeNodeTargets()
 	}
-	targets, restricted := h.filterAllowedEdges(targets, trimDot(strings.ToLower(rrName)))
-	fallbackIPs := dyna.FallbackIps
+	targets, fallbackIPs, restricted := h.filterSovereignTargets(targets, dyna.FallbackIps, trimDot(strings.ToLower(rrName)))
 	if restricted && len(targets) == 0 {
 		fallbackIPs = nil
 	}
@@ -1085,29 +1084,107 @@ func appendECSReply(m *dns.Msg, reqECS *dns.EDNS0_SUBNET, scope uint8) {
 	m.Extra = append(m.Extra, opt)
 }
 
-// filterAllowedEdges returns only the GeoTargets whose datacenter ID is in the
-// domain's allowed_edges list, plus a boolean indicating whether an explicit
-// allowlist was applied. When allowed_edges is configured and matches no targets,
-// it fails closed (returns an empty slice) to enforce geo-residency isolation.
-func (h *Handler) filterAllowedEdges(targets []*pb.GeoTarget, domain string) ([]*pb.GeoTarget, bool) {
-	dc, ok := h.store.GetDomain(domain)
-	if !ok || len(dc.AllowedEdges) == 0 {
-		return targets, false
+// filterSovereignTargets filters candidate GeoTargets and FallbackIps against
+// the effective Edge Sovereignty policy for domain (covering DomainConfig,
+// SovereigntyPolicyGroup, legacy allowed_edges, ZoneConfig inheritance, and
+// GlobalSettings default). Returns restricted=true when an ALLOW or DENY policy
+// was applied; callers fail closed when restricted && len(targets) == 0.
+func (h *Handler) filterSovereignTargets(targets []*pb.GeoTarget, fallbackIPs []string, domain string) ([]*pb.GeoTarget, []string, bool) {
+	eff := h.store.ResolveEffectiveSovereignty(domain)
+	if !eff.IsRestricted() {
+		return targets, fallbackIPs, false
 	}
-
-	allowed := make(map[string]struct{}, len(dc.AllowedEdges))
-	for _, e := range dc.AllowedEdges {
-		allowed[e] = struct{}{}
-	}
+	policy := eff.Policy
 
 	filtered := make([]*pb.GeoTarget, 0, len(targets))
 	for _, t := range targets {
-		if _, ok := allowed[t.Datacenter]; ok {
+		if t == nil {
+			continue
+		}
+		if h.geoTargetAllowedBySovereignty(policy, t) {
 			filtered = append(filtered, t)
 		}
 	}
 
-	return filtered, true
+	if len(fallbackIPs) == 0 || len(filtered) == 0 {
+		return filtered, nil, true
+	}
+
+	// Strip any fallback IP belonging to an excluded registered EdgeNode so
+	// failover answers never leak a non-compliant PoP.
+	excludedIPs := make(map[string]struct{})
+	for _, n := range h.store.ListEdgeNodes() {
+		if n == nil || config.AllowsNode(policy, n) {
+			continue
+		}
+		if ip := net.ParseIP(strings.TrimSpace(n.PublicIp)); ip != nil {
+			excludedIPs[ip.String()] = struct{}{}
+		}
+		if ip6 := net.ParseIP(strings.TrimSpace(n.PublicIpv6)); ip6 != nil {
+			excludedIPs[ip6.String()] = struct{}{}
+		}
+	}
+	if len(excludedIPs) == 0 {
+		return filtered, fallbackIPs, true
+	}
+
+	safeFallback := make([]string, 0, len(fallbackIPs))
+	for _, raw := range fallbackIPs {
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip != nil {
+			if _, blocked := excludedIPs[ip.String()]; blocked {
+				continue
+			}
+		}
+		safeFallback = append(safeFallback, raw)
+	}
+	return filtered, safeFallback, true
+}
+
+func (h *Handler) geoTargetAllowedBySovereignty(policy *pb.EdgeSovereigntyPolicy, t *pb.GeoTarget) bool {
+	if node, ok := h.store.GetEdgeNode(t.Datacenter); ok && node != nil {
+		return config.AllowsNode(policy, node)
+	}
+	// Static custom GeoTarget not backed by an EdgeNode: evaluate using its
+	// Datacenter ID and any declared Countries/Continents tags.
+	synth := &pb.EdgeNode{Id: t.Datacenter}
+	if len(t.Countries) == 0 && len(t.Continents) == 0 {
+		return config.AllowsNode(policy, synth)
+	}
+	// Check every declared country/continent combination:
+	// - In ALLOW mode, allow if Datacenter ID or any tag matches.
+	// - In DENY mode, deny if Datacenter ID or any tag matches.
+	if policy.Mode == pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_ALLOW {
+		if config.AllowsNode(policy, synth) {
+			return true
+		}
+		for _, c := range t.Countries {
+			if config.AllowsNode(policy, &pb.EdgeNode{Id: t.Datacenter, Country: c}) {
+				return true
+			}
+		}
+		for _, cont := range t.Continents {
+			if config.AllowsNode(policy, &pb.EdgeNode{Id: t.Datacenter, Continent: cont}) {
+				return true
+			}
+		}
+		return false
+	}
+	// DENY mode: reject if ID or any country/continent tag is denied.
+	if !config.AllowsNode(policy, &pb.EdgeNode{Id: t.Datacenter, Country: "ZZ", Continent: "ZZ"}) {
+		return false
+	}
+	for _, c := range t.Countries {
+		if !config.AllowsNode(policy, &pb.EdgeNode{Id: t.Datacenter, Country: c}) {
+			return false
+		}
+	}
+	for _, cont := range t.Continents {
+		if !config.AllowsNode(policy, &pb.EdgeNode{Id: t.Datacenter, Continent: cont}) {
+			return false
+		}
+	}
+	return true
 }
 
 // edgeNodeTargets builds GeoTargets from live EdgeNode entries in the store.

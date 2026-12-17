@@ -32,7 +32,8 @@
 		},
 		...(authStore.isAdmin
 			? [{ id: 'georouting', label: 'Geo-Routing Policy', href: '/georouting' }]
-			: [])
+			: []),
+		{ id: 'sovereignty', label: 'Edge Sovereignty', href: '/sovereignty' }
 	]);
 
 	async function loadGroups() {

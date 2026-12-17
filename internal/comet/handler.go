@@ -33,6 +33,7 @@ type Manager struct {
 	quasarResolver   QuasarResolver
 	peerResolver     PeerResolver
 	peerClient       *http.Client
+	sovereignty      SovereigntyChecker
 	disableSSRFCheck bool
 
 	enabled  atomic.Bool
@@ -101,6 +102,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		quasarResolver:   cfg.QuasarResolver,
 		peerResolver:     cfg.PeerResolver,
 		peerClient:       cfg.PeerHTTPClient,
+		sovereignty:      cfg.Sovereignty,
 		disableSSRFCheck: cfg.DisableSSRFCheck,
 		negCache:         make(map[string]negEntry),
 		evictTrigger:     make(chan struct{}, 1),
@@ -303,6 +305,14 @@ func (m *Manager) matchRoute(r *http.Request) (*pb.CometProfile, bool) {
 	if host == "" {
 		return nil, false
 	}
+	if m.sovereignty != nil && m.nodeID != "" {
+		eff := m.sovereignty.ResolveEffectiveSovereignty(host)
+		if eff.IsRestricted() {
+			if allowed, _ := m.sovereignty.IsNodeIDCompliantForDomain(host, m.nodeID); !allowed {
+				return nil, false
+			}
+		}
+	}
 	bindings := *m.bindings.Load()
 	binding, ok := bindings[host]
 	if !ok || binding.Profile == "" {
@@ -377,6 +387,73 @@ func (m *Manager) Stats() Stats {
 func (m *Manager) Purge(profile, pathPrefix string) (int64, error) {
 	m.purgeNegCache(profile, pathPrefix)
 	return m.store.Purge(profile, pathPrefix)
+}
+
+// PurgeDomain removes all cached disk blobs and negative-cache entries associated
+// with domain (either recorded on the entry or via a Comet profile bound to domain).
+func (m *Manager) PurgeDomain(domain string) (int64, error) {
+	dom := normalizeDomainKey(domain)
+	if dom == "" {
+		return 0, nil
+	}
+	m.negMu.Lock()
+	for k, v := range m.negCache {
+		if strings.EqualFold(v.domain, dom) {
+			delete(m.negCache, k)
+		}
+	}
+	m.negMu.Unlock()
+
+	return m.store.PurgeMatching(func(e *CacheEntry) bool {
+		if e == nil {
+			return false
+		}
+		if strings.EqualFold(e.Domain, dom) {
+			return true
+		}
+		return false
+	})
+}
+
+// PurgeExcludedDomains actively removes all locally cached blobs and negative-cache
+// entries for domains where this node is excluded under strict_cache_residency.
+// Intended to be called from FSM sovereignty-change reconciliation hooks.
+func (m *Manager) PurgeExcludedDomains() int64 {
+	if m.sovereignty == nil || m.nodeID == "" {
+		return 0
+	}
+	isExcluded := func(dom string) bool {
+		if dom == "" {
+			return false
+		}
+		eff := m.sovereignty.ResolveEffectiveSovereignty(dom)
+		if !eff.StrictCacheResidency() {
+			return false
+		}
+		allowed, _ := m.sovereignty.IsNodeIDCompliantForDomain(dom, m.nodeID)
+		return !allowed
+	}
+
+	m.negMu.Lock()
+	for k, v := range m.negCache {
+		if isExcluded(v.domain) {
+			delete(m.negCache, k)
+		}
+	}
+	m.negMu.Unlock()
+
+	purged, err := m.store.PurgeMatching(func(e *CacheEntry) bool {
+		for _, dom := range m.domainsForEntry(e) {
+			if isExcluded(dom) {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		m.logger.Warn("comet: purge excluded domains failed", "err", err)
+	}
+	return purged
 }
 
 // Middleware returns an http.Handler that intercepts requests matching an
@@ -542,8 +619,10 @@ func (m *Manager) fetchAndServeMiss(
 		}
 	}
 
+	host := normalizeDomainKey(r.Host)
+
 	// Step A: Optional Peer-Shield pull over cluster mTLS before hitting upstream egress.
-	res := m.pullFromPeers(r.Context(), profile, key)
+	res := m.pullFromPeers(r.Context(), profile, host, key)
 	if res == nil {
 		// Step B: Ordered multi-upstream fetch.
 		res = m.fetchFromUpstreams(r.Context(), profile, normPath)
@@ -555,7 +634,7 @@ func (m *Manager) fetchAndServeMiss(
 		}
 		if res.Definitive {
 			if negTTL := effectiveNegativeCacheTTL(profile); negTTL > 0 {
-				m.storeNegCache(key, profile.Name, normPath, res.Status, negTTL)
+				m.storeNegCache(key, profile.Name, host, normPath, res.Status, negTTL)
 				notify(&sfOutcome{negStatus: res.Status}, false)
 			} else {
 				notify(nil, true)
@@ -608,6 +687,7 @@ func (m *Manager) fetchAndServeMiss(
 		entry, exceeded, err := m.downloadAndCommit(res.Body, res.ContentLength, maxObjBytes, &CacheEntry{
 			Key:          key,
 			Profile:      profile.Name,
+			Domain:       host,
 			Path:         normPath,
 			ContentType:  ct,
 			ETag:         etag,
@@ -745,6 +825,7 @@ func (m *Manager) fetchAndServeMiss(
 	entry := &CacheEntry{
 		Key:          key,
 		Profile:      profile.Name,
+		Domain:       host,
 		Path:         normPath,
 		ContentType:  ct,
 		ETag:         etag,
@@ -928,7 +1009,7 @@ func (m *Manager) lookupNegCache(key string) (int, bool) {
 	return ent.status, true
 }
 
-func (m *Manager) storeNegCache(key, profile, normPath string, status int, ttl time.Duration) {
+func (m *Manager) storeNegCache(key, profile, domain, normPath string, status int, ttl time.Duration) {
 	now := m.now()
 	m.negMu.Lock()
 	defer m.negMu.Unlock()
@@ -948,6 +1029,7 @@ func (m *Manager) storeNegCache(key, profile, normPath string, status int, ttl t
 	}
 	m.negCache[key] = negEntry{
 		profile:   profile,
+		domain:    domain,
 		path:      normPath,
 		status:    status,
 		expiresAt: now.Add(ttl),

@@ -167,12 +167,22 @@ func selectOriginAddr(o *pb.OriginServer, preferIPv6 bool) string {
 	return o.Address
 }
 
-// proxyCertProvider adapts certstore.Store to proxy.CertProvider.
+// proxyCertProvider adapts certstore.Store to proxy.CertProvider and enforces
+// strict TLS certificate residency at the TLS ClientHello SNI layer.
 type proxyCertProvider struct {
-	store *certstore.Store
+	store       *certstore.Store
+	cfgStore    *config.Store
+	localNodeID string
 }
 
 func (p *proxyCertProvider) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if p.cfgStore != nil && p.localNodeID != "" && hello != nil && hello.ServerName != "" {
+		if eff := p.cfgStore.ResolveEffectiveSovereignty(hello.ServerName); eff.StrictCertResidency() {
+			if allowed, _ := p.cfgStore.IsNodeIDCompliantForDomain(hello.ServerName, p.localNodeID); !allowed {
+				return nil, fmt.Errorf("tls: unrecognized_name")
+			}
+		}
+	}
 	return p.store.GetTLSCertificate(hello.ServerName)
 }
 
@@ -244,6 +254,35 @@ func (r *raftPeerLister) PeerAddresses() []string {
 	return r.node.PeerAddresses()
 }
 
+func (r *raftPeerLister) PeerEndpoints() []acme.PeerEndpoint {
+	peers := r.node.PeerInternalAddresses()
+	out := make([]acme.PeerEndpoint, 0, len(peers))
+	for id, addr := range peers {
+		out = append(out, acme.PeerEndpoint{NodeID: id, Address: addr})
+	}
+	return out
+}
+
+// storeCertSovereigntyChecker adapts config.Store to acme.SovereigntyPolicyChecker.
+type storeCertSovereigntyChecker struct {
+	store *config.Store
+}
+
+func (c *storeCertSovereigntyChecker) StrictCertResidency(domain string) bool {
+	if c == nil || c.store == nil {
+		return false
+	}
+	return c.store.ResolveEffectiveSovereignty(domain).StrictCertResidency()
+}
+
+func (c *storeCertSovereigntyChecker) AllowsCertNode(domain, nodeID string) bool {
+	if c == nil || c.store == nil {
+		return true
+	}
+	allowed, _ := c.store.IsNodeIDCompliantForDomain(domain, nodeID)
+	return allowed
+}
+
 // uiRaftReader adapts cluster.Node to admin.RaftReader for the dashboard UI.
 type uiRaftReader struct {
 	node *cluster.Node
@@ -310,6 +349,9 @@ var (
 	_ fetchproxy.PolicyKeyValidator = (*fetchProxyKeyValidator)(nil)
 	_ acme.DomainLister             = (*storeDomainLister)(nil)
 	_ acme.ZoneResolver             = (*storeZoneResolver)(nil)
+	_ acme.PeerLister               = (*raftPeerLister)(nil)
+	_ acme.NamedPeerLister          = (*raftPeerLister)(nil)
+	_ acme.SovereigntyPolicyChecker = (*storeCertSovereigntyChecker)(nil)
 	_ shield.OriginResolver         = (*shieldOriginResolver)(nil)
 	_ certimport.MetadataLister     = (*certMetadataLister)(nil)
 	_ aurora.DomainResolver         = (*auroraDomainResolver)(nil)

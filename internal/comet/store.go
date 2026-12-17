@@ -454,6 +454,44 @@ func (s *diskStore) Purge(profile, pathPrefix string) (int64, error) {
 	return purged, nil
 }
 
+// PurgeMatching deletes all cached entries for which match(entry) returns true.
+func (s *diskStore) PurgeMatching(match func(*CacheEntry) bool) (int64, error) {
+	if match == nil {
+		return 0, nil
+	}
+	var toDelete []string
+	if err := s.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(entriesBucket)
+		if b == nil {
+			return nil
+		}
+		return b.ForEach(func(_, v []byte) error {
+			var e CacheEntry
+			if json.Unmarshal(v, &e) != nil {
+				return nil
+			}
+			if match(&e) {
+				toDelete = append(toDelete, e.Key)
+			}
+			return nil
+		})
+	}); err != nil {
+		return 0, err
+	}
+
+	var purged int64
+	for _, key := range toDelete {
+		_, removed, err := s.Delete(key)
+		if err != nil {
+			return purged, err
+		}
+		if removed {
+			purged++
+		}
+	}
+	return purged, nil
+}
+
 // ListEntries returns a snapshot of all metadata entries currently indexed.
 func (s *diskStore) ListEntries() ([]*CacheEntry, error) {
 	var entries []*CacheEntry

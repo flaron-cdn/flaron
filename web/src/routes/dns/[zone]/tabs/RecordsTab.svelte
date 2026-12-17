@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import {
 		Plus,
 		Save,
@@ -10,9 +10,11 @@
 		AlertTriangle,
 		ArrowRight,
 		Activity,
-		Layers
+		Layers,
+		ExternalLink
 	} from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
+	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { joinLines, splitLinesOrCommas } from '$lib/format';
@@ -24,6 +26,7 @@
 		DurationInput,
 		FilterableSelect,
 		Modal,
+		SovereigntyPolicyEditor,
 		ToggleSwitch
 	} from '$lib/components';
 	import type { ColumnDef, FacetChip, SelectOption } from '$lib/components';
@@ -33,9 +36,11 @@
 		DNSRRLConfig,
 		DNSZone,
 		EdgeNode,
+		EdgeSovereigntyPolicy,
 		GeoRoutingRule,
 		GeoTarget,
 		NameserverGroup,
+		SovereigntyPolicyGroup,
 		TriState
 	} from '$lib/types';
 
@@ -259,7 +264,23 @@
 	let rrlV6Prefix = $state(56);
 	let rrlExemptText = $state('');
 
+	// Per-zone Edge Sovereignty override
+	let sovGroups = $state<SovereigntyPolicyGroup[]>([]);
+	let sovPolicy = $state<EdgeSovereigntyPolicy | null>(null);
+	let sovGroupId = $state('');
+	let sovForceEmpty = $state(false);
+	let sovZeroBlocked = $state(false);
+
 	let zoneInitialSnapshot = $state('');
+
+	onMount(async () => {
+		try {
+			const res = await api.get<SovereigntyPolicyGroup[]>('/api/v1/sovereignty/groups');
+			sovGroups = Array.isArray(res) ? res : [];
+		} catch {
+			sovGroups = [];
+		}
+	});
 
 	function buildRrlOverridePayload(): DNSRRLConfig | null {
 		if (!rrlMode) return null;
@@ -279,7 +300,7 @@
 	}
 
 	function buildZonePayload() {
-		return {
+		const payload: Record<string, unknown> = {
 			primary_ns: primaryNs.trim(),
 			admin_email: adminEmail.trim(),
 			refresh: Number(refresh) || 0,
@@ -306,6 +327,18 @@
 			nameservers: nsGroup.trim() ? [] : splitLinesOrCommas(nameserversText),
 			rrl_override: buildRrlOverridePayload()
 		};
+		if (authStore.isAdmin) {
+			payload.sovereignty_group_id = sovGroupId.trim();
+			payload.sovereignty = sovGroupId.trim()
+				? null
+				: sovPolicy && sovPolicy.mode
+					? sovPolicy
+					: null;
+			if (sovForceEmpty) {
+				payload.force_empty_fleet = true;
+			}
+		}
+		return payload;
 	}
 
 	function zoneSnapshot(): string {
@@ -353,6 +386,21 @@
 		rrlV6Prefix = rrl?.ipv6_prefix_len ?? 56;
 		rrlExemptText = joinLines(rrl?.exempt_cidrs);
 
+		sovGroupId = z.sovereignty_group_id ?? '';
+		sovPolicy = z.sovereignty?.mode
+			? {
+					mode: z.sovereignty.mode,
+					countries: [...(z.sovereignty.countries ?? [])],
+					continents: [...(z.sovereignty.continents ?? [])],
+					node_ids: [...(z.sovereignty.node_ids ?? [])],
+					strict_cert_residency: Boolean(z.sovereignty.strict_cert_residency),
+					strict_cache_residency: Boolean(z.sovereignty.strict_cache_residency),
+					blocked_http_status: z.sovereignty.blocked_http_status || 451,
+					fail_closed_unknown_geo: z.sovereignty.fail_closed_unknown_geo !== false
+				}
+			: null;
+		sovForceEmpty = false;
+
 		zoneInitialSnapshot = zoneSnapshot();
 	}
 
@@ -365,7 +413,7 @@
 	let lastHydratedZoneKey = $state('');
 	$effect(() => {
 		const z = zone;
-		const key = `${z.zone}|${z.serial ?? ''}|${z.cname_flattening ? 1 : 0}|${z.nameserver_group ?? ''}|${JSON.stringify(z.rrl_override ?? null)}`;
+		const key = `${z.zone}|${z.serial ?? ''}|${z.cname_flattening ? 1 : 0}|${z.nameserver_group ?? ''}|${JSON.stringify(z.rrl_override ?? null)}|${z.sovereignty_group_id ?? ''}|${JSON.stringify(z.sovereignty ?? null)}`;
 		untrack(() => {
 			if (!zoneDirty || lastHydratedZoneKey === '' || !lastHydratedZoneKey.startsWith(`${z.zone}|`)) {
 				hydrateZone(z);
@@ -393,6 +441,10 @@
 	}
 
 	async function handleSaveZone() {
+		if (authStore.isAdmin && sovZeroBlocked) {
+			toastStore.error('Check the force-save confirmation to save a sovereignty policy with 0 compliant PoPs.');
+			return;
+		}
 		savingZone = true;
 		try {
 			const updated = await api.patch<DNSZone>(
@@ -422,6 +474,12 @@
 		else if (defaultDatacenter) parts.push(`DC: ${defaultDatacenter}`);
 		if (rrlMode === 'enabled') parts.push(`RRL ${rrlRps}/s`);
 		else if (rrlMode === 'disabled') parts.push('RRL Exempt');
+		if (sovGroupId) parts.push(`Sovereignty: ${sovGroupId}`);
+		else if (sovPolicy?.mode && sovPolicy.mode !== 'unrestricted') {
+			parts.push(`Sovereignty: ${sovPolicy.mode}`);
+		} else if (sovPolicy?.mode === 'unrestricted') {
+			parts.push('Sovereignty: Unrestricted');
+		}
 		return parts.join(' · ');
 	});
 
@@ -1000,8 +1058,8 @@
 
 	<!-- Collapsed Zone Settings BELOW Records Table per Stage-1 UX Guardrails (#454) -->
 	<CollapsibleSection
-		title="Zone Settings (SOA, Nameservers, CNAME Flattening, Geo &amp; RRL)"
-		subtitle="Configure authoritative nameservers, SOA timers, apex CNAME flattening, per-zone default TTL, Geo-Routing policy override, and per-zone DNS RRL."
+		title="Zone Settings (SOA, Nameservers, CNAME Flattening, Geo, RRL &amp; Sovereignty)"
+		subtitle="Configure authoritative nameservers, SOA timers, apex CNAME flattening, per-zone default TTL, Geo-Routing policy, DNS RRL, and Edge Sovereignty."
 		summary={zoneSettingsSummary}
 		bind:open={zoneSettingsOpen}
 	>
@@ -1010,7 +1068,7 @@
 				<button
 					type="button"
 					class="btn btn-sm btn-primary"
-					disabled={savingZone || !zoneDirty}
+					disabled={savingZone || !zoneDirty || (authStore.isAdmin && sovZeroBlocked)}
 					onclick={handleSaveZone}
 				>
 					<Save class="h-3.5 w-3.5" />
@@ -1254,6 +1312,42 @@
 						</div>
 					</div>
 				{/if}
+			</div>
+
+			<!-- Per-Zone Edge Sovereignty & Jurisdiction Policy -->
+			<div class="space-y-3 border-t pt-4" style="border-color: var(--border);">
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<div>
+						<h3 class="text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
+							Edge Sovereignty &amp; Jurisdiction
+						</h3>
+						<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
+							Applies to <code class="font-mono">{zone.zone}</code> and all subdomains unless overridden per site.
+						</p>
+					</div>
+					<a
+						href="/sovereignty"
+						class="inline-flex items-center gap-1 text-xs font-medium hover:underline"
+						style="color: var(--accent-text);"
+					>
+						Manage Policy Groups
+						<ExternalLink class="h-3 w-3" />
+					</a>
+				</div>
+
+				<SovereigntyPolicyEditor
+					scope="zone"
+					bind:policy={sovPolicy}
+					bind:groupId={sovGroupId}
+					bind:forceEmptyFleet={sovForceEmpty}
+					bind:zeroCompliantBlocked={sovZeroBlocked}
+					groups={sovGroups}
+					{edges}
+					zoneName={zone.zone}
+					effectiveSummary={zone.effective_sovereignty ?? null}
+					disabled={!authStore.isAdmin}
+					idPrefix="zone-sov"
+				/>
 			</div>
 		</div>
 	</CollapsibleSection>
