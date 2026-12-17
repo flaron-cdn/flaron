@@ -61,3 +61,16 @@ export function splitLinesOrCommas(raw: string): string[] {
 export function joinLines(list: string[] | undefined): string {
 	return (list ?? []).join('\n');
 }
+
+export function formatNodeRegion(node: {
+	location?: string | null;
+	continent?: string | null;
+	country?: string | null;
+}): string {
+	const loc = (node.location ?? '').trim();
+	const geo = [node.continent?.trim().toUpperCase(), node.country?.trim().toUpperCase()]
+		.filter(Boolean)
+		.join(' / ');
+	if (loc && geo) return `${loc} · ${geo}`;
+	return loc || geo || '—';
+}

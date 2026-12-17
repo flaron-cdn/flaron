@@ -618,11 +618,11 @@ func (h *Handler) buildEdgeTargets() []*pb.GeoTarget {
 			if n.PublicIpv6 != "" {
 				gt.Ips = append(gt.Ips, n.PublicIpv6)
 			}
-			if n.Continent != "" {
-				gt.Continents = []string{n.Continent}
+			if cont := strings.ToUpper(strings.TrimSpace(n.Continent)); cont != "" {
+				gt.Continents = []string{cont}
 			}
-			if n.Country != "" {
-				gt.Countries = []string{n.Country}
+			if cc := strings.ToUpper(strings.TrimSpace(n.Country)); cc != "" {
+				gt.Countries = []string{cc}
 			}
 			targets = append(targets, gt)
 		}

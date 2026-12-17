@@ -5,10 +5,34 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"google.golang.org/protobuf/proto"
 )
+
+var (
+	validContinents = map[string]bool{
+		"AF": true,
+		"AN": true,
+		"AS": true,
+		"EU": true,
+		"NA": true,
+		"OC": true,
+		"SA": true,
+	}
+	edgeCountryCodeRe = regexp.MustCompile(`^[A-Z]{2}$`)
+)
+
+// UpdateEdgeRequest updates an edge node's display/geo region metadata while
+// preserving network identity (IPs, Raft address, cert CN, join time).
+type UpdateEdgeRequest struct {
+	Location  *string `json:"location,omitempty"`
+	Continent *string `json:"continent,omitempty"`
+	Country   *string `json:"country,omitempty"`
+}
 
 // NodeDrainController reads and toggles health-drain state for any cluster node
 // (typically by fanning out over internal mTLS :4648 when nodeID != local node).
@@ -69,6 +93,68 @@ func (h *Handler) handleGetEdge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, h.edgeToResponse(r.Context(), n))
+}
+
+func (h *Handler) handleUpdateEdge(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+
+	id := r.PathValue("id")
+	existing, ok := h.store.GetEdgeNode(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "edge node not found")
+		return
+	}
+
+	var req UpdateEdgeRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	updated := proto.Clone(existing).(*pb.EdgeNode)
+
+	if req.Location != nil {
+		loc := strings.TrimSpace(*req.Location)
+		if len(loc) > 128 {
+			writeError(w, http.StatusBadRequest, "location exceeds 128 characters")
+			return
+		}
+		for _, ch := range loc {
+			if ch < 0x20 || ch == 0x7f {
+				writeError(w, http.StatusBadRequest, "location contains disallowed control characters")
+				return
+			}
+		}
+		updated.Location = loc
+	}
+
+	if req.Continent != nil {
+		cont := strings.ToUpper(strings.TrimSpace(*req.Continent))
+		if cont != "" && !validContinents[cont] {
+			writeError(w, http.StatusBadRequest, "continent must be one of AF, AN, AS, EU, NA, OC, SA, or empty")
+			return
+		}
+		updated.Continent = cont
+	}
+
+	if req.Country != nil {
+		cc := strings.ToUpper(strings.TrimSpace(*req.Country))
+		if cc != "" && !edgeCountryCodeRe.MatchString(cc) {
+			writeError(w, http.StatusBadRequest, "country must be a 2-letter ISO code (e.g. AU, US) or empty")
+			return
+		}
+		updated.Country = cc
+	}
+
+	if err := h.propose(pb.EntryType_NODE_JOIN, updated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, h.edgeToResponse(r.Context(), updated))
 }
 
 func (h *Handler) handleDeleteEdge(w http.ResponseWriter, r *http.Request) {

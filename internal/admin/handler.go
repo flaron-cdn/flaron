@@ -300,6 +300,7 @@ func (h *Handler) Routes() http.Handler {
 
 	mux.HandleFunc("GET /api/v1/edges", h.requireAuth(h.handleListEdges))
 	mux.HandleFunc("GET /api/v1/edges/{id}", h.requireAuth(h.handleGetEdge))
+	mux.HandleFunc("PUT /api/v1/edges/{id}", h.requireAuth(h.requireAdmin(h.handleUpdateEdge)))
 	mux.HandleFunc("DELETE /api/v1/edges/{id}", h.requireAuth(h.requireAdmin(h.handleDeleteEdge)))
 	mux.HandleFunc("GET /api/v1/nodes/{id}/drain", h.requireAuth(h.requireAdmin(h.handleGetNodeDrain)))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/drain", h.requireAuth(h.requireAdmin(h.handleSetNodeDrain)))

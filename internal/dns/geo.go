@@ -14,11 +14,12 @@ type GeoLookup interface {
 
 // GeoResult holds geographic location data for an IP.
 type GeoResult struct {
-	CountryCode string
-	CityName    string
-	Continent   string
-	Latitude    float64
-	Longitude   float64
+	CountryCode   string
+	CityName      string
+	Continent     string
+	ContinentCode string
+	Latitude      float64
+	Longitude     float64
 }
 
 // GeoReader wraps a MaxMind GeoIP2 database with RWMutex-synchronized hot reload
@@ -37,6 +38,9 @@ func NewGeoReader(path string) (*GeoReader, error) {
 }
 
 func (r *GeoReader) Lookup(ip net.IP) *GeoResult {
+	if r == nil {
+		return nil
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -48,11 +52,12 @@ func (r *GeoReader) Lookup(ip net.IP) *GeoResult {
 		return nil
 	}
 	return &GeoResult{
-		CountryCode: record.Country.IsoCode,
-		CityName:    record.City.Names["en"],
-		Continent:   record.Continent.Code,
-		Latitude:    record.Location.Latitude,
-		Longitude:   record.Location.Longitude,
+		CountryCode:   record.Country.IsoCode,
+		CityName:      record.City.Names["en"],
+		Continent:     record.Continent.Code,
+		ContinentCode: record.Continent.Code,
+		Latitude:      record.Location.Latitude,
+		Longitude:     record.Location.Longitude,
 	}
 }
 

@@ -17,7 +17,7 @@
 	import { authStore } from '$lib/auth.svelte';
 	import { api } from '$lib/api';
 	import { nodeColor } from '$lib/theme.svelte';
-	import { formatBytes, formatNumber } from '$lib/format';
+	import { formatBytes, formatNodeRegion, formatNumber } from '$lib/format';
 	import {
 		Badge,
 		CollapsibleSection,
@@ -443,8 +443,8 @@
 								</div>
 								<div>
 									<dt style="color: var(--text-muted);">Region</dt>
-									<dd style="color: var(--text-secondary);">
-										{[node.continent, node.country].filter(Boolean).join(' / ') || '—'}
+									<dd class="truncate" style="color: var(--text-secondary);" title={formatNodeRegion(node)}>
+										{formatNodeRegion(node)}
 									</dd>
 								</div>
 								<div>
