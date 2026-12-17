@@ -26,6 +26,9 @@ import (
 const (
 	// HeaderCometStatus reports cache handling outcome on HTTP responses.
 	HeaderCometStatus = "X-Comet-Status"
+	// HeaderOriginSecret is attached to upstream fetches when a profile
+	// configures upstream_origin_secret. Never emitted to clients or peers.
+	HeaderOriginSecret = "X-Comet-Origin-Secret"
 
 	StatusHIT     = "HIT"
 	StatusPeerHIT = "PEER-HIT"

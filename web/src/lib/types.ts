@@ -651,6 +651,10 @@ export interface CometProfile {
 	allowed_content_types?: string[];
 	custom_error_bodies?: Record<string, string>;
 	upstream_timeout_seconds?: number;
+	has_upstream_secret?: boolean;
+	upstream_origin_secret?: string;
+	clear_upstream_secret?: boolean;
+	cors_allow_origins?: string[];
 	domains?: string[];
 	created_at?: string;
 	updated_at?: string;
