@@ -387,8 +387,10 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/sovereignty/groups/{id}", h.requireAuth(h.requireAdmin(h.handleDeleteSovereigntyGroup)))
 	mux.HandleFunc("POST /api/v1/sovereignty/preview", h.requireAuth(h.handlePreviewSovereignty))
 
-	// Analytics, Security Telemetry, Dynamic Mitigations & Audit
+	// Analytics, Reports, Security Telemetry, Dynamic Mitigations & Audit
 	mux.HandleFunc("GET /api/v1/analytics", h.requireAuth(h.handleAnalytics))
+	mux.HandleFunc("GET /api/v1/analytics/report", h.requireAuth(h.handleAnalyticsReport))
+	mux.HandleFunc("GET /api/v1/analytics/export", h.requireAuth(h.handleAnalyticsExport))
 	mux.HandleFunc("GET /api/v1/security/summary", h.requireAuth(h.handleSecuritySummary))
 	mux.HandleFunc("GET /api/v1/security/events", h.requireAuth(h.handleSecurityEvents))
 	mux.HandleFunc("GET /api/v1/security/mitigations", h.requireAuth(h.requireAdmin(h.handleListMitigations)))

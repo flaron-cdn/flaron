@@ -1,6 +1,7 @@
 package analytics
 
 import (
+	"crypto/tls"
 	"net"
 	"net/http"
 	"strings"
@@ -22,9 +23,14 @@ func Middleware(engine *Engine, next http.Handler) http.Handler {
 // signals, and records enriched RequestEvents to Engine.
 func MiddlewareWithOptions(engine *Engine, opts MiddlewareOptions, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
 		r, sink := WithSignalSink(r)
 		rw := &responseCapture{ResponseWriter: w, statusCode: http.StatusOK}
 		next.ServeHTTP(rw, r)
+		durationMs := float64(time.Since(start)) / float64(time.Millisecond)
+		if durationMs <= 0 {
+			durationMs = 0.01
+		}
 
 		host := strings.ToLower(r.Host)
 		if h, _, err := net.SplitHostPort(host); err == nil {
@@ -57,6 +63,8 @@ func MiddlewareWithOptions(engine *Engine, opts MiddlewareOptions, next http.Han
 		}
 
 		cacheStatus := parseCacheHeader(rw.Header().Get("X-Cache-Status"))
+		cometStatus := parseCometHeader(rw.Header().Get("X-Comet-Status"))
+		tlsVersion := tlsVersionLabel(r.TLS)
 
 		bytesIn := r.ContentLength
 		if bytesIn < 0 {
@@ -70,6 +78,9 @@ func MiddlewareWithOptions(engine *Engine, opts MiddlewareOptions, next http.Han
 			BytesIn:         bytesIn,
 			BytesOut:        rw.bytesWritten,
 			CacheStatus:     cacheStatus,
+			CometStatus:     cometStatus,
+			DurationMs:      durationMs,
+			TLSVersion:      tlsVersion,
 			Country:         country,
 			WAFBlocked:      snap.wafBlocked,
 			WAFRuleID:       snap.wafRuleID,
@@ -152,5 +163,38 @@ func parseCacheHeader(s string) CacheStatus {
 		return CacheMiss
 	default:
 		return CacheBypass
+	}
+}
+
+func parseCometHeader(s string) CometStatus {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "HIT":
+		return CometHit
+	case "PEER-HIT":
+		return CometPeerHit
+	case "NEG-HIT":
+		return CometNegHit
+	case "MISS":
+		return CometMiss
+	default:
+		return CometNone
+	}
+}
+
+func tlsVersionLabel(state *tls.ConnectionState) string {
+	if state == nil {
+		return "plain"
+	}
+	switch state.Version {
+	case tls.VersionTLS13:
+		return "tls13"
+	case tls.VersionTLS12:
+		return "tls12"
+	case tls.VersionTLS11:
+		return "tls11"
+	case tls.VersionTLS10:
+		return "tls10"
+	default:
+		return "tls13"
 	}
 }
