@@ -19,14 +19,15 @@ We chose **BSL 1.1** for one pragmatic reason: **sustainable development without
 
 | Who You Are / What You're Doing | Allowed Free? | Notes |
 | :--- | :---: | :--- |
+| Copying, forking, modifying, non-production use, or contributing PRs | **Yes** | Always permitted under base BSL 1.1 & `LICENSE` |
 | Personal projects (any traffic scale) | **Yes** | Unlimited |
 | Community, non-profit, school, or open-source project | **Yes** | Unlimited |
 | Small business using Flaron for its own sites/apps | **Yes** | Honor-system self-assessment — no keys or telemetry |
 | Any organization evaluating Flaron | **Yes** | Up to **90 days** from first use |
-| Contributing PRs to `flaron-cdn/flaron` | **Yes** | Explicitly granted in `LICENSE` |
 | Building / open-sourcing Flares, plugins, or tooling | **Yes** | All Flare SDKs are MIT |
-| Large enterprise in production (> 90 days) | **No** | Contact `licensing@flaron.dev` |
+| Embedding / distributing Flaron in a commercial product for third parties | **No** | Contact `licensing@flaron.dev` |
 | Hosted / managed CDN or reseller offering (> 90 days) | **No** | Contact `licensing@flaron.dev` |
+| Large enterprise / non-qualifying production (> 90 days) | **No** | Contact `licensing@flaron.dev` |
 
 ## Common Questions ("Can I do X?")
 
@@ -37,7 +38,7 @@ We chose **BSL 1.1** for one pragmatic reason: **sustainable development without
 **It's on the honor system.** `LICENSE` leaves this to your own honest self-assessment of your organization's size, revenue, and resources. Flaron has **no license keys, no telemetry, and never phones home**. If you're genuinely on the fence and want a quick, friendly human answer, email **`licensing@flaron.dev`**.
 
 ### 3. I run an agency or MSP hosting client sites as a managed service — do I need a license?
-**Yes, past the 90-day evaluation period.** Offering Flaron as a hosted service, managed offering, or commercial product to third parties requires a commercial license under `LICENSE` restriction (ii). Reach out to **`licensing@flaron.dev`** for straightforward agency/MSP licensing.
+**Yes, past the 90-day evaluation period.** Offering Flaron as a hosted service, managed offering, or embedding/distributing it inside a commercial product for third parties is outside the free production Additional Use Grant in `LICENSE` ((i)–(ii)). Reach out to **`licensing@flaron.dev`** for straightforward agency/MSP licensing.
 
 ### 4. What happens if Atikayda disappears or changes direction?
 **Every release automatically and irrevocably becomes AGPL-3.0 three years after its release date.** Under BSL 1.1, the Change Date and Change License (`GNU Affero General Public License v3.0`) are legally fixed per published version and cannot be revoked or altered after release.
