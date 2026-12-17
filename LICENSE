@@ -17,7 +17,17 @@ Additional Use Grant: You may use, copy, and create modifications of the
                           source project, educational institution, or small
                           business or company (as determined by your own
                           honest self-assessment of your size, revenue, and
-                          resources).
+                          resources). For qualifying small businesses —
+                          including independent web developers, small
+                          agencies or studios, and small MSPs — this
+                          includes hosting sites and providing
+                          domain-scoped management access to your own
+                          customers as part of your broader web development,
+                          hosting, or managed IT services, provided you are
+                          not offering the Licensed Work as a standalone,
+                          self-serve, or mass-market competing CDN, DNS,
+                          WAF, or edge-infrastructure product to the general
+                          public.
 
                       (c) Contribution to the Licensed Work, including
                           modifications submitted as pull requests to the
@@ -36,9 +46,12 @@ Additional Use Grant: You may use, copy, and create modifications of the
                             of a commercial product provided to third
                             parties;
 
-                      (ii)  Offer the Licensed Work as a hosted service,
-                            managed offering, or any product that provides
-                            Flaron's functionality to third parties, beyond
+                      (ii)  Offer the Licensed Work as a standalone,
+                            self-serve, or competing hosted CDN, managed
+                            edge service, or product that provides Flaron's
+                            functionality to the general public or third
+                            parties (outside the qualifying small-business
+                            customer hosting permitted under (b)), beyond
                             the 90-day evaluation period in (d);
 
                       (iii) Operate the Licensed Work in production at an
