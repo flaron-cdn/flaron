@@ -110,6 +110,8 @@ type CometProfileResponse struct {
 	AllowedContentTypes     []string          `json:"allowed_content_types,omitempty"`
 	CustomErrorBodies       map[string]string `json:"custom_error_bodies,omitempty"`
 	UpstreamTimeoutSeconds  int32             `json:"upstream_timeout_seconds,omitempty"`
+	HasUpstreamSecret       bool              `json:"has_upstream_secret,omitempty"`
+	CORSAllowOrigins        []string          `json:"cors_allow_origins,omitempty"`
 	Domains                 []string          `json:"domains,omitempty"`
 	CreatedAt               string            `json:"created_at,omitempty"`
 	UpdatedAt               string            `json:"updated_at,omitempty"`
@@ -132,6 +134,9 @@ type CometProfileRequest struct {
 	AllowedContentTypes     []string          `json:"allowed_content_types,omitempty"`
 	CustomErrorBodies       map[string]string `json:"custom_error_bodies,omitempty"`
 	UpstreamTimeoutSeconds  int32             `json:"upstream_timeout_seconds,omitempty"`
+	UpstreamOriginSecret    string            `json:"upstream_origin_secret,omitempty"`
+	ClearUpstreamSecret     bool              `json:"clear_upstream_secret,omitempty"`
+	CORSAllowOrigins        []string          `json:"cors_allow_origins,omitempty"`
 }
 
 func computeCometHitRate(hits, peerHits, negHits, misses int64) float64 {
@@ -174,6 +179,8 @@ func (h *Handler) cometProfileToResponse(p *pb.CometProfile, domains []string) C
 		ShieldNodeIDs:           p.ShieldNodeIds,
 		AllowedContentTypes:     p.AllowedContentTypes,
 		UpstreamTimeoutSeconds:  p.UpstreamTimeoutSeconds,
+		HasUpstreamSecret:       p.UpstreamOriginSecret != "",
+		CORSAllowOrigins:        p.CorsAllowOrigins,
 		Domains:                 domains,
 	}
 	if len(p.CustomErrorBodies) > 0 {
@@ -250,6 +257,51 @@ func normalizeCometPathPrefix(raw string) (string, error) {
 		p = "/" + p
 	}
 	return p, nil
+}
+
+func validateCORSAllowOrigin(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	for _, ch := range s {
+		if ch <= 0x20 || ch == 0x7f {
+			return "", fmt.Errorf("cors_allow_origins entry %q contains whitespace or control characters", raw)
+		}
+	}
+	if s == "*" {
+		return "*", nil
+	}
+	parsed, err := url.Parse(s)
+	if err != nil {
+		return "", fmt.Errorf("cors_allow_origins entry %q is invalid: %w", raw, err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("cors_allow_origins entry %q must be '*' or use http:// or https://", raw)
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
+		return "", fmt.Errorf("cors_allow_origins entry %q must be an origin without path, query, or credentials", raw)
+	}
+	hostname := strings.ToLower(parsed.Hostname())
+	if hostname == "" {
+		return "", fmt.Errorf("cors_allow_origins entry %q is missing host", raw)
+	}
+	if strings.HasPrefix(hostname, "*.") {
+		rest := strings.TrimPrefix(hostname, "*.")
+		if rest == "" || strings.Contains(rest, "*") || !strings.Contains(rest, ".") || strings.HasPrefix(rest, ".") || strings.HasSuffix(rest, ".") {
+			return "", fmt.Errorf("cors_allow_origins wildcard %q must be in form http(s)://*.example.com", raw)
+		}
+	} else if strings.Contains(hostname, "*") {
+		return "", fmt.Errorf("cors_allow_origins entry %q has invalid wildcard host", raw)
+	}
+	if portStr := parsed.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return "", fmt.Errorf("cors_allow_origins entry %q has invalid port %q", raw, portStr)
+		}
+	}
+	return scheme + "://" + strings.ToLower(parsed.Host), nil
 }
 
 func (h *Handler) cometProfileFromRequest(name string, req *CometProfileRequest) (*pb.CometProfile, error) {
@@ -365,6 +417,41 @@ func (h *Handler) cometProfileFromRequest(name string, req *CometProfileRequest)
 		}
 	}
 
+	secret := strings.TrimSpace(req.UpstreamOriginSecret)
+	if len(secret) > 512 {
+		return nil, errors.New("upstream_origin_secret exceeds 512 characters")
+	}
+	for _, ch := range secret {
+		if ch < 0x20 || ch == 0x7f {
+			return nil, errors.New("upstream_origin_secret contains disallowed control characters")
+		}
+	}
+	if req.ClearUpstreamSecret && secret != "" {
+		return nil, errors.New("cannot specify both upstream_origin_secret and clear_upstream_secret")
+	}
+
+	var corsOrigins []string
+	if len(req.CORSAllowOrigins) > 0 {
+		if len(req.CORSAllowOrigins) > 64 {
+			return nil, errors.New("cors_allow_origins cannot exceed 64 entries")
+		}
+		seen := make(map[string]struct{}, len(req.CORSAllowOrigins))
+		for _, raw := range req.CORSAllowOrigins {
+			norm, err := validateCORSAllowOrigin(raw)
+			if err != nil {
+				return nil, err
+			}
+			if norm == "" {
+				continue
+			}
+			if _, dup := seen[norm]; dup {
+				continue
+			}
+			seen[norm] = struct{}{}
+			corsOrigins = append(corsOrigins, norm)
+		}
+	}
+
 	return &pb.CometProfile{
 		Name:                    normName,
 		Description:             desc,
@@ -381,6 +468,8 @@ func (h *Handler) cometProfileFromRequest(name string, req *CometProfileRequest)
 		AllowedContentTypes:     allowedCTs,
 		CustomErrorBodies:       customErrors,
 		UpstreamTimeoutSeconds:  req.UpstreamTimeoutSeconds,
+		UpstreamOriginSecret:    secret,
+		CorsAllowOrigins:        corsOrigins,
 	}, nil
 }
 
@@ -481,6 +570,11 @@ func (h *Handler) handleUpdateCometProfile(w http.ResponseWriter, r *http.Reques
 		profile.CreatedAt = now
 	}
 	profile.UpdatedAt = now
+	if req.ClearUpstreamSecret {
+		profile.UpstreamOriginSecret = ""
+	} else if profile.UpstreamOriginSecret == "" {
+		profile.UpstreamOriginSecret = existing.UpstreamOriginSecret
+	}
 
 	if err := h.propose(pb.EntryType_COMET_PROFILE_UPDATE, profile); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

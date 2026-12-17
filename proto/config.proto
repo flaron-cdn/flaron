@@ -903,6 +903,8 @@ message CometProfile {
   int64 updated_at = 15;
   repeated string shield_node_ids = 16;
   string description = 17;
+  string upstream_origin_secret = 18;
+  repeated string cors_allow_origins = 19;
 }
 
 // --- Full Snapshot ---

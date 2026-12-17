@@ -834,3 +834,203 @@ func TestComet_MaxObjectBytes_StreamsWithoutPoisoningDisk_AndPurgeScoping(t *tes
 		t.Fatalf("expected 1 remaining cached file under /b/, got %d", m.Stats().CachedFiles)
 	}
 }
+
+func TestComet_UpstreamOriginSecret_AndCrossHostRedirectStripping(t *testing.T) {
+	const testSecret = "super-secret-origin-token-123"
+
+	// Target B on a distinct host:port must NEVER receive X-Comet-Origin-Secret on redirect.
+	var targetBSecret atomic.Value
+	targetB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetBSecret.Store(r.Header.Get(HeaderOriginSecret))
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("redirected-png"))
+	}))
+	defer targetB.Close()
+
+	// Primary origin requires X-Comet-Origin-Secret; also has a cross-host redirect route.
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(HeaderOriginSecret) != testSecret {
+			http.Error(w, "unauthorized origin access", http.StatusForbidden)
+			return
+		}
+		if r.URL.Path == "/redirect.png" {
+			http.Redirect(w, r, targetB.URL+"/final.png", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("secret-protected-png"))
+	}))
+	defer originSrv.Close()
+
+	host, portStr, _ := net.SplitHostPort(originSrv.Listener.Addr().String())
+	portNum, _ := strconv.Atoi(portStr)
+
+	m := newTestManager(t, func(cfg *Config) {
+		cfg.OriginResolver = &stubOriginResolver{
+			origins: map[string]*proxy.OriginInfo{
+				"private-media": {
+					Addr: host,
+					Port: int32(portNum),
+					TLS:  false,
+					SNI:  "media-origin.internal",
+				},
+			},
+		}
+	})
+	m.SetProfiles([]*pb.CometProfile{
+		{
+			Name:                 "origin-auth",
+			Enabled:              true,
+			UpstreamUrls:         []string{"origin://private-media"},
+			UpstreamOriginSecret: testSecret,
+		},
+		{
+			Name:                 "http-auth",
+			Enabled:              true,
+			UpstreamUrls:         []string{originSrv.URL},
+			UpstreamOriginSecret: testSecret,
+		},
+	})
+	m.SetDomainBindings([]DomainBinding{
+		{Domain: "orig.example.com", Profile: "origin-auth"},
+		{Domain: "http.example.com", Profile: "http-auth"},
+	})
+	h := m.Middleware(http.NotFoundHandler())
+
+	// 1. origin:// receives X-Comet-Origin-Secret and returns 200; client never sees secret header.
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "https://orig.example.com/ok.png", nil))
+	if rec1.Code != http.StatusOK || rec1.Body.String() != "secret-protected-png" {
+		t.Fatalf("origin:// with secret failed: code=%d body=%q", rec1.Code, rec1.Body.String())
+	}
+	if rec1.Header().Get(HeaderOriginSecret) != "" {
+		t.Fatalf("client response must never contain %s", HeaderOriginSecret)
+	}
+
+	// 2. http:// cross-host redirect strips X-Comet-Origin-Secret before hitting targetB.
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "https://http.example.com/redirect.png", nil))
+	if rec2.Code != http.StatusOK || rec2.Body.String() != "redirected-png" {
+		t.Fatalf("redirected fetch failed: code=%d body=%q", rec2.Code, rec2.Body.String())
+	}
+	if leaked, _ := targetBSecret.Load().(string); leaked != "" {
+		t.Fatalf("X-Comet-Origin-Secret leaked across host redirect: %q", leaked)
+	}
+}
+
+func TestComet_CORSAllowOrigins_AndOptionsPreflight(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/missing.png" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "image/webp")
+		_, _ = w.Write([]byte("cors-media"))
+	}))
+	defer upstream.Close()
+
+	m := newTestManager(t, nil)
+	m.SetProfiles([]*pb.CometProfile{
+		{
+			Name:                    "cors-star",
+			Enabled:                 true,
+			UpstreamUrls:            []string{upstream.URL},
+			CorsAllowOrigins:        []string{"*"},
+			NegativeCacheTtlSeconds: 120,
+		},
+		{
+			Name:             "cors-scoped",
+			Enabled:          true,
+			UpstreamUrls:     []string{upstream.URL},
+			CorsAllowOrigins: []string{"https://app.example.com", "https://*.sub.example.com"},
+		},
+		{
+			Name:         "no-cors",
+			Enabled:      true,
+			UpstreamUrls: []string{upstream.URL},
+		},
+	})
+	m.SetDomainBindings([]DomainBinding{
+		{Domain: "star.example.com", Profile: "cors-star"},
+		{Domain: "scoped.example.com", Profile: "cors-scoped"},
+		{Domain: "nocors.example.com", Profile: "no-cors"},
+	})
+	passthrough := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Passthrough", "1")
+		w.WriteHeader(http.StatusOK)
+	})
+	h := m.Middleware(passthrough)
+
+	// 1. Wildcard "*" on MISS, HIT, NEG-HIT, and OPTIONS 204 preflight.
+	for i, wantStatus := range []string{StatusMISS, StatusHIT} {
+		req := httptest.NewRequest(http.MethodGet, "https://star.example.com/pic.webp", nil)
+		req.Header.Set("Origin", "https://anywhere.example.org")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Header().Get(HeaderCometStatus) != wantStatus {
+			t.Fatalf("star iter %d: code=%d status=%q", i, rec.Code, rec.Header().Get(HeaderCometStatus))
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+			t.Fatalf("star iter %d: ACAO=%q, want *", i, got)
+		}
+		if got := rec.Header().Get("Access-Control-Expose-Headers"); !strings.Contains(got, "Content-Range") {
+			t.Fatalf("star iter %d: missing Expose-Headers: %q", i, got)
+		}
+	}
+
+	// NEG-HIT also emits CORS headers.
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "https://star.example.com/missing.png", nil))
+	recNeg := httptest.NewRecorder()
+	h.ServeHTTP(recNeg, httptest.NewRequest(http.MethodGet, "https://star.example.com/missing.png", nil))
+	if recNeg.Code != http.StatusNotFound || recNeg.Header().Get(HeaderCometStatus) != StatusNegHIT {
+		t.Fatalf("star neg-hit failed: code=%d status=%q", recNeg.Code, recNeg.Header().Get(HeaderCometStatus))
+	}
+	if recNeg.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("star neg-hit missing ACAO: %q", recNeg.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// OPTIONS preflight returns 204 No Content with Max-Age.
+	reqOpt := httptest.NewRequest(http.MethodOptions, "https://star.example.com/pic.webp", nil)
+	reqOpt.Header.Set("Origin", "https://anywhere.example.org")
+	recOpt := httptest.NewRecorder()
+	h.ServeHTTP(recOpt, reqOpt)
+	if recOpt.Code != http.StatusNoContent {
+		t.Fatalf("OPTIONS preflight code=%d, want 204", recOpt.Code)
+	}
+	if recOpt.Header().Get("Access-Control-Allow-Origin") != "*" || recOpt.Header().Get("Access-Control-Max-Age") != "86400" {
+		t.Fatalf("OPTIONS preflight headers wrong: ACAO=%q MaxAge=%q",
+			recOpt.Header().Get("Access-Control-Allow-Origin"), recOpt.Header().Get("Access-Control-Max-Age"))
+	}
+
+	// 2. Scoped exact + *.sub.example.com reflection + Vary: Origin + rejection of non-matching origins.
+	cases := []struct {
+		origin   string
+		wantACAO string
+	}{
+		{"https://app.example.com", "https://app.example.com"},
+		{"https://web.sub.example.com", "https://web.sub.example.com"},
+		{"https://a.b.sub.example.com", "https://a.b.sub.example.com"},
+		{"https://sub.example.com", ""},      // apex must NOT match *.sub.example.com
+		{"https://evil-sub.example.com", ""}, // suffix spoof must NOT match
+		{"http://app.example.com", ""},       // scheme mismatch must NOT match
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "https://scoped.example.com/pic.webp", nil)
+		req.Header.Set("Origin", tc.origin)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != tc.wantACAO {
+			t.Fatalf("origin=%q: ACAO=%q, want %q", tc.origin, got, tc.wantACAO)
+		}
+		if !strings.Contains(rec.Header().Get("Vary"), "Origin") {
+			t.Fatalf("origin=%q: expected Vary: Origin, got %q", tc.origin, rec.Header().Get("Vary"))
+		}
+	}
+
+	// 3. Profile without cors_allow_origins still passes OPTIONS through to origin.
+	recPassOpt := httptest.NewRecorder()
+	h.ServeHTTP(recPassOpt, httptest.NewRequest(http.MethodOptions, "https://nocors.example.com/pic.webp", nil))
+	if recPassOpt.Header().Get("X-Passthrough") != "1" {
+		t.Fatalf("expected OPTIONS on non-CORS profile to pass through")
+	}
+}

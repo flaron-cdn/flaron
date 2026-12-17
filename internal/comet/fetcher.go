@@ -132,6 +132,15 @@ func (m *Manager) buildHTTPClient(tlsCfg *tls.Config, dialTimeout, tlsTimeout, h
 			if req.URL.User != nil {
 				return fmt.Errorf("%w: userinfo in redirect URL not allowed", errInvalidUpstream)
 			}
+			// Never leak X-Comet-Origin-Secret across hosts or on HTTPS -> HTTP downgrade.
+			if len(via) > 0 {
+				orig := via[0]
+				sameHost := strings.EqualFold(req.URL.Host, orig.URL.Host)
+				schemeDowngrade := strings.EqualFold(orig.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https")
+				if !sameHost || schemeDowngrade {
+					req.Header.Del(HeaderOriginSecret)
+				}
+			}
 			return nil
 		},
 	}
@@ -231,19 +240,24 @@ func (m *Manager) fetchSingleUpstream(
 		return nil, fmt.Errorf("%w: %q", errInvalidUpstream, rawUpstream)
 	}
 
+	var originSecret string
+	if profile != nil {
+		originSecret = profile.UpstreamOriginSecret
+	}
+
 	switch strings.ToLower(u.Scheme) {
 	case "origin":
-		return m.fetchOriginUpstream(ctx, u, normPath, timeout)
+		return m.fetchOriginUpstream(ctx, u, normPath, timeout, originSecret)
 	case "quasar":
 		return m.fetchQuasarUpstream(ctx, u, normPath, timeout)
 	case "http", "https":
-		return m.fetchHTTPUpstream(ctx, u, normPath, timeout)
+		return m.fetchHTTPUpstream(ctx, u, normPath, timeout, originSecret)
 	default:
 		return nil, fmt.Errorf("%w: unsupported scheme %q", errInvalidUpstream, u.Scheme)
 	}
 }
 
-func (m *Manager) fetchOriginUpstream(ctx context.Context, u *url.URL, normPath string, timeout time.Duration) (*fetchResult, error) {
+func (m *Manager) fetchOriginUpstream(ctx context.Context, u *url.URL, normPath string, timeout time.Duration, originSecret string) (*fetchResult, error) {
 	if m.originResolver == nil {
 		return nil, errOriginNotFound
 	}
@@ -314,6 +328,9 @@ func (m *Manager) fetchOriginUpstream(ctx context.Context, u *url.URL, normPath 
 	}
 	req.Header.Set("User-Agent", "Flaron-Comet/1.0")
 	req.Header.Set("Accept-Encoding", "identity")
+	if originSecret != "" {
+		req.Header.Set(HeaderOriginSecret, originSecret)
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -373,7 +390,7 @@ func (m *Manager) fetchQuasarUpstream(ctx context.Context, u *url.URL, normPath 
 	return res, nil
 }
 
-func (m *Manager) fetchHTTPUpstream(ctx context.Context, u *url.URL, normPath string, timeout time.Duration) (*fetchResult, error) {
+func (m *Manager) fetchHTTPUpstream(ctx context.Context, u *url.URL, normPath string, timeout time.Duration, originSecret string) (*fetchResult, error) {
 	if u.User != nil {
 		return nil, fmt.Errorf("%w: userinfo not allowed", errInvalidUpstream)
 	}
@@ -400,6 +417,9 @@ func (m *Manager) fetchHTTPUpstream(ctx context.Context, u *url.URL, normPath st
 	}
 	req.Header.Set("User-Agent", "Flaron-Comet/1.0")
 	req.Header.Set("Accept-Encoding", "identity")
+	if originSecret != "" {
+		req.Header.Set(HeaderOriginSecret, originSecret)
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/flaron-cdn/flaron/internal/admin"
@@ -325,5 +326,130 @@ func TestComet_Domain_Edge_Settings_Bindings(t *testing.T) {
 	}
 	if wBad := doRequest(t, routes, "PUT", "/api/v1/settings", `{"default_comet_cache_max_bytes":-5}`, adminAuth()); wBad.Code != http.StatusBadRequest {
 		t.Errorf("negative default_comet_cache_max_bytes: want 400, got %d", wBad.Code)
+	}
+}
+
+func TestComet_UpstreamSecret_And_CORSAllowOrigins(t *testing.T) {
+	h, store, proposer := newTestAPIHandler(true)
+	routes := h.Routes()
+
+	// Create profile with write-only secret and CORS allowlist
+	const secretVal = "s3cr3t-origin-token-123"
+	wCreate := doRequest(t, routes, "POST", "/api/v1/comet/profiles", `{
+		"name": "private-media",
+		"enabled": true,
+		"upstream_urls": ["https://origin.example.com/media"],
+		"upstream_origin_secret": "`+secretVal+`",
+		"cors_allow_origins": ["https://App.Example.com", "https://*.example.org:8443", "*", "https://app.example.com"]
+	}`, adminAuth())
+	if wCreate.Code != http.StatusCreated {
+		t.Fatalf("POST profile: status=%d body=%s", wCreate.Code, wCreate.Body.String())
+	}
+	if strings.Contains(wCreate.Body.String(), secretVal) {
+		t.Fatalf("POST response leaked upstream_origin_secret: %s", wCreate.Body.String())
+	}
+	var created admin.CometProfileResponse
+	if err := json.Unmarshal(wCreate.Body.Bytes(), &created); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !created.HasUpstreamSecret {
+		t.Error("expected has_upstream_secret=true")
+	}
+	if len(created.CORSAllowOrigins) != 3 ||
+		created.CORSAllowOrigins[0] != "https://app.example.com" ||
+		created.CORSAllowOrigins[1] != "https://*.example.org:8443" ||
+		created.CORSAllowOrigins[2] != "*" {
+		t.Errorf("cors_allow_origins normalization mismatch: %+v", created.CORSAllowOrigins)
+	}
+
+	// Verify Raft stored the raw secret, then store it for GET & PUT tests
+	entries := proposer.appliedEntries()
+	var pbProf pb.CometProfile
+	if err := proto.Unmarshal(entries[0].Payload, &pbProf); err != nil {
+		t.Fatalf("unmarshal proto: %v", err)
+	}
+	if pbProf.UpstreamOriginSecret != secretVal {
+		t.Fatalf("raft payload missing upstream_origin_secret: got %q", pbProf.UpstreamOriginSecret)
+	}
+	store.SetCometProfile(&pbProf)
+
+	// GET must NEVER leak raw secret, only has_upstream_secret=true
+	wGet := doRequest(t, routes, "GET", "/api/v1/comet/profiles/private-media", "", adminAuth())
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("GET profile: status=%d", wGet.Code)
+	}
+	if strings.Contains(wGet.Body.String(), secretVal) {
+		t.Fatalf("GET response leaked upstream_origin_secret: %s", wGet.Body.String())
+	}
+	if !strings.Contains(wGet.Body.String(), `"has_upstream_secret":true`) {
+		t.Errorf("GET response missing has_upstream_secret:true: %s", wGet.Body.String())
+	}
+
+	// PUT omitting upstream_origin_secret preserves existing secret
+	wKeep := doRequest(t, routes, "PUT", "/api/v1/comet/profiles/private-media", `{
+		"enabled": true,
+		"upstream_urls": ["https://origin.example.com/media"],
+		"cors_allow_origins": ["https://app.example.com"]
+	}`, adminAuth())
+	if wKeep.Code != http.StatusOK {
+		t.Fatalf("PUT preserve secret: status=%d body=%s", wKeep.Code, wKeep.Body.String())
+	}
+	if strings.Contains(wKeep.Body.String(), secretVal) {
+		t.Fatalf("PUT preserve leaked raw secret")
+	}
+	var pbKept pb.CometProfile
+	_ = proto.Unmarshal(proposer.appliedEntries()[1].Payload, &pbKept)
+	if pbKept.UpstreamOriginSecret != secretVal {
+		t.Fatalf("PUT omitted secret did not preserve existing secret: got %q", pbKept.UpstreamOriginSecret)
+	}
+	store.SetCometProfile(&pbKept)
+
+	// PUT with both secret and clear_upstream_secret rejected with 400
+	wAmb := doRequest(t, routes, "PUT", "/api/v1/comet/profiles/private-media", `{
+		"enabled": true,
+		"upstream_urls": ["https://origin.example.com/media"],
+		"upstream_origin_secret": "new-val",
+		"clear_upstream_secret": true
+	}`, adminAuth())
+	if wAmb.Code != http.StatusBadRequest {
+		t.Errorf("ambiguous clear + secret: want 400, got %d", wAmb.Code)
+	}
+
+	// PUT with clear_upstream_secret: true clears secret
+	wClear := doRequest(t, routes, "PUT", "/api/v1/comet/profiles/private-media", `{
+		"enabled": true,
+		"upstream_urls": ["https://origin.example.com/media"],
+		"clear_upstream_secret": true
+	}`, adminAuth())
+	if wClear.Code != http.StatusOK {
+		t.Fatalf("PUT clear secret: status=%d body=%s", wClear.Code, wClear.Body.String())
+	}
+	var cleared admin.CometProfileResponse
+	_ = json.Unmarshal(wClear.Body.Bytes(), &cleared)
+	if cleared.HasUpstreamSecret {
+		t.Error("expected has_upstream_secret=false after clear")
+	}
+	var pbCleared pb.CometProfile
+	_ = proto.Unmarshal(proposer.appliedEntries()[2].Payload, &pbCleared)
+	if pbCleared.UpstreamOriginSecret != "" {
+		t.Fatalf("expected cleared secret in Raft, got %q", pbCleared.UpstreamOriginSecret)
+	}
+
+	// Validation rejections for bad CORS origins & bad secret
+	badCases := []struct {
+		name string
+		body string
+	}{
+		{"bad scheme", `{"name":"c1","upstream_urls":["https://a.example.com"],"cors_allow_origins":["ftp://a.example.com"]}`},
+		{"with path", `{"name":"c2","upstream_urls":["https://a.example.com"],"cors_allow_origins":["https://a.example.com/path"]}`},
+		{"bad wildcard tld", `{"name":"c3","upstream_urls":["https://a.example.com"],"cors_allow_origins":["https://*.com"]}`},
+		{"mid wildcard", `{"name":"c4","upstream_urls":["https://a.example.com"],"cors_allow_origins":["https://a.*.example.com"]}`},
+		{"secret control char", `{"name":"c5","upstream_urls":["https://a.example.com"],"upstream_origin_secret":"abc\ndef"}`},
+	}
+	for _, tc := range badCases {
+		wBad := doRequest(t, routes, "POST", "/api/v1/comet/profiles", tc.body, adminAuth())
+		if wBad.Code != http.StatusBadRequest {
+			t.Errorf("%s: want 400, got %d (%s)", tc.name, wBad.Code, wBad.Body.String())
+		}
 	}
 }

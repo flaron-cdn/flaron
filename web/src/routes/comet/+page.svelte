@@ -13,7 +13,9 @@
 		Shield,
 		AlertTriangle,
 		Globe,
-		Layers
+		Layers,
+		Lock,
+		X
 	} from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
@@ -153,6 +155,11 @@
 	let fUpstreamTimeoutSeconds = $state(30);
 	let fAllowedContentTypesText = $state('');
 	let fErrorBodies = $state<ErrorBodyRow[]>([]);
+	let fHasUpstreamSecret = $state(false);
+	let fUpstreamOriginSecret = $state('');
+	let fClearUpstreamSecret = $state(false);
+	let fCorsAllowOrigins = $state<string[]>([]);
+	let fCorsInput = $state('');
 
 	// Purge Modal state
 	let purgeOpen = $state(false);
@@ -231,6 +238,16 @@
 		const parts: string[] = [];
 		const cts = splitLinesOrCommas(fAllowedContentTypesText);
 		if (cts.length > 0) parts.push(`${cts.length} MIME filter(s)`);
+		if (fClearUpstreamSecret) {
+			parts.push('Clearing secret');
+		} else if (fUpstreamOriginSecret.trim() || fHasUpstreamSecret) {
+			parts.push('Origin secret');
+		}
+		if (fCorsAllowOrigins.length > 0) {
+			parts.push(
+				fCorsAllowOrigins.includes('*') ? 'CORS: *' : `${fCorsAllowOrigins.length} CORS origin(s)`
+			);
+		}
 		const errs = fErrorBodies.filter((e) => e.status.trim() !== '').length;
 		if (errs > 0) parts.push(`${errs} error bod${errs === 1 ? 'y' : 'ies'}`);
 		if (fUpstreamTimeoutSeconds > 0 && fUpstreamTimeoutSeconds !== 30) {
@@ -314,6 +331,26 @@
 		}
 	}
 
+	function addCorsOrigin(raw?: string) {
+		const candidate = (raw ?? fCorsInput).trim();
+		if (!candidate) return;
+		if (candidate !== '*' && !/^https?:\/\/(\*\.)?[a-z0-9.-]+(:\d{1,5})?$/i.test(candidate)) {
+			formError = `Invalid CORS origin "${candidate}". Use "*", "https://app.example.com", or "https://*.example.com".`;
+			return;
+		}
+		formError = '';
+		if (!fCorsAllowOrigins.includes(candidate)) {
+			fCorsAllowOrigins = [...fCorsAllowOrigins, candidate];
+		}
+		if (raw === undefined) {
+			fCorsInput = '';
+		}
+	}
+
+	function removeCorsOrigin(origin: string) {
+		fCorsAllowOrigins = fCorsAllowOrigins.filter((o) => o !== origin);
+	}
+
 	async function loadAll() {
 		loading = true;
 		try {
@@ -382,6 +419,11 @@
 		fShieldNodeIds = [];
 		fUpstreamTimeoutSeconds = 30;
 		fErrorBodies = [];
+		fHasUpstreamSecret = false;
+		fUpstreamOriginSecret = '';
+		fClearUpstreamSecret = false;
+		fCorsAllowOrigins = [];
+		fCorsInput = '';
 		applyPreset('media');
 		normOpen = false;
 		negShieldOpen = false;
@@ -418,11 +460,18 @@
 		fErrorBodies = Object.entries(p.custom_error_bodies ?? {})
 			.sort(([a], [b]) => a.localeCompare(b))
 			.map(([status, body]) => makeErrorBody(status, body));
+		fHasUpstreamSecret = Boolean(p.has_upstream_secret);
+		fUpstreamOriginSecret = '';
+		fClearUpstreamSecret = false;
+		fCorsAllowOrigins = [...(p.cors_allow_origins ?? [])];
+		fCorsInput = '';
 		normOpen = Boolean(p.path_prefix || p.strip_query);
 		negShieldOpen = Boolean(!fNegCacheEnabled || (p.shield_node_ids?.length ?? 0) > 0);
 		advancedOpen = Boolean(
 			(p.allowed_content_types?.length ?? 0) > 0 ||
 				fErrorBodies.length > 0 ||
+				fHasUpstreamSecret ||
+				fCorsAllowOrigins.length > 0 ||
 				(p.upstream_timeout_seconds && p.upstream_timeout_seconds !== 30)
 		);
 		drawerOpen = true;
@@ -484,6 +533,19 @@
 			customErrorBodies[String(code)] = row.body;
 		}
 
+		// Flush any pending CORS input typed without pressing Enter/Add
+		if (fCorsInput.trim()) {
+			const pending = fCorsInput.trim();
+			if (pending !== '*' && !/^https?:\/\/(\*\.)?[a-z0-9.-]+(:\d{1,5})?$/i.test(pending)) {
+				formError = `Invalid CORS origin "${pending}". Use "*", "https://app.example.com", or "https://*.example.com".`;
+				return;
+			}
+			if (!fCorsAllowOrigins.includes(pending)) {
+				fCorsAllowOrigins = [...fCorsAllowOrigins, pending];
+			}
+			fCorsInput = '';
+		}
+
 		const payload: CometProfile = {
 			name,
 			description: fDescription.trim(),
@@ -501,8 +563,15 @@
 			shield_node_ids: fPeerShieldEnabled ? fShieldNodeIds : [],
 			allowed_content_types: splitLinesOrCommas(fAllowedContentTypesText),
 			custom_error_bodies: customErrorBodies,
-			upstream_timeout_seconds: Math.max(0, Number(fUpstreamTimeoutSeconds) || 0)
+			upstream_timeout_seconds: Math.max(0, Number(fUpstreamTimeoutSeconds) || 0),
+			cors_allow_origins: fCorsAllowOrigins
 		};
+
+		if (editingProfile && fClearUpstreamSecret) {
+			payload.clear_upstream_secret = true;
+		} else if (fUpstreamOriginSecret.trim()) {
+			payload.upstream_origin_secret = fUpstreamOriginSecret.trim();
+		}
 
 		saving = true;
 		try {
@@ -755,6 +824,17 @@
 						<Badge variant="neutral" mono>{row.upstream_urls?.length ?? 0} upstream(s)</Badge>
 						{#if row.path_prefix}
 							<Badge variant="neutral" mono>strip:{row.path_prefix}</Badge>
+						{/if}
+						{#if row.has_upstream_secret}
+							<Badge variant="success">
+								<Lock class="h-3 w-3" />
+								Origin Auth
+							</Badge>
+						{/if}
+						{#if row.cors_allow_origins?.length}
+							<Badge variant="neutral" mono>
+								CORS{row.cors_allow_origins.includes('*') ? ' *' : ` (${row.cors_allow_origins.length})`}
+							</Badge>
 						{/if}
 					</div>
 					{#if row.upstream_urls?.[0]}
@@ -1253,15 +1333,115 @@
 			</div>
 		</CollapsibleSection>
 
-		<!-- Progressive Disclosure 3: Content-Type Filter, Custom Error Bodies & Timeout -->
+		<!-- Progressive Disclosure 3: Origin Auth Secret, CORS, Content-Type Filter, Custom Error Bodies & Timeout -->
 		<CollapsibleSection
-			title="Content-Type Filter, Custom Error Bodies & Timeout"
-			subtitle="Restrict cacheable MIME prefixes, override upstream fetch timeout, and return custom bodies for 4xx/5xx responses."
+			title="Origin Auth, CORS, Content-Type Filter & Error Bodies"
+			subtitle="Attach a shared secret header to upstream fetches, emit CORS headers, restrict MIME prefixes, override timeout, and customize error bodies."
 			summary={advancedSummary}
 			bind:open={advancedOpen}
 		>
 			<div class="space-y-4">
-				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+				<!-- Origin Auth Secret (write-only) -->
+				<div class="space-y-2.5 rounded-lg border p-3" style="border-color: var(--border); background: var(--bg-raised);">
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<label class="label !mb-0" for="cp-origin-secret">
+							Upstream Origin Secret (<code class="font-mono text-[11px]">X-Comet-Origin-Secret</code>)
+						</label>
+						{#if editingProfile && fHasUpstreamSecret && !fClearUpstreamSecret}
+							<Badge variant="success">
+								<Lock class="h-3 w-3" />
+								Configured — enter new value to rotate
+							</Badge>
+						{:else if fClearUpstreamSecret}
+							<Badge variant="warning">Will be cleared on save</Badge>
+						{/if}
+					</div>
+					<input
+						id="cp-origin-secret"
+						type="password"
+						autocomplete="new-password"
+						class="input font-mono text-xs"
+						disabled={fClearUpstreamSecret}
+						placeholder={editingProfile && fHasUpstreamSecret
+							? 'Leave blank to keep existing secret, or type new secret to rotate…'
+							: 'Optional shared secret sent only on upstream fetches'}
+						bind:value={fUpstreamOriginSecret}
+					/>
+					<p class="field-hint">
+						Sent only to your upstream origin (stripped on cross-host redirects, never returned to clients or peers).
+					</p>
+					{#if editingProfile && fHasUpstreamSecret}
+						<ToggleSwitch
+							id="cp-clear-secret"
+							label="Clear Stored Origin Secret"
+							description="Remove the saved upstream secret when saving this profile."
+							compact
+							tone="danger"
+							bind:checked={fClearUpstreamSecret}
+							onchange={(v) => {
+								if (v) fUpstreamOriginSecret = '';
+							}}
+						/>
+					{/if}
+				</div>
+
+				<!-- CORS Allowed Origins -->
+				<div class="space-y-2 border-t pt-3" style="border-color: var(--border);">
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<label class="label !mb-0" for="cp-cors-input">CORS Allowed Origins</label>
+						<button
+							type="button"
+							class="rounded border px-1.5 py-0.5 font-mono text-[10px] hover:underline"
+							style="border-color: var(--border); background: var(--bg-raised); color: var(--text-secondary);"
+							onclick={() => addCorsOrigin('*')}
+						>
+							+ * (Any Origin)
+						</button>
+					</div>
+					<div class="flex items-center gap-2">
+						<input
+							id="cp-cors-input"
+							class="input flex-1 font-mono text-xs"
+							placeholder="https://app.example.com or https://*.example.com"
+							bind:value={fCorsInput}
+							onkeydown={(e) => {
+								if (e.key === 'Enter') {
+									e.preventDefault();
+									addCorsOrigin();
+								}
+							}}
+						/>
+						<button type="button" class="btn btn-sm btn-secondary" onclick={() => addCorsOrigin()}>
+							<Plus class="h-3.5 w-3.5" />
+							Add
+						</button>
+					</div>
+					{#if fCorsAllowOrigins.length > 0}
+						<div class="flex flex-wrap gap-1.5 pt-1">
+							{#each fCorsAllowOrigins as orig (orig)}
+								<span
+									class="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-xs"
+									style="border-color: var(--border); background: var(--bg-raised);"
+								>
+									{orig}
+									<button
+										type="button"
+										class="ml-0.5 rounded p-0.5 hover:opacity-75"
+										aria-label="Remove CORS origin {orig}"
+										onclick={() => removeCorsOrigin(orig)}
+									>
+										<X class="h-3 w-3" />
+									</button>
+								</span>
+							{/each}
+						</div>
+					{/if}
+					<p class="field-hint">
+						When configured, Comet emits CORS headers on cached responses and answers <code class="font-mono">OPTIONS</code> preflight requests natively (<code class="font-mono">204</code>).
+					</p>
+				</div>
+
+				<div class="grid grid-cols-1 gap-4 border-t pt-3 sm:grid-cols-2" style="border-color: var(--border);">
 					<DurationInput
 						id="cp-upstream-to"
 						label="Upstream Fetch Timeout"

@@ -6919,6 +6919,8 @@ type CometProfile struct {
 	UpdatedAt               int64                  `protobuf:"varint,15,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
 	ShieldNodeIds           []string               `protobuf:"bytes,16,rep,name=shield_node_ids,json=shieldNodeIds,proto3" json:"shield_node_ids,omitempty"`
 	Description             string                 `protobuf:"bytes,17,opt,name=description,proto3" json:"description,omitempty"`
+	UpstreamOriginSecret    string                 `protobuf:"bytes,18,opt,name=upstream_origin_secret,json=upstreamOriginSecret,proto3" json:"upstream_origin_secret,omitempty"`
+	CorsAllowOrigins        []string               `protobuf:"bytes,19,rep,name=cors_allow_origins,json=corsAllowOrigins,proto3" json:"cors_allow_origins,omitempty"`
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
@@ -7070,6 +7072,20 @@ func (x *CometProfile) GetDescription() string {
 		return x.Description
 	}
 	return ""
+}
+
+func (x *CometProfile) GetUpstreamOriginSecret() string {
+	if x != nil {
+		return x.UpstreamOriginSecret
+	}
+	return ""
+}
+
+func (x *CometProfile) GetCorsAllowOrigins() []string {
+	if x != nil {
+		return x.CorsAllowOrigins
+	}
+	return nil
 }
 
 type Snapshot struct {
@@ -8004,7 +8020,7 @@ const file_proto_config_proto_rawDesc = "" +
 	"\tnot_after\x18\b \x01(\x03R\bnotAfter\x12\x19\n" +
 	"\badded_at\x18\t \x01(\x03R\aaddedAt\x12\x19\n" +
 	"\badded_by\x18\n" +
-	" \x01(\tR\aaddedBy\"\xb4\x06\n" +
+	" \x01(\tR\aaddedBy\"\x98\a\n" +
 	"\fCometProfile\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
 	"\aenabled\x18\x02 \x01(\bR\aenabled\x12#\n" +
@@ -8027,7 +8043,9 @@ const file_proto_config_proto_rawDesc = "" +
 	"\n" +
 	"updated_at\x18\x0f \x01(\x03R\tupdatedAt\x12&\n" +
 	"\x0fshield_node_ids\x18\x10 \x03(\tR\rshieldNodeIds\x12 \n" +
-	"\vdescription\x18\x11 \x01(\tR\vdescription\x1aD\n" +
+	"\vdescription\x18\x11 \x01(\tR\vdescription\x124\n" +
+	"\x16upstream_origin_secret\x18\x12 \x01(\tR\x14upstreamOriginSecret\x12,\n" +
+	"\x12cors_allow_origins\x18\x13 \x03(\tR\x10corsAllowOrigins\x1aD\n" +
 	"\x16CustomErrorBodiesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x05R\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xe1\x1a\n" +

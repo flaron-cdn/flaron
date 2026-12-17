@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strconv"
@@ -294,7 +295,7 @@ func (m *Manager) matchRoute(r *http.Request) (*pb.CometProfile, bool) {
 	if !m.enabled.Load() {
 		return nil, false
 	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 		return nil, false
 	}
 	host := normalizeDomainKey(r.Host)
@@ -309,6 +310,9 @@ func (m *Manager) matchRoute(r *http.Request) (*pb.CometProfile, bool) {
 	profiles := *m.profiles.Load()
 	profile, ok := profiles[binding.Profile]
 	if !ok || profile == nil || !profile.Enabled {
+		return nil, false
+	}
+	if r.Method == http.MethodOptions && len(profile.CorsAllowOrigins) == 0 {
 		return nil, false
 	}
 	if len(binding.PathPrefixes) > 0 {
@@ -388,9 +392,14 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 }
 
 func (m *Manager) serveCometRequest(w http.ResponseWriter, r *http.Request, profile *pb.CometProfile) {
+	if r.Method == http.MethodOptions {
+		m.serveCORSPreflight(w, r, profile)
+		return
+	}
+
 	normPath, ok := normalizeRequestPath(r.URL.Path, r.URL.RawQuery, profile)
 	if !ok {
-		m.writeErrorResponse(w, profile, http.StatusBadRequest, StatusBYPASS)
+		m.writeErrorResponse(w, r, profile, http.StatusBadRequest, StatusBYPASS)
 		return
 	}
 
@@ -404,7 +413,7 @@ func (m *Manager) serveCometRequest(w http.ResponseWriter, r *http.Request, prof
 	// 2. Fast-path negative cache HIT.
 	if negStatus, hit := m.lookupNegCache(key); hit {
 		m.negHits.Add(1)
-		m.writeErrorResponse(w, profile, negStatus, StatusNegHIT)
+		m.writeErrorResponse(w, r, profile, negStatus, StatusNegHIT)
 		return
 	}
 
@@ -464,7 +473,7 @@ func (m *Manager) serveCometRequest(w http.ResponseWriter, r *http.Request, prof
 			}
 			if out.negStatus != 0 {
 				m.negHits.Add(1)
-				m.writeErrorResponse(w, profile, out.negStatus, StatusNegHIT)
+				m.writeErrorResponse(w, r, profile, out.negStatus, StatusNegHIT)
 				return
 			}
 		}
@@ -499,7 +508,7 @@ func (m *Manager) serveCometRequest(w http.ResponseWriter, r *http.Request, prof
 	}
 	if negStatus, hit := m.lookupNegCache(key); hit {
 		m.negHits.Add(1)
-		m.writeErrorResponse(w, profile, negStatus, StatusNegHIT)
+		m.writeErrorResponse(w, r, profile, negStatus, StatusNegHIT)
 		finishLeader(&sfOutcome{negStatus: negStatus}, false)
 		return
 	}
@@ -513,7 +522,7 @@ func (m *Manager) serveUncoalescedMiss(w http.ResponseWriter, r *http.Request, p
 	}
 	if negStatus, hit := m.lookupNegCache(key); hit {
 		m.negHits.Add(1)
-		m.writeErrorResponse(w, profile, negStatus, StatusNegHIT)
+		m.writeErrorResponse(w, r, profile, negStatus, StatusNegHIT)
 		return
 	}
 	m.fetchAndServeMiss(w, r, profile, key, normPath, nil)
@@ -550,12 +559,12 @@ func (m *Manager) fetchAndServeMiss(
 			} else {
 				notify(nil, true)
 			}
-			m.writeErrorResponse(w, profile, res.Status, StatusMISS)
+			m.writeErrorResponse(w, r, profile, res.Status, StatusMISS)
 			return
 		}
 		m.errors.Add(1)
 		notify(nil, true)
-		m.writeErrorResponse(w, profile, res.Status, StatusMISS)
+		m.writeErrorResponse(w, r, profile, res.Status, StatusMISS)
 		return
 	}
 	defer res.Body.Close()
@@ -624,11 +633,11 @@ func (m *Manager) fetchAndServeMiss(
 				return
 			}
 			m.errors.Add(1)
-			m.writeErrorResponse(w, profile, http.StatusBadGateway, StatusBYPASS)
+			m.writeErrorResponse(w, r, profile, http.StatusBadGateway, StatusBYPASS)
 			return
 		}
 		// Exceeded max_object_bytes: stream HEAD headers or 502 if body already consumed.
-		m.setSuccessHeaders(w, profile, ct, etag, StatusBYPASS)
+		m.setSuccessHeaders(w, r, profile, ct, etag, StatusBYPASS)
 		if r.Method == http.MethodHead {
 			if res.ContentLength >= 0 {
 				w.Header().Set("Content-Length", strconv.FormatInt(res.ContentLength, 10))
@@ -636,7 +645,7 @@ func (m *Manager) fetchAndServeMiss(
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		m.writeErrorResponse(w, profile, http.StatusBadGateway, StatusBYPASS)
+		m.writeErrorResponse(w, r, profile, http.StatusBadGateway, StatusBYPASS)
 		return
 	}
 
@@ -648,7 +657,7 @@ func (m *Manager) fetchAndServeMiss(
 		if !res.FromPeer && res.ContentLength > maxObjBytes {
 			label = StatusBYPASS
 		}
-		m.setSuccessHeaders(w, profile, ct, etag, label)
+		m.setSuccessHeaders(w, r, profile, ct, etag, label)
 		if res.ContentLength >= 0 {
 			w.Header().Set("Content-Length", strconv.FormatInt(res.ContentLength, 10))
 		}
@@ -670,7 +679,7 @@ func (m *Manager) fetchAndServeMiss(
 	if err != nil {
 		m.logger.Warn("comet: begin temp file failed; streaming uncached", "err", err)
 		notify(nil, true)
-		m.setSuccessHeaders(w, profile, ct, etag, statusLabel)
+		m.setSuccessHeaders(w, r, profile, ct, etag, statusLabel)
 		if res.ContentLength >= 0 {
 			w.Header().Set("Content-Length", strconv.FormatInt(res.ContentLength, 10))
 		}
@@ -700,7 +709,7 @@ func (m *Manager) fetchAndServeMiss(
 		},
 	}
 
-	m.setSuccessHeaders(w, profile, ct, etag, statusLabel)
+	m.setSuccessHeaders(w, r, profile, ct, etag, statusLabel)
 	if res.ContentLength >= 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(res.ContentLength, 10))
 	}
@@ -819,7 +828,7 @@ func (m *Manager) tryServeDiskHit(
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
-	m.setSuccessHeaders(w, profile, ct, entry.ETag, statusLabel)
+	m.setSuccessHeaders(w, r, profile, ct, entry.ETag, statusLabel)
 
 	modTime := entry.LastModified
 	if modTime.IsZero() {
@@ -838,7 +847,15 @@ func (m *Manager) tryServeDiskHit(
 	return true
 }
 
-func (m *Manager) setSuccessHeaders(w http.ResponseWriter, profile *pb.CometProfile, contentType, etag, cometStatus string) {
+func (m *Manager) serveCORSPreflight(w http.ResponseWriter, r *http.Request, profile *pb.CometProfile) {
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set(HeaderCometStatus, StatusBYPASS)
+	applyCORSHeaders(h, r, profile, true)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (m *Manager) setSuccessHeaders(w http.ResponseWriter, r *http.Request, profile *pb.CometProfile, contentType, etag, cometStatus string) {
 	clientTTL := effectiveClientCacheTTL(profile)
 	h := w.Header()
 	if contentType != "" {
@@ -850,9 +867,10 @@ func (m *Manager) setSuccessHeaders(w http.ResponseWriter, profile *pb.CometProf
 	h.Set("Cache-Control", fmt.Sprintf("public, max-age=%d, immutable", clientTTL))
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set(HeaderCometStatus, cometStatus)
+	applyCORSHeaders(h, r, profile, false)
 }
 
-func (m *Manager) writeErrorResponse(w http.ResponseWriter, profile *pb.CometProfile, status int, cometStatus string) {
+func (m *Manager) writeErrorResponse(w http.ResponseWriter, r *http.Request, profile *pb.CometProfile, status int, cometStatus string) {
 	if status < 400 || status > 599 {
 		status = http.StatusBadGateway
 	}
@@ -860,6 +878,7 @@ func (m *Manager) writeErrorResponse(w http.ResponseWriter, profile *pb.CometPro
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Cache-Control", "no-store")
 	h.Set(HeaderCometStatus, cometStatus)
+	applyCORSHeaders(h, r, profile, false)
 
 	if profile != nil && len(profile.CustomErrorBodies) > 0 {
 		if body, ok := profile.CustomErrorBodies[int32(status)]; ok && body != "" {
@@ -1050,4 +1069,96 @@ func (c *countingResponseWriter) Flush() {
 
 func (c *countingResponseWriter) Unwrap() http.ResponseWriter {
 	return c.ResponseWriter
+}
+
+// --- CORS helpers ---
+
+const (
+	corsAllowMethods  = "GET, HEAD, OPTIONS"
+	corsAllowHeaders  = "Range, If-None-Match, If-Modified-Since, Content-Type"
+	corsExposeHeaders = "Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified"
+	corsMaxAge        = "86400"
+)
+
+func applyCORSHeaders(h http.Header, r *http.Request, profile *pb.CometProfile, isPreflight bool) {
+	if profile == nil || len(profile.CorsAllowOrigins) == 0 {
+		return
+	}
+	var reqOrigin string
+	if r != nil {
+		reqOrigin = strings.TrimSpace(r.Header.Get("Origin"))
+	}
+	allowOrigin, varyOrigin := matchCORSOrigin(reqOrigin, profile.CorsAllowOrigins)
+	if varyOrigin {
+		appendVaryToken(h, "Origin")
+	}
+	if allowOrigin == "" {
+		return
+	}
+	h.Set("Access-Control-Allow-Origin", allowOrigin)
+	h.Set("Access-Control-Allow-Methods", corsAllowMethods)
+	h.Set("Access-Control-Allow-Headers", corsAllowHeaders)
+	h.Set("Access-Control-Expose-Headers", corsExposeHeaders)
+	if isPreflight {
+		h.Set("Access-Control-Max-Age", corsMaxAge)
+	}
+}
+
+func matchCORSOrigin(reqOrigin string, allowList []string) (allowOrigin string, varyOrigin bool) {
+	for _, pat := range allowList {
+		if strings.TrimSpace(pat) == "*" {
+			return "*", false
+		}
+	}
+	if reqOrigin == "" {
+		return "", true
+	}
+	reqURL, err := url.Parse(reqOrigin)
+	if err != nil || (reqURL.Scheme != "http" && reqURL.Scheme != "https") || reqURL.Host == "" || reqURL.User != nil || reqURL.Path != "" || reqURL.RawQuery != "" {
+		return "", true
+	}
+	reqScheme := strings.ToLower(reqURL.Scheme)
+	reqHost := strings.ToLower(reqURL.Hostname())
+	reqPort := reqURL.Port()
+
+	for _, rawPat := range allowList {
+		pat := strings.TrimRight(strings.TrimSpace(rawPat), "/")
+		if pat == "" {
+			continue
+		}
+		patURL, err := url.Parse(pat)
+		if err != nil || patURL.Host == "" {
+			continue
+		}
+		if !strings.EqualFold(patURL.Scheme, reqScheme) || patURL.Port() != reqPort {
+			continue
+		}
+		patHost := strings.ToLower(patURL.Hostname())
+		if strings.HasPrefix(patHost, "*.") {
+			suffix := patHost[1:] // ".example.com"
+			if len(reqHost) > len(suffix) && strings.HasSuffix(reqHost, suffix) {
+				return reqOrigin, true
+			}
+			continue
+		}
+		if patHost == reqHost {
+			return reqOrigin, true
+		}
+	}
+	return "", true
+}
+
+func appendVaryToken(h http.Header, token string) {
+	for _, existing := range h.Values("Vary") {
+		for _, part := range strings.Split(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return
+			}
+		}
+	}
+	if cur := h.Get("Vary"); cur != "" {
+		h.Set("Vary", cur+", "+token)
+	} else {
+		h.Set("Vary", token)
+	}
 }
