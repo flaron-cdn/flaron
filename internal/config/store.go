@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"sort"
 	"strings"
@@ -81,6 +82,37 @@ func (s *Store) GetDomain(domain string) (*pb.DomainConfig, bool) {
 	defer s.mu.RUnlock()
 	d, ok := s.domains[domain]
 	return d, ok
+}
+
+// LookupDomainWithWildcard returns the exact DomainConfig for host if present,
+// falling back to a single-label RFC 6125 wildcard ("*.parent") when no exact
+// match exists. Exact matches always take priority over wildcards.
+func (s *Store) LookupDomainWithWildcard(host string) (*pb.DomainConfig, bool) {
+	norm := strings.TrimSpace(host)
+	if h, _, err := net.SplitHostPort(norm); err == nil {
+		norm = h
+	}
+	norm = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(norm)), ".")
+	if norm == "" {
+		return nil, false
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if d, ok := s.domains[norm]; ok {
+		return d, true
+	}
+	if !strings.HasPrefix(norm, "*.") {
+		if idx := strings.IndexByte(norm, '.'); idx > 0 && idx+1 < len(norm) {
+			parent := norm[idx+1:]
+			if strings.Contains(parent, ".") {
+				if d, ok := s.domains["*."+parent]; ok {
+					return d, true
+				}
+			}
+		}
+	}
+	return nil, false
 }
 
 func (s *Store) ListDomains() []*pb.DomainConfig {

@@ -437,7 +437,11 @@ func rebuildHealthChecker(store *config.Store, hc *proxy.HealthChecker, defaultT
 		}
 		hostHeader := origin.SniHostname
 		if hostHeader == "" {
-			hostHeader = strings.TrimPrefix(dc.Domain, "*.")
+			if strings.HasPrefix(dc.Domain, "*.") {
+				hostHeader = "wildcard." + strings.TrimPrefix(dc.Domain, "*.")
+			} else {
+				hostHeader = dc.Domain
+			}
 		}
 		hostPort := net.JoinHostPort(addr, strconv.Itoa(int(origin.Port)))
 		healthURL := fmt.Sprintf("%s://%s%s", scheme, hostPort, dc.HealthCheck.Path)

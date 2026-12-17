@@ -313,8 +313,8 @@ func TestProxy_WildcardUpstreamTLSSNIAndHost(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	if seenSNI != "example.com" {
-		t.Errorf("upstream TLS ServerName = %q, want %q", seenSNI, "example.com")
+	if seenSNI != "tenant1.example.com" {
+		t.Errorf("upstream TLS ServerName = %q, want %q", seenSNI, "tenant1.example.com")
 	}
 	if seenHost != "tenant1.example.com" {
 		t.Errorf("upstream Host = %q, want %q", seenHost, "tenant1.example.com")

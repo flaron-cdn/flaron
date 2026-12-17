@@ -143,9 +143,25 @@ func (s *PolicyStore) Get(domain string) (*Policy, bool) {
 	if s == nil {
 		return nil, false
 	}
+	key := normalizeDomainKey(domain)
+	if key == "" {
+		return nil, false
+	}
 	m := s.policies.Load()
-	p, ok := (*m)[normalizeDomainKey(domain)]
-	return p, ok
+	if p, ok := (*m)[key]; ok {
+		return p, true
+	}
+	if !strings.HasPrefix(key, "*.") {
+		if idx := strings.IndexByte(key, '.'); idx > 0 && idx+1 < len(key) {
+			parent := key[idx+1:]
+			if strings.Contains(parent, ".") {
+				if p, ok := (*m)["*."+parent]; ok {
+					return p, true
+				}
+			}
+		}
+	}
+	return nil, false
 }
 
 // Set updates or removes a domain's Policy. A nil policy removes the entry.
