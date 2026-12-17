@@ -63,6 +63,7 @@ type Handler struct {
 	nodeDrainController NodeDrainController
 	cachePurgeFanout    CachePurgeFanout
 	originCAFanout      OriginCAFanout
+	cometFanout         CometFanout
 	originTLSInsecure   bool
 	nodeID              string
 	defaultNSDomain     string
@@ -198,6 +199,11 @@ func WithOriginCAFanout(f OriginCAFanout) Option {
 	return func(h *Handler) { h.originCAFanout = f }
 }
 
+// WithCometFanout enables cluster-wide Comet media cache stats and purge fan-out.
+func WithCometFanout(f CometFanout) Option {
+	return func(h *Handler) { h.cometFanout = f }
+}
+
 // WithOriginTLSInsecure records whether FLARON_ORIGIN_TLS_INSECURE is enabled so
 // the Origin CAs UI can guide operators through zero-downtime private CA migration.
 func WithOriginTLSInsecure(insecure bool) Option {
@@ -287,6 +293,15 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/origin-cas/{id}", h.requireAuth(h.requireAdmin(h.handleDeleteOriginCA)))
 	mux.HandleFunc("GET /api/v1/origin-cas/rejected", h.requireAuth(h.requireAdmin(h.handleListRejectedOriginCAs)))
 	mux.HandleFunc("POST /api/v1/origin-cas/rejected/{fingerprint}/trust", h.requireAuth(h.requireAdmin(h.handleTrustRejectedOriginCA)))
+
+	// Comet Pull-Through Media Cache
+	mux.HandleFunc("GET /api/v1/comet/profiles", h.requireAuth(h.handleListCometProfiles))
+	mux.HandleFunc("POST /api/v1/comet/profiles", h.requireAuth(h.requireAdmin(h.handleCreateCometProfile)))
+	mux.HandleFunc("GET /api/v1/comet/profiles/{name}", h.requireAuth(h.handleGetCometProfile))
+	mux.HandleFunc("PUT /api/v1/comet/profiles/{name}", h.requireAuth(h.requireAdmin(h.handleUpdateCometProfile)))
+	mux.HandleFunc("DELETE /api/v1/comet/profiles/{name}", h.requireAuth(h.requireAdmin(h.handleDeleteCometProfile)))
+	mux.HandleFunc("GET /api/v1/comet/stats", h.requireAuth(h.requireAdmin(h.handleCometStats)))
+	mux.HandleFunc("POST /api/v1/comet/purge", h.requireAuth(h.requireAdmin(h.handleCometPurge)))
 
 	// Cluster, Nodes, Drain & Peer Allowlist
 	mux.HandleFunc("GET /api/v1/cluster/status", h.requireAuth(h.handleClusterStatus))

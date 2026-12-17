@@ -18,6 +18,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/certimport"
 	"github.com/flaron-cdn/flaron/internal/certstore"
 	"github.com/flaron-cdn/flaron/internal/cluster"
+	"github.com/flaron-cdn/flaron/internal/comet"
 	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/corona"
@@ -310,6 +311,7 @@ var (
 	_ aurora.DomainResolver         = (*auroraDomainResolver)(nil)
 	_ aurora.GeoResolver            = (*auroraGeoAdapter)(nil)
 	_ corona.EdgeRegistry           = (*coronaEdgeRegistry)(nil)
+	_ comet.PeerResolver            = (*cometPeerResolver)(nil)
 )
 
 // storeRenewalLockReader adapts config.Store to acme.RenewalLockReader.
@@ -595,6 +597,38 @@ func (r *coronaEdgeRegistry) GetEdgeNodeAddr(id string) (string, bool) {
 		return "[" + node.PublicIpv6 + "]:443", true
 	}
 	return "", false
+}
+
+// cometPeerResolver adapts config.Store edge nodes to comet.PeerResolver for
+// deterministic Rendezvous peer-shield pulls over the internal mTLS listener (:4648).
+type cometPeerResolver struct {
+	store  *config.Store
+	scheme string
+}
+
+func (r *cometPeerResolver) ListPeers() []comet.PeerNode {
+	if r == nil || r.store == nil {
+		return nil
+	}
+	scheme := r.scheme
+	if scheme == "" {
+		scheme = "https"
+	}
+	nodes := r.store.ListEdgeNodes()
+	out := make([]comet.PeerNode, 0, len(nodes))
+	for _, n := range nodes {
+		if n == nil || n.Id == "" || n.RaftAddress == "" {
+			continue
+		}
+		eligible := n.CometShieldEligible == pb.TriState_TRI_STATE_ENABLED ||
+			(n.CometShieldEligible == pb.TriState_TRI_STATE_UNSPECIFIED && n.CometEnabled != pb.TriState_TRI_STATE_DISABLED)
+		out = append(out, comet.PeerNode{
+			ID:             n.Id,
+			InternalAddr:   scheme + "://" + cluster.InternalAddrFromRaft(n.RaftAddress),
+			ShieldEligible: eligible,
+		})
+	}
+	return out
 }
 
 // auroraGeoAdapter bridges dns.GeoLookup to aurora.GeoResolver.

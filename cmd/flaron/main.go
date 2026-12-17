@@ -33,6 +33,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/certimport"
 	"github.com/flaron-cdn/flaron/internal/certstore"
 	"github.com/flaron-cdn/flaron/internal/cluster"
+	"github.com/flaron-cdn/flaron/internal/comet"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/configimport"
 	"github.com/flaron-cdn/flaron/internal/corona"
@@ -50,6 +51,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/probe"
 	speed "github.com/flaron-cdn/flaron/internal/probes/speed"
 	"github.com/flaron-cdn/flaron/internal/proxy"
+	quasarbackend "github.com/flaron-cdn/flaron/internal/quasar/backend"
 	"github.com/flaron-cdn/flaron/internal/rum"
 	"github.com/flaron-cdn/flaron/internal/sdnotify"
 	"github.com/flaron-cdn/flaron/internal/secrets"
@@ -741,7 +743,13 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		return fmt.Errorf("create nebula store: %w", err)
 	}
 
-	p, err := setupProxy(node, logger, cs, geoReader, nodeID, dataDir, secret, secretStore, snowflakeGen, metricsCollector, nebulaStore)
+	quasarCtrl, quasarDispatcher, quasarDB, err := setupQuasarWithDispatcher(node, dataDir, secretStore, logger)
+	if err != nil {
+		return err
+	}
+	defer quasarDB.Close()
+
+	p, err := setupProxy(node, logger, cs, geoReader, nodeID, dataDir, secret, secretStore, snowflakeGen, metricsCollector, nebulaStore, quasarDispatcher, serveHTTPClient, clusterTLS)
 	if err != nil {
 		return err
 	}
@@ -760,6 +768,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 
 	syncAuroraStore(node, p.auroraStore, logger)
 	reloadWAF := syncWAFConfig(node, p.wafMiddleware, logger)
+	syncCometDomains := syncCometStore(node, p.cometMgr, logger)
 	rebuildHC := func() {
 		rebuildHealthChecker(node.Store(), p.healthChecker, p.defaultOriginTLSMode, p.ipv6EgressCapable)
 	}
@@ -767,7 +776,8 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	node.FSM().SetDomainConfigChangeFunc(func(domain string, _ *pb.DomainConfig) {
 		rebuildHC()
 		reloadWAF()
-		logger.Debug("synced health checks and WAF after domain change", "domain", domain)
+		syncCometDomains()
+		logger.Debug("synced health checks, WAF, and comet bindings after domain change", "domain", domain)
 	})
 	node.FSM().SetOriginChangeFunc(func(name string, _ *pb.OriginServer) {
 		p.proxySrv.ClearTransports()
@@ -807,12 +817,6 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	}
 	defer auditStore.Close()
 
-	quasarCtrl, quasarDB, err := setupQuasar(node, dataDir, secretStore, logger)
-	if err != nil {
-		return err
-	}
-	defer quasarDB.Close()
-
 	var localPurgeFn func(string)
 	var localPurgeAllFn func()
 	if p.responseCache != nil {
@@ -822,6 +826,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	clusterFanout := buildClusterFanout(node, nodeID, serveHTTPClient, clusterTLS, logger)
 	analyticsFanout := buildAnalyticsFanout(node, nodeID, p.analyticsEngine, serveHTTPClient, clusterTLS)
 	originCAFanout := buildOriginCAFanout(node, nodeID, p.originCATrust, serveHTTPClient, clusterTLS)
+	cometFanout := buildCometFanout(node, nodeID, p.cometMgr, serveHTTPClient, clusterTLS)
 	fanoutAdapter := &clusterAdminFanout{
 		fanout:     clusterFanout,
 		localPurge: localPurgeFn,
@@ -850,6 +855,8 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		originCATrust:     p.originCATrust,
 		originCAFanout:    originCAFanout,
 		originTLSInsecure: p.originTLSInsecure,
+		cometMgr:          p.cometMgr,
+		cometFanout:       cometFanout,
 		clusterRL:         p.clusterRL,
 		isDraining:        p.proxySrv.IsDraining,
 		localPurge:        localPurgeFn,
@@ -914,6 +921,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		healthChecker:           p.healthChecker,
 		shieldVerifier:          p.shieldVerifier,
 		responseCache:           p.responseCache,
+		cometMgr:                p.cometMgr,
 		probeInjector:           p.probeInjector,
 		analyticsEngine:         p.analyticsEngine,
 		acmeMgr:                 acmeMgr,
@@ -930,6 +938,8 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		envCacheEnabled:         envOr("ENABLE_PROXY_CACHE", "true") == "true",
 		envCacheMaxBytes:        envInt64("FLARON_CACHE_MAX_BYTES", cache.DefaultConfig().MaxTotalSize),
 		envCacheMaxEntryBytes:   envInt64("FLARON_CACHE_MAX_ENTRY_BYTES", cache.DefaultConfig().MaxEntrySize),
+		envCometEnabled:         envOr("ENABLE_COMET", "true") == "true",
+		envCometMaxBytes:        envInt64AllowZero("FLARON_COMET_CACHE_MAX_BYTES", comet.DefaultMaxCacheBytes),
 		envSpeedProbesEnabled:   envOr("ENABLE_SPEED_PROBES", "true") == "true",
 		envWebrtcProbesEnabled:  envOr("ENABLE_WEBRTC_PROBES", "true") == "true",
 		envRumCollectionEnabled: envOr("ENABLE_RUM_COLLECTION", "true") == "true",
@@ -981,6 +991,12 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		p.sparkStore.Close()
 		if p.responseCache != nil {
 			p.responseCache.Close()
+		}
+		if p.cometMgr != nil {
+			logger.Info("shutting down comet media cache")
+			if err := p.cometMgr.Close(); err != nil {
+				logger.Warn("comet close failed", "error", err)
+			}
 		}
 
 		if p.plasmaGossip != nil {
@@ -1288,6 +1304,7 @@ type proxySetup struct {
 	asnReader            *analytics.ASNReader
 	responseCache        *cache.Cache
 	cachePolicyStore     *cache.PolicyStore
+	cometMgr             *comet.Manager
 	probeInjector        *dynamicProbeInjector
 	coronaRuntime        *corona.Runtime
 	flareStore           *corona.FlareStore
@@ -1427,7 +1444,7 @@ func (p *proxySetup) startAnalytics(g *errgroup.Group, ctx context.Context, logg
 	})
 }
 
-func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, geoReader *dns.GeoReader, nodeID, dataDir, secret string, secretStore *secrets.Store, snowflakeGen *edgeops.SnowflakeGenerator, metricsCollector *metrics.Collector, nebulaStore *nebulastore.Store) (*proxySetup, error) {
+func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, geoReader *dns.GeoReader, nodeID, dataDir, secret string, secretStore *secrets.Store, snowflakeGen *edgeops.SnowflakeGenerator, metricsCollector *metrics.Collector, nebulaStore *nebulastore.Store, quasarDispatcher *quasarbackend.Dispatcher, peerHTTPClient *http.Client, clusterTLS *cluster.TLSConfig) (*proxySetup, error) {
 	globalSettings := node.Store().GetGlobalSettings()
 	localEdge, _ := node.Store().GetEdgeNode(nodeID)
 
@@ -1531,6 +1548,55 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		"enabled", cacheEnabled,
 		"max_total_bytes", cacheCfg.MaxTotalSize,
 		"max_entry_bytes", cacheCfg.MaxEntrySize,
+	)
+
+	// Initialize Comet pull-through disk-backed media cache.
+	cometEnabled := envOr("ENABLE_COMET", "true") == "true"
+	if localEdge != nil {
+		cometEnabled = resolveTriState(localEdge.CometEnabled, cometEnabled)
+	}
+	cometMaxBytes := envInt64AllowZero("FLARON_COMET_CACHE_MAX_BYTES", comet.DefaultMaxCacheBytes)
+	if globalSettings != nil && globalSettings.DefaultCometCacheMaxBytes > 0 {
+		cometMaxBytes = globalSettings.DefaultCometCacheMaxBytes
+	}
+	var cometMaxFiles int64
+	if localEdge != nil {
+		if localEdge.CometCacheMaxBytes > 0 {
+			cometMaxBytes = localEdge.CometCacheMaxBytes
+		}
+		if localEdge.CometCacheMaxFiles > 0 {
+			cometMaxFiles = localEdge.CometCacheMaxFiles
+		}
+	}
+	cometScheme := "http"
+	if clusterTLS != nil {
+		cometScheme = "https"
+	}
+	var cometQuasar comet.QuasarResolver
+	if quasarDispatcher != nil {
+		cometQuasar = quasarDispatcher
+	}
+	cometMgr, err := comet.NewManager(comet.Config{
+		DataDir:        filepath.Join(dataDir, "comet"),
+		NodeID:         nodeID,
+		MaxBytes:       cometMaxBytes,
+		MaxFiles:       cometMaxFiles,
+		Disabled:       !cometEnabled,
+		OriginResolver: domainStore,
+		OriginCATrust:  originCATrust,
+		QuasarResolver: cometQuasar,
+		PeerResolver:   &cometPeerResolver{store: node.Store(), scheme: cometScheme},
+		PeerHTTPClient: peerHTTPClient,
+		Logger:         logger.With("component", "comet"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create comet media cache: %w", err)
+	}
+	responseCache.SetSkipFunc(cometMgr.MatchesRequest)
+	logger.Info("comet media cache initialized",
+		"enabled", cometEnabled,
+		"max_bytes", cometMaxBytes,
+		"max_files", cometMaxFiles,
 	)
 
 	asnReader := openASNReader(logger)
@@ -1765,6 +1831,7 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		shieldMW,
 		responseCache,
 		cacheChecker,
+		cometMgr,
 		nebulaMW,
 		probeInjector.Wrap,
 		domainStore,
@@ -1807,6 +1874,7 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		asnReader:            asnReader,
 		responseCache:        responseCache,
 		cachePolicyStore:     cachePolicyStore,
+		cometMgr:             cometMgr,
 		probeInjector:        probeInjector,
 		coronaRuntime:        coronaRT,
 		flareStore:           flareStore,
@@ -1921,6 +1989,7 @@ func buildEdgePipelineFull(
 		shieldMW,
 		responseCache,
 		cacheChecker,
+		nil,
 		nebulaMW,
 		probeWrap,
 		nil,
@@ -1940,6 +2009,7 @@ func buildEdgePipelineWithStore(
 	shieldMW *shield.Shield,
 	responseCache *cache.Cache,
 	cacheChecker cache.DomainCacheChecker,
+	cometMgr *comet.Manager,
 	nebulaMW *nebula.Middleware,
 	probeWrap func(http.Handler) http.Handler,
 	domainStore proxy.DomainStore,
@@ -1994,6 +2064,9 @@ func buildEdgePipelineWithStore(
 	}
 	if shieldMW != nil {
 		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "shield_challenge", Wrap: shieldMW.ChallengeMiddleware})
+	}
+	if cometMgr != nil {
+		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "comet", Wrap: cometMgr.Middleware})
 	}
 	if nebulaMW != nil {
 		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "nebula", Wrap: nebulaMW.Wrap})
@@ -2438,6 +2511,9 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	if extra.originCAFanout != nil {
 		adminOpts = append(adminOpts, admin.WithOriginCAFanout(extra.originCAFanout))
 	}
+	if extra.cometFanout != nil {
+		adminOpts = append(adminOpts, admin.WithCometFanout(extra.cometFanout))
+	}
 	adminOpts = append(adminOpts, admin.WithOriginTLSInsecure(extra.originTLSInsecure))
 	if extra.nodeID != "" {
 		adminOpts = append(adminOpts, admin.WithNodeID(extra.nodeID))
@@ -2554,6 +2630,14 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		newInternalOriginCAsClearHandler(extra.originCATrust),
 		knownNodes,
 	)
+	var internalCometBlobHandler http.Handler
+	var internalCometStatsHandler http.Handler
+	var internalCometPurgeHandler http.Handler
+	if extra.cometMgr != nil {
+		internalCometBlobHandler = cluster.RequireClusterPeerCN(http.HandlerFunc(extra.cometMgr.ServeInternalBlob), knownNodes)
+		internalCometStatsHandler = cluster.RequireClusterPeerCN(http.HandlerFunc(extra.cometMgr.ServeInternalStats), knownNodes)
+		internalCometPurgeHandler = cluster.RequireClusterPeerCN(http.HandlerFunc(extra.cometMgr.ServeInternalPurge), knownNodes)
+	}
 
 	if pf := node.PeerFilter(); pf != nil {
 		joinChain = pf.SilentDropHTTPMiddleware(joinChain)
@@ -2567,6 +2651,11 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		internalRLDeltasHandler = pf.SilentDropHTTPMiddleware(internalRLDeltasHandler)
 		internalOriginCAsRejectedHandler = pf.SilentDropHTTPMiddleware(internalOriginCAsRejectedHandler)
 		internalOriginCAsClearHandler = pf.SilentDropHTTPMiddleware(internalOriginCAsClearHandler)
+		if internalCometBlobHandler != nil {
+			internalCometBlobHandler = pf.SilentDropHTTPMiddleware(internalCometBlobHandler)
+			internalCometStatsHandler = pf.SilentDropHTTPMiddleware(internalCometStatsHandler)
+			internalCometPurgeHandler = pf.SilentDropHTTPMiddleware(internalCometPurgeHandler)
+		}
 	}
 
 	mux.Handle("/internal/join", joinChain)
@@ -2579,6 +2668,12 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	mux.Handle(internalRLDeltasPath, internalRLDeltasHandler)
 	mux.Handle("GET "+internalOriginCAsRejectedPath, internalOriginCAsRejectedHandler)
 	mux.Handle("DELETE "+internalOriginCAsRejectedPath+"/{fingerprint}", internalOriginCAsClearHandler)
+	if internalCometBlobHandler != nil {
+		mux.Handle("GET "+comet.InternalBlobPath, internalCometBlobHandler)
+		mux.Handle("HEAD "+comet.InternalBlobPath, internalCometBlobHandler)
+		mux.Handle("GET "+comet.InternalStatsPath, internalCometStatsHandler)
+		mux.Handle("POST "+comet.InternalPurgePath, internalCometPurgeHandler)
+	}
 	mux.Handle("PUT /certs/{domain}", certHandler)
 	mux.Handle("GET /certs/{domain}", certHandler)
 	mux.Handle("GET /certs/{domain}/fingerprint", certHandler)
@@ -2933,6 +3028,18 @@ func envInt64(key string, fallback int64) int64 {
 	}
 	n, err := strconv.ParseInt(v, 10, 64)
 	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+func envInt64AllowZero(key string, fallback int64) int64 {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
 		return fallback
 	}
 	return n

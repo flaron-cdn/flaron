@@ -92,6 +92,10 @@ type OriginChangeFunc func(name string, origin *pb.OriginServer)
 // created, updated, or restored from a snapshot.
 type EdgeNodeChangeFunc func(node *pb.EdgeNode)
 
+// CometChangeFunc is called by the FSM whenever Comet pull-through media cache
+// profiles are added, updated, deleted, or restored from a snapshot.
+type CometChangeFunc func()
+
 type fsmCallbacks struct {
 	onAuroraChange              AuroraChangeFunc
 	onAuroraMapChange           AuroraMapChangeFunc
@@ -113,6 +117,7 @@ type fsmCallbacks struct {
 	onTrustedOriginCAsChange    TrustedOriginCAsChangeFunc
 	onOriginChange              OriginChangeFunc
 	onEdgeNodeChange            EdgeNodeChangeFunc
+	onCometChange               CometChangeFunc
 }
 
 // FSM implements raft.FSM backed by a config.Store.
@@ -281,6 +286,13 @@ func (f *FSM) SetEdgeNodeChangeFunc(fn EdgeNodeChangeFunc) {
 	f.cbMu.Unlock()
 }
 
+// SetCometChangeFunc sets a callback invoked whenever Comet profiles change or restore.
+func (f *FSM) SetCometChangeFunc(fn CometChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onCometChange = fn
+	f.cbMu.Unlock()
+}
+
 func (f *FSM) Store() *config.Store {
 	return f.store
 }
@@ -372,6 +384,10 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 		err = f.applyTrustedCAAdd(entry.Payload)
 	case pb.EntryType_TRUSTED_CA_DELETE:
 		err = f.applyTrustedCADelete(entry.Payload)
+	case pb.EntryType_COMET_PROFILE_ADD, pb.EntryType_COMET_PROFILE_UPDATE:
+		err = f.applyCometProfileUpsert(entry.Payload)
+	case pb.EntryType_COMET_PROFILE_DELETE:
+		err = f.applyCometProfileDelete(entry.Payload)
 	default:
 		// Rolling upgrade safety: an old binary must skip entry types introduced
 		// in a newer binary rather than wedge the FSM.
@@ -498,6 +514,9 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 		for _, n := range snap.EdgeNodes {
 			cbs.onEdgeNodeChange(n)
 		}
+	}
+	if cbs.onCometChange != nil {
+		cbs.onCometChange()
 	}
 	f.logger.Info("restored snapshot", "raft_index", snap.RaftIndex, "domains", len(snap.Domains), "quasar_buckets", len(f.store.ListBuckets()))
 	return nil
@@ -1424,6 +1443,52 @@ func (f *FSM) applyTrustedCADelete(payload []byte) error {
 		cbs.onTrustedOriginCAsChange()
 	}
 	f.logger.Info("trusted origin ca deleted", "id", ca.Id)
+	return nil
+}
+
+func (f *FSM) applyCometProfileUpsert(payload []byte) error {
+	cbs := f.callbacks()
+	var profile pb.CometProfile
+	if err := proto.Unmarshal(payload, &profile); err != nil {
+		return fmt.Errorf("unmarshal comet profile: %w", err)
+	}
+	if profile.Name == "" {
+		return fmt.Errorf("comet profile missing name")
+	}
+	now := timestamppb.Now().AsTime().Unix()
+	if existing, ok := f.store.GetCometProfile(profile.Name); ok {
+		if profile.CreatedAt == 0 && existing.CreatedAt > 0 {
+			profile.CreatedAt = existing.CreatedAt
+		}
+	}
+	if profile.CreatedAt == 0 {
+		profile.CreatedAt = now
+	}
+	if profile.UpdatedAt == 0 {
+		profile.UpdatedAt = now
+	}
+	f.store.SetCometProfile(&profile)
+	if cbs.onCometChange != nil {
+		cbs.onCometChange()
+	}
+	f.logger.Info("comet profile updated", "name", profile.Name, "enabled", profile.Enabled, "upstreams", len(profile.UpstreamUrls))
+	return nil
+}
+
+func (f *FSM) applyCometProfileDelete(payload []byte) error {
+	cbs := f.callbacks()
+	var profile pb.CometProfile
+	if err := proto.Unmarshal(payload, &profile); err != nil {
+		return fmt.Errorf("unmarshal comet profile delete: %w", err)
+	}
+	if profile.Name == "" {
+		return fmt.Errorf("comet profile delete missing name")
+	}
+	f.store.DeleteCometProfile(profile.Name)
+	if cbs.onCometChange != nil {
+		cbs.onCometChange()
+	}
+	f.logger.Info("comet profile deleted", "name", profile.Name)
 	return nil
 }
 

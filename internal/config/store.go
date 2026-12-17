@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"google.golang.org/protobuf/proto"
 )
 
 // Store provides thread-safe read access to the in-memory config state.
@@ -41,6 +42,7 @@ type Store struct {
 	allowedPeers        map[string]*pb.AllowedPeer
 	mitigations         map[string]*pb.MitigationRule
 	trustedOriginCAs    map[string]*pb.TrustedOriginCA
+	cometProfiles       map[string]*pb.CometProfile
 	raftIndex           uint64
 }
 
@@ -68,6 +70,7 @@ func NewStore() *Store {
 		allowedPeers:      make(map[string]*pb.AllowedPeer),
 		mitigations:       make(map[string]*pb.MitigationRule),
 		trustedOriginCAs:  make(map[string]*pb.TrustedOriginCA),
+		cometProfiles:     make(map[string]*pb.CometProfile),
 	}
 }
 
@@ -1065,6 +1068,7 @@ func (s *Store) Snapshot() *pb.Snapshot {
 		AllowedPeers:        make(map[string]*pb.AllowedPeer, len(s.allowedPeers)),
 		Mitigations:         make(map[string]*pb.MitigationRule, len(s.mitigations)),
 		TrustedOriginCas:    make(map[string]*pb.TrustedOriginCA, len(s.trustedOriginCAs)),
+		CometProfiles:       make(map[string]*pb.CometProfile, len(s.cometProfiles)),
 		GlobalSettings:      s.global,
 		RaftIndex:           s.raftIndex,
 		SchemaVersion:       1,
@@ -1126,6 +1130,9 @@ func (s *Store) Snapshot() *pb.Snapshot {
 	}
 	for k, v := range s.trustedOriginCAs {
 		snap.TrustedOriginCas[k] = v
+	}
+	for k, v := range s.cometProfiles {
+		snap.CometProfiles[k] = v
 	}
 	if len(s.domainSecrets) > 0 {
 		snap.DomainSecrets = make(map[string]*pb.DomainSecretMap, len(s.domainSecrets))
@@ -1318,6 +1325,21 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 			AddedAt:           v.AddedAt,
 			AddedBy:           v.AddedBy,
 		}
+	}
+
+	s.cometProfiles = make(map[string]*pb.CometProfile, len(snap.CometProfiles))
+	for k, v := range snap.CometProfiles {
+		if v == nil {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.CometProfile)
+		if cp.Name == "" {
+			cp.Name = k
+		}
+		if cp.Name == "" {
+			continue
+		}
+		s.cometProfiles[cp.Name] = cp
 	}
 
 	s.global = snap.GlobalSettings
@@ -1582,4 +1604,49 @@ func (s *Store) DeleteTrustedOriginCA(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.trustedOriginCAs, id)
+}
+
+// GetCometProfile returns a Comet pull-through media cache profile by name.
+func (s *Store) GetCometProfile(name string) (*pb.CometProfile, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.cometProfiles[name]
+	if !ok || p == nil {
+		return nil, false
+	}
+	return proto.Clone(p).(*pb.CometProfile), true
+}
+
+// ListCometProfiles returns all Comet profiles deterministically sorted by Name.
+func (s *Store) ListCometProfiles() []*pb.CometProfile {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.CometProfile, 0, len(s.cometProfiles))
+	for _, p := range s.cometProfiles {
+		if p != nil {
+			result = append(result, proto.Clone(p).(*pb.CometProfile))
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Name < result[j].Name
+	})
+	return result
+}
+
+// SetCometProfile stores or updates a Comet profile.
+func (s *Store) SetCometProfile(p *pb.CometProfile) {
+	if p == nil || p.Name == "" {
+		return
+	}
+	cp := proto.Clone(p).(*pb.CometProfile)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cometProfiles[cp.Name] = cp
+}
+
+// DeleteCometProfile removes a Comet profile by name.
+func (s *Store) DeleteCometProfile(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.cometProfiles, name)
 }

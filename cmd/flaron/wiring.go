@@ -34,6 +34,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/cache"
 	"github.com/flaron-cdn/flaron/internal/certstore"
 	"github.com/flaron-cdn/flaron/internal/cluster"
+	"github.com/flaron-cdn/flaron/internal/comet"
 	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/dns"
@@ -57,6 +58,7 @@ var (
 	_ admin.CachePurgeFanout    = (*clusterAdminFanout)(nil)
 	_ admin.NodeDrainController = (*clusterAdminFanout)(nil)
 	_ admin.CertStoreManager    = (*certStoreManagerAdapter)(nil)
+	_ admin.CometFanout         = (*cometFanoutAdapter)(nil)
 )
 
 // resolveTriState resolves a protobuf TriState with a boolean fallback.
@@ -477,25 +479,30 @@ func syncHealthChecker(node *cluster.Node, hc *proxy.HealthChecker, logger *slog
 // setupQuasar initializes the per-node bbolt Quasar metadata store, backend
 // dispatcher, and Raft-backed control service for bucket & object administration.
 func setupQuasar(node *cluster.Node, dataDir string, secretStore *secrets.Store, logger *slog.Logger) (*quasarcontrol.Service, *bolt.DB, error) {
+	ctrl, _, db, err := setupQuasarWithDispatcher(node, dataDir, secretStore, logger)
+	return ctrl, db, err
+}
+
+func setupQuasarWithDispatcher(node *cluster.Node, dataDir string, secretStore *secrets.Store, logger *slog.Logger) (*quasarcontrol.Service, *quasarbackend.Dispatcher, *bolt.DB, error) {
 	quasarDir := filepath.Join(dataDir, "quasar")
 	if err := os.MkdirAll(quasarDir, 0o700); err != nil {
-		return nil, nil, fmt.Errorf("create quasar dir: %w", err)
+		return nil, nil, nil, fmt.Errorf("create quasar dir: %w", err)
 	}
 	dbPath := filepath.Join(quasarDir, "quasar.db")
 	db, err := bolt.Open(dbPath, 0o600, &bolt.Options{Timeout: 5 * time.Second})
 	if err != nil {
-		return nil, nil, fmt.Errorf("open quasar db: %w", err)
+		return nil, nil, nil, fmt.Errorf("open quasar db: %w", err)
 	}
 	localStore, err := quasarstore.New(db, quasarDir, logger.With("component", "quasar-store"))
 	if err != nil {
 		_ = db.Close()
-		return nil, nil, fmt.Errorf("create quasar local store: %w", err)
+		return nil, nil, nil, fmt.Errorf("create quasar local store: %w", err)
 	}
 	dispatcher := quasarbackend.NewDispatcher(node.Store(), localStore, secretStore, logger.With("component", "quasar-backend"))
 	ctrl := quasarcontrol.New(node.Store(), node, dispatcher, secretStore, logger.With("component", "quasar-control")).
 		WithLocalStore(localStore)
 	logger.Info("quasar control service enabled", "dir", quasarDir)
-	return ctrl, db, nil
+	return ctrl, dispatcher, db, nil
 }
 
 // clusterAdminFanout adapts cache.ClusterFanout to both admin.CachePurgeFanout
@@ -753,6 +760,8 @@ type adminExtraDeps struct {
 	originCATrust     *proxy.OriginCATrustStore
 	originCAFanout    admin.OriginCAFanout
 	originTLSInsecure bool
+	cometMgr          *comet.Manager
+	cometFanout       admin.CometFanout
 	clusterRL         *shield.ClusterRateCoordinator
 	isDraining        func() bool
 	localPurge        func(string)
@@ -774,6 +783,7 @@ type runtimeReloader struct {
 	healthChecker           *proxy.HealthChecker
 	shieldVerifier          *shield.OriginVerifier
 	responseCache           *cache.Cache
+	cometMgr                *comet.Manager
 	probeInjector           *dynamicProbeInjector
 	analyticsEngine         *analytics.Engine
 	acmeMgr                 *acme.Manager
@@ -790,6 +800,8 @@ type runtimeReloader struct {
 	envCacheEnabled         bool
 	envCacheMaxBytes        int64
 	envCacheMaxEntryBytes   int64
+	envCometEnabled         bool
+	envCometMaxBytes        int64
 	envSpeedProbesEnabled   bool
 	envWebrtcProbesEnabled  bool
 	envRumCollectionEnabled bool
@@ -1039,6 +1051,30 @@ func (r *runtimeReloader) applyLocalNodeLocked(n *pb.EdgeNode, applyDrain bool) 
 		r.responseCache.SetLimits(maxTotal, maxEntry)
 	}
 
+	// 3b. Comet pull-through disk media cache toggle + per-node/cluster quota.
+	if r.cometMgr != nil {
+		cometEnabled := r.envCometEnabled
+		if n != nil {
+			cometEnabled = resolveTriState(n.CometEnabled, cometEnabled)
+		}
+		r.cometMgr.SetEnabled(cometEnabled)
+
+		maxBytes := r.envCometMaxBytes
+		if g != nil && g.DefaultCometCacheMaxBytes > 0 {
+			maxBytes = g.DefaultCometCacheMaxBytes
+		}
+		var maxFiles int64
+		if n != nil {
+			if n.CometCacheMaxBytes > 0 {
+				maxBytes = n.CometCacheMaxBytes
+			}
+			if n.CometCacheMaxFiles > 0 {
+				maxFiles = n.CometCacheMaxFiles
+			}
+		}
+		r.cometMgr.SetLimits(maxBytes, maxFiles)
+	}
+
 	// 4. IPv6 egress capability gate.
 	if r.ipv6EgressCapable != nil {
 		capable := true
@@ -1106,6 +1142,7 @@ const (
 	maxInternalRLDeltaBytes       = 2 << 20 // 2 MiB
 	clusterRLPushHTTPTimeout      = 2 * time.Second
 	originCAFanoutHTTPTimeout     = 3 * time.Second
+	cometFanoutHTTPTimeout        = 3 * time.Second
 	maxInternalOriginCABodyBytes  = 4 << 20 // 4 MiB
 )
 
@@ -1700,6 +1737,245 @@ func (f *originCAFanoutAdapter) ClearRejectedOriginCA(ctx context.Context, finge
 		}(targetURL)
 	}
 	wg.Wait()
+}
+
+// syncCometStore loads all Raft-replicated Comet profiles and domain bindings
+// into cometMgr and hooks FSM updates for live reload. Returns a domain-binding
+// reload function suitable for chaining inside SetDomainConfigChangeFunc.
+func syncCometStore(node *cluster.Node, mgr *comet.Manager, logger *slog.Logger) func() {
+	if node == nil || mgr == nil {
+		return func() {}
+	}
+	syncProfiles := func() {
+		profiles := node.Store().ListCometProfiles()
+		mgr.SetProfiles(profiles)
+		if logger != nil {
+			logger.Info("synced comet profiles", "count", len(profiles))
+		}
+	}
+	syncDomains := func() {
+		domains := node.Store().ListDomains()
+		bindings := make([]comet.DomainBinding, 0)
+		for _, dc := range domains {
+			if dc == nil || strings.TrimSpace(dc.CometProfile) == "" {
+				continue
+			}
+			bindings = append(bindings, comet.DomainBinding{
+				Domain:       dc.Domain,
+				Profile:      dc.CometProfile,
+				PathPrefixes: append([]string(nil), dc.CometPathPrefixes...),
+			})
+		}
+		mgr.SetDomainBindings(bindings)
+		if logger != nil {
+			logger.Debug("synced comet domain bindings", "count", len(bindings))
+		}
+	}
+	syncProfiles()
+	syncDomains()
+	node.FSM().SetCometChangeFunc(syncProfiles)
+	return syncDomains
+}
+
+// cometFanoutAdapter implements admin.CometFanout by querying local and peer
+// Comet stats and fanning out scoped purges over internal mTLS :4648.
+type cometFanoutAdapter struct {
+	node        *cluster.Node
+	localNodeID string
+	mgr         *comet.Manager
+	httpClient  *http.Client
+	scheme      string
+}
+
+func buildCometFanout(node *cluster.Node, localNodeID string, mgr *comet.Manager, httpClient *http.Client, clusterTLS *cluster.TLSConfig) admin.CometFanout {
+	scheme := "http"
+	if clusterTLS != nil {
+		scheme = "https"
+	}
+	return &cometFanoutAdapter{
+		node:        node,
+		localNodeID: localNodeID,
+		mgr:         mgr,
+		httpClient:  httpClient,
+		scheme:      scheme,
+	}
+}
+
+func cometStatsToAdminNode(nodeID string, s comet.Stats) admin.CometNodeStats {
+	id := s.NodeID
+	if id == "" {
+		id = nodeID
+	}
+	return admin.CometNodeStats{
+		NodeID:      id,
+		Enabled:     s.Enabled,
+		Hits:        s.Hits,
+		PeerHits:    s.PeerHits,
+		Misses:      s.Misses,
+		NegHits:     s.NegHits,
+		Errors:      s.Errors,
+		BytesServed: s.BytesServed,
+		BytesSaved:  s.BytesSaved,
+		CachedFiles: s.CachedFiles,
+		CachedBytes: s.CachedBytes,
+		MaxBytes:    s.MaxBytes,
+		MaxFiles:    s.MaxFiles,
+		Evictions:   s.Evictions,
+		HitRate:     s.HitRate,
+	}
+}
+
+func (f *cometFanoutAdapter) QueryCometStats(ctx context.Context, targetNode string) ([]admin.CometNodeStats, []admin.CometPeerError) {
+	targetNode = strings.TrimSpace(targetNode)
+	queryAll := targetNode == "" || targetNode == "all"
+
+	var (
+		mu         sync.Mutex
+		nodesOut   []admin.CometNodeStats
+		peerErrors []admin.CometPeerError
+	)
+
+	if f.mgr != nil && (queryAll || targetNode == f.localNodeID) {
+		nodesOut = append(nodesOut, cometStatsToAdminNode(f.localNodeID, f.mgr.Stats()))
+	}
+
+	if f.node != nil && f.httpClient != nil && (queryAll || targetNode != f.localNodeID) {
+		peers := f.node.Store().ListEdgeNodes()
+		var wg sync.WaitGroup
+		for _, peer := range peers {
+			if peer.Id == "" || peer.Id == f.localNodeID || peer.RaftAddress == "" {
+				continue
+			}
+			if !queryAll && peer.Id != targetNode {
+				continue
+			}
+			targetURL := fmt.Sprintf("%s://%s%s", f.scheme, cluster.InternalAddrFromRaft(peer.RaftAddress), comet.InternalStatsPath)
+			wg.Add(1)
+			go func(peerID, target string) {
+				defer wg.Done()
+				reqCtx, cancel := context.WithTimeout(ctx, cometFanoutHTTPTimeout)
+				defer cancel()
+				req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target, nil)
+				if err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.CometPeerError{NodeID: peerID, Error: err.Error()})
+					mu.Unlock()
+					return
+				}
+				resp, err := f.httpClient.Do(req)
+				if err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.CometPeerError{NodeID: peerID, Error: err.Error()})
+					mu.Unlock()
+					return
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.CometPeerError{NodeID: peerID, Error: fmt.Sprintf("HTTP %d", resp.StatusCode)})
+					mu.Unlock()
+					return
+				}
+				var st comet.Stats
+				if err := json.NewDecoder(io.LimitReader(resp.Body, maxInternalOriginCABodyBytes)).Decode(&st); err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.CometPeerError{NodeID: peerID, Error: "decode response: " + err.Error()})
+					mu.Unlock()
+					return
+				}
+				mu.Lock()
+				nodesOut = append(nodesOut, cometStatsToAdminNode(peerID, st))
+				mu.Unlock()
+			}(peer.Id, targetURL)
+		}
+		wg.Wait()
+	}
+
+	sort.Slice(nodesOut, func(i, j int) bool {
+		return nodesOut[i].NodeID < nodesOut[j].NodeID
+	})
+	sort.Slice(peerErrors, func(i, j int) bool {
+		return peerErrors[i].NodeID < peerErrors[j].NodeID
+	})
+	return nodesOut, peerErrors
+}
+
+func (f *cometFanoutAdapter) PurgeComet(ctx context.Context, profile, pathPrefix string) (int64, map[string]string, error) {
+	var (
+		mu          sync.Mutex
+		totalPurged int64
+		edges       = make(map[string]string)
+	)
+
+	if f.mgr != nil {
+		n, err := f.mgr.Purge(profile, pathPrefix)
+		if err != nil {
+			edges[f.localNodeID] = "error: " + err.Error()
+		} else {
+			totalPurged += n
+			edges[f.localNodeID] = fmt.Sprintf("ok (%d)", n)
+		}
+	}
+
+	if f.node != nil && f.httpClient != nil {
+		payload, err := json.Marshal(comet.InternalPurgeRequest{
+			Profile:    profile,
+			PathPrefix: pathPrefix,
+		})
+		if err != nil {
+			return totalPurged, edges, fmt.Errorf("marshal comet purge: %w", err)
+		}
+		peers := f.node.Store().ListEdgeNodes()
+		var wg sync.WaitGroup
+		for _, peer := range peers {
+			if peer.Id == "" || peer.Id == f.localNodeID || peer.RaftAddress == "" {
+				continue
+			}
+			targetURL := fmt.Sprintf("%s://%s%s", f.scheme, cluster.InternalAddrFromRaft(peer.RaftAddress), comet.InternalPurgePath)
+			wg.Add(1)
+			go func(peerID, target string) {
+				defer wg.Done()
+				reqCtx, cancel := context.WithTimeout(ctx, cometFanoutHTTPTimeout)
+				defer cancel()
+				req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target, bytes.NewReader(payload))
+				if err != nil {
+					mu.Lock()
+					edges[peerID] = "error: " + err.Error()
+					mu.Unlock()
+					return
+				}
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := f.httpClient.Do(req)
+				if err != nil {
+					mu.Lock()
+					edges[peerID] = "error: " + err.Error()
+					mu.Unlock()
+					return
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					mu.Lock()
+					edges[peerID] = fmt.Sprintf("error: HTTP %d", resp.StatusCode)
+					mu.Unlock()
+					return
+				}
+				var out comet.InternalPurgeResponse
+				if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
+					mu.Lock()
+					edges[peerID] = "error: decode: " + err.Error()
+					mu.Unlock()
+					return
+				}
+				mu.Lock()
+				totalPurged += out.PurgedEntries
+				edges[peerID] = fmt.Sprintf("ok (%d)", out.PurgedEntries)
+				mu.Unlock()
+			}(peer.Id, targetURL)
+		}
+		wg.Wait()
+	}
+
+	return totalPurged, edges, nil
 }
 
 // startClusterRLSync periodically pushes local Shield rate-limit deltas to all

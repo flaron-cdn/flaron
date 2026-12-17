@@ -5,7 +5,7 @@
 	import { authStore } from '$lib/auth.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
-	import { joinLines, splitLinesOrCommas } from '$lib/format';
+	import { formatBytes, joinLines, splitLinesOrCommas } from '$lib/format';
 	import {
 		Badge,
 		ByteInput,
@@ -88,6 +88,7 @@
 	let geodnsHealthCheckEnabled = $state<string>('');
 	let proxyCacheEnabled = $state<string>('');
 	let probeInjectEnabled = $state<string>('');
+	let defaultCometCacheMaxBytes = $state(0);
 
 	function buildPayload(): GlobalSettings {
 		return {
@@ -112,7 +113,8 @@
 			fetch_proxy_allowed_hosts: splitLinesOrCommas(fetchProxyAllowedHostsText),
 			geodns_health_check_enabled: geodnsHealthCheckEnabled as TriState,
 			proxy_cache_enabled: proxyCacheEnabled as TriState,
-			probe_inject_enabled: probeInjectEnabled as TriState
+			probe_inject_enabled: probeInjectEnabled as TriState,
+			default_comet_cache_max_bytes: Math.max(0, Number(defaultCometCacheMaxBytes) || 0)
 		};
 	}
 
@@ -128,6 +130,7 @@
 		if (proxyCacheEnabled === 'disabled') parts.push('Cache Off');
 		if (geodnsHealthCheckEnabled === 'disabled') parts.push('GeoDNS HC Off');
 		if (probeInjectEnabled === 'disabled') parts.push('RUM Inject Off');
+		if (defaultCometCacheMaxBytes > 0) parts.push(`Comet ${formatBytes(defaultCometCacheMaxBytes)}`);
 		return parts.length > 0 ? parts.join(' · ') : 'All defaults active';
 	});
 
@@ -155,6 +158,7 @@
 		geodnsHealthCheckEnabled = s.geodns_health_check_enabled ?? '';
 		proxyCacheEnabled = s.proxy_cache_enabled ?? '';
 		probeInjectEnabled = s.probe_inject_enabled ?? '';
+		defaultCometCacheMaxBytes = s.default_comet_cache_max_bytes ?? 0;
 		initialSnapshot = JSON.stringify(buildPayload());
 	}
 
@@ -434,7 +438,7 @@
 		<!-- Edge Feature Defaults & Fetch Proxy Policy -->
 		<CollapsibleSection
 			title="Cluster Feature Defaults & Fetch Proxy"
-			subtitle="Cluster-wide kill switches for edge cache, GeoDNS health failover, RUM injection, probe hostname, and fetch proxy host allowlist."
+			subtitle="Cluster-wide kill switches for edge cache, GeoDNS health failover, RUM injection, probe hostname, fetch proxy host allowlist, and default Comet disk cache quota."
 			summary={featuresSummary}
 			bind:open={featuresOpen}
 		>
@@ -472,7 +476,7 @@
 					</div>
 				</div>
 
-				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+				<div class="grid grid-cols-1 gap-4 lg:grid-cols-3">
 					<div>
 						<label class="label" for="s-probe-host">RUM Probe Script Hostname</label>
 						<input
@@ -492,6 +496,15 @@
 						hint="0 = default ceiling. API keys and Flares can further narrow this limit."
 						disabled={!authStore.isAdmin}
 						bind:value={fetchProxyMaxResponseBytes}
+					/>
+					<ByteInput
+						id="s-comet-max"
+						label="Default Comet Disk Cache Quota (Per Node)"
+						defaultUnit="GiB"
+						allowZeroDefault
+						hint="0 = host env / default. Overridable per edge node under Edge Nodes."
+						disabled={!authStore.isAdmin}
+						bind:value={defaultCometCacheMaxBytes}
 					/>
 				</div>
 

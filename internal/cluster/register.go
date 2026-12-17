@@ -109,6 +109,10 @@ func (r RegisterRequest) MergeExistingNodeConfig(existing *pb.EdgeNode, certCN s
 		out.WebrtcProbesEnabled = existing.WebrtcProbesEnabled
 		out.RumCollectionEnabled = existing.RumCollectionEnabled
 		out.FetchProxyEnabled = existing.FetchProxyEnabled
+		out.CometCacheMaxBytes = existing.CometCacheMaxBytes
+		out.CometCacheMaxFiles = existing.CometCacheMaxFiles
+		out.CometEnabled = existing.CometEnabled
+		out.CometShieldEligible = existing.CometShieldEligible
 	}
 	return out
 }

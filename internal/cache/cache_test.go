@@ -1812,3 +1812,50 @@ func TestSingleflight_MidFlightLeaderCancelReleasesAllWaiters(t *testing.T) {
 	close(releaseOrigin)
 	<-leaderDone
 }
+
+func TestCache_SkipFuncBypassesRAMCache(t *testing.T) {
+	c := New(DefaultConfig())
+	defer c.Close()
+
+	var originCalls atomic.Int32
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originCalls.Add(1)
+		w.Header().Set("Content-Type", "image/webp")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		w.Header().Set("X-Comet-Status", "HIT")
+		_, _ = w.Write([]byte("media-bytes"))
+	})
+	h := wrapWithPipeline(c, &mockCacheChecker{}, origin)
+
+	c.SetSkipFunc(func(r *http.Request) bool {
+		return strings.HasPrefix(r.URL.Path, "/media/")
+	})
+
+	// Matching request skips RAM cache completely (no RAM store, no X-Cache-Status overwrite).
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://example.com/media/pic.webp", nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != "media-bytes" {
+			t.Fatalf("iter %d: unexpected response code=%d body=%q", i, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get(headerCacheStatus); got != "" {
+			t.Fatalf("iter %d: expected empty X-Cache-Status when skipped, got %q", i, got)
+		}
+		if got := rec.Header().Get("X-Comet-Status"); got != "HIT" {
+			t.Fatalf("iter %d: expected X-Comet-Status=HIT, got %q", i, got)
+		}
+	}
+	if originCalls.Load() != 2 {
+		t.Fatalf("expected 2 origin calls for skipped route, got %d", originCalls.Load())
+	}
+
+	// Non-matching request still caches normally in RAM.
+	recMiss := httptest.NewRecorder()
+	h.ServeHTTP(recMiss, httptest.NewRequest(http.MethodGet, "https://example.com/static/a.webp", nil))
+	recHit := httptest.NewRecorder()
+	h.ServeHTTP(recHit, httptest.NewRequest(http.MethodGet, "https://example.com/static/a.webp", nil))
+	if recMiss.Header().Get(headerCacheStatus) != statusMISS || recHit.Header().Get(headerCacheStatus) != statusHIT {
+		t.Fatalf("non-skipped route should cache normally: miss=%q hit=%q",
+			recMiss.Header().Get(headerCacheStatus), recHit.Header().Get(headerCacheStatus))
+	}
+}

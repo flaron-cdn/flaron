@@ -148,7 +148,11 @@
 	// Visual grouping: 5 Core Site-Operator tabs | 3 Developer / Edge tabs
 	let sectionTabs = $derived<SectionTabItem[]>([
 		{ id: 'routing', label: 'Routing' },
-		{ id: 'cache', label: 'Edge Cache', badge: domain?.cache_enabled ? 'ON' : undefined },
+		{
+			id: 'cache',
+			label: 'Edge Cache',
+			badge: domain?.comet_profile ? 'Comet' : domain?.cache_enabled ? 'ON' : undefined
+		},
 		{
 			id: 'shield',
 			label: 'Bot Shield',

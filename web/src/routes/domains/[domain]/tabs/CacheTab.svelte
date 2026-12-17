@@ -1,18 +1,26 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
-	import { Plus, Trash2, Save, Flame, RotateCcw } from 'lucide-svelte';
+	import { Plus, Trash2, Save, Flame, RotateCcw, HardDrive, ExternalLink, X } from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
-	import { joinLines, splitLinesOrCommas } from '$lib/format';
+	import { formatBytes, joinLines, splitLinesOrCommas } from '$lib/format';
 	import {
 		Badge,
 		CollapsibleSection,
 		DirtyGuard,
 		DurationInput,
+		FilterableSelect,
 		ToggleSwitch
 	} from '$lib/components';
-	import type { CachePathRule, CachePolicy, CachePurgeResponse, DomainConfig } from '$lib/types';
+	import type { SelectOption } from '$lib/components';
+	import type {
+		CachePathRule,
+		CachePolicy,
+		CachePurgeResponse,
+		CometProfile,
+		DomainConfig
+	} from '$lib/types';
 
 	interface Props {
 		domain: DomainConfig;
@@ -35,11 +43,56 @@
 	let swrSeconds = $state(60);
 	let bypassPrefixesText = $state('');
 	let pathRules = $state<CachePathRule[]>([]);
-	let initialSnap = $state('');
 
-	function serialize(): string {
+	// Comet pull-through media cache state
+	let cometProfiles = $state<CometProfile[]>([]);
+	let cometProfile = $state('');
+	let cometPrefixes = $state<string[]>([]);
+	let newCometPrefix = $state('');
+
+	let initialSnap = $state('');
+	let initialPolicySnap = $state('');
+
+	function normalizePrefix(raw: string): string {
+		const trimmed = raw.trim();
+		if (!trimmed) return '';
+		return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+	}
+
+	function normalizePrefixList(list: string[], pending = ''): string[] {
+		const out: string[] = [];
+		const seen = new Set<string>();
+		const combined = pending.trim() ? [...list, ...splitLinesOrCommas(pending)] : list;
+		for (const item of combined) {
+			const norm = normalizePrefix(item);
+			if (norm && !seen.has(norm)) {
+				seen.add(norm);
+				out.push(norm);
+			}
+		}
+		return out;
+	}
+
+	function addCometPrefix() {
+		const parts = splitLinesOrCommas(newCometPrefix);
+		if (parts.length === 0) return;
+		cometPrefixes = normalizePrefixList(cometPrefixes, newCometPrefix);
+		newCometPrefix = '';
+	}
+
+	function removeCometPrefix(idx: number) {
+		cometPrefixes = cometPrefixes.filter((_, i) => i !== idx);
+	}
+
+	function onCometPrefixKeydown(e: KeyboardEvent) {
+		if (e.key === 'Enter') {
+			e.preventDefault();
+			addCometPrefix();
+		}
+	}
+
+	function serializePolicy(): string {
 		return JSON.stringify({
-			cacheEnabled,
 			cacheUnauthHtml,
 			cacheUnauthJson,
 			defaultTTL: Number(defaultTTL) || 0,
@@ -53,7 +106,22 @@
 		});
 	}
 
-	function applyData(p: CachePolicy | null, enabledFlag: boolean) {
+	function serialize(): string {
+		const activeComet = cometProfile.trim();
+		return JSON.stringify({
+			cacheEnabled,
+			cometProfile: activeComet,
+			cometPrefixes: activeComet ? normalizePrefixList(cometPrefixes, newCometPrefix) : [],
+			policy: serializePolicy()
+		});
+	}
+
+	function applyData(
+		p: CachePolicy | null,
+		enabledFlag: boolean,
+		profileName: string,
+		prefixes: string[]
+	) {
 		cacheEnabled = enabledFlag;
 		cacheUnauthHtml = Boolean(p?.cache_unauth_html);
 		cacheUnauthJson = Boolean(p?.cache_unauth_json);
@@ -65,22 +133,42 @@
 			ttl_seconds: r.ttl_seconds ?? 0,
 			bypass: Boolean(r.bypass)
 		}));
+		cometProfile = profileName;
+		cometPrefixes = normalizePrefixList(prefixes);
+		newCometPrefix = '';
+		initialPolicySnap = serializePolicy();
 		initialSnap = serialize();
 	}
 
 	async function load() {
 		loading = true;
 		const domCache = Boolean(domain.cache_enabled);
+		const domCometProfile = domain.comet_profile ?? '';
+		const domCometPrefixes = domain.comet_path_prefixes ?? [];
 		try {
-			const data = await api.get<CachePolicy>(
-				`/api/v1/domains/${enc(domain.domain)}/cache-policy`
-			);
-			applyData(data, domCache);
-		} catch (err) {
-			if (err instanceof ApiError && err.status === 404) {
-				applyData(null, domCache);
+			const [policyRes, profilesRes] = await Promise.allSettled([
+				api.get<CachePolicy>(`/api/v1/domains/${enc(domain.domain)}/cache-policy`),
+				api.get<CometProfile[] | { profiles: CometProfile[] }>('/api/v1/comet/profiles')
+			]);
+
+			if (profilesRes.status === 'fulfilled') {
+				const raw = profilesRes.value;
+				cometProfiles = Array.isArray(raw) ? raw : (raw?.profiles ?? []);
 			} else {
-				toastStore.error(err instanceof ApiError ? err.message : 'Failed to load cache policy.');
+				cometProfiles = [];
+			}
+
+			if (policyRes.status === 'fulfilled') {
+				applyData(policyRes.value, domCache, domCometProfile, domCometPrefixes);
+			} else if (policyRes.reason instanceof ApiError && policyRes.reason.status === 404) {
+				applyData(null, domCache, domCometProfile, domCometPrefixes);
+			} else {
+				applyData(null, domCache, domCometProfile, domCometPrefixes);
+				toastStore.error(
+					policyRes.reason instanceof ApiError
+						? policyRes.reason.message
+						: 'Failed to load cache policy.'
+				);
 			}
 		} finally {
 			loading = false;
@@ -93,13 +181,52 @@
 
 	$effect(() => {
 		const flag = Boolean(domain.cache_enabled);
+		const prof = domain.comet_profile ?? '';
+		const prefs = domain.comet_path_prefixes ?? [];
 		untrack(() => {
 			if (!loading && !dirty) {
 				cacheEnabled = flag;
+				cometProfile = prof;
+				cometPrefixes = normalizePrefixList(prefs);
+				newCometPrefix = '';
 				initialSnap = serialize();
 			}
 		});
 	});
+
+	let cometProfileOptions = $derived.by<SelectOption[]>(() => {
+		const opts: SelectOption[] = [
+			{
+				value: '',
+				label: 'None (Disabled)',
+				description: 'Use standard RAM Edge Cache & Backend Origin'
+			}
+		];
+		let foundBound = cometProfile === '';
+		for (const p of cometProfiles) {
+			if (p.name === cometProfile) foundBound = true;
+			const upstreamSummary = `${p.upstream_urls.length} upstream${p.upstream_urls.length === 1 ? '' : 's'}${p.peer_shield_enabled ? ' · Peer Shield' : ''}`;
+			opts.push({
+				value: p.name,
+				label: p.name,
+				description: p.description ? `${p.description} (${upstreamSummary})` : upstreamSummary,
+				badge: p.enabled ? 'Active' : 'Disabled'
+			});
+		}
+		if (!foundBound && cometProfile) {
+			opts.push({
+				value: cometProfile,
+				label: cometProfile,
+				description: 'Currently bound Comet profile',
+				badge: 'Bound'
+			});
+		}
+		return opts;
+	});
+
+	let selectedCometProfile = $derived(
+		cometProfile ? (cometProfiles.find((p) => p.name === cometProfile) ?? null) : null
+	);
 
 	let dirty = $derived(!loading && initialSnap !== '' && serialize() !== initialSnap);
 
@@ -130,35 +257,69 @@
 	async function save() {
 		saving = true;
 		try {
-			if (cacheEnabled !== Boolean(domain.cache_enabled)) {
+			const nextCometProfile = cometProfile.trim();
+			const nextCometPrefixes = nextCometProfile
+				? normalizePrefixList(cometPrefixes, newCometPrefix)
+				: [];
+			const prevCacheEnabled = Boolean(domain.cache_enabled);
+			const prevCometProfile = domain.comet_profile ?? '';
+			const prevCometPrefixes = normalizePrefixList(domain.comet_path_prefixes ?? []);
+			const cacheToggleChanged = cacheEnabled !== prevCacheEnabled;
+			const cometChanged =
+				nextCometProfile !== prevCometProfile ||
+				JSON.stringify(nextCometPrefixes) !== JSON.stringify(prevCometPrefixes);
+			const domainChanged = cacheToggleChanged || cometChanged;
+			const policyChanged = serializePolicy() !== initialPolicySnap;
+
+			if (domainChanged) {
 				const updatedDom = await api.put<DomainConfig>(`/api/v1/domains/${enc(domain.domain)}`, {
 					...domain,
-					cache_enabled: cacheEnabled
+					cache_enabled: cacheEnabled,
+					comet_profile: nextCometProfile,
+					comet_path_prefixes: nextCometPrefixes
 				});
 				onDomainSaved(updatedDom);
 			}
-			const payload: CachePolicy = {
-				cache_unauth_html: cacheUnauthHtml,
-				cache_unauth_json: cacheUnauthJson,
-				default_unauth_ttl_seconds: Number(defaultTTL) || 0,
-				stale_while_revalidate_seconds: Number(swrSeconds) || 0,
-				bypass_path_prefixes: splitLinesOrCommas(bypassPrefixesText),
-				path_rules: pathRules
-					.filter((r) => r.path_prefix.trim() !== '')
-					.map((r) => ({
-						path_prefix: r.path_prefix.trim(),
-						ttl_seconds: Number(r.ttl_seconds) || 0,
-						bypass: Boolean(r.bypass)
-					}))
-			};
-			const saved = await api.put<CachePolicy>(
-				`/api/v1/domains/${enc(domain.domain)}/cache-policy`,
-				payload
-			);
-			applyData(saved, cacheEnabled);
-			toastStore.success('Edge cache settings saved.');
+
+			let savedPolicy: CachePolicy | null = null;
+			if (policyChanged) {
+				const payload: CachePolicy = {
+					cache_unauth_html: cacheUnauthHtml,
+					cache_unauth_json: cacheUnauthJson,
+					default_unauth_ttl_seconds: Number(defaultTTL) || 0,
+					stale_while_revalidate_seconds: Number(swrSeconds) || 0,
+					bypass_path_prefixes: splitLinesOrCommas(bypassPrefixesText),
+					path_rules: pathRules
+						.filter((r) => r.path_prefix.trim() !== '')
+						.map((r) => ({
+							path_prefix: r.path_prefix.trim(),
+							ttl_seconds: Number(r.ttl_seconds) || 0,
+							bypass: Boolean(r.bypass)
+						}))
+				};
+				savedPolicy = await api.put<CachePolicy>(
+					`/api/v1/domains/${enc(domain.domain)}/cache-policy`,
+					payload
+				);
+			}
+
+			if (savedPolicy) {
+				applyData(savedPolicy, cacheEnabled, nextCometProfile, nextCometPrefixes);
+			} else {
+				cometProfile = nextCometProfile;
+				cometPrefixes = nextCometPrefixes;
+				newCometPrefix = '';
+				initialPolicySnap = serializePolicy();
+				initialSnap = serialize();
+			}
+
+			if (cometChanged && !cacheToggleChanged && !policyChanged) {
+				toastStore.success('Media cache (Comet) settings saved.');
+			} else {
+				toastStore.success('Edge cache settings saved.');
+			}
 		} catch (err) {
-			toastStore.error(err instanceof ApiError ? err.message : 'Failed to save cache policy.');
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to save cache settings.');
 		} finally {
 			saving = false;
 		}
@@ -174,7 +335,7 @@
 		if (!ok) return;
 		try {
 			await api.del(`/api/v1/domains/${enc(domain.domain)}/cache-policy`);
-			applyData(null, cacheEnabled);
+			applyData(null, cacheEnabled, cometProfile, cometPrefixes);
 			toastStore.success('Cache policy reset to defaults.');
 		} catch (err) {
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to reset cache policy.');
@@ -203,6 +364,14 @@
 		}
 	}
 
+	function formatCompactTTL(seconds: number | undefined): string {
+		if (!seconds || seconds <= 0) return 'Default TTL';
+		if (seconds % 86400 === 0) return `${seconds / 86400}d`;
+		if (seconds % 3600 === 0) return `${seconds / 3600}h`;
+		if (seconds % 60 === 0) return `${seconds / 60}m`;
+		return `${seconds}s`;
+	}
+
 	let overridesSummary = $derived.by(() => {
 		const bypassCount = splitLinesOrCommas(bypassPrefixesText).length;
 		return `${bypassCount} bypass prefix${bypassCount === 1 ? '' : 'es'} · ${pathRules.length} path rule${pathRules.length === 1 ? '' : 's'} · SWR ${swrSeconds}s`;
@@ -214,10 +383,10 @@
 		<div class="card-header">
 			<div>
 				<h2 class="text-sm font-semibold" style="color: var(--text-primary);">
-					Auth-Aware Edge Cache
+					Auth-Aware Edge RAM Cache
 				</h2>
 				<p class="text-xs" style="color: var(--text-muted);">
-					Dynamic HTML &amp; JSON are cached only for logged-out visitors (never cached when Authorization, auth cookies, Set-Cookie, private, or no-store are present).
+					Fast in-memory edge cache for small HTML, JSON, and static assets for logged-out visitors (never cached when Authorization, auth cookies, Set-Cookie, private, or no-store are present).
 				</p>
 			</div>
 			<div class="flex flex-wrap items-center gap-2">
@@ -246,7 +415,7 @@
 						Cluster Cache Purge Results
 					</div>
 					<div class="flex flex-wrap gap-2">
-						{#each Object.entries(purgeResult.edges) as [edgeId, status]}
+						{#each Object.entries(purgeResult.edges) as [edgeId, status], idx (`${edgeId}__${idx}`)}
 							<Badge variant={status === 'ok' ? 'success' : 'warning'} mono>
 								{edgeId}: {status}
 							</Badge>
@@ -410,7 +579,7 @@
 
 					{#if pathRules.length > 0}
 						<div class="space-y-2">
-							{#each pathRules as rule, idx}
+							{#each pathRules as rule, idx (`${rule.path_prefix}__${idx}`)}
 								<div
 									class="grid grid-cols-1 items-end gap-2 rounded-lg border p-3 sm:grid-cols-12"
 									style="background: var(--bg-raised); border-color: var(--border);"
@@ -460,6 +629,156 @@
 				</div>
 			</div>
 		</CollapsibleSection>
+
+		<!-- Pull-Through Media Cache (Comet) -->
+		<div class="card">
+			<div class="card-header">
+				<div class="flex items-start gap-2.5">
+					<HardDrive class="mt-0.5 h-4 w-4 shrink-0" style="color: var(--accent-text);" />
+					<div>
+						<div class="flex flex-wrap items-center gap-2">
+							<h2 class="text-sm font-semibold" style="color: var(--text-primary);">
+								Pull-Through Media Cache (Comet)
+							</h2>
+							{#if cometProfile}
+								<Badge variant={selectedCometProfile?.enabled === false ? 'warning' : 'success'} mono>
+									{cometProfile}
+								</Badge>
+							{/if}
+						</div>
+						<p class="text-xs" style="color: var(--text-muted);">
+							Disk-backed pull-through CDN for large images, videos, and files with native <span class="font-mono">206 Range</span> seeking and optional peer origin-shielding. Requests matching a Comet route automatically bypass Edge RAM Cache.
+						</p>
+					</div>
+				</div>
+				<div class="flex flex-wrap items-center gap-2">
+					<a href="/comet" class="btn btn-sm btn-secondary">
+						<span>Manage in Comet</span>
+						<ExternalLink class="h-3.5 w-3.5" />
+					</a>
+					<button
+						type="button"
+						class="btn btn-sm btn-primary"
+						disabled={saving || !dirty}
+						onclick={save}
+					>
+						<Save class="h-3.5 w-3.5" />
+						<span>{saving ? 'Saving…' : 'Save'}</span>
+					</button>
+				</div>
+			</div>
+
+			<div class="card-body space-y-4">
+				<div class="max-w-lg">
+					<label class="label" for="comet-profile-select">Comet Media Cache Profile</label>
+					<FilterableSelect
+						id="comet-profile-select"
+						bind:value={cometProfile}
+						options={cometProfileOptions}
+						placeholder="Select a Comet profile…"
+					/>
+					<p class="field-hint">
+						Bind a cluster-wide Comet profile to serve large media from edge disks. Select None to disable.
+					</p>
+				</div>
+
+				{#if selectedCometProfile}
+					<div
+						class="rounded-xl border p-3.5 text-xs"
+						style="background: var(--bg-raised); border-color: {selectedCometProfile.enabled
+							? 'var(--border)'
+							: 'var(--warning-text)'};"
+					>
+						<div class="flex flex-wrap items-center gap-2">
+							<Badge variant={selectedCometProfile.enabled ? 'success' : 'warning'}>
+								{selectedCometProfile.enabled ? 'Profile Active' : 'Profile Disabled'}
+							</Badge>
+							<Badge variant="neutral" mono>
+								{selectedCometProfile.upstream_urls.length} upstream{selectedCometProfile
+									.upstream_urls.length === 1
+									? ''
+									: 's'}
+							</Badge>
+							{#if selectedCometProfile.max_age_seconds}
+								<Badge variant="neutral" mono>
+									Disk TTL {formatCompactTTL(selectedCometProfile.max_age_seconds)}
+								</Badge>
+							{/if}
+							{#if selectedCometProfile.max_object_bytes}
+								<Badge variant="neutral" mono>
+									Max {formatBytes(selectedCometProfile.max_object_bytes)}
+								</Badge>
+							{/if}
+							{#if selectedCometProfile.peer_shield_enabled}
+								<Badge variant="primary">Peer Origin-Shield</Badge>
+							{/if}
+						</div>
+						{#if selectedCometProfile.description}
+							<p class="mt-2" style="color: var(--text-secondary);">
+								{selectedCometProfile.description}
+							</p>
+						{/if}
+						{#if !selectedCometProfile.enabled}
+							<p class="mt-1.5" style="color: var(--warning-text);">
+								This Comet profile is currently disabled cluster-wide. Requests will pass through to the origin until it is enabled on the Comet page.
+							</p>
+						{/if}
+					</div>
+				{/if}
+
+				<div class="space-y-2.5 {!cometProfile ? 'opacity-55' : ''}">
+					<div>
+						<label class="label" for="comet-prefix-input">Comet Path Prefixes</label>
+						<div class="flex max-w-lg items-center gap-2">
+							<input
+								id="comet-prefix-input"
+								type="text"
+								class="input font-mono"
+								placeholder="/media/ or /uploads/"
+								disabled={!cometProfile}
+								bind:value={newCometPrefix}
+								onkeydown={onCometPrefixKeydown}
+							/>
+							<button
+								type="button"
+								class="btn btn-sm btn-secondary shrink-0"
+								disabled={!cometProfile || !newCometPrefix.trim()}
+								onclick={addCometPrefix}
+							>
+								<Plus class="h-3.5 w-3.5" />
+								<span>Add</span>
+							</button>
+						</div>
+						<p class="field-hint">
+							Leave empty to route the entire domain through Comet.
+						</p>
+					</div>
+
+					{#if cometPrefixes.length > 0}
+						<div class="flex flex-wrap gap-2">
+							{#each cometPrefixes as prefix, idx (`${prefix}__${idx}`)}
+								<span
+									class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-xs"
+									style="background: var(--bg-raised); border-color: var(--border); color: var(--text-primary);"
+								>
+									<span>{prefix}</span>
+									<button
+										type="button"
+										class="rounded-full p-0.5 transition-colors hover:bg-[var(--bg-hover)]"
+										style="color: var(--text-muted);"
+										disabled={!cometProfile}
+										aria-label="Remove prefix {prefix}"
+										onclick={() => removeCometPrefix(idx)}
+									>
+										<X class="h-3 w-3" />
+									</button>
+								</span>
+							{/each}
+						</div>
+					{/if}
+				</div>
+			</div>
+		</div>
 	{/if}
 
 	<DirtyGuard

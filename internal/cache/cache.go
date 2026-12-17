@@ -45,6 +45,7 @@ type Config struct {
 	PolicyStore       *PolicyStore
 	AuthChecker       AuthChecker
 	RevalidateTimeout time.Duration
+	SkipFunc          func(*http.Request) bool
 }
 
 // DefaultConfig returns production-safe cache defaults sized for memory-
@@ -77,6 +78,7 @@ type Cache struct {
 
 	policyStore atomic.Pointer[PolicyStore]
 	authChecker atomic.Pointer[AuthChecker]
+	skipFunc    atomic.Pointer[func(*http.Request) bool]
 	clockFn     atomic.Pointer[func() time.Time]
 
 	sf singleflight.Group
@@ -158,7 +160,22 @@ func New(cfg Config) *Cache {
 		fn := cfg.AuthChecker
 		c.authChecker.Store(&fn)
 	}
+	if cfg.SkipFunc != nil {
+		fn := cfg.SkipFunc
+		c.skipFunc.Store(&fn)
+	}
 	return c
+}
+
+// SetSkipFunc registers (or clears when nil) an optional predicate that causes
+// matching requests to skip the in-memory cache completely (e.g., routes handled
+// by the disk-backed Comet media cache).
+func (c *Cache) SetSkipFunc(fn func(*http.Request) bool) {
+	if fn == nil {
+		c.skipFunc.Store(nil)
+		return
+	}
+	c.skipFunc.Store(&fn)
 }
 
 // SetPolicyStore attaches or replaces the per-domain PolicyStore.
@@ -379,6 +396,10 @@ func (c *Cache) removeLocked(elem *list.Element) {
 // the in-memory store.
 func (c *Cache) Middleware(checker DomainCacheChecker, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if skip := c.skipFunc.Load(); skip != nil && (*skip)(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		host := normalizeDomainKey(r.Host)
 
 		if !c.GlobalEnabled() || r.Method != http.MethodGet || checker == nil || !checker.IsCacheEnabled(host) {
