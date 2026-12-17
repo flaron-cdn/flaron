@@ -53,6 +53,11 @@ enum EntryType {
   COMET_PROFILE_ADD = 41;
   COMET_PROFILE_UPDATE = 42;
   COMET_PROFILE_DELETE = 43;
+  DNS_POOL_UPSERT = 44;
+  DNS_POOL_DELETE = 45;
+  DNS_TOKEN_UPSERT = 46;
+  DNS_TOKEN_DELETE = 47;
+  DNS_ZONE_SYNC_RECORDS = 48;
 }
 
 message RaftLogEntry {
@@ -373,6 +378,131 @@ message ZoneConfig {
   uint32 default_ttl = 11;
   string default_datacenter = 12;
   GeoRoutingConfig geo_routing_override = 13;
+  bool cname_flattening = 14;
+  repeated DNSForwardRule forward_rules = 15;
+  ZoneSecondaryConfig secondary = 16;
+  ZoneTransferConfig transfer = 17;
+  ZoneDNSSECConfig dnssec = 18;
+  DNSRRLConfig rrl_override = 19;
+}
+
+message DNSForwardRule {
+  string subzone = 1;
+  repeated string upstream_servers = 2;
+  uint32 max_cache_ttl_seconds = 3;
+  bool forward_edns_ecs = 4;
+  bool pass_dnssec = 5;
+  bool enabled = 6;
+}
+
+message ZoneSecondaryConfig {
+  bool enabled = 1;
+  repeated string primary_servers = 2;
+  string tsig_name = 3;
+  string tsig_algorithm = 4;
+  string tsig_secret = 5;
+  uint32 refresh_interval_seconds = 6;
+  int64 last_sync_at = 7;
+  uint32 last_sync_serial = 8;
+  string last_sync_error = 9;
+}
+
+message ZoneTransferConfig {
+  bool enabled = 1;
+  repeated string allowed_cidrs = 2;
+  string tsig_name = 3;
+  string tsig_algorithm = 4;
+  string tsig_secret = 5;
+}
+
+message ZoneDNSSECConfig {
+  bool enabled = 1;
+  string algorithm = 2;
+  bool nsec3_enabled = 3;
+  uint32 ksk_key_tag = 4;
+  uint32 zsk_key_tag = 5;
+  string ksk_dnskey = 6;
+  string zsk_dnskey = 7;
+  bytes ksk_private_pem = 8;
+  bytes zsk_private_pem = 9;
+  bytes nsec3_salt = 10;
+  int64 rotated_at = 11;
+}
+
+message DNSRRLConfig {
+  TriState enabled = 1;
+  uint32 responses_per_second = 2;
+  uint32 errors_per_second = 3;
+  uint32 window_seconds = 4;
+  uint32 slip_ratio = 5;
+  uint32 ipv4_prefix_len = 6;
+  uint32 ipv6_prefix_len = 7;
+  repeated string exempt_cidrs = 8;
+}
+
+enum DNSPoolStrategy {
+  DNS_POOL_STRATEGY_UNSPECIFIED = 0;
+  DNS_POOL_WEIGHTED = 1;
+  DNS_POOL_FAILOVER = 2;
+  DNS_POOL_GEO_PROXIMITY = 3;
+}
+
+message DNSPoolEndpoint {
+  string id = 1;
+  string address = 2;
+  uint32 weight = 3;
+  uint32 priority = 4;
+  string region = 5;
+  double lat = 6;
+  double lon = 7;
+  bool enabled = 8;
+}
+
+message DNSPoolHealthCheck {
+  string protocol = 1;
+  string path = 2;
+  uint32 port = 3;
+  string host_header = 4;
+  uint32 expected_status = 5;
+  uint32 interval_seconds = 6;
+  uint32 timeout_seconds = 7;
+  uint32 failure_threshold = 8;
+  OriginTLSVerifyMode tls_verify_mode = 9;
+}
+
+message DNSPool {
+  string name = 1;
+  string description = 2;
+  DNSPoolStrategy strategy = 3;
+  repeated DNSPoolEndpoint endpoints = 4;
+  DNSPoolHealthCheck health_check = 5;
+  repeated string fallback_addresses = 6;
+  int64 created_at = 7;
+  int64 updated_at = 8;
+}
+
+message DNSToken {
+  string id = 1;
+  string name = 2;
+  string zone = 3;
+  repeated string allowed_names = 4;
+  repeated string allowed_types = 5;
+  string token_hash = 6;
+  string tsig_key_name = 7;
+  string tsig_algorithm = 8;
+  string tsig_secret = 9;
+  bool enabled = 10;
+  int64 created_at = 11;
+  int64 last_used_at = 12;
+  string last_ip = 13;
+}
+
+message DNSZoneSyncPayload {
+  string zone = 1;
+  uint32 serial = 2;
+  repeated DNSRecord records = 3;
+  int64 synced_at = 4;
+  string sync_error = 5;
 }
 
 message NameserverGroup {
@@ -390,6 +520,14 @@ enum DNSRecordType {
   SRV = 6;
   NS = 7;
   DYNA = 8;
+  ALIAS = 9;
+  CAA = 10;
+  HTTPS = 11;
+  SVCB = 12;
+  PTR = 13;
+  TLSA = 14;
+  SSHFP = 15;
+  POOL = 16;
 }
 
 message DNSRecord {
@@ -402,7 +540,36 @@ message DNSRecord {
     MXRecord mx = 6;
     SRVRecord srv = 7;
     DYNARecord dyna = 8;
+    CAARecord caa = 9;
+    SVCBRecord svcb = 10;
+    TLSARecord tlsa = 11;
+    SSHFPRecord sshfp = 12;
   }
+}
+
+message CAARecord {
+  uint32 flags = 1;
+  string tag = 2;
+  string value = 3;
+}
+
+message SVCBRecord {
+  uint32 priority = 1;
+  string target = 2;
+  map<string, string> params = 3;
+}
+
+message TLSARecord {
+  uint32 usage = 1;
+  uint32 selector = 2;
+  uint32 matching_type = 3;
+  string certificate = 4;
+}
+
+message SSHFPRecord {
+  uint32 algorithm = 1;
+  uint32 fp_type = 2;
+  string fingerprint = 3;
 }
 
 // DNSRecordUpdate atomically replaces a single matching record in an RRset
@@ -580,6 +747,7 @@ message GlobalSettings {
   TriState proxy_cache_enabled = 22;
   TriState probe_inject_enabled = 23;
   int64 default_comet_cache_max_bytes = 24;
+  DNSRRLConfig dns_rrl = 25;
 }
 
 // --- Aurora Rules Engine ---
@@ -939,4 +1107,6 @@ message Snapshot {
   map<string, MitigationRule> mitigations = 25;
   map<string, TrustedOriginCA> trusted_origin_cas = 26;
   map<string, CometProfile> comet_profiles = 27;
+  map<string, DNSPool> dns_pools = 28;
+  map<string, DNSToken> dns_tokens = 29;
 }

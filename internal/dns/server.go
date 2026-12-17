@@ -25,19 +25,27 @@ type Server struct {
 }
 
 func NewServer(addr string, handler *Handler, logger *slog.Logger) *Server {
+	var tsigProvider dns.TsigProvider
+	if handler != nil {
+		tsigProvider = handler.TSIGProvider()
+	}
 	return &Server{
 		udp: &dns.Server{
-			Addr:         addr,
-			Net:          "udp",
-			Handler:      handler,
-			UDPSize:      defaultDNSUDPSize,
-			ReadTimeout:  defaultDNSReadTimeout,
-			WriteTimeout: defaultDNSWriteTimeout,
+			Addr:          addr,
+			Net:           "udp",
+			Handler:       handler,
+			TsigProvider:  tsigProvider,
+			MsgAcceptFunc: serverMsgAcceptFunc,
+			UDPSize:       defaultDNSUDPSize,
+			ReadTimeout:   defaultDNSReadTimeout,
+			WriteTimeout:  defaultDNSWriteTimeout,
 		},
 		tcp: &dns.Server{
 			Addr:          addr,
 			Net:           "tcp",
 			Handler:       handler,
+			TsigProvider:  tsigProvider,
+			MsgAcceptFunc: serverMsgAcceptFunc,
 			ReadTimeout:   defaultDNSReadTimeout,
 			WriteTimeout:  defaultDNSWriteTimeout,
 			IdleTimeout:   func() time.Duration { return defaultDNSIdleTimeout },
@@ -45,6 +53,23 @@ func NewServer(addr string, handler *Handler, logger *slog.Logger) *Server {
 		},
 		logger: logger,
 	}
+}
+
+// serverMsgAcceptFunc extends dns.DefaultMsgAcceptFunc to accept bounded
+// RFC 2136 dynamic UPDATE packets (OpcodeUpdate) while keeping strict section
+// limits on QUERY and NOTIFY packets.
+func serverMsgAcceptFunc(dh dns.Header) dns.MsgAcceptAction {
+	if isResponse := dh.Bits&(1<<15) != 0; isResponse {
+		return dns.MsgIgnore
+	}
+	opcode := int(dh.Bits>>11) & 0xF
+	if opcode == dns.OpcodeUpdate {
+		if dh.Qdcount != 1 || dh.Ancount > 32 || dh.Nscount > 64 || dh.Arcount > 16 {
+			return dns.MsgReject
+		}
+		return dns.MsgAccept
+	}
+	return dns.DefaultMsgAcceptFunc(dh)
 }
 
 // Start runs UDP and TCP DNS servers until ctx is cancelled.

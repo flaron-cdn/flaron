@@ -1,4 +1,4 @@
-// Complete TypeScript contracts matching Flaron Admin REST API & SSE (#120, #322, #379)
+// Complete TypeScript contracts matching Flaron Admin REST API & SSE (#120, #322, #379, #453)
 
 export type TriState = '' | 'enabled' | 'disabled';
 export type OriginTLSVerifyMode = '' | 'strict' | 'permissive_warn' | 'insecure';
@@ -381,6 +381,218 @@ export interface OriginServer {
 }
 
 // --- DNS, Nameservers & GeoRouting ---
+export type DNSRecordType =
+	| 'A'
+	| 'AAAA'
+	| 'CNAME'
+	| 'MX'
+	| 'TXT'
+	| 'SRV'
+	| 'NS'
+	| 'DYNA'
+	| 'ALIAS'
+	| 'CAA'
+	| 'HTTPS'
+	| 'SVCB'
+	| 'PTR'
+	| 'TLSA'
+	| 'SSHFP'
+	| 'POOL';
+
+export type TSIGAlgorithm = 'hmac-sha256' | 'hmac-sha512' | 'hmac-sha384' | 'hmac-sha1' | string;
+
+export interface CAARecordData {
+	flags: number;
+	tag: 'issue' | 'issuewild' | 'iodef' | 'contactemail' | 'contactphone' | string;
+	value: string;
+}
+
+export interface SVCBRecordData {
+	priority: number;
+	target: string;
+	params?: Record<string, string>;
+}
+
+export interface TLSARecordData {
+	usage: number;
+	selector: number;
+	matching_type: number;
+	certificate: string;
+}
+
+export interface SSHFPRecordData {
+	algorithm: number;
+	fp_type: number;
+	fingerprint: string;
+}
+
+export interface DNSForwardRule {
+	subzone: string;
+	upstream_servers: string[];
+	max_cache_ttl_seconds?: number;
+	forward_edns_ecs?: boolean;
+	pass_dnssec?: boolean;
+	enabled: boolean;
+}
+
+export interface ZoneSecondaryConfig {
+	enabled: boolean;
+	primary_servers: string[];
+	tsig_name?: string;
+	tsig_algorithm?: TSIGAlgorithm;
+	tsig_secret?: string;
+	clear_tsig_secret?: boolean;
+	has_tsig_secret?: boolean;
+	refresh_interval_seconds?: number;
+	last_sync_at?: string;
+	last_sync_serial?: number;
+	last_sync_error?: string;
+}
+
+export interface ZoneTransferConfig {
+	enabled: boolean;
+	allowed_cidrs: string[];
+	tsig_name?: string;
+	tsig_algorithm?: TSIGAlgorithm;
+	tsig_secret?: string;
+	clear_tsig_secret?: boolean;
+	has_tsig_secret?: boolean;
+}
+
+export interface DNSRRLConfig {
+	enabled: TriState;
+	responses_per_second?: number;
+	errors_per_second?: number;
+	window_seconds?: number;
+	slip_ratio?: number;
+	ipv4_prefix_len?: number;
+	ipv6_prefix_len?: number;
+	exempt_cidrs?: string[];
+}
+
+export interface DNSRRLNodeStats {
+	node_id?: string;
+	enabled?: boolean;
+	dropped: number;
+	slipped: number;
+	allowed: number;
+	error?: string;
+}
+
+export interface DNSRRLPeerError {
+	node_id: string;
+	error: string;
+}
+
+export interface DNSRRLStats {
+	node: string;
+	totals: {
+		dropped: number;
+		slipped: number;
+		allowed: number;
+	};
+	nodes?: DNSRRLNodeStats[];
+	peer_errors?: DNSRRLPeerError[];
+}
+
+export interface ZoneSyncResponse {
+	status: string;
+	zone: string;
+	serial: number;
+	record_count: number;
+}
+
+export interface DNSSECDSRecord {
+	key_tag: number;
+	algorithm: number;
+	digest_type: number;
+	digest: string;
+	rr: string;
+}
+
+export interface ZoneDNSSECConfig {
+	zone: string;
+	enabled: boolean;
+	algorithm: 'ECDSAP256SHA256' | 'ED25519' | string;
+	nsec3_enabled: boolean;
+	ksk_key_tag?: number;
+	zsk_key_tag?: number;
+	ksk_dnskey?: string;
+	zsk_dnskey?: string;
+	ds_records?: DNSSECDSRecord[];
+	rotated_at?: string;
+}
+
+export interface DNSToken {
+	id: string;
+	name: string;
+	zone: string;
+	allowed_names: string[];
+	allowed_types: string[];
+	has_tsig: boolean;
+	tsig_key_name?: string;
+	tsig_algorithm?: TSIGAlgorithm;
+	enabled: boolean;
+	created_at?: string;
+	last_used_at?: string;
+	last_ip?: string;
+	plaintext_token?: string;
+	plaintext_tsig_secret?: string;
+}
+
+export type DNSPoolStrategy = 'WEIGHTED' | 'FAILOVER' | 'GEO_PROXIMITY' | string;
+
+export interface DNSPoolEndpoint {
+	id: string;
+	address: string;
+	weight?: number;
+	priority?: number;
+	region?: string;
+	lat?: number;
+	lon?: number;
+	enabled: boolean;
+}
+
+export interface DNSPoolHealthCheck {
+	protocol: '' | 'http' | 'https' | 'tcp' | string;
+	path?: string;
+	port?: number;
+	host_header?: string;
+	expected_status?: number;
+	interval_seconds?: number;
+	timeout_seconds?: number;
+	failure_threshold?: number;
+	tls_verify_mode?: OriginTLSVerifyMode;
+}
+
+export interface DNSPoolEndpointHealth {
+	id: string;
+	address: string;
+	healthy: boolean;
+	latency_ms?: number;
+	last_checked?: string;
+	last_error?: string;
+}
+
+export interface DNSPoolHealth {
+	healthy_count: number;
+	total_count: number;
+	endpoints: DNSPoolEndpointHealth[];
+}
+
+export interface DNSPool {
+	name: string;
+	description?: string;
+	strategy: DNSPoolStrategy;
+	endpoints: DNSPoolEndpoint[];
+	health_check?: DNSPoolHealthCheck | null;
+	fallback_addresses?: string[];
+	used_by?: string[];
+	health?: DNSPoolHealth | null;
+	created_at?: string;
+	updated_at?: string;
+}
+
 export interface DNSZone {
 	zone: string;
 	primary_ns?: string;
@@ -395,6 +607,12 @@ export interface DNSZone {
 	default_ttl?: number;
 	default_datacenter?: string;
 	geo_routing_override?: GeoRoutingConfig | null;
+	cname_flattening?: boolean;
+	forward_rules?: DNSForwardRule[];
+	secondary?: ZoneSecondaryConfig | null;
+	transfer?: ZoneTransferConfig | null;
+	rrl_override?: DNSRRLConfig | null;
+	dnssec_enabled?: boolean;
 }
 
 export interface GeoTarget {
@@ -413,7 +631,7 @@ export interface DNSRecord {
 	id?: string;
 	zone?: string;
 	name: string;
-	type: 'A' | 'AAAA' | 'CNAME' | 'MX' | 'TXT' | 'SRV' | 'NS' | 'DYNA' | string;
+	type: DNSRecordType | string;
 	ttl: number;
 	value?: string;
 	priority?: number;
@@ -422,6 +640,10 @@ export interface DNSRecord {
 	port?: number;
 	target?: string;
 	dyna?: DYNARecord;
+	caa?: CAARecordData;
+	svcb?: SVCBRecordData;
+	tlsa?: TLSARecordData;
+	sshfp?: SSHFPRecordData;
 	auto_managed?: boolean;
 }
 
@@ -768,6 +990,7 @@ export interface GlobalSettings {
 	proxy_cache_enabled?: TriState;
 	probe_inject_enabled?: TriState;
 	default_comet_cache_max_bytes?: number;
+	dns_rrl?: DNSRRLConfig | null;
 }
 
 export interface AdminUser {

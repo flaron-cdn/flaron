@@ -23,6 +23,7 @@
 
 	let dnsTabs = $derived<SectionTabItem[]>([
 		{ id: 'zones', label: 'DNS Zones', href: '/dns' },
+		{ id: 'pools', label: 'Failover Pools', href: '/dns/pools' },
 		{
 			id: 'nameservers',
 			label: 'Nameserver Groups',

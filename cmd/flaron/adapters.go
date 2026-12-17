@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
+	"fmt"
 	"log/slog"
 	"math"
 	"net"
@@ -9,6 +11,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/flaron-cdn/flaron/internal/acme"
 	"github.com/flaron-cdn/flaron/internal/admin"
@@ -312,6 +316,9 @@ var (
 	_ aurora.GeoResolver            = (*auroraGeoAdapter)(nil)
 	_ corona.EdgeRegistry           = (*coronaEdgeRegistry)(nil)
 	_ comet.PeerResolver            = (*cometPeerResolver)(nil)
+	_ admin.DNSPoolHealthProvider   = (*dnsPoolHealthAdapter)(nil)
+	_ admin.DNSSecondarySyncer      = (*dns.SecondarySyncer)(nil)
+	_ dns.RecordMutator             = (*raftDNSRecordMutator)(nil)
 )
 
 // storeRenewalLockReader adapts config.Store to acme.RenewalLockReader.
@@ -597,6 +604,106 @@ func (r *coronaEdgeRegistry) GetEdgeNodeAddr(id string) (string, bool) {
 		return "[" + node.PublicIpv6 + "]:443", true
 	}
 	return "", false
+}
+
+// dnsPoolHealthAdapter adapts dns.PoolHealthMonitor to admin.DNSPoolHealthProvider.
+type dnsPoolHealthAdapter struct {
+	mon *dns.PoolHealthMonitor
+}
+
+func (a *dnsPoolHealthAdapter) PoolHealth(name string) admin.DNSPoolHealthDTO {
+	if a == nil || a.mon == nil {
+		return admin.DNSPoolHealthDTO{Endpoints: []admin.DNSPoolEndpointHealthDTO{}}
+	}
+	summary := a.mon.GetPoolHealth(name)
+	if summary == nil {
+		return admin.DNSPoolHealthDTO{Endpoints: []admin.DNSPoolEndpointHealthDTO{}}
+	}
+	out := admin.DNSPoolHealthDTO{
+		HealthyCount: summary.HealthyCount,
+		TotalCount:   summary.TotalCount,
+		Endpoints:    make([]admin.DNSPoolEndpointHealthDTO, 0, len(summary.Endpoints)),
+	}
+	for _, ep := range summary.Endpoints {
+		dto := admin.DNSPoolEndpointHealthDTO{
+			ID:        ep.ID,
+			Address:   ep.Address,
+			Healthy:   ep.Healthy,
+			LatencyMS: ep.LatencyMs,
+			LastError: ep.LastError,
+		}
+		if !ep.LastChecked.IsZero() {
+			dto.LastChecked = ep.LastChecked.UTC().Format(time.RFC3339)
+		}
+		out.Endpoints = append(out.Endpoints, dto)
+	}
+	return out
+}
+
+// raftDNSRecordMutator adapts cluster.Node to dns.RecordMutator for RFC 2136
+// TSIG-authenticated UPDATE requests on port 53.
+type raftDNSRecordMutator struct {
+	node   *cluster.Node
+	logger *slog.Logger
+}
+
+func (m *raftDNSRecordMutator) ApplyRecordUpsert(_ context.Context, rec *pb.DNSRecord) error {
+	if m == nil || m.node == nil {
+		return fmt.Errorf("cluster node not initialized")
+	}
+	payload, err := proto.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("marshal dns record: %w", err)
+	}
+	return m.node.Apply(&pb.RaftLogEntry{
+		Type:    pb.EntryType_DNS_RECORD_CHANGE,
+		Payload: payload,
+	}, 10*time.Second)
+}
+
+func (m *raftDNSRecordMutator) ApplyRecordDelete(_ context.Context, rec *pb.DNSRecord) error {
+	if m == nil || m.node == nil {
+		return fmt.Errorf("cluster node not initialized")
+	}
+	entryType := pb.EntryType_DNS_RECORD_CHANGE
+	if rec != nil && rec.Rdata != nil {
+		entryType = pb.EntryType_DNS_RECORD_DELETE_EXACT
+	}
+	payload, err := proto.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("marshal dns record delete: %w", err)
+	}
+	return m.node.Apply(&pb.RaftLogEntry{
+		Type:    entryType,
+		Payload: payload,
+	}, 10*time.Second)
+}
+
+func (m *raftDNSRecordMutator) RecordTokenUsage(_ context.Context, tokenID, clientIP string) {
+	if m == nil || m.node == nil || tokenID == "" {
+		return
+	}
+	go func() {
+		if !m.node.IsLeader() {
+			return
+		}
+		tok, ok := m.node.Store().GetDNSToken(tokenID)
+		if !ok || tok == nil {
+			return
+		}
+		tok.LastUsedAt = time.Now().UTC().Unix()
+		tok.LastIp = clientIP
+		payload, err := proto.Marshal(tok)
+		if err != nil {
+			return
+		}
+		if err := m.node.Apply(&pb.RaftLogEntry{
+			Type:    pb.EntryType_DNS_TOKEN_UPSERT,
+			Payload: payload,
+		}, 3*time.Second); err != nil && m.logger != nil {
+			m.logger.Debug("dns token usage update skipped", "token_id", tokenID, "error", err)
+		}
+	}()
 }
 
 // cometPeerResolver adapts config.Store edge nodes to comet.PeerResolver for

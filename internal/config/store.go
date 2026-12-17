@@ -44,6 +44,8 @@ type Store struct {
 	mitigations         map[string]*pb.MitigationRule
 	trustedOriginCAs    map[string]*pb.TrustedOriginCA
 	cometProfiles       map[string]*pb.CometProfile
+	dnsPools            map[string]*pb.DNSPool
+	dnsTokens           map[string]*pb.DNSToken
 	raftIndex           uint64
 }
 
@@ -72,6 +74,8 @@ func NewStore() *Store {
 		mitigations:       make(map[string]*pb.MitigationRule),
 		trustedOriginCAs:  make(map[string]*pb.TrustedOriginCA),
 		cometProfiles:     make(map[string]*pb.CometProfile),
+		dnsPools:          make(map[string]*pb.DNSPool),
+		dnsTokens:         make(map[string]*pb.DNSToken),
 	}
 }
 
@@ -530,6 +534,51 @@ func (s *Store) DeleteDNSRecordsForZone(zone string) {
 	delete(s.dnsZoneENTs, z)
 }
 
+// ReplaceDNSRecordsForZone atomically replaces all DNS records in a zone
+// (used for inbound secondary AXFR/IXFR syncs) and rebuilds its owner/ENT index.
+func (s *Store) ReplaceDNSRecordsForZone(zone string, records []*pb.DNSRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	z := strings.ToLower(zone)
+	for key, recs := range s.dnsRecords {
+		if len(recs) > 0 && strings.EqualFold(recs[0].Zone, zone) {
+			delete(s.dnsRecords, key)
+		}
+	}
+	delete(s.dnsZoneOwners, z)
+	delete(s.dnsZoneENTs, z)
+
+	for _, raw := range records {
+		if raw == nil {
+			continue
+		}
+		r := proto.Clone(raw).(*pb.DNSRecord)
+		if r.Zone == "" {
+			r.Zone = zone
+		}
+		key := dnsRecordKey(r.Zone, r.Name, r.Type)
+		switch r.Type {
+		case pb.DNSRecordType_CNAME, pb.DNSRecordType_DYNA, pb.DNSRecordType_POOL:
+			s.dnsRecords[key] = []*pb.DNSRecord{r}
+		default:
+			existing := s.dnsRecords[key]
+			rdataKey := dnsRecordRdataKey(r)
+			replaced := false
+			for i, cur := range existing {
+				if dnsRecordRdataKey(cur) == rdataKey {
+					existing[i] = r
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				s.dnsRecords[key] = append(existing, r)
+			}
+		}
+		s.indexDNSOwnerLocked(r.Zone, r.Name)
+	}
+}
+
 func (s *Store) indexDNSOwnerLocked(zone, name string) {
 	z := strings.ToLower(zone)
 	n := strings.ToLower(name)
@@ -583,7 +632,7 @@ func (s *Store) SetDNSRecord(r *pb.DNSRecord) {
 
 	// Single-valued RRsets always replace the existing entry.
 	switch r.Type {
-	case pb.DNSRecordType_CNAME, pb.DNSRecordType_DYNA:
+	case pb.DNSRecordType_CNAME, pb.DNSRecordType_DYNA, pb.DNSRecordType_POOL:
 		s.dnsRecords[key] = []*pb.DNSRecord{r}
 		s.indexDNSOwnerLocked(r.Zone, r.Name)
 		return
@@ -632,7 +681,7 @@ func (s *Store) DeleteDNSRecordExact(r *pb.DNSRecord) bool {
 		return false
 	}
 
-	if r.Type == pb.DNSRecordType_CNAME || r.Type == pb.DNSRecordType_DYNA {
+	if r.Type == pb.DNSRecordType_CNAME || r.Type == pb.DNSRecordType_DYNA || r.Type == pb.DNSRecordType_POOL {
 		delete(s.dnsRecords, key)
 		s.rebuildZoneOwnerIndexLocked(r.Zone)
 		return true
@@ -675,7 +724,7 @@ func (s *Store) UpdateDNSRecordExact(oldRec, newRec *pb.DNSRecord) bool {
 		oldKey := dnsRecordKey(oldRec.Zone, oldRec.Name, oldRec.Type)
 		existing := s.dnsRecords[oldKey]
 		if len(existing) > 0 {
-			if oldRec.Type == pb.DNSRecordType_CNAME || oldRec.Type == pb.DNSRecordType_DYNA {
+			if oldRec.Type == pb.DNSRecordType_CNAME || oldRec.Type == pb.DNSRecordType_DYNA || oldRec.Type == pb.DNSRecordType_POOL {
 				delete(s.dnsRecords, oldKey)
 				found = true
 			} else {
@@ -701,7 +750,7 @@ func (s *Store) UpdateDNSRecordExact(oldRec, newRec *pb.DNSRecord) bool {
 
 	newKey := dnsRecordKey(newRec.Zone, newRec.Name, newRec.Type)
 	switch newRec.Type {
-	case pb.DNSRecordType_CNAME, pb.DNSRecordType_DYNA:
+	case pb.DNSRecordType_CNAME, pb.DNSRecordType_DYNA, pb.DNSRecordType_POOL:
 		s.dnsRecords[newKey] = []*pb.DNSRecord{newRec}
 		if oldRec != nil {
 			s.rebuildZoneOwnerIndexLocked(oldRec.Zone)
@@ -1101,6 +1150,8 @@ func (s *Store) Snapshot() *pb.Snapshot {
 		Mitigations:         make(map[string]*pb.MitigationRule, len(s.mitigations)),
 		TrustedOriginCas:    make(map[string]*pb.TrustedOriginCA, len(s.trustedOriginCAs)),
 		CometProfiles:       make(map[string]*pb.CometProfile, len(s.cometProfiles)),
+		DnsPools:            make(map[string]*pb.DNSPool, len(s.dnsPools)),
+		DnsTokens:           make(map[string]*pb.DNSToken, len(s.dnsTokens)),
 		GlobalSettings:      s.global,
 		RaftIndex:           s.raftIndex,
 		SchemaVersion:       1,
@@ -1165,6 +1216,12 @@ func (s *Store) Snapshot() *pb.Snapshot {
 	}
 	for k, v := range s.cometProfiles {
 		snap.CometProfiles[k] = v
+	}
+	for k, v := range s.dnsPools {
+		snap.DnsPools[k] = v
+	}
+	for k, v := range s.dnsTokens {
+		snap.DnsTokens[k] = v
 	}
 	if len(s.domainSecrets) > 0 {
 		snap.DomainSecrets = make(map[string]*pb.DomainSecretMap, len(s.domainSecrets))
@@ -1374,6 +1431,36 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 		s.cometProfiles[cp.Name] = cp
 	}
 
+	s.dnsPools = make(map[string]*pb.DNSPool, len(snap.DnsPools))
+	for k, v := range snap.DnsPools {
+		if v == nil {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.DNSPool)
+		if cp.Name == "" {
+			cp.Name = k
+		}
+		if cp.Name == "" {
+			continue
+		}
+		s.dnsPools[cp.Name] = cp
+	}
+
+	s.dnsTokens = make(map[string]*pb.DNSToken, len(snap.DnsTokens))
+	for k, v := range snap.DnsTokens {
+		if v == nil {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.DNSToken)
+		if cp.Id == "" {
+			cp.Id = k
+		}
+		if cp.Id == "" {
+			continue
+		}
+		s.dnsTokens[cp.Id] = cp
+	}
+
 	s.global = snap.GlobalSettings
 	s.raftIndex = snap.RaftIndex
 }
@@ -1398,6 +1485,30 @@ func dnsRecordRdataKey(r *pb.DNSRecord) string {
 		return fmt.Sprintf("srv:%d:%d:%d:%s", srv.Priority, srv.Weight, srv.Port, strings.ToLower(strings.TrimSuffix(srv.Target, ".")))
 	case r.GetDyna() != nil:
 		return "dyna"
+	case r.GetCaa() != nil:
+		caa := r.GetCaa()
+		return fmt.Sprintf("caa:%d:%s:%s", caa.Flags, strings.ToLower(caa.Tag), caa.Value)
+	case r.GetSvcb() != nil:
+		svcb := r.GetSvcb()
+		var paramParts []string
+		if len(svcb.Params) > 0 {
+			keys := make([]string, 0, len(svcb.Params))
+			for k := range svcb.Params {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			paramParts = make([]string, 0, len(keys))
+			for _, k := range keys {
+				paramParts = append(paramParts, strings.ToLower(k)+"="+svcb.Params[k])
+			}
+		}
+		return fmt.Sprintf("svcb:%d:%s:%s", svcb.Priority, strings.ToLower(strings.TrimSuffix(svcb.Target, ".")), strings.Join(paramParts, ","))
+	case r.GetTlsa() != nil:
+		tlsa := r.GetTlsa()
+		return fmt.Sprintf("tlsa:%d:%d:%d:%s", tlsa.Usage, tlsa.Selector, tlsa.MatchingType, strings.ToLower(tlsa.Certificate))
+	case r.GetSshfp() != nil:
+		sshfp := r.GetSshfp()
+		return fmt.Sprintf("sshfp:%d:%d:%s", sshfp.Algorithm, sshfp.FpType, strings.ToLower(sshfp.Fingerprint))
 	default:
 		return "v:" + r.GetValue()
 	}
@@ -1681,4 +1792,153 @@ func (s *Store) DeleteCometProfile(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.cometProfiles, name)
+}
+
+// GetDNSPool returns a DNS failover/weighted pool by name.
+func (s *Store) GetDNSPool(name string) (*pb.DNSPool, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.dnsPools[name]
+	if !ok || p == nil {
+		return nil, false
+	}
+	return proto.Clone(p).(*pb.DNSPool), true
+}
+
+// ListDNSPools returns all DNS pools sorted deterministically by Name.
+func (s *Store) ListDNSPools() []*pb.DNSPool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.DNSPool, 0, len(s.dnsPools))
+	for _, p := range s.dnsPools {
+		if p != nil {
+			result = append(result, proto.Clone(p).(*pb.DNSPool))
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Name < result[j].Name
+	})
+	return result
+}
+
+// SetDNSPool stores or updates a DNS pool.
+func (s *Store) SetDNSPool(p *pb.DNSPool) {
+	if p == nil || p.Name == "" {
+		return
+	}
+	cp := proto.Clone(p).(*pb.DNSPool)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dnsPools[cp.Name] = cp
+}
+
+// DeleteDNSPool removes a DNS pool by name.
+func (s *Store) DeleteDNSPool(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.dnsPools, name)
+}
+
+// GetDNSToken returns a scoped DDNS/ACME token by ID.
+func (s *Store) GetDNSToken(id string) (*pb.DNSToken, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	t, ok := s.dnsTokens[id]
+	if !ok || t == nil {
+		return nil, false
+	}
+	return proto.Clone(t).(*pb.DNSToken), true
+}
+
+// GetDNSTokenByHash looks up a DNSToken by its SHA-256 hex token hash.
+func (s *Store) GetDNSTokenByHash(tokenHash string) (*pb.DNSToken, bool) {
+	if tokenHash == "" {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, t := range s.dnsTokens {
+		if t != nil && t.TokenHash == tokenHash {
+			return proto.Clone(t).(*pb.DNSToken), true
+		}
+	}
+	return nil, false
+}
+
+// GetDNSTokenByTSIGName looks up a DNSToken by its RFC 2136 TSIG key name
+// (case-insensitive, ignoring trailing dot).
+func (s *Store) GetDNSTokenByTSIGName(keyName string) (*pb.DNSToken, bool) {
+	norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(keyName), "."))
+	if norm == "" {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, t := range s.dnsTokens {
+		if t != nil && t.TsigKeyName != "" &&
+			strings.ToLower(strings.TrimSuffix(strings.TrimSpace(t.TsigKeyName), ".")) == norm {
+			return proto.Clone(t).(*pb.DNSToken), true
+		}
+	}
+	return nil, false
+}
+
+// ListDNSTokens returns all DNSTokens sorted by Zone, Name, ID.
+func (s *Store) ListDNSTokens() []*pb.DNSToken {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.DNSToken, 0, len(s.dnsTokens))
+	for _, t := range s.dnsTokens {
+		if t != nil {
+			result = append(result, proto.Clone(t).(*pb.DNSToken))
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Zone != result[j].Zone {
+			return result[i].Zone < result[j].Zone
+		}
+		if result[i].Name != result[j].Name {
+			return result[i].Name < result[j].Name
+		}
+		return result[i].Id < result[j].Id
+	})
+	return result
+}
+
+// ListDNSTokensForZone returns all DNSTokens belonging to zone, sorted by Name, ID.
+func (s *Store) ListDNSTokensForZone(zone string) []*pb.DNSToken {
+	normZone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zone), "."))
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.DNSToken, 0)
+	for _, t := range s.dnsTokens {
+		if t != nil && strings.ToLower(strings.TrimSuffix(strings.TrimSpace(t.Zone), ".")) == normZone {
+			result = append(result, proto.Clone(t).(*pb.DNSToken))
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Name != result[j].Name {
+			return result[i].Name < result[j].Name
+		}
+		return result[i].Id < result[j].Id
+	})
+	return result
+}
+
+// SetDNSToken stores or updates a DNSToken.
+func (s *Store) SetDNSToken(t *pb.DNSToken) {
+	if t == nil || t.Id == "" {
+		return
+	}
+	cp := proto.Clone(t).(*pb.DNSToken)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dnsTokens[cp.Id] = cp
+}
+
+// DeleteDNSToken removes a DNSToken by ID.
+func (s *Store) DeleteDNSToken(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.dnsTokens, id)
 }

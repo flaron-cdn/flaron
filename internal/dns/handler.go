@@ -4,11 +4,9 @@ import (
 	"log/slog"
 	"math"
 	"net"
-	"net/netip"
 	"sort"
 	"strings"
-	"sync"
-	"time"
+	"sync/atomic"
 
 	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
@@ -47,105 +45,64 @@ func WithUDPResponseRateLimit(perSec int) HandlerOption {
 	}
 }
 
-type udpRRLBucket struct {
-	count   int
-	resetAt time.Time
-	slipped bool
-}
-
-type udpRRL struct {
-	mu              sync.Mutex
-	buckets         map[netip.Prefix]*udpRRLBucket
-	limitPerSec     int
-	includeLoopback bool
-	lastSweep       time.Time
-}
-
-func newUDPRRL(limitPerSec int, includeLoopback bool) *udpRRL {
-	if limitPerSec <= 0 {
-		limitPerSec = defaultUDPRRLPerSec
-	}
-	return &udpRRL{
-		buckets:         make(map[netip.Prefix]*udpRRLBucket),
-		limitPerSec:     limitPerSec,
-		includeLoopback: includeLoopback,
+// WithPoolHealthMonitor wires a live DNSPool health monitor into POOL resolution.
+func WithPoolHealthMonitor(mon *PoolHealthMonitor) HandlerOption {
+	return func(handler *Handler) {
+		handler.poolHealth = mon
 	}
 }
 
-type rrlDecision uint8
-
-const (
-	rrlAllow rrlDecision = iota
-	rrlSlipTC
-	rrlDrop
-)
-
-func (r *udpRRL) check(ip net.IP) rrlDecision {
-	if r == nil || ip == nil {
-		return rrlAllow
+// WithSecondarySyncer wires a SecondarySyncer so NOTIFY messages trigger syncs.
+func WithSecondarySyncer(syncer *SecondarySyncer) HandlerOption {
+	return func(handler *Handler) {
+		handler.syncer = syncer
 	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return rrlAllow
-	}
-	addr = addr.Unmap()
-	if !r.includeLoopback && addr.IsLoopback() {
-		return rrlAllow
-	}
-	bits := 24
-	if addr.Is6() {
-		bits = 56
-	}
-	prefix := netip.PrefixFrom(addr, bits).Masked()
+}
 
-	now := time.Now()
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// WithRecordMutator enables RFC 2136 TSIG-authenticated UPDATE requests on :53.
+func WithRecordMutator(mutator RecordMutator) HandlerOption {
+	return func(handler *Handler) {
+		handler.mutator = mutator
+	}
+}
 
-	if len(r.buckets) >= maxUDPRRLBuckets && now.Sub(r.lastSweep) >= time.Second {
-		for k, b := range r.buckets {
-			if now.After(b.resetAt) {
-				delete(r.buckets, k)
-			}
+// WithAliasResolvers configures the recursive upstream resolvers used when
+// flattening external ALIAS or apex CNAME targets.
+func WithAliasResolvers(upstreams []string) HandlerOption {
+	return func(handler *Handler) {
+		if handler.alias == nil {
+			handler.alias = newAliasResolver(upstreams)
+		} else {
+			handler.alias.setUpstreams(upstreams)
 		}
-		r.lastSweep = now
 	}
-
-	b, exists := r.buckets[prefix]
-	if !exists || now.After(b.resetAt) {
-		if !exists && len(r.buckets) >= maxUDPRRLBuckets {
-			return rrlSlipTC
-		}
-		r.buckets[prefix] = &udpRRLBucket{count: 1, resetAt: now.Add(time.Second)}
-		return rrlAllow
-	}
-	b.count++
-	if b.count <= r.limitPerSec {
-		return rrlAllow
-	}
-	// Slip to TC=1 on every second throttled packet so legitimate clients retry over TCP.
-	b.slipped = !b.slipped
-	if b.slipped {
-		return rrlSlipTC
-	}
-	return rrlDrop
 }
 
 // Handler serves authoritative DNS responses from the in-memory config store.
 type Handler struct {
-	store  *config.Store
-	geo    GeoLookup
-	health EdgeHealthProvider
-	logger *slog.Logger
-	rrl    *udpRRL
+	store      *config.Store
+	geo        GeoLookup
+	health     EdgeHealthProvider
+	poolHealth *PoolHealthMonitor
+	syncer     *SecondarySyncer
+	mutator    RecordMutator
+	alias      *aliasResolver
+	forwarder  *dnsForwarder
+	dnssec     *dnssecSignerCache
+	logger     *slog.Logger
+	rrl        *udpRRL
+	poolSeq    atomic.Uint64
 }
 
 func NewHandler(store *config.Store, geo GeoLookup, logger *slog.Logger, opts ...HandlerOption) *Handler {
 	h := &Handler{
-		store:  store,
-		geo:    geo,
-		logger: logger,
-		rrl:    newUDPRRL(defaultUDPRRLPerSec, false),
+		store:     store,
+		geo:       geo,
+		logger:    logger,
+		rrl:       newUDPRRL(defaultUDPRRLPerSec, false),
+		alias:     newAliasResolver(nil),
+		forwarder: newDNSForwarder(),
+		dnssec:    newDNSSECSignerCache(),
 	}
 	for _, opt := range opts {
 		opt(h)
@@ -163,39 +120,35 @@ const (
 )
 
 func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
+	// Dispatch RFC 1996 NOTIFY and RFC 2136 UPDATE before QUERY handling.
+	switch r.Opcode {
+	case dns.OpcodeNotify:
+		h.handleNotify(w, r)
+		return
+	case dns.OpcodeUpdate:
+		h.handleUpdate(w, r)
+		return
+	case dns.OpcodeQuery:
+		// continue below
+	default:
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Authoritative = false
+		m.Rcode = dns.RcodeNotImplemented
+		h.writeReplyForZone(w, r, m, "", nil)
+		return
+	}
+
 	m := new(dns.Msg)
 	m.SetReply(r)
 	m.Authoritative = true
 	m.Compress = true
 
-	// Per-prefix UDP Response Rate Limiting (HIGH-25).
-	if w != nil && w.LocalAddr() != nil && strings.HasPrefix(w.LocalAddr().Network(), "udp") {
-		if udpAddr, ok := w.RemoteAddr().(*net.UDPAddr); ok && udpAddr != nil {
-			switch h.rrl.check(udpAddr.IP) {
-			case rrlDrop:
-				return
-			case rrlSlipTC:
-				m.Authoritative = false
-				m.Truncated = true
-				_ = w.WriteMsg(m)
-				return
-			}
-		}
-	}
-
-	// Reject non-QUERY opcodes (MED-10).
-	if r.Opcode != dns.OpcodeQuery {
-		m.Authoritative = false
-		m.Rcode = dns.RcodeNotImplemented
-		h.writeReply(w, r, m)
-		return
-	}
-
 	// RFC 1035: exactly one question required (MED-10).
 	if len(r.Question) != 1 {
 		m.Authoritative = false
 		m.Rcode = dns.RcodeFormatError
-		h.writeReply(w, r, m)
+		h.writeReplyForZone(w, r, m, "", nil)
 		return
 	}
 
@@ -204,7 +157,7 @@ func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		m.Authoritative = false
 		m.Rcode = dns.RcodeBadVers
 		m.SetEdns0(1232, false)
-		h.writeReply(w, r, m)
+		h.writeReplyForZone(w, r, m, "", nil)
 		return
 	}
 
@@ -213,7 +166,7 @@ func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	if q.Qclass != dns.ClassINET {
 		m.Authoritative = false
 		m.Rcode = dns.RcodeRefused
-		h.writeReply(w, r, m)
+		h.writeReplyForZone(w, r, m, "", nil)
 		return
 	}
 
@@ -222,7 +175,7 @@ func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	if len(origQname) > maxQNAMEWireLength || dns.CountLabel(origQname) > maxQNAMELabels {
 		m.Authoritative = false
 		m.Rcode = dns.RcodeFormatError
-		h.writeReply(w, r, m)
+		h.writeReplyForZone(w, r, m, "", nil)
 		return
 	}
 
@@ -231,7 +184,7 @@ func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	if !ecsValid {
 		m.Authoritative = false
 		m.Rcode = dns.RcodeFormatError
-		h.writeReply(w, r, m)
+		h.writeReplyForZone(w, r, m, "", nil)
 		return
 	}
 
@@ -241,21 +194,36 @@ func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	if zone == "" {
 		m.Authoritative = false
 		m.Rcode = dns.RcodeRefused
-		h.writeReply(w, r, m)
+		h.writeReplyForZone(w, r, m, "", nil)
 		return
 	}
 
 	zoneClean := trimDot(zone)
+	zoneCfg, _ := h.store.GetDNSZone(zoneClean)
+
+	// Outbound AXFR / IXFR zone transfers (TCP-only, CIDR + optional TSIG).
+	if q.Qtype == dns.TypeAXFR || q.Qtype == dns.TypeIXFR {
+		h.handleAXFR(w, r, zoneClean)
+		return
+	}
+
 	// Extract the record name relative to the zone.
 	// e.g., "app.example.com." in zone "example.com." → name "app"
 	name := extractName(qnameLower, zone)
+
+	// 0. Passthrough Authoritative NS / Subzone Forwarding (DNSForwardRule).
+	if fwdRule := matchForwardRule(zoneCfg, name); fwdRule != nil {
+		h.handleForward(r, m, zoneClean, fwdRule, origQname, q.Qtype, ecs)
+		h.writeReplyForZone(w, r, m, zoneClean, zoneCfg)
+		return
+	}
 
 	// 1. Subzone NS delegation cut precedence (RFC 1034 §4.3.2):
 	// If an ancestor subzone or the queried non-apex name has NS records,
 	// return a non-authoritative delegation referral (+ in-bailiwick glue).
 	if name != "@" {
 		if h.tryDelegation(m, zoneClean, name) {
-			h.writeReply(w, r, m)
+			h.writeReplyForZone(w, r, m, zoneClean, zoneCfg)
 			return
 		}
 	}
@@ -267,41 +235,92 @@ func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	case ownerNXDOMAIN:
 		m.Rcode = dns.RcodeNameError
 		h.appendAuthoritySOA(m, zoneClean)
-		h.writeReply(w, r, m)
+		h.signResponse(r, m, zoneClean, origQname, q.Qtype, true, false)
+		h.writeReplyForZone(w, r, m, zoneClean, zoneCfg)
 		return
 	case ownerENT:
 		// Empty non-terminal exists (RFC 4592 §2.2.2): NOERROR + SOA (NODATA).
 		h.appendAuthoritySOA(m, zoneClean)
-		h.writeReply(w, r, m)
+		h.signResponse(r, m, zoneClean, origQname, q.Qtype, false, true)
+		h.writeReplyForZone(w, r, m, zoneClean, zoneCfg)
 		return
 	}
 
 	// 3. Explicit QTYPE=CNAME returns the CNAME RR without chasing.
 	if q.Qtype == dns.TypeCNAME {
 		h.handleCNAME(m, zoneClean, resolvedOwner, origQname)
-		if len(m.Answer) == 0 {
+		nodata := len(m.Answer) == 0
+		if nodata {
 			h.appendAuthoritySOA(m, zoneClean)
 		}
-		h.writeReply(w, r, m)
+		h.signResponse(r, m, zoneClean, origQname, q.Qtype, false, nodata)
+		h.writeReplyForZone(w, r, m, zoneClean, zoneCfg)
 		return
 	}
 
-	// 4. RFC 1034 §3.6.2 CNAME handling for any non-CNAME query type.
-	if !(resolvedOwner == "@" && (q.Qtype == dns.TypeNS || q.Qtype == dns.TypeSOA)) {
-		if cnameRecs := h.store.GetDNSRecords(zoneClean, resolvedOwner, pb.DNSRecordType_CNAME); len(cnameRecs) > 0 {
+	// 4. Apex CNAME Flattening (when enabled on zone) & RFC 1034 §3.6.2 CNAME handling.
+	if cnameRecs := h.store.GetDNSRecords(zoneClean, resolvedOwner, pb.DNSRecordType_CNAME); len(cnameRecs) > 0 {
+		if resolvedOwner == "@" && zoneCfg != nil && zoneCfg.CnameFlattening {
+			// Flatten apex CNAME into live A/AAAA while preserving MX/TXT/NS/SOA/CAA/HTTPS/DNSKEY.
+			if q.Qtype == dns.TypeA || q.Qtype == dns.TypeAAAA {
+				h.resolveFlattenedTarget(m, zoneClean, origQname, cnameRecs[0].GetValue(), cnameRecs[0].Ttl, q.Qtype, w, ecs)
+				nodata := len(m.Answer) == 0
+				if nodata {
+					h.appendAuthoritySOA(m, zoneClean)
+				}
+				h.signResponse(r, m, zoneClean, origQname, q.Qtype, false, nodata)
+				h.writeReplyForZone(w, r, m, zoneClean, zoneCfg)
+				return
+			}
+			// Non-A/AAAA apex queries fall through to step 5 so apex MX/TXT/NS/SOA/CAA/HTTPS work normally.
+		} else if !(resolvedOwner == "@" && (q.Qtype == dns.TypeNS || q.Qtype == dns.TypeSOA || q.Qtype == dns.TypeDNSKEY)) {
 			h.resolveCNAMEChain(m, origQname, cnameRecs[0], q.Qtype, w, ecs)
-			h.writeReply(w, r, m)
+			isNX := m.Rcode == dns.RcodeNameError
+			isND := !isNX && len(m.Answer) == 0
+			h.signResponse(r, m, zoneClean, origQname, q.Qtype, isNX, isND)
+			h.writeReplyForZone(w, r, m, zoneClean, zoneCfg)
 			return
 		}
 	}
 
 	// 5. Direct authoritative answer generation for resolvedOwner.
 	h.appendTypeAnswers(m, zoneClean, resolvedOwner, origQname, q.Qtype, w, ecs)
-	if len(m.Answer) == 0 {
+	nodata := len(m.Answer) == 0
+	if nodata {
 		// Owner exists (exact or wildcard) but has no records for Qtype: NODATA + SOA (RFC 2308).
 		h.appendAuthoritySOA(m, zoneClean)
 	}
+	h.signResponse(r, m, zoneClean, origQname, q.Qtype, false, nodata)
+	h.writeReplyForZone(w, r, m, zoneClean, zoneCfg)
+}
 
+func (h *Handler) writeReplyForZone(w dns.ResponseWriter, r, m *dns.Msg, zoneClean string, zoneCfg *pb.ZoneConfig) {
+	// Per-prefix UDP Response Rate Limiting (GlobalSettings + optional per-zone override).
+	if w != nil && w.LocalAddr() != nil && strings.HasPrefix(w.LocalAddr().Network(), "udp") {
+		if udpAddr, ok := w.RemoteAddr().(*net.UDPAddr); ok && udpAddr != nil {
+			var globalRRL, zoneRRL *pb.DNSRRLConfig
+			if h.store != nil {
+				if g := h.store.GetGlobalSettings(); g != nil {
+					globalRRL = g.DnsRrl
+				}
+			}
+			if zoneCfg != nil {
+				zoneRRL = zoneCfg.RrlOverride
+			}
+			isError := m.Rcode != dns.RcodeSuccess
+			switch h.rrl.check(udpAddr.IP, zoneClean, isError, globalRRL, zoneRRL) {
+			case rrlDrop:
+				return
+			case rrlSlipTC:
+				slip := new(dns.Msg)
+				slip.SetReply(r)
+				slip.Authoritative = false
+				slip.Truncated = true
+				_ = w.WriteMsg(slip)
+				return
+			}
+		}
+	}
 	h.writeReply(w, r, m)
 }
 
@@ -490,6 +509,22 @@ func (h *Handler) appendTypeAnswers(
 		if owner == "@" {
 			h.handleSOA(m, zoneClean, rrName)
 		}
+	case dns.TypeCAA:
+		h.handleCAA(m, zoneClean, owner, rrName)
+	case dns.TypeHTTPS:
+		h.handleHTTPS(m, zoneClean, owner, rrName)
+	case dns.TypeSVCB:
+		h.handleSVCB(m, zoneClean, owner, rrName)
+	case dns.TypePTR:
+		h.handlePTR(m, zoneClean, owner, rrName)
+	case dns.TypeTLSA:
+		h.handleTLSA(m, zoneClean, owner, rrName)
+	case dns.TypeSSHFP:
+		h.handleSSHFP(m, zoneClean, owner, rrName)
+	case dns.TypeDNSKEY:
+		if owner == "@" {
+			h.handleDNSKEY(m, zoneClean, rrName)
+		}
 	default:
 		// Unsupported RR type on an existing owner → NODATA (handled by caller).
 	}
@@ -589,33 +624,56 @@ func (h *Handler) appendInZoneGlue(m *dns.Msg, zoneClean, nsHost string, seen ma
 }
 
 func (h *Handler) handleA(m *dns.Msg, zoneClean, owner, rrName string, w dns.ResponseWriter, ecs *dns.EDNS0_SUBNET) {
-	// Check for DYNA (GeoDNS) records first.
-	dynaRecords := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_DYNA)
-	if len(dynaRecords) > 0 {
-		h.handleDYNA(m, zoneClean, dynaRecords[0], rrName, dns.TypeA, w, ecs)
-		return
-	}
-
-	records := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_A)
-	for _, r := range records {
-		ip := net.ParseIP(r.GetValue())
-		if ip == nil || ip.To4() == nil {
-			continue
-		}
-		m.Answer = append(m.Answer, &dns.A{
-			Hdr: dns.RR_Header{Name: rrName, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: h.effectiveTTLForZone(zoneClean, r.Ttl)},
-			A:   ip.To4(),
-		})
-	}
+	h.appendAddressAnswers(m, zoneClean, owner, rrName, dns.TypeA, w, ecs, true)
 }
 
 func (h *Handler) handleAAAA(m *dns.Msg, zoneClean, owner, rrName string, w dns.ResponseWriter, ecs *dns.EDNS0_SUBNET) {
-	dynaRecords := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_DYNA)
-	if len(dynaRecords) > 0 {
-		h.handleDYNA(m, zoneClean, dynaRecords[0], rrName, dns.TypeAAAA, w, ecs)
+	h.appendAddressAnswers(m, zoneClean, owner, rrName, dns.TypeAAAA, w, ecs, true)
+}
+
+func (h *Handler) appendAddressAnswers(
+	m *dns.Msg,
+	zoneClean, owner, rrName string,
+	qtype uint16,
+	w dns.ResponseWriter,
+	ecs *dns.EDNS0_SUBNET,
+	allowAlias bool,
+) {
+	// 1. DYNA (GeoDNS) records take precedence.
+	if dynaRecords := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_DYNA); len(dynaRecords) > 0 {
+		h.handleDYNA(m, zoneClean, dynaRecords[0], rrName, qtype, w, ecs)
 		return
 	}
 
+	// 2. Health-checked POOL records (WEIGHTED / FAILOVER / GEO_PROXIMITY).
+	if poolRecords := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_POOL); len(poolRecords) > 0 {
+		h.handlePOOL(m, zoneClean, poolRecords[0], rrName, qtype, w, ecs)
+		return
+	}
+
+	// 3. ALIAS flattened target records.
+	if allowAlias {
+		if aliasRecords := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_ALIAS); len(aliasRecords) > 0 {
+			h.resolveFlattenedTarget(m, zoneClean, rrName, aliasRecords[0].GetValue(), aliasRecords[0].Ttl, qtype, w, ecs)
+			return
+		}
+	}
+
+	// 4. Static A / AAAA records.
+	if qtype == dns.TypeA {
+		records := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_A)
+		for _, r := range records {
+			ip := net.ParseIP(r.GetValue())
+			if ip == nil || ip.To4() == nil {
+				continue
+			}
+			m.Answer = append(m.Answer, &dns.A{
+				Hdr: dns.RR_Header{Name: rrName, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: h.effectiveTTLForZone(zoneClean, r.Ttl)},
+				A:   ip.To4(),
+			})
+		}
+		return
+	}
 	records := h.store.GetDNSRecords(zoneClean, owner, pb.DNSRecordType_AAAA)
 	for _, r := range records {
 		ip := net.ParseIP(r.GetValue())

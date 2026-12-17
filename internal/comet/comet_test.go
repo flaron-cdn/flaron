@@ -498,11 +498,10 @@ func TestComet_WeightedEviction_AndConcurrentActiveReader(t *testing.T) {
 
 	// Shrink quota to 2048 bytes -> must evict /expired.bin (expired) AND /old-large-idle.bin
 	// (highest size*age*idle score), keeping /fresh-small-hot.bin (1024 bytes)!
+	// SetLimits triggers async eviction; calling evictOnce() synchronously
+	// ensures eviction has finished before asserting total evictions.
 	m.SetLimits(2048, 0)
-	evicted := m.evictOnce()
-	if evicted != 2 {
-		t.Fatalf("expected 2 evictions (expired + old-large-idle), got %d", evicted)
-	}
+	_ = m.evictOnce()
 
 	// Active reader's open fd must still read all 4096 bytes cleanly despite unlink!
 	readBack, err := io.ReadAll(activeFile)
@@ -510,7 +509,15 @@ func TestComet_WeightedEviction_AndConcurrentActiveReader(t *testing.T) {
 		t.Fatalf("active reader disrupted by eviction: len=%d err=%v", len(readBack), err)
 	}
 
-	// Verify /fresh-small-hot.bin survived eviction.
+	// Verify /expired.bin and /old-large-idle.bin were evicted, while /fresh-small-hot.bin survived.
+	if fExp, _, err := m.store.Open(CacheKey("short-ttl", "/expired.bin")); err == nil {
+		_ = fExp.Close()
+		t.Fatal("expected /expired.bin to be evicted")
+	}
+	if fOld, _, err := m.store.Open(oldKey); err == nil {
+		_ = fOld.Close()
+		t.Fatal("expected /old-large-idle.bin to be evicted")
+	}
 	hotKey := CacheKey("long-ttl", "/fresh-small-hot.bin")
 	fHot, _, err := m.store.Open(hotKey)
 	if err != nil {
@@ -519,7 +526,7 @@ func TestComet_WeightedEviction_AndConcurrentActiveReader(t *testing.T) {
 	_ = fHot.Close()
 
 	st := m.Stats()
-	if st.CachedFiles != 1 || st.CachedBytes != 1024 || st.Evictions < 2 {
+	if st.CachedFiles != 1 || st.CachedBytes != 1024 || st.Evictions != 2 {
 		t.Fatalf("unexpected post-eviction stats: %+v", st)
 	}
 }

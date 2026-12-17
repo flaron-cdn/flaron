@@ -17,6 +17,9 @@ const minWeightedHours = 0.01
 //
 // Also prunes expired negative-cache entries. Never holds a global reader lock.
 func (m *Manager) evictOnce() int64 {
+	m.evictMu.Lock()
+	defer m.evictMu.Unlock()
+
 	now := m.now()
 	m.pruneNegCache(now)
 
