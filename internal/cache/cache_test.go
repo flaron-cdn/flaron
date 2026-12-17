@@ -1693,3 +1693,122 @@ func scanForSymbol(dir, needle, skipSuffix string) ([]string, error) {
 	})
 	return found, err
 }
+
+func TestSingleflight_CanceledLeaderNeverWedgesKey(t *testing.T) {
+	c := New(DefaultConfig())
+	defer c.Close()
+
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "font/woff")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_, _ = w.Write([]byte("font-bytes"))
+	})
+	h := wrapWithPipeline(c, &mockCacheChecker{}, origin)
+
+	// Hammer the exact same cache key with 500 iterations of pre-canceled and
+	// racing-cancel contexts; the singleflight entry must NEVER become wedged.
+	for i := 0; i < 500; i++ {
+		c.PurgeAll()
+
+		// 1. Pre-canceled request (must fast-path without wedging singleflight).
+		ctxPre, cancelPre := context.WithCancel(context.Background())
+		cancelPre()
+		reqPre := httptest.NewRequest(http.MethodGet, "https://example.com/static/font.woff", nil).WithContext(ctxPre)
+		reqPre.Header.Set("Accept-Encoding", "gzip")
+		h.ServeHTTP(httptest.NewRecorder(), reqPre)
+
+		// 2. Concurrent immediate cancel racing with DoChan startup / select.
+		ctxRace, cancelRace := context.WithCancel(context.Background())
+		go cancelRace()
+		reqRace := httptest.NewRequest(http.MethodGet, "https://example.com/static/font.woff", nil).WithContext(ctxRace)
+		reqRace.Header.Set("Accept-Encoding", "gzip")
+		h.ServeHTTP(httptest.NewRecorder(), reqRace)
+
+		// 3. Subsequent live request MUST return 200 OK immediately (never 504).
+		ctxOK, cancelOK := context.WithTimeout(context.Background(), 2*time.Second)
+		reqOK := httptest.NewRequest(http.MethodGet, "https://example.com/static/font.woff", nil).WithContext(ctxOK)
+		reqOK.Header.Set("Accept-Encoding", "gzip")
+		recOK := httptest.NewRecorder()
+		h.ServeHTTP(recOK, reqOK)
+		cancelOK()
+
+		if recOK.Code != http.StatusOK || recOK.Body.String() != "font-bytes" {
+			t.Fatalf("iter %d: key wedged after canceled leader: code=%d status=%q body=%q",
+				i, recOK.Code, recOK.Header().Get(headerCacheStatus), recOK.Body.String())
+		}
+	}
+}
+
+func TestSingleflight_MidFlightLeaderCancelReleasesAllWaiters(t *testing.T) {
+	c := New(DefaultConfig())
+	defer c.Close()
+
+	leaderInOrigin := make(chan struct{})
+	releaseOrigin := make(chan struct{})
+	var calls atomic.Int32
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(leaderInOrigin)
+			select {
+			case <-r.Context().Done():
+				return
+			case <-releaseOrigin:
+			}
+		}
+		w.Header().Set("Content-Type", "application/javascript")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_, _ = w.Write([]byte("console.log('ok')"))
+	})
+	h := wrapWithPipeline(c, &mockCacheChecker{}, origin)
+
+	leaderCtx, leaderCancel := context.WithCancel(context.Background())
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		req := httptest.NewRequest(http.MethodGet, "https://example.com/static/app.js", nil).WithContext(leaderCtx)
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+
+	<-leaderInOrigin
+
+	// Launch N concurrent live waiters that coalesce onto the leader's flight.
+	const numWaiters = 8
+	type waiterRes struct {
+		idx  int
+		code int
+		body string
+	}
+	results := make(chan waiterRes, numWaiters)
+	for i := 0; i < numWaiters; i++ {
+		idx := i
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			req := httptest.NewRequest(http.MethodGet, "https://example.com/static/app.js", nil).WithContext(ctx)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			results <- waiterRes{idx: idx, code: rec.Code, body: rec.Body.String()}
+		}()
+	}
+
+	// Allow waiters to park on singleflight, then disconnect the leader mid-flight.
+	time.Sleep(25 * time.Millisecond)
+	leaderCancel()
+
+	timeout := time.After(4 * time.Second)
+	for i := 0; i < numWaiters; i++ {
+		select {
+		case res := <-results:
+			if res.code != http.StatusOK || res.body != "console.log('ok')" {
+				close(releaseOrigin)
+				t.Fatalf("waiter %d failed after leader cancel: code=%d body=%q", res.idx, res.code, res.body)
+			}
+		case <-timeout:
+			close(releaseOrigin)
+			t.Fatalf("waiter hung after leader cancel (completed %d/%d)", i, numWaiters)
+		}
+	}
+
+	close(releaseOrigin)
+	<-leaderDone
+}

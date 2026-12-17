@@ -458,17 +458,47 @@ func (c *Cache) Middleware(checker DomainCacheChecker, next http.Handler) http.H
 		// zero-buffer bypass and downstream PhaseResponseDone hooks), while
 		// concurrent followers wait on the singleflight channel and serve HIT
 		// once the leader commits the entry.
-		startedCh := make(chan struct{})
-		leaderDoneCh := make(chan struct{})
-		var (
-			leaderOnce sync.Once
-			leaderRes  *sfResult
-		)
+		if r.Context().Err() != nil {
+			w.Header().Set(headerCacheStatus, statusBYPASS)
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
 
-		ch := c.sf.DoChan(key, func() (any, error) {
+		startedCh := make(chan struct{})
+		leaderDoneCh := make(chan *sfResult, 1)
+		var leaderOnce sync.Once
+		var fnDone atomic.Bool
+		var ch <-chan singleflight.Result
+
+		// Always close our local leaderDoneCh if we exit without handing off to
+		// state.AddCleanup (e.g. when select picks r.Context().Done() after
+		// DoChan has already spawned our fn goroutine, or on panic). If we were
+		// a follower, our fn never runs so closing our local channel is a no-op;
+		// if we were the leader, closing leaderDoneCh unblocks fn immediately
+		// so singleflight removes key from c.sf.m and wakes any waiters.
+		handedOff := false
+		defer func() {
+			if !handedOff {
+				leaderOnce.Do(func() {
+					close(leaderDoneCh)
+				})
+			}
+		}()
+
+		ch = c.sf.DoChan(key, func() (any, error) {
+			defer fnDone.Store(true)
 			close(startedCh)
-			<-leaderDoneCh
-			return leaderRes, nil
+			select {
+			case res := <-leaderDoneCh:
+				return res, nil
+			case <-r.Context().Done():
+				select {
+				case res := <-leaderDoneCh:
+					return res, nil
+				default:
+					return nil, r.Context().Err()
+				}
+			}
 		})
 
 		select {
@@ -485,7 +515,7 @@ func (c *Cache) Middleware(checker DomainCacheChecker, next http.Handler) http.H
 				c.serveFromCache(w, sfr.entry, statusHIT)
 				return
 			}
-			// Leader response was uncacheable / oversized; pass through directly.
+			// Leader response was uncacheable / oversized / canceled; pass through directly.
 			w.Header().Set(headerCacheStatus, statusBYPASS)
 			next.ServeHTTP(w, r)
 			return
@@ -497,26 +527,20 @@ func (c *Cache) Middleware(checker DomainCacheChecker, next http.Handler) http.H
 
 		finishLeader := func(e *entry, forget bool) {
 			leaderOnce.Do(func() {
-				if forget {
+				if forget && !fnDone.Load() {
 					c.sf.Forget(key)
 				}
-				leaderRes = &sfResult{entry: e}
+				leaderDoneCh <- &sfResult{entry: e}
 				close(leaderDoneCh)
 				<-ch
 			})
 		}
 
-		handedOff := false
-		defer func() {
-			if !handedOff {
-				finishLeader(nil, false)
-			}
-		}()
-
 		// Double-check cache after becoming leader in case a just-completed
 		// flight populated the entry right before our DoChan call.
 		if e, st := c.lookup(key); st == lookupFresh {
 			finishLeader(e, false)
+			handedOff = true
 			state.MarkCurrent("cache")
 			c.serveFromCache(w, e, statusHIT)
 			return
