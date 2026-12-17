@@ -342,7 +342,7 @@ type storeWAFConfig struct {
 }
 
 func (s *storeWAFConfig) WAFConfigForDomain(domain string) (waf.DomainWAFConfig, bool) {
-	dc, ok := s.store.GetDomain(domain)
+	dc, ok := s.store.LookupDomainWithWildcard(domain)
 	if !ok {
 		return waf.DomainWAFConfig{}, false
 	}
@@ -377,7 +377,7 @@ type storeCacheChecker struct {
 }
 
 func (s *storeCacheChecker) IsCacheEnabled(host string) bool {
-	dc, ok := s.store.GetDomain(host)
+	dc, ok := s.store.LookupDomainWithWildcard(host)
 	if !ok {
 		return false
 	}
@@ -390,7 +390,7 @@ type storeProbeConfig struct {
 }
 
 func (s *storeProbeConfig) ProbeInjectEnabled(domain string) bool {
-	dc, ok := s.store.GetDomain(domain)
+	dc, ok := s.store.LookupDomainWithWildcard(domain)
 	if !ok {
 		return false
 	}
@@ -398,7 +398,7 @@ func (s *storeProbeConfig) ProbeInjectEnabled(domain string) bool {
 }
 
 func (s *storeProbeConfig) ProbeExcludePrefixes(domain string) []string {
-	dc, ok := s.store.GetDomain(domain)
+	dc, ok := s.store.LookupDomainWithWildcard(domain)
 	if !ok {
 		return nil
 	}
@@ -675,21 +675,26 @@ func (r *shieldOriginResolver) canUseIPv6() bool {
 }
 
 func (r *shieldOriginResolver) ResolveOrigin(host string) (shield.OriginTarget, bool) {
-	key := strings.ToLower(strings.TrimSpace(host))
-	dc, ok := r.store.GetDomain(key)
-	if !ok {
-		if idx := strings.IndexByte(key, '.'); idx > 0 && idx+1 < len(key) {
-			dc, ok = r.store.GetDomain("*." + key[idx+1:])
-		}
-	}
+	dc, ok := r.store.LookupDomainWithWildcard(host)
 	if !ok || dc.Origin == "" {
 		return shield.OriginTarget{}, false
+	}
+
+	reqHost := myhttp.NormalizeHost(host)
+	fallbackSNI := strings.TrimPrefix(dc.Domain, "*.")
+	if (dc.Wildcard || strings.HasPrefix(dc.Domain, "*.")) && reqHost != "" {
+		base := strings.TrimPrefix(strings.ToLower(dc.Domain), "*.")
+		if strings.HasSuffix(reqHost, "."+base) && !strings.Contains(strings.TrimSuffix(reqHost, "."+base), ".") {
+			fallbackSNI = reqHost
+		} else if base != "" {
+			fallbackSNI = "wildcard." + base
+		}
 	}
 
 	if origin, originOk := r.store.GetOrigin(dc.Origin); originOk {
 		sni := origin.SniHostname
 		if sni == "" {
-			sni = strings.TrimPrefix(dc.Domain, "*.")
+			sni = fallbackSNI
 		}
 		preferV6 := resolveOriginPreferIPv6(origin.Ipv6Preferred, dc.Ipv6Preferred, r.canUseIPv6())
 		return shield.OriginTarget{
@@ -708,7 +713,7 @@ func (r *shieldOriginResolver) ResolveOrigin(host string) (shield.OriginTarget, 
 		Addr:               dc.Origin,
 		Port:               80,
 		TLS:                false,
-		SNI:                strings.TrimPrefix(dc.Domain, "*."),
+		SNI:                fallbackSNI,
 		InsecureSkipVerify: r.originTLSInsecureVerify,
 	}, true
 }

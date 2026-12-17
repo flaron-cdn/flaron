@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"container/list"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -28,7 +29,13 @@ const (
 	compressMinSize        = 256
 	healthEdgeInternalHost = "health.edge.internal"
 	deadlineExtendInterval = 5 * time.Second
+	maxWildcardTransports  = 128
 )
+
+type wildcardTransportEntry struct {
+	key transportKey
+	tr  *http.Transport
+}
 
 type GeoResult struct {
 	CountryCode string
@@ -155,6 +162,10 @@ type Server struct {
 	proxyTimeoutNanos           atomic.Int64
 	dialer                      *net.Dialer
 	transports                  sync.Map // map[transportKey]*http.Transport
+	wildcardTransportsMu        sync.Mutex
+	wildcardTransportsMap       map[transportKey]*list.Element
+	wildcardTransportsLRU       *list.List
+	wildcardTransportsCap       int
 	proxy                       *httputil.ReverseProxy
 }
 
@@ -180,6 +191,9 @@ func New(cfg Config) (*Server, error) {
 			Timeout:   defaultProxyTimeout,
 			KeepAlive: 30 * time.Second,
 		},
+		wildcardTransportsMap: make(map[transportKey]*list.Element),
+		wildcardTransportsLRU: list.New(),
+		wildcardTransportsCap: maxWildcardTransports,
 	}
 
 	defaultMode := cfg.DefaultOriginTLSVerifyMode
@@ -243,6 +257,28 @@ func (s *Server) ClearTransports() {
 		}
 		return true
 	})
+
+	var evicted []*http.Transport
+	s.wildcardTransportsMu.Lock()
+	for k, elem := range s.wildcardTransportsMap {
+		if entry, ok := elem.Value.(*wildcardTransportEntry); ok && entry != nil && entry.tr != nil {
+			evicted = append(evicted, entry.tr)
+		}
+		delete(s.wildcardTransportsMap, k)
+	}
+	if s.wildcardTransportsLRU != nil {
+		s.wildcardTransportsLRU.Init()
+	}
+	s.wildcardTransportsMu.Unlock()
+	for _, tr := range evicted {
+		tr.CloseIdleConnections()
+	}
+}
+
+func (s *Server) wildcardTransportCount() int {
+	s.wildcardTransportsMu.Lock()
+	defer s.wildcardTransportsMu.Unlock()
+	return len(s.wildcardTransportsMap)
 }
 
 // SetDraining toggles the drain state for http://health.edge.internal on port 80.
@@ -637,6 +673,7 @@ func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 
 type upstreamTLSOpts struct {
 	serverName            string
+	wildcardSNI           bool
 	verifyMode            pb.OriginTLSVerifyMode
 	caTrustPolicy         pb.OriginCATrustPolicy
 	trustedCAIDs          []string
@@ -713,7 +750,16 @@ func (s *Server) transportForOrigin(target *url.URL, opts upstreamTLSOpts) *http
 		maxIdleConnsPerHost:   maxIdlePerHost,
 		httpProtocol:          opts.httpProtocol,
 	}
-	if cached, ok := s.transports.Load(key); ok {
+	if opts.wildcardSNI {
+		s.wildcardTransportsMu.Lock()
+		if elem, ok := s.wildcardTransportsMap[key]; ok {
+			s.wildcardTransportsLRU.MoveToFront(elem)
+			tr := elem.Value.(*wildcardTransportEntry).tr
+			s.wildcardTransportsMu.Unlock()
+			return tr
+		}
+		s.wildcardTransportsMu.Unlock()
+	} else if cached, ok := s.transports.Load(key); ok {
 		return cached.(*http.Transport)
 	}
 
@@ -762,6 +808,44 @@ func (s *Server) transportForOrigin(target *url.URL, opts upstreamTLSOpts) *http
 			tlsCfg.NextProtos = []string{"http/1.1"}
 		}
 		tr.TLSClientConfig = tlsCfg
+	}
+
+	if opts.wildcardSNI {
+		var evicted *http.Transport
+		s.wildcardTransportsMu.Lock()
+		if s.wildcardTransportsMap == nil {
+			s.wildcardTransportsMap = make(map[transportKey]*list.Element)
+			s.wildcardTransportsLRU = list.New()
+		}
+		if elem, ok := s.wildcardTransportsMap[key]; ok {
+			s.wildcardTransportsLRU.MoveToFront(elem)
+			existing := elem.Value.(*wildcardTransportEntry).tr
+			s.wildcardTransportsMu.Unlock()
+			tr.CloseIdleConnections()
+			return existing
+		}
+		elem := s.wildcardTransportsLRU.PushFront(&wildcardTransportEntry{key: key, tr: tr})
+		s.wildcardTransportsMap[key] = elem
+		capLimit := s.wildcardTransportsCap
+		if capLimit <= 0 {
+			capLimit = maxWildcardTransports
+		}
+		for s.wildcardTransportsLRU.Len() > capLimit {
+			back := s.wildcardTransportsLRU.Back()
+			if back == nil {
+				break
+			}
+			s.wildcardTransportsLRU.Remove(back)
+			if entry, ok := back.Value.(*wildcardTransportEntry); ok && entry != nil {
+				delete(s.wildcardTransportsMap, entry.key)
+				evicted = entry.tr
+			}
+		}
+		s.wildcardTransportsMu.Unlock()
+		if evicted != nil {
+			evicted.CloseIdleConnections()
+		}
+		return tr
 	}
 
 	actual, _ := s.transports.LoadOrStore(key, tr)
@@ -1070,16 +1154,39 @@ func (s *Server) resolveDomainOrigin(r *http.Request, domain *DomainInfo) *url.U
 }
 
 func upstreamSNI(r *http.Request, domain *DomainInfo) string {
+	sni, _ := resolveUpstreamSNI(r, domain)
+	return sni
+}
+
+// resolveUpstreamSNI picks the TLS ServerName for upstream origin dials and
+// reports whether the SNI was dynamically derived from a wildcard request host
+// (which routes transport caching through the bounded wildcard LRU).
+func resolveUpstreamSNI(r *http.Request, domain *DomainInfo) (string, bool) {
 	if domain.OriginSNI != "" {
-		return strings.TrimPrefix(domain.OriginSNI, "*.")
+		return strings.TrimPrefix(domain.OriginSNI, "*."), false
 	}
 	if domain.Wildcard || strings.HasPrefix(domain.Domain, "*.") {
-		return strings.TrimPrefix(domain.Domain, "*.")
+		base := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(domain.Domain)), "*.")
+		if r != nil {
+			reqHost := myhttp.NormalizeHost(r.Host)
+			if base != "" && strings.HasSuffix(reqHost, "."+base) {
+				label := strings.TrimSuffix(reqHost, "."+base)
+				if label != "" && !strings.Contains(label, ".") {
+					return reqHost, true
+				}
+			}
+		}
+		if base != "" {
+			return "wildcard." + base, false
+		}
+		return "", false
 	}
-	if host := myhttp.StripPort(r.Host); host != "" {
-		return host
+	if r != nil {
+		if host := myhttp.NormalizeHost(r.Host); host != "" {
+			return host, false
+		}
 	}
-	return strings.TrimPrefix(domain.Domain, "*.")
+	return strings.TrimPrefix(domain.Domain, "*."), false
 }
 
 // resolveProxyTarget picks the upstream URL and TLS options for a request.
@@ -1094,8 +1201,10 @@ func (s *Server) resolveProxyTarget(r *http.Request, domain *DomainInfo) (*url.U
 		if dialTimeout <= 0 {
 			dialTimeout = domain.OriginDialTimeout
 		}
+		sni, wildcardSNI := resolveUpstreamSNI(r, domain)
 		return s.resolveDomainOrigin(r, domain), upstreamTLSOpts{
-			serverName:            upstreamSNI(r, domain),
+			serverName:            sni,
+			wildcardSNI:           wildcardSNI,
 			verifyMode:            s.effectiveOriginTLSVerifyMode(domain.OriginTLSVerifyMode, domain.OriginTLSInsecureSkipVerify),
 			caTrustPolicy:         domain.OriginCATrustPolicy,
 			trustedCAIDs:          domain.OriginTrustedCAIDs,
@@ -1119,8 +1228,9 @@ func (s *Server) resolveProxyTarget(r *http.Request, domain *DomainInfo) (*url.U
 		return nil, upstreamTLSOpts{}, false
 	}
 	sni := strings.TrimPrefix(info.SNI, "*.")
+	wildcardSNI := false
 	if sni == "" {
-		sni = upstreamSNI(r, domain)
+		sni, wildcardSNI = resolveUpstreamSNI(r, domain)
 	}
 	dialTimeout := domain.ProxyTimeout
 	if dialTimeout <= 0 {
@@ -1128,6 +1238,7 @@ func (s *Server) resolveProxyTarget(r *http.Request, domain *DomainInfo) (*url.U
 	}
 	return originInfoURL(info), upstreamTLSOpts{
 		serverName:            sni,
+		wildcardSNI:           wildcardSNI,
 		verifyMode:            s.effectiveOriginTLSVerifyMode(info.TLSVerifyMode, info.TLSInsecureSkipVerify),
 		caTrustPolicy:         info.CATrustPolicy,
 		trustedCAIDs:          info.TrustedCAIDs,
