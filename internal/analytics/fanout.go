@@ -29,6 +29,9 @@ const (
 type AnalyticsPeer struct {
 	NodeID       string
 	InternalAddr string
+	Location     string
+	Country      string
+	Continent    string
 }
 
 // AnalyticsPeerLister returns all known cluster peers.
@@ -43,6 +46,7 @@ type PeerError struct {
 // FanoutConfig configures ClusterAnalyticsFanout.
 type FanoutConfig struct {
 	LocalNodeID string
+	LocalMeta   NodeMeta
 	Engine      *Engine
 	Peers       AnalyticsPeerLister
 	HTTPClient  *http.Client
@@ -55,6 +59,7 @@ type FanoutConfig struct {
 // recent security events across all cluster nodes (or a single targeted node).
 type ClusterAnalyticsFanout struct {
 	localNodeID string
+	localMeta   NodeMeta
 	engine      *Engine
 	peers       AnalyticsPeerLister
 	client      *http.Client
@@ -83,6 +88,7 @@ func NewClusterAnalyticsFanout(cfg FanoutConfig) *ClusterAnalyticsFanout {
 	}
 	return &ClusterAnalyticsFanout{
 		localNodeID: cfg.LocalNodeID,
+		localMeta:   cfg.LocalMeta,
 		engine:      cfg.Engine,
 		peers:       cfg.Peers,
 		client:      client,
@@ -164,6 +170,111 @@ func (f *ClusterAnalyticsFanout) QueryAnalytics(
 	sortBucketsByTime(merged)
 	sortPeerErrors(peerErr)
 	return merged, peerErr
+}
+
+// QueryReport executes the same single-pass :4648 fan-out as QueryAnalytics (zero
+// extra RPCs), capturing per-node NodeSummary utilisation before merging buckets
+// into a complete structured Report.
+func (f *ClusterAnalyticsFanout) QueryReport(
+	ctx context.Context,
+	node, domain string,
+	from, to time.Time,
+	tier Tier,
+) (Report, []PeerError) {
+	node = strings.TrimSpace(node)
+	domain = strings.TrimSpace(domain)
+	nodeLabel := node
+	if nodeLabel == "" {
+		nodeLabel = "all"
+	}
+
+	var (
+		mu        sync.Mutex
+		merged    []Bucket
+		nodeSums  []NodeSummary
+		peerErr   []PeerError
+		localMeta = f.resolveLocalMeta()
+	)
+
+	includeLocal := node == "" || node == "all" || node == f.localNodeID
+	targets := f.selectPeers(node)
+	totalExpected := len(targets)
+	if includeLocal && f.engine != nil {
+		totalExpected++
+		local := f.engine.QueryFiltered(from, to, tier, domain)
+		tagBucketsErrorSourceNode(local, f.localNodeID)
+		nodeSums = append(nodeSums, BuildNodeSummary(f.localNodeID, localMeta, local, domain))
+		merged = MergeBuckets(merged, local)
+	}
+	if node != "" && node != "all" && node == f.localNodeID {
+		return BuildReport(merged, nodeSums, from, to, tier, nodeLabel, domain, totalExpected, nil), nil
+	}
+	if node != "" && node != "all" && len(targets) == 0 && !includeLocal {
+		errs := []PeerError{{NodeID: node, Error: "peer not found"}}
+		return BuildReport(nil, nil, from, to, tier, nodeLabel, domain, 0, errs), errs
+	}
+
+	q := url.Values{}
+	q.Set("from", from.UTC().Format(time.RFC3339))
+	q.Set("to", to.UTC().Format(time.RFC3339))
+	q.Set("tier", strconv.Itoa(int(tier)))
+	if domain != "" {
+		q.Set("domain", domain)
+	}
+
+	sem := make(chan struct{}, f.concurrency)
+	var wg sync.WaitGroup
+	for _, peer := range targets {
+		p := peer
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			var buckets []Bucket
+			if err := f.getJSON(ctx, p, InternalAnalyticsPath+"?"+q.Encode(), &buckets); err != nil {
+				mu.Lock()
+				peerErr = append(peerErr, PeerError{NodeID: p.NodeID, Error: err.Error()})
+				mu.Unlock()
+				return
+			}
+			tagBucketsErrorSourceNode(buckets, p.NodeID)
+			meta := NodeMeta{
+				Location:  p.Location,
+				Country:   p.Country,
+				Continent: p.Continent,
+			}
+			ns := BuildNodeSummary(p.NodeID, meta, buckets, domain)
+			mu.Lock()
+			nodeSums = append(nodeSums, ns)
+			merged = MergeBuckets(merged, buckets)
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	sortPeerErrors(peerErr)
+	rep := BuildReport(merged, nodeSums, from, to, tier, nodeLabel, domain, totalExpected, peerErr)
+	return rep, peerErr
+}
+
+func (f *ClusterAnalyticsFanout) resolveLocalMeta() NodeMeta {
+	if f.localMeta.Location != "" || f.localMeta.Country != "" || f.localMeta.Continent != "" {
+		return f.localMeta
+	}
+	if f.peers != nil {
+		for _, p := range f.peers() {
+			if p.NodeID == f.localNodeID {
+				return NodeMeta{
+					Location:  p.Location,
+					Country:   p.Country,
+					Continent: p.Continent,
+				}
+			}
+		}
+	}
+	return NodeMeta{}
 }
 
 // QuerySecurityEvents queries recent SecurityEvents across the cluster (or one

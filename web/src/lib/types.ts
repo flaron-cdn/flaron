@@ -1,4 +1,4 @@
-// Complete TypeScript contracts matching Flaron Admin REST API & SSE (#120, #322, #379, #453, #480)
+// Complete TypeScript contracts matching Flaron Admin REST API & SSE (#120, #322, #379, #453, #480, #530)
 
 export type TriState = '' | 'enabled' | 'disabled';
 export type OriginTLSVerifyMode = '' | 'strict' | 'permissive_warn' | 'insecure';
@@ -1144,6 +1144,8 @@ export interface PathStat {
 	requests: number;
 	blocked?: number;
 	challenged?: number;
+	cache_hits?: number;
+	cache_hit_pct?: number;
 }
 
 export interface DomainErrorStat {
@@ -1164,11 +1166,18 @@ export interface ErrorSourceStat {
 export interface AnalyticsBucket {
 	timestamp: number | string;
 	requests?: number[]; // [2xx, 3xx, 4xx, 5xx]
+	unique_visitors?: number;
 	bytes_in?: number;
 	bytes_out?: number;
+	bytes_saved?: number;
+	bytes_saved_ram?: number;
+	bytes_saved_comet?: number;
 	cache_hits?: number;
 	cache_misses?: number;
 	cache_bypasses?: number;
+	comet_hits?: number;
+	comet_peer_hits?: number;
+	comet_misses?: number;
 	waf_blocks?: number;
 	shield_drops?: number;
 	shield_ratelimits?: number;
@@ -1176,9 +1185,13 @@ export interface AnalyticsBucket {
 	shield_pow_passed?: number;
 	shield_pow_failed?: number;
 	shield_auth_bypasses?: number;
+	latency_p50_ms?: number;
+	latency_p95_ms?: number;
+	latency_p99_ms?: number;
 	domains?: Record<string, number>;
 	countries?: Record<string, number>;
 	protocols?: Record<string, number>;
+	tls_versions?: Record<string, number>;
 	ua_classes?: Record<string, number>;
 	headless_signals?: Record<string, number>;
 	pow_solve_ms_p50?: number;
@@ -1190,6 +1203,133 @@ export interface AnalyticsBucket {
 	status_codes?: Record<string, number>;
 	domain_errors?: Record<string, DomainErrorStat>;
 	error_sources?: ErrorSourceStat[];
+}
+
+export interface AnalyticsSummary {
+	total_requests: number;
+	requests_by_class: number[]; // [2xx, 3xx, 4xx, 5xx]
+	unique_visitors: number;
+	unique_visitors_multi_day: boolean;
+	bytes_in: number;
+	bytes_out: number;
+	bytes_saved: number;
+	bytes_saved_ram: number;
+	bytes_saved_comet: number;
+	bandwidth_saved_pct: number;
+	cache_hits: number;
+	cache_misses: number;
+	cache_bypasses: number;
+	comet_hits: number;
+	comet_peer_hits: number;
+	comet_misses: number;
+	cache_hit_pct: number;
+	ram_hit_pct: number;
+	comet_hit_pct: number;
+	waf_blocks: number;
+	shield_drops: number;
+	shield_ratelimits: number;
+	shield_challenges: number;
+	err_4xx: number;
+	err_4xx_non_418: number;
+	err_5xx: number;
+	error_rate_pct: number;
+	latency_p50_ms: number;
+	latency_p95_ms: number;
+	latency_p99_ms: number;
+	active_nodes: number;
+	total_nodes: number;
+}
+
+export interface AnalyticsNodeSummary {
+	node_id: string;
+	location?: string;
+	country?: string;
+	continent?: string;
+	requests: number;
+	unique_visitors: number;
+	bytes_in: number;
+	bytes_out: number;
+	bytes_saved: number;
+	cache_hits: number;
+	cache_misses: number;
+	comet_hits: number;
+	comet_peer_hits: number;
+	comet_misses: number;
+	cache_hit_pct: number;
+	err_4xx: number;
+	err_5xx: number;
+	latency_p50_ms: number;
+	latency_p95_ms: number;
+	latency_p99_ms: number;
+	share_pct: number;
+}
+
+export interface AnalyticsDomainSummary {
+	domain: string;
+	requests: number;
+	unique_visitors: number;
+	bytes_in: number;
+	bytes_out: number;
+	bytes_saved: number;
+	cache_hits: number;
+	cache_misses: number;
+	comet_hits: number;
+	comet_peer_hits: number;
+	comet_misses: number;
+	cache_hit_pct: number;
+	err_4xx: number;
+	err_5xx: number;
+	error_rate_pct: number;
+	latency_p50_ms: number;
+	latency_p95_ms: number;
+	share_pct: number;
+}
+
+export interface AnalyticsCountryStat {
+	country: string;
+	continent: string;
+	requests: number;
+	share_pct: number;
+}
+
+export interface AnalyticsContinentStat {
+	continent: string;
+	requests: number;
+	share_pct: number;
+}
+
+export interface AnalyticsLatencyBin {
+	label: string;
+	le_ms: number;
+	count: number;
+}
+
+export interface AnalyticsPeerError {
+	node_id: string;
+	error: string;
+}
+
+export interface AnalyticsReport {
+	from: string;
+	to: string;
+	tier: number;
+	node: string;
+	domain: string;
+	summary: AnalyticsSummary;
+	buckets: AnalyticsBucket[];
+	nodes: AnalyticsNodeSummary[];
+	domains: AnalyticsDomainSummary[];
+	countries: AnalyticsCountryStat[];
+	continents: AnalyticsContinentStat[];
+	asns: ASNStat[];
+	paths: PathStat[];
+	status_codes: Record<string, number>;
+	domain_errors: Record<string, DomainErrorStat>;
+	error_sources: ErrorSourceStat[];
+	protocols: Record<string, number>;
+	tls_versions: Record<string, number>;
+	latency_histogram: AnalyticsLatencyBin[];
+	peer_errors?: AnalyticsPeerError[];
 }
 
 export interface AnalyticsResponse {

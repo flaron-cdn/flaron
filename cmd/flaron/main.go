@@ -1704,7 +1704,9 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 	originCATrust.AddOnChange(healthChecker.ClearTransports)
 
 	analyticsEngine := analytics.New(analytics.Config{
-		Logger: logger.With("component", "analytics"),
+		NodeID:    nodeID,
+		HLLSecret: shieldSecret,
+		Logger:    logger.With("component", "analytics"),
 	})
 	analyticsDBPath := filepath.Join(dataDir, "analytics.db")
 	analyticsDB, err := bolt.Open(analyticsDBPath, 0600, &bolt.Options{Timeout: 5 * time.Second})

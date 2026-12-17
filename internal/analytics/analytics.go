@@ -1,9 +1,12 @@
 package analytics
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -65,6 +68,9 @@ type RequestEvent struct {
 	BytesIn         int64
 	BytesOut        int64
 	CacheStatus     CacheStatus
+	CometStatus     CometStatus
+	DurationMs      float64
+	TLSVersion      string
 	Country         string
 	WAFBlocked      bool
 	WAFRuleID       string
@@ -101,9 +107,21 @@ type Bucket struct {
 	Requests           [4]int64                   `json:"requests"`
 	BytesIn            int64                      `json:"bytes_in"`
 	BytesOut           int64                      `json:"bytes_out"`
+	BytesSaved         int64                      `json:"bytes_saved,omitempty"`
+	BytesSavedRAM      int64                      `json:"bytes_saved_ram,omitempty"`
+	BytesSavedComet    int64                      `json:"bytes_saved_comet,omitempty"`
 	CacheHits          int64                      `json:"cache_hits"`
 	CacheMisses        int64                      `json:"cache_misses"`
 	CacheBypasses      int64                      `json:"cache_bypasses"`
+	CometHits          int64                      `json:"comet_hits,omitempty"`
+	CometPeerHits      int64                      `json:"comet_peer_hits,omitempty"`
+	CometMisses        int64                      `json:"comet_misses,omitempty"`
+	UniqueVisitors     int64                      `json:"unique_visitors,omitempty"`
+	UniqueHLL          string                     `json:"unique_hll,omitempty"`
+	LatencyP50Ms       int64                      `json:"latency_p50_ms,omitempty"`
+	LatencyP95Ms       int64                      `json:"latency_p95_ms,omitempty"`
+	LatencyP99Ms       int64                      `json:"latency_p99_ms,omitempty"`
+	LatencyHist        LatencyHistogram           `json:"latency_hist,omitzero"`
 	WAFBlocks          int64                      `json:"waf_blocks"`
 	ShieldDrops        int64                      `json:"shield_drops,omitempty"`
 	ShieldRateLimits   int64                      `json:"shield_ratelimits,omitempty"`
@@ -112,8 +130,10 @@ type Bucket struct {
 	ShieldPoWFailed    int64                      `json:"shield_pow_failed,omitempty"`
 	ShieldAuthBypasses int64                      `json:"shield_auth_bypasses,omitempty"`
 	Domains            map[string]int64           `json:"domains,omitempty"`
+	DomainStats        map[string]DomainStat      `json:"domain_stats,omitempty"`
 	Countries          map[string]int64           `json:"countries,omitempty"`
 	Protocols          map[string]int64           `json:"protocols,omitempty"`
+	TLSVersions        map[string]int64           `json:"tls_versions,omitempty"`
 	UAClasses          map[string]int64           `json:"ua_classes,omitempty"`
 	HeadlessSignals    map[string]int64           `json:"headless_signals,omitempty"`
 	StatusCodes        map[string]int64           `json:"status_codes,omitempty"`
@@ -138,8 +158,10 @@ func newBucket(ts time.Time) Bucket {
 func cloneBucket(src Bucket) Bucket {
 	cp := src
 	cp.Domains = copyMap(src.Domains)
+	cp.DomainStats = cloneDomainStats(src.DomainStats)
 	cp.Countries = copyMap(src.Countries)
 	cp.Protocols = copyMap(src.Protocols)
+	cp.TLSVersions = copyMap(src.TLSVersions)
 	cp.UAClasses = copyMap(src.UAClasses)
 	cp.HeadlessSignals = copyMap(src.HeadlessSignals)
 	cp.StatusCodes = copyMap(src.StatusCodes)
@@ -224,21 +246,25 @@ func (rb *ringBuffer) Query(from, to time.Time) []Bucket {
 }
 
 type Engine struct {
-	mu         sync.Mutex
-	tiers      [4]*ringBuffer
-	accum      Bucket
-	accumExt   *accumState
-	secEvents  *securityEventRing
-	nodeID     string
-	nowFn      func() time.Time
-	logger     interface{ Info(string, ...any) }
-	intervalCh chan time.Duration
+	mu          sync.Mutex
+	tiers       [4]*ringBuffer
+	accum       Bucket
+	accumExt    *accumState
+	accumHLL    *HLL
+	accumDomHLL map[string]*HLL
+	hasher      *VisitorHasher
+	secEvents   *securityEventRing
+	nodeID      string
+	nowFn       func() time.Time
+	logger      interface{ Info(string, ...any) }
+	intervalCh  chan time.Duration
 }
 
 type Config struct {
 	Logger            interface{ Info(string, ...any) }
 	NodeID            string
 	MaxSecurityEvents int
+	HLLSecret         []byte
 }
 
 type noopLogger struct{}
@@ -257,18 +283,29 @@ func New(cfg Config) *Engine {
 			newRingBuffer(tier3Buckets),
 			newRingBuffer(tier4Buckets),
 		},
-		accum:      newBucket(time.Time{}),
-		accumExt:   newAccumState(),
-		secEvents:  newSecurityEventRing(maxSec),
-		nodeID:     cfg.NodeID,
-		nowFn:      time.Now,
-		logger:     cfg.Logger,
-		intervalCh: make(chan time.Duration, 1),
+		accum:       newBucket(time.Time{}),
+		accumExt:    newAccumState(),
+		accumHLL:    NewHLL(HLLPrecisionBucket),
+		accumDomHLL: make(map[string]*HLL),
+		hasher:      NewVisitorHasher(cfg.HLLSecret),
+		secEvents:   newSecurityEventRing(maxSec),
+		nodeID:      cfg.NodeID,
+		nowFn:       time.Now,
+		logger:      cfg.Logger,
+		intervalCh:  make(chan time.Duration, 1),
 	}
 	if e.logger == nil {
 		e.logger = noopLogger{}
 	}
 	return e
+}
+
+// SetHLLSecret updates the cluster secret used to derive ephemeral daily HLL salts.
+func (e *Engine) SetHLLSecret(secret []byte) {
+	if e == nil || e.hasher == nil {
+		return
+	}
+	e.hasher.SetSecret(secret)
 }
 
 func (e *Engine) SetNow(t time.Time) {
@@ -298,13 +335,68 @@ func (e *Engine) Record(ev RequestEvent) {
 		e.accum.BytesOut += ev.BytesOut
 	}
 
-	switch ev.CacheStatus {
-	case CacheHit:
-		e.accum.CacheHits++
-	case CacheMiss:
-		e.accum.CacheMisses++
-	case CacheBypass:
-		e.accum.CacheBypasses++
+	var savedRAM, savedComet int64
+	switch ev.CometStatus {
+	case CometHit:
+		e.accum.CometHits++
+		if ev.BytesOut > 0 {
+			savedComet = ev.BytesOut
+			e.accum.BytesSavedComet += savedComet
+		}
+	case CometPeerHit:
+		e.accum.CometPeerHits++
+		if ev.BytesOut > 0 {
+			savedComet = ev.BytesOut
+			e.accum.BytesSavedComet += savedComet
+		}
+	case CometNegHit:
+		e.accum.CometHits++
+	case CometMiss:
+		e.accum.CometMisses++
+	default:
+		switch ev.CacheStatus {
+		case CacheHit:
+			e.accum.CacheHits++
+			if ev.BytesOut > 0 {
+				savedRAM = ev.BytesOut
+				e.accum.BytesSavedRAM += savedRAM
+			}
+		case CacheMiss:
+			e.accum.CacheMisses++
+		case CacheBypass:
+			e.accum.CacheBypasses++
+		}
+	}
+	if savedRAM > 0 || savedComet > 0 {
+		e.accum.BytesSaved += savedRAM + savedComet
+	}
+
+	if ev.DurationMs > 0 {
+		e.accum.LatencyHist.ObserveMs(ev.DurationMs)
+	}
+
+	if ev.TLSVersion != "" {
+		if e.accum.TLSVersions == nil {
+			e.accum.TLSVersions = make(map[string]int64)
+		}
+		e.accum.TLSVersions[ev.TLSVersion]++
+	}
+
+	evTS := ev.Timestamp
+	if evTS.IsZero() {
+		evTS = e.nowFn()
+	}
+	var visitorHash uint64
+	var hasVisitorHash bool
+	if ev.ClientIP != "" && e.hasher != nil {
+		if h, ok := e.hasher.HashVisitor(evTS, ev.ClientIP); ok {
+			visitorHash = h
+			hasVisitorHash = true
+			if e.accumHLL == nil {
+				e.accumHLL = NewHLL(HLLPrecisionBucket)
+			}
+			e.accumHLL.AddHash(h)
+		}
 	}
 
 	if ev.WAFBlocked {
@@ -327,7 +419,7 @@ func (e *Engine) Record(ev RequestEvent) {
 	}
 
 	if ev.Domain != "" {
-		domKey := ev.Domain
+		domKey := strings.ToLower(ev.Domain)
 		if ev.StatusCode == 421 {
 			domKey = "_unknown"
 		}
@@ -336,6 +428,67 @@ func (e *Engine) Record(ev RequestEvent) {
 		}
 		if _, ok := e.accum.Domains[domKey]; ok || len(e.accum.Domains) < maxAccumEntities {
 			e.accum.Domains[domKey]++
+		}
+		if e.accum.DomainStats == nil {
+			e.accum.DomainStats = make(map[string]DomainStat)
+		}
+		if ds, ok := e.accum.DomainStats[domKey]; ok || len(e.accum.DomainStats) < maxAccumEntities {
+			ds.Requests++
+			if ev.BytesIn > 0 {
+				ds.BytesIn += ev.BytesIn
+			}
+			if ev.BytesOut > 0 {
+				ds.BytesOut += ev.BytesOut
+			}
+			if savedRAM > 0 {
+				ds.BytesSavedRAM += savedRAM
+				ds.BytesSaved += savedRAM
+			}
+			if savedComet > 0 {
+				ds.BytesSavedComet += savedComet
+				ds.BytesSaved += savedComet
+			}
+			switch ev.CometStatus {
+			case CometHit, CometNegHit:
+				ds.CometHits++
+			case CometPeerHit:
+				ds.CometPeerHits++
+			case CometMiss:
+				ds.CometMisses++
+			default:
+				switch ev.CacheStatus {
+				case CacheHit:
+					ds.CacheHits++
+				case CacheMiss:
+					ds.CacheMisses++
+				}
+			}
+			if sg == Status4xx {
+				ds.Err4xx++
+				if ev.StatusCode != 418 {
+					ds.Err4xxNon418++
+				}
+			} else if sg == Status5xx {
+				ds.Err5xx++
+			}
+			if ev.DurationMs > 0 {
+				ds.LatencyHist.ObserveMs(ev.DurationMs)
+			}
+			e.accum.DomainStats[domKey] = ds
+
+			if hasVisitorHash {
+				if e.accumDomHLL == nil {
+					e.accumDomHLL = make(map[string]*HLL)
+				}
+				dh, exists := e.accumDomHLL[domKey]
+				if !exists && len(e.accumDomHLL) < maxAccumEntities {
+					dh = NewHLL(HLLPrecisionDomain)
+					e.accumDomHLL[domKey] = dh
+				}
+				if dh != nil {
+					dh.AddHash(visitorHash)
+				}
+			}
 		}
 	}
 
@@ -491,6 +644,30 @@ func truncateToTier(t time.Time, tier Tier) time.Time {
 	}
 }
 
+func (e *Engine) finalizeAccumSketchesInto(b *Bucket, domainLimit int) {
+	if e.accumHLL != nil && !e.accumHLL.IsEmpty() {
+		b.UniqueHLL = e.accumHLL.EncodeBase64()
+		b.UniqueVisitors = e.accumHLL.Estimate()
+	}
+	if !b.LatencyHist.IsEmpty() {
+		p := b.LatencyHist.Percentiles()
+		b.LatencyP50Ms = p.P50Ms
+		b.LatencyP95Ms = p.P95Ms
+		b.LatencyP99Ms = p.P99Ms
+	}
+	if len(b.DomainStats) > 0 {
+		if domainLimit > 0 && len(b.DomainStats) > domainLimit {
+			b.DomainStats = pruneTopDomainStats(b.DomainStats, domainLimit)
+		}
+		for dom, ds := range b.DomainStats {
+			if dh, ok := e.accumDomHLL[dom]; ok && dh != nil && !dh.IsEmpty() {
+				ds.UniqueHLL = dh.EncodeBase64()
+				b.DomainStats[dom] = ds
+			}
+		}
+	}
+}
+
 func (e *Engine) Flush() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -498,19 +675,25 @@ func (e *Engine) Flush() {
 	now := e.nowFn()
 	ts := truncateToTier(now, Tier1Min)
 
-	b := e.accum
-	b.Timestamp = ts
-	e.accumExt.finalizeInto(&b)
+	bFull := e.accum
+	bFull.Timestamp = ts
+	e.accumExt.finalizeInto(&bFull)
+	e.finalizeAccumSketchesInto(&bFull, MaxTopDomains)
 
-	e.tiers[Tier1Min].Put(b)
+	// Tier 1 (1-min buckets) caps DomainStats at MaxTier1Domains (30) to stay lean on 1 GiB PoPs.
+	bTier1 := cloneBucket(bFull)
+	if len(bTier1.DomainStats) > MaxTier1Domains {
+		bTier1.DomainStats = pruneTopDomainStats(bTier1.DomainStats, MaxTier1Domains)
+	}
+	e.tiers[Tier1Min].Put(bTier1)
 
 	for tier := Tier2Five; tier <= Tier4Day; tier++ {
 		coarseTS := truncateToTier(now, tier)
 		existing := e.tiers[tier].findByTimestamp(coarseTS)
 		if existing != nil {
-			mergeBucketInto(existing, &b)
+			mergeBucketInto(existing, &bFull)
 		} else {
-			cp := cloneBucket(b)
+			cp := cloneBucket(bFull)
 			cp.Timestamp = coarseTS
 			e.tiers[tier].Put(cp)
 		}
@@ -518,6 +701,8 @@ func (e *Engine) Flush() {
 
 	e.accum = newBucket(time.Time{})
 	e.accumExt = newAccumState()
+	e.accumHLL = NewHLL(HLLPrecisionBucket)
+	e.accumDomHLL = make(map[string]*HLL)
 }
 
 func (e *Engine) accumHasData() bool {
@@ -555,6 +740,11 @@ func (e *Engine) Query(from, to time.Time, tier Tier) []Bucket {
 	live := cloneBucket(e.accum)
 	live.Timestamp = liveTS
 	e.accumExt.finalizeInto(&live)
+	domLimit := MaxTopDomains
+	if tier == Tier1Min {
+		domLimit = MaxTier1Domains
+	}
+	e.finalizeAccumSketchesInto(&live, domLimit)
 
 	for i := range res {
 		if res[i].Timestamp.Equal(liveTS) {
@@ -583,6 +773,43 @@ func (e *Engine) QueryFiltered(from, to time.Time, tier Tier, domain string) []B
 		}
 		multiDomain := len(b.Domains) > 1
 		b.Domains = map[string]int64{domain: cnt}
+
+		if b.DomainStats != nil {
+			if ds, hasDS := b.DomainStats[domain]; hasDS {
+				b.DomainStats = map[string]DomainStat{domain: ds}
+				if multiDomain {
+					// Scope per-bucket traffic, cache, latency, and HLL accurately to this domain.
+					b.BytesIn = ds.BytesIn
+					b.BytesOut = ds.BytesOut
+					b.BytesSaved = ds.BytesSaved
+					b.BytesSavedRAM = ds.BytesSavedRAM
+					b.BytesSavedComet = ds.BytesSavedComet
+					b.CacheHits = ds.CacheHits
+					b.CacheMisses = ds.CacheMisses
+					b.CometHits = ds.CometHits
+					b.CometPeerHits = ds.CometPeerHits
+					b.CometMisses = ds.CometMisses
+					b.LatencyHist = ds.LatencyHist
+					if !ds.LatencyHist.IsEmpty() {
+						p := ds.LatencyHist.Percentiles()
+						b.LatencyP50Ms = p.P50Ms
+						b.LatencyP95Ms = p.P95Ms
+						b.LatencyP99Ms = p.P99Ms
+					} else {
+						b.LatencyP50Ms, b.LatencyP95Ms, b.LatencyP99Ms = 0, 0, 0
+					}
+					b.UniqueHLL = ds.UniqueHLL
+					b.UniqueVisitors = EstimateHLLBase64(ds.UniqueHLL)
+					nonErr := ds.Requests - ds.Err4xx - ds.Err5xx
+					if nonErr < 0 {
+						nonErr = 0
+					}
+					b.Requests = [4]int64{nonErr, 0, ds.Err4xx, ds.Err5xx}
+				}
+			} else {
+				b.DomainStats = nil
+			}
+		}
 
 		var domErr DomainErrorStat
 		hasDomErr := false
@@ -663,9 +890,15 @@ func mergeBucketInto(dst, src *Bucket) {
 	}
 	dst.BytesIn += src.BytesIn
 	dst.BytesOut += src.BytesOut
+	dst.BytesSaved += src.BytesSaved
+	dst.BytesSavedRAM += src.BytesSavedRAM
+	dst.BytesSavedComet += src.BytesSavedComet
 	dst.CacheHits += src.CacheHits
 	dst.CacheMisses += src.CacheMisses
 	dst.CacheBypasses += src.CacheBypasses
+	dst.CometHits += src.CometHits
+	dst.CometPeerHits += src.CometPeerHits
+	dst.CometMisses += src.CometMisses
 	dst.WAFBlocks += src.WAFBlocks
 	dst.ShieldDrops += src.ShieldDrops
 	dst.ShieldRateLimits += src.ShieldRateLimits
@@ -674,9 +907,23 @@ func mergeBucketInto(dst, src *Bucket) {
 	dst.ShieldPoWFailed += src.ShieldPoWFailed
 	dst.ShieldAuthBypasses += src.ShieldAuthBypasses
 
+	dst.LatencyHist.Merge(src.LatencyHist)
+	if !dst.LatencyHist.IsEmpty() {
+		p := dst.LatencyHist.Percentiles()
+		dst.LatencyP50Ms = p.P50Ms
+		dst.LatencyP95Ms = p.P95Ms
+		dst.LatencyP99Ms = p.P99Ms
+	}
+	if src.UniqueHLL != "" || dst.UniqueHLL != "" {
+		dst.UniqueHLL = MergeHLLBase64(dst.UniqueHLL, src.UniqueHLL)
+		dst.UniqueVisitors = EstimateHLLBase64(dst.UniqueHLL)
+	}
+
 	dst.Domains = mergeCountMaps(dst.Domains, src.Domains, MaxTopK)
+	dst.DomainStats = mergeDomainStats(dst.DomainStats, src.DomainStats, MaxTopDomains)
 	dst.Countries = mergeCountMaps(dst.Countries, src.Countries, MaxTopK)
 	dst.Protocols = mergeCountMaps(dst.Protocols, src.Protocols, MaxTopK)
+	dst.TLSVersions = mergeCountMaps(dst.TLSVersions, src.TLSVersions, MaxTopK)
 	dst.UAClasses = mergeCountMaps(dst.UAClasses, src.UAClasses, MaxTopK)
 	dst.HeadlessSignals = mergeCountMaps(dst.HeadlessSignals, src.HeadlessSignals, MaxTopK)
 	dst.StatusCodes = mergeCountMaps(dst.StatusCodes, src.StatusCodes, MaxTopK)
@@ -740,11 +987,20 @@ func (e *Engine) FlushToDB(db *bolt.DB) error {
 		}
 		for tier := Tier1Min; tier <= Tier4Day; tier++ {
 			tierKey := []byte(fmt.Sprintf("tier_%d", tier))
-			data, err := json.Marshal(e.tiers[tier].All())
+			raw, err := json.Marshal(e.tiers[tier].All())
 			if err != nil {
 				return fmt.Errorf("marshal tier %d: %w", tier, err)
 			}
-			if err := b.Put(tierKey, data); err != nil {
+			var buf bytes.Buffer
+			gz := gzip.NewWriter(&buf)
+			if _, err := gz.Write(raw); err != nil {
+				_ = gz.Close()
+				return fmt.Errorf("gzip tier %d: %w", tier, err)
+			}
+			if err := gz.Close(); err != nil {
+				return fmt.Errorf("close gzip tier %d: %w", tier, err)
+			}
+			if err := b.Put(tierKey, buf.Bytes()); err != nil {
 				return fmt.Errorf("put tier %d: %w", tier, err)
 			}
 		}
@@ -767,8 +1023,23 @@ func (e *Engine) LoadFromDB(db *bolt.DB) error {
 			if data == nil {
 				continue
 			}
+			raw := data
+			// Backward-compatible gzip detection: transparently reads both new
+			// gzip-compressed blobs (magic 0x1f 0x8b) and legacy plain JSON blobs.
+			if len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b {
+				gr, err := gzip.NewReader(bytes.NewReader(data))
+				if err != nil {
+					return fmt.Errorf("gunzip tier %d: %w", tier, err)
+				}
+				decompressed, err := io.ReadAll(gr)
+				_ = gr.Close()
+				if err != nil {
+					return fmt.Errorf("read gunzip tier %d: %w", tier, err)
+				}
+				raw = decompressed
+			}
 			var buckets []Bucket
-			if err := json.Unmarshal(data, &buckets); err != nil {
+			if err := json.Unmarshal(raw, &buckets); err != nil {
 				return fmt.Errorf("unmarshal tier %d: %w", tier, err)
 			}
 			for i := range buckets {

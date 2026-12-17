@@ -1386,6 +1386,9 @@ func buildAnalyticsFanout(node *cluster.Node, nodeID string, engine *analytics.E
 			out = append(out, analytics.AnalyticsPeer{
 				NodeID:       n.Id,
 				InternalAddr: cluster.InternalAddrFromRaft(n.RaftAddress),
+				Location:     n.Location,
+				Country:      n.Country,
+				Continent:    n.Continent,
 			})
 		}
 		return out

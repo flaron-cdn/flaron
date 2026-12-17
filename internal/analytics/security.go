@@ -70,10 +70,12 @@ type SubnetStat struct {
 
 // PathStat summarizes traffic and mitigations for a normalized request path.
 type PathStat struct {
-	Path       string `json:"path"`
-	Requests   int64  `json:"requests"`
-	Blocked    int64  `json:"blocked,omitempty"`
-	Challenged int64  `json:"challenged,omitempty"`
+	Path        string  `json:"path"`
+	Requests    int64   `json:"requests"`
+	CacheHits   int64   `json:"cache_hits,omitempty"`
+	CacheHitPct float64 `json:"cache_hit_pct,omitempty"`
+	Blocked     int64   `json:"blocked,omitempty"`
+	Challenged  int64   `json:"challenged,omitempty"`
 }
 
 // DomainErrorStat summarizes error volume and exact HTTP status codes for a
@@ -466,6 +468,9 @@ func (a *accumState) record(ev RequestEvent, nodeID string) {
 		}
 		if ok {
 			cur.Requests++
+			if ev.CacheStatus == CacheHit || ev.CometStatus == CometHit || ev.CometStatus == CometPeerHit || ev.CometStatus == CometNegHit {
+				cur.CacheHits++
+			}
 			if isBlocked {
 				cur.Blocked++
 			}
@@ -936,6 +941,7 @@ func mergePaths(a, b []PathStat, limit int) []PathStat {
 				continue
 			}
 			cur.Requests += s.Requests
+			cur.CacheHits += s.CacheHits
 			cur.Blocked += s.Blocked
 			cur.Challenged += s.Challenged
 		}

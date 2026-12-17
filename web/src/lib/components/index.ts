@@ -6,6 +6,7 @@ export { default as CollapsibleSection } from './CollapsibleSection.svelte';
 export { default as ConfirmDialog } from './ConfirmDialog.svelte';
 export { default as DataTable } from './DataTable.svelte';
 export { default as DirtyGuard } from './DirtyGuard.svelte';
+export { default as DonutChart, CHART_PALETTE, deterministicPaletteColor } from './DonutChart.svelte';
 export { default as DurationInput } from './DurationInput.svelte';
 export { default as EmptyState } from './EmptyState.svelte';
 export { default as FilterableMultiSelect } from './FilterableMultiSelect.svelte';
@@ -21,6 +22,7 @@ export { default as ToastContainer } from './ToastContainer.svelte';
 export { default as ToggleSwitch } from './ToggleSwitch.svelte';
 
 export type { ColumnDef, FacetChip } from './DataTable.svelte';
+export type { DonutChartItem } from './DonutChart.svelte';
 export type { SelectOption } from './FilterableSelect.svelte';
 export type { BreadcrumbItem } from './PageHeader.svelte';
 export type { SectionTabItem } from './SectionTabs.svelte';
