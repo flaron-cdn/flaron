@@ -466,14 +466,13 @@
 		domains.map((d) => ({ value: d.domain, label: d.domain }))
 	);
 
-	let topSectionTabs = $derived<SectionTabItem[]>(
-		authStore.isAdmin
-			? [
-					{ id: 'security', label: 'Threats & Bots', href: '/security' },
-					{ id: 'waf', label: 'Global Firewall (WAF)', href: '/waf' }
-				]
-			: [{ id: 'security', label: 'Threats & Bots', href: '/security' }]
-	);
+	let topSectionTabs = $derived<SectionTabItem[]>([
+		{ id: 'security', label: 'Threats & Bot Defense', href: '/security' },
+		...(authStore.isAdmin
+			? [{ id: 'waf', label: 'Global Firewall (WAF)', href: '/waf' }]
+			: []),
+		{ id: 'tor', label: 'Tor & Onion Services', href: '/tor' }
+	]);
 
 	let innerTabs = $derived<SectionTabItem[]>([
 		{ id: 'overview', label: 'Threats & Overview' },

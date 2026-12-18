@@ -21,6 +21,8 @@ const (
 	SovereigntySourceGlobal             = "global"
 	SovereigntySourceUnrestricted       = "unrestricted"
 	SovereigntySourceCustom             = "custom"
+	SovereigntySourceOnionService       = "onion_service"
+	SovereigntySourceOnionGroup         = "onion_group"
 )
 
 // DefaultBlockedHTTPStatus is returned when an excluded PoP receives direct HTTP traffic.
@@ -378,6 +380,63 @@ func (s *Store) ResolveZoneSovereignty(zoneName string) EffectiveSovereignty {
 // fails closed when geo rules are active).
 func (s *Store) IsNodeIDCompliantForDomain(domainName, nodeID string) (bool, EffectiveSovereignty) {
 	eff := s.ResolveEffectiveSovereignty(domainName)
+	if !eff.IsRestricted() {
+		return true, eff
+	}
+	var node *pb.EdgeNode
+	if s != nil && nodeID != "" {
+		if n, ok := s.GetEdgeNode(nodeID); ok {
+			node = n
+		} else {
+			node = &pb.EdgeNode{Id: nodeID}
+		}
+	}
+	allowed, _ := IsNodeCompliant(eff.Policy, node)
+	return allowed, eff
+}
+
+// ResolveOnionSovereignty resolves the effective sovereignty policy for a Tor v3
+// OnionServiceConfig following the precedence chain:
+//  1. svc.Sovereignty (mode != UNSPECIFIED)
+//  2. svc.SovereigntyGroupId -> SovereigntyPolicyGroup
+//  3. Inherit from svc.BaseDomain via ResolveEffectiveSovereignty
+func (s *Store) ResolveOnionSovereignty(svc *pb.OnionServiceConfig) EffectiveSovereignty {
+	if s == nil || svc == nil {
+		return unrestrictedEffective()
+	}
+	if svc.Sovereignty != nil && svc.Sovereignty.Mode != pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_UNSPECIFIED {
+		return EffectiveSovereignty{
+			Source:      SovereigntySourceOnionService,
+			SourceLabel: "onion:" + svc.Id,
+			Policy:      NormalizeSovereigntyPolicy(svc.Sovereignty),
+		}
+	}
+	if gid := strings.TrimSpace(svc.SovereigntyGroupId); gid != "" {
+		if grp, ok := s.GetSovereigntyGroup(gid); ok && grp != nil &&
+			grp.Policy != nil && grp.Policy.Mode != pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_UNSPECIFIED {
+			name := grp.Name
+			if name == "" {
+				name = grp.Id
+			}
+			return EffectiveSovereignty{
+				Source:      SovereigntySourceOnionGroup,
+				SourceLabel: "group:" + name,
+				GroupID:     grp.Id,
+				GroupName:   name,
+				Policy:      NormalizeSovereigntyPolicy(grp.Policy),
+			}
+		}
+	}
+	if strings.TrimSpace(svc.BaseDomain) != "" {
+		return s.ResolveEffectiveSovereignty(svc.BaseDomain)
+	}
+	return s.ResolveEffectiveSovereignty("")
+}
+
+// IsNodeIDCompliantForOnionService evaluates whether edge node nodeID is permitted
+// to host the private key and serve traffic for svc.
+func (s *Store) IsNodeIDCompliantForOnionService(svc *pb.OnionServiceConfig, nodeID string) (bool, EffectiveSovereignty) {
+	eff := s.ResolveOnionSovereignty(svc)
 	if !eff.IsRestricted() {
 		return true, eff
 	}

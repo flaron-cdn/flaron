@@ -143,3 +143,63 @@ func TestSovereignty_ValidatePolicy(t *testing.T) {
 		t.Fatalf("expected error for invalid blocked_http_status")
 	}
 }
+
+func TestSovereignty_ResolveOnionServiceInheritance(t *testing.T) {
+	store := NewStore()
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-eu-1", Country: "DE", Continent: "EU"})
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-us-1", Country: "US", Continent: "NA"})
+	store.SetDNSZone(&pb.ZoneConfig{
+		Zone: "example.org",
+		Sovereignty: &pb.EdgeSovereigntyPolicy{
+			Mode:                 pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_DENY,
+			Countries:            []string{"US"},
+			StrictCertResidency:  true,
+			StrictCacheResidency: true,
+			FailClosedUnknownGeo: true,
+		},
+	})
+	store.SetSovereigntyGroup(&pb.SovereigntyPolicyGroup{
+		Id:   "eu-only",
+		Name: "EU Only",
+		Policy: &pb.EdgeSovereigntyPolicy{
+			Mode:       pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_ALLOW,
+			Continents: []string{"EU"},
+		},
+	})
+
+	// 1. Inherits from BaseDomain -> ZoneConfig when onion service has no explicit override.
+	svcInherit := &pb.OnionServiceConfig{
+		Id:         "onion-inherit",
+		BaseDomain: "app.example.org",
+	}
+	allowedUS, eff := store.IsNodeIDCompliantForOnionService(svcInherit, "edge-us-1")
+	if allowedUS || eff.Source != SovereigntySourceZone {
+		t.Fatalf("expected inherited zone deny US, got allowedUS=%v eff=%+v", allowedUS, eff)
+	}
+	if allowedEU, _ := store.IsNodeIDCompliantForOnionService(svcInherit, "edge-eu-1"); !allowedEU {
+		t.Fatalf("expected edge-eu-1 allowed on inherited onion service")
+	}
+
+	// 2. Explicit SovereigntyGroupId overrides BaseDomain inheritance.
+	svcGroup := &pb.OnionServiceConfig{
+		Id:                 "onion-group",
+		BaseDomain:         "app.example.org",
+		SovereigntyGroupId: "eu-only",
+	}
+	effGrp := store.ResolveOnionSovereignty(svcGroup)
+	if effGrp.Source != SovereigntySourceOnionGroup || effGrp.GroupID != "eu-only" {
+		t.Fatalf("expected onion_group eu-only, got %+v", effGrp)
+	}
+
+	// 3. Explicit inline Sovereignty overrides everything.
+	svcInline := &pb.OnionServiceConfig{
+		Id:         "onion-inline",
+		BaseDomain: "app.example.org",
+		Sovereignty: &pb.EdgeSovereigntyPolicy{
+			Mode: pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_UNRESTRICTED,
+		},
+	}
+	if ok, effInline := store.IsNodeIDCompliantForOnionService(svcInline, "edge-us-1"); !ok || effInline.Source != SovereigntySourceOnionService {
+		t.Fatalf("expected explicit unrestricted override, got ok=%v eff=%+v", ok, effInline)
+	}
+}

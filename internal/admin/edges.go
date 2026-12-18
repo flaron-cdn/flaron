@@ -47,6 +47,7 @@ type UpdateEdgeRequest struct {
 	CometCacheMaxFiles   *int64  `json:"comet_cache_max_files,omitempty"`
 	CometEnabled         *string `json:"comet_enabled,omitempty"`
 	CometShieldEligible  *string `json:"comet_shield_eligible,omitempty"`
+	TorOnionEligible     *string `json:"tor_onion_eligible,omitempty"`
 }
 
 // NodeDrainController reads and toggles health-drain state for any cluster node
@@ -79,6 +80,7 @@ type EdgeResponse struct {
 	CometCacheMaxFiles   int64  `json:"comet_cache_max_files,omitempty"`
 	CometEnabled         string `json:"comet_enabled,omitempty"`
 	CometShieldEligible  string `json:"comet_shield_eligible,omitempty"`
+	TorOnionEligible     string `json:"tor_onion_eligible,omitempty"`
 }
 
 func (h *Handler) edgeToResponse(ctx context.Context, n *pb.EdgeNode) EdgeResponse {
@@ -104,6 +106,7 @@ func (h *Handler) edgeToResponse(ctx context.Context, n *pb.EdgeNode) EdgeRespon
 		CometCacheMaxFiles:   n.CometCacheMaxFiles,
 		CometEnabled:         formatTriState(n.CometEnabled),
 		CometShieldEligible:  formatTriState(n.CometShieldEligible),
+		TorOnionEligible:     formatTriState(n.TorOnionEligible),
 	}
 	if n.JoinedAt != nil {
 		resp.JoinedAt = n.JoinedAt.AsTime().UTC().Format(time.RFC3339)
@@ -293,6 +296,14 @@ func (h *Handler) handleUpdateEdge(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		updated.CometShieldEligible = ts
+	}
+	if req.TorOnionEligible != nil {
+		ts, err := parseTriState(*req.TorOnionEligible)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("tor_onion_eligible: %v", err))
+			return
+		}
+		updated.TorOnionEligible = ts
 	}
 
 	if err := h.propose(pb.EntryType_NODE_JOIN, updated); err != nil {

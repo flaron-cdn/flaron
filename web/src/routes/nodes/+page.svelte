@@ -72,6 +72,7 @@
 		comet_cache_max_bytes?: number;
 		comet_cache_max_files?: number;
 		comet_shield_eligible?: TriState;
+		tor_onion_eligible?: TriState;
 	}
 
 	const CONTINENT_OPTIONS: SelectOption[] = [
@@ -88,6 +89,12 @@
 		{ value: '', label: 'Inherit Cluster Default', description: 'Follows Cluster Settings or host fallback' },
 		{ value: 'enabled', label: 'Enabled', description: 'Force enabled on this edge node' },
 		{ value: 'disabled', label: 'Disabled', description: 'Force disabled on this edge node' }
+	];
+
+	const TOR_ONION_ELIGIBLE_OPTIONS: SelectOption[] = [
+		{ value: '', label: 'Inherit / Auto', description: 'Eligible automatically whenever a Tor control socket is connected' },
+		{ value: 'enabled', label: 'Enabled', description: 'Allow this node to host v3 .onion Single Onion services' },
+		{ value: 'disabled', label: 'Disabled', description: 'Prevent this node from hosting or receiving .onion service keys' }
 	];
 
 	const IPV6_EGRESS_OPTIONS: SelectOption[] = [
@@ -149,6 +156,7 @@
 	let cfgCometMaxBytes = $state(0);
 	let cfgCometMaxFiles = $state(0);
 	let cfgCometShieldEligible = $state<string>('');
+	let cfgTorOnionEligible = $state<string>('');
 	let cfgCacheOpen = $state(false);
 	let cfgCometOpen = $state(false);
 	let cfgProbesOpen = $state(false);
@@ -181,6 +189,7 @@
 		if (cfgWebrtcProbes) overrides.push(`WebRTC: ${cfgWebrtcProbes}`);
 		if (cfgRumCollection) overrides.push(`RUM: ${cfgRumCollection}`);
 		if (cfgFetchProxy) overrides.push(`Fetch: ${cfgFetchProxy}`);
+		if (cfgTorOnionEligible) overrides.push(`Tor Onion: ${cfgTorOnionEligible}`);
 		return overrides.length > 0 ? overrides.join(' · ') : 'All inheriting defaults';
 	});
 
@@ -203,11 +212,14 @@
 		cfgCometMaxBytes = node.comet_cache_max_bytes ?? 0;
 		cfgCometMaxFiles = node.comet_cache_max_files ?? 0;
 		cfgCometShieldEligible = node.comet_shield_eligible ?? '';
+		cfgTorOnionEligible = node.tor_onion_eligible ?? '';
 		cfgCacheOpen = Boolean(cfgCacheEnabled || cfgCacheMaxBytes > 0 || cfgCacheMaxEntryBytes > 0);
 		cfgCometOpen = Boolean(
 			cfgCometEnabled || cfgCometMaxBytes > 0 || cfgCometMaxFiles > 0 || cfgCometShieldEligible
 		);
-		cfgProbesOpen = Boolean(cfgSpeedProbes || cfgWebrtcProbes || cfgRumCollection || cfgFetchProxy);
+		cfgProbesOpen = Boolean(
+			cfgSpeedProbes || cfgWebrtcProbes || cfgRumCollection || cfgFetchProxy || cfgTorOnionEligible
+		);
 		cfgError = '';
 	}
 
@@ -239,7 +251,8 @@
 				comet_enabled: cfgCometEnabled,
 				comet_cache_max_bytes: Math.max(0, Number(cfgCometMaxBytes) || 0),
 				comet_cache_max_files: Math.max(0, Number(cfgCometMaxFiles) || 0),
-				comet_shield_eligible: cfgCometShieldEligible
+				comet_shield_eligible: cfgCometShieldEligible,
+				tor_onion_eligible: cfgTorOnionEligible
 			});
 			toastStore.success(`Updated live configuration for "${cfgNode.id}".`);
 			cfgNode = null;
@@ -304,7 +317,8 @@
 				comet_enabled: e.comet_enabled,
 				comet_cache_max_bytes: e.comet_cache_max_bytes,
 				comet_cache_max_files: e.comet_cache_max_files,
-				comet_shield_eligible: e.comet_shield_eligible
+				comet_shield_eligible: e.comet_shield_eligible,
+				tor_onion_eligible: e.tor_onion_eligible
 			});
 		}
 		for (const n of sseStore.data?.nodes ?? []) {
@@ -380,6 +394,8 @@
 			tags.push(`Comet: ${formatBytes(node.comet_cache_max_bytes)}`);
 		}
 		if (node.comet_shield_eligible === 'disabled') tags.push('Comet Shield: Off');
+		if (node.tor_onion_eligible === 'enabled') tags.push('Tor: Eligible');
+		else if (node.tor_onion_eligible === 'disabled') tags.push('Tor: Off');
 		return tags;
 	}
 
@@ -1170,7 +1186,7 @@
 			<!-- Node Capabilities & Probes -->
 			<CollapsibleSection
 				title="Node Capabilities & Probes"
-				subtitle="Override synthetic probes, RUM beacon ingestion, and outbound fetch proxy on this PoP."
+				subtitle="Override synthetic probes, RUM beacon ingestion, outbound fetch proxy, and Tor Onion hosting on this PoP."
 				summary={cfgProbesSummary}
 				bind:open={cfgProbesOpen}
 			>
@@ -1206,6 +1222,17 @@
 							options={TRISTATE_CLUSTER_OPTIONS}
 							bind:value={cfgFetchProxy}
 						/>
+					</div>
+					<div class="sm:col-span-2">
+						<label class="label" for="cfg-tor-onion">Tor Onion Hosting Eligible</label>
+						<FilterableSelect
+							id="cfg-tor-onion"
+							options={TOR_ONION_ELIGIBLE_OPTIONS}
+							bind:value={cfgTorOnionEligible}
+						/>
+						<p class="field-hint">
+							Controls whether this edge node may host v3 .onion services when a Tor control socket is available.
+						</p>
 					</div>
 				</div>
 			</CollapsibleSection>

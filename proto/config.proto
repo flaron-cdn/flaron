@@ -60,6 +60,8 @@ enum EntryType {
   DNS_ZONE_SYNC_RECORDS = 48;
   SOVEREIGNTY_GROUP_UPSERT = 49;
   SOVEREIGNTY_GROUP_DELETE = 50;
+  ONION_SERVICE_UPSERT = 51;
+  ONION_SERVICE_DELETE = 52;
 }
 
 message RaftLogEntry {
@@ -239,6 +241,12 @@ message ShieldConfig {
   bool under_attack = 17;
   int32 under_attack_pow_bonus = 18;
   double under_attack_rps_factor = 19;
+
+  // Tor exit visitor handling
+  string tor_exit_policy = 25;    // "" (inherit/default) | "allow" | "challenge" | "rate_limit" | "block"
+  bool tor_rfp_tolerance = 26;    // Tolerate Tor Browser ResistFingerprinting (RFP) headless signals
+  int32 tor_pow_difficulty = 27;  // Optional PoW difficulty override for Tor exit visitors (0 = default)
+  int32 tor_rate_limit_rpm = 28;  // Optional per-minute rate limit for Tor exit visitors (0 = default)
 }
 
 message ShieldThemeConfig {
@@ -667,6 +675,7 @@ message EdgeNode {
   int64 comet_cache_max_files = 21;
   TriState comet_enabled = 22;
   TriState comet_shield_eligible = 23;
+  TriState tor_onion_eligible = 24;
 }
 
 // --- Certificates ---
@@ -784,6 +793,27 @@ message GlobalSettings {
   int64 default_comet_cache_max_bytes = 24;
   DNSRRLConfig dns_rrl = 25;
   EdgeSovereigntyPolicy default_sovereignty = 26;
+  TriState tor_exit_list_enabled = 27;
+  string tor_exit_list_url = 28;
+}
+
+// --- Tor Onion Services (v3 .onion Single Onion Services) ---
+
+message OnionServiceConfig {
+  string id = 1;
+  string name = 2;
+  bool enabled = 3;
+  string onion_address = 4;
+  string base_domain = 5;
+  map<string, string> domain_aliases = 6;
+  bool advertise_onion_location = 7;
+  bool rewrite_response_bodies = 8;
+  bool include_subdomains = 9;
+  uint64 key_version = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp updated_at = 12;
+  EdgeSovereigntyPolicy sovereignty = 13;
+  string sovereignty_group_id = 14;
 }
 
 // --- Aurora Rules Engine ---
@@ -1146,4 +1176,5 @@ message Snapshot {
   map<string, DNSPool> dns_pools = 28;
   map<string, DNSToken> dns_tokens = 29;
   map<string, SovereigntyPolicyGroup> sovereignty_groups = 30;
+  map<string, OnionServiceConfig> onion_services = 31;
 }

@@ -89,6 +89,8 @@
 	let proxyCacheEnabled = $state<string>('');
 	let probeInjectEnabled = $state<string>('');
 	let defaultCometCacheMaxBytes = $state(0);
+	let torExitListEnabled = $state<string>('');
+	let torExitListUrl = $state('');
 
 	function buildPayload(): GlobalSettings {
 		return {
@@ -114,7 +116,9 @@
 			geodns_health_check_enabled: geodnsHealthCheckEnabled as TriState,
 			proxy_cache_enabled: proxyCacheEnabled as TriState,
 			probe_inject_enabled: probeInjectEnabled as TriState,
-			default_comet_cache_max_bytes: Math.max(0, Number(defaultCometCacheMaxBytes) || 0)
+			default_comet_cache_max_bytes: Math.max(0, Number(defaultCometCacheMaxBytes) || 0),
+			tor_exit_list_enabled: torExitListEnabled as TriState,
+			tor_exit_list_url: torExitListUrl.trim()
 		};
 	}
 
@@ -130,6 +134,7 @@
 		if (proxyCacheEnabled === 'disabled') parts.push('Cache Off');
 		if (geodnsHealthCheckEnabled === 'disabled') parts.push('GeoDNS HC Off');
 		if (probeInjectEnabled === 'disabled') parts.push('RUM Inject Off');
+		if (torExitListEnabled === 'disabled') parts.push('Tor Exit List Off');
 		if (defaultCometCacheMaxBytes > 0) parts.push(`Comet ${formatBytes(defaultCometCacheMaxBytes)}`);
 		return parts.length > 0 ? parts.join(' · ') : 'All defaults active';
 	});
@@ -159,6 +164,8 @@
 		proxyCacheEnabled = s.proxy_cache_enabled ?? '';
 		probeInjectEnabled = s.probe_inject_enabled ?? '';
 		defaultCometCacheMaxBytes = s.default_comet_cache_max_bytes ?? 0;
+		torExitListEnabled = s.tor_exit_list_enabled ?? '';
+		torExitListUrl = s.tor_exit_list_url ?? '';
 		initialSnapshot = JSON.stringify(buildPayload());
 	}
 
@@ -438,12 +445,12 @@
 		<!-- Edge Feature Defaults & Fetch Proxy Policy -->
 		<CollapsibleSection
 			title="Cluster Feature Defaults & Fetch Proxy"
-			subtitle="Cluster-wide kill switches for edge cache, GeoDNS health failover, RUM injection, probe hostname, fetch proxy host allowlist, and default Comet disk cache quota."
+			subtitle="Cluster-wide kill switches for edge cache, GeoDNS health failover, RUM injection, Tor exit-node detection, probe hostname, fetch proxy host allowlist, and default Comet disk cache quota."
 			summary={featuresSummary}
 			bind:open={featuresOpen}
 		>
 			<div class="space-y-4">
-				<div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
 					<div>
 						<label class="label" for="s-proxy-cache">Edge Proxy Cache</label>
 						<FilterableSelect
@@ -473,6 +480,16 @@
 							bind:value={probeInjectEnabled}
 						/>
 						<p class="field-hint">Master cluster toggle for per-site RUM probe injection.</p>
+					</div>
+					<div>
+						<label class="label" for="s-tor-exit-list">Tor Exit-Node Detection</label>
+						<FilterableSelect
+							id="s-tor-exit-list"
+							options={TRISTATE_OPTIONS}
+							disabled={!authStore.isAdmin}
+							bind:value={torExitListEnabled}
+						/>
+						<p class="field-hint">Syncs the public Tor exit list across PoPs for Shield Tor policies.</p>
 					</div>
 				</div>
 
@@ -525,46 +542,62 @@
 			</div>
 		</CollapsibleSection>
 
-		<!-- Advanced System Intervals -->
+		<!-- Advanced System Intervals & Feeds -->
 		<CollapsibleSection
-			title="Advanced System Intervals"
-			subtitle="Background health check cadence, speed probes, analytics rollup interval, and WebRTC timeouts."
-			summary="Health {healthCheckIntervalSeconds}s · Rollup {metricsRollupIntervalSeconds}s"
+			title="Advanced System Intervals & Feeds"
+			subtitle="Background health check cadence, speed probes, analytics rollup interval, WebRTC timeouts, and Tor exit-list feed URL."
+			summary="Health {healthCheckIntervalSeconds}s · Rollup {metricsRollupIntervalSeconds}s{torExitListUrl.trim() ? ' · Custom Tor feed' : ''}"
 			bind:open={advancedOpen}
 		>
-			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-				<DurationInput
-					id="s-hc-int"
-					label="Health Check Interval"
-					defaultUnit="s"
-					min={5}
-					disabled={!authStore.isAdmin}
-					bind:value={healthCheckIntervalSeconds}
-				/>
-				<DurationInput
-					id="s-probe-int"
-					label="Speed Probe Interval"
-					defaultUnit="s"
-					min={5}
-					disabled={!authStore.isAdmin}
-					bind:value={speedProbeIntervalSeconds}
-				/>
-				<DurationInput
-					id="s-metrics-int"
-					label="Metrics Rollup Interval"
-					defaultUnit="s"
-					min={5}
-					disabled={!authStore.isAdmin}
-					bind:value={metricsRollupIntervalSeconds}
-				/>
-				<DurationInput
-					id="s-webrtc-to"
-					label="WebRTC Session Timeout"
-					defaultUnit="s"
-					min={5}
-					disabled={!authStore.isAdmin}
-					bind:value={webrtcSessionTimeoutSeconds}
-				/>
+			<div class="space-y-4">
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+					<DurationInput
+						id="s-hc-int"
+						label="Health Check Interval"
+						defaultUnit="s"
+						min={5}
+						disabled={!authStore.isAdmin}
+						bind:value={healthCheckIntervalSeconds}
+					/>
+					<DurationInput
+						id="s-probe-int"
+						label="Speed Probe Interval"
+						defaultUnit="s"
+						min={5}
+						disabled={!authStore.isAdmin}
+						bind:value={speedProbeIntervalSeconds}
+					/>
+					<DurationInput
+						id="s-metrics-int"
+						label="Metrics Rollup Interval"
+						defaultUnit="s"
+						min={5}
+						disabled={!authStore.isAdmin}
+						bind:value={metricsRollupIntervalSeconds}
+					/>
+					<DurationInput
+						id="s-webrtc-to"
+						label="WebRTC Session Timeout"
+						defaultUnit="s"
+						min={5}
+						disabled={!authStore.isAdmin}
+						bind:value={webrtcSessionTimeoutSeconds}
+					/>
+				</div>
+				<div class="border-t pt-4" style="border-color: var(--border);">
+					<label class="label" for="s-tor-exit-url">Tor Exit List URL</label>
+					<input
+						id="s-tor-exit-url"
+						type="url"
+						class="input font-mono text-xs"
+						placeholder="https://check.torproject.org/torbulkexitlist"
+						disabled={!authStore.isAdmin}
+						bind:value={torExitListUrl}
+					/>
+					<p class="field-hint">
+						Leave blank to use the official Tor Project bulk exit list feed. Must be an HTTPS URL returning one IP per line.
+					</p>
+				</div>
 			</div>
 		</CollapsibleSection>
 

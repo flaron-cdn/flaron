@@ -57,6 +57,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/secrets"
 	"github.com/flaron-cdn/flaron/internal/shield"
 	"github.com/flaron-cdn/flaron/internal/spark"
+	"github.com/flaron-cdn/flaron/internal/tor"
 	"github.com/flaron-cdn/flaron/internal/waf"
 	webrtcpkg "github.com/flaron-cdn/flaron/internal/webrtc"
 	"github.com/prometheus/client_golang/prometheus"
@@ -830,6 +831,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	originCAFanout := buildOriginCAFanout(node, nodeID, p.originCATrust, serveHTTPClient, clusterTLS)
 	cometFanout := buildCometFanout(node, nodeID, p.cometMgr, serveHTTPClient, clusterTLS)
 	dnsRRLFanout := buildDNSRRLFanout(node, nodeID, dnsSetup.handler, serveHTTPClient, clusterTLS)
+	torCtrl := newTorControllerAdapter(node.Store(), nodeID, p.torMgr, serveHTTPClient, clusterTLS)
 	fanoutAdapter := &clusterAdminFanout{
 		fanout:     clusterFanout,
 		localPurge: localPurgeFn,
@@ -866,6 +868,8 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		dnsPoolHealth:      &dnsPoolHealthAdapter{mon: dnsSetup.poolHealthMon},
 		dnsRRLFanout:       dnsRRLFanout,
 		acmeLocalChallenge: acmeSetup.localChallenge,
+		torMgr:             p.torMgr,
+		torController:      torCtrl,
 		clusterRL:          p.clusterRL,
 		isDraining:         p.proxySrv.IsDraining,
 		localPurge:         localPurgeFn,
@@ -931,6 +935,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		shieldVerifier:          p.shieldVerifier,
 		responseCache:           p.responseCache,
 		cometMgr:                p.cometMgr,
+		torMgr:                  p.torMgr,
 		acmeChallengeSetter:     acmeSetup.challengeSetter,
 		probeInjector:           p.probeInjector,
 		analyticsEngine:         p.analyticsEngine,
@@ -969,24 +974,35 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	node.FSM().SetGlobalSettingsChangeFunc(reloader.Apply)
 	node.FSM().SetEdgeNodeChangeFunc(reloader.ApplyEdgeNode)
 
-	// Wire active Edge Sovereignty residency reconciliation (scrubs restricted TLS keys
-	// and RAM/Comet caches immediately on startup and on every policy/geo mutation).
+	// Wire active Edge Sovereignty residency reconciliation (scrubs restricted TLS keys,
+	// Tor .onion keys, and RAM/Comet caches immediately on startup and on every policy/geo mutation).
 	sovReconciler := newSovereigntyResidencyReconciler(
 		node.Store(),
 		nodeID,
 		cs,
 		p.responseCache,
 		p.cometMgr,
+		p.torMgr,
 		logger.With("component", "sovereignty-reconciler"),
 	)
 	sovReconciler.Reconcile()
 	node.FSM().SetSovereigntyChangeFunc(sovReconciler.Trigger)
+	if p.torMgr != nil {
+		node.FSM().SetOnionServiceChangeFunc(func() {
+			p.torMgr.ScrubExcludedKeys()
+			p.torMgr.TriggerReconcile()
+		})
+	}
 	g.Go(func() error {
 		sovReconciler.Run(ctx)
 		return nil
 	})
 
 	p.start(g, ctx, logger)
+	if p.torMgr != nil {
+		p.torMgr.Start(ctx)
+		defer p.torMgr.Stop()
+	}
 	g.Go(func() error { return dnsSrv.Start(ctx) })
 	if dnsSetup.poolHealthMon != nil {
 		dnsSetup.poolHealthMon.Start(ctx)
@@ -1359,6 +1375,9 @@ type proxySetup struct {
 	ipv6EgressCapable    *atomic.Bool
 	nebulaPuller         *nebulaPullerHolder
 	nebulaHits           *nebula.HitCounter
+	torMgr               *tor.Manager
+	onionServer          *http.Server
+	onionAddr            string
 }
 
 // nebulaPullerHolder bridges nebula.Middleware (built during setupProxy) to
@@ -1458,6 +1477,34 @@ func (p *proxySetup) start(g *errgroup.Group, ctx context.Context, logger *slog.
 		}
 		return nil
 	})
+
+	if p.onionServer != nil && p.torMgr != nil {
+		g.Go(func() error {
+			listenAddr := p.onionAddr
+			if listenAddr == "" {
+				listenAddr = "127.0.0.1:8053"
+			}
+			ln, err := net.Listen("tcp", listenAddr)
+			if err != nil {
+				// Graceful fallback to an ephemeral loopback port so multi-node local tests
+				// never collide on the default :8053 listener.
+				ln, err = net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					logger.Warn("tor onion loopback listener unavailable", "error", err)
+					return nil
+				}
+			}
+			actualAddr := ln.Addr().String()
+			p.torMgr.SetOnionListenAddr(actualAddr)
+			p.torMgr.TriggerReconcile()
+			logger.Info("tor onion loopback HTTP listener starting", "addr", actualAddr)
+			go func() { <-ctx.Done(); _ = p.onionServer.Close() }()
+			if err := p.onionServer.Serve(ln); err != http.ErrServerClosed {
+				return fmt.Errorf("tor onion server: %w", err)
+			}
+			return nil
+		})
+	}
 }
 
 func (p *proxySetup) startAnalytics(g *errgroup.Group, ctx context.Context, logger *slog.Logger) {
@@ -1862,16 +1909,33 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		})
 	}
 
+	onionListenAddr := envOr("FLARON_TOR_ONION_LISTEN_ADDR", "127.0.0.1:8053")
+	torMgr, err := tor.NewManager(tor.ManagerConfig{
+		DataDir:         filepath.Join(dataDir, "tor"),
+		NodeID:          nodeID,
+		ClusterSecret:   shieldSecret,
+		Store:           node.Store(),
+		ControlAddr:     envOr("FLARON_TOR_CONTROL_ADDR", "/run/tor/control"),
+		ControlPassword: os.Getenv("FLARON_TOR_CONTROL_PASSWORD"),
+		OnionListenAddr: onionListenAddr,
+		PeerResolver:    &torPeerResolver{store: node.Store(), scheme: cometScheme},
+		PeerHTTPClient:  peerHTTPClient,
+		Logger:          logger.With("component", "tor"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create tor manager: %w", err)
+	}
+
 	// Middleware chain composed via the pipeline package: per-request hook
 	// state and response routing are injected once at the top of the chain
 	// rather than threaded through each middleware. Stages run outermost
 	// first; the terminal generator is the proxy HTTPS handler.
 	//
-	// Order: scrub_ingress → trace_id → analytics → waf → halo → aurora → corona → shield_ingress → cache → shield_challenge → nebula → probe → proxy
+	// Order: scrub_ingress → tor_clearnet → trace_id → analytics → waf → halo → aurora → corona → shield_ingress → cache → shield_challenge → comet → nebula → probe → proxy
 	// WebSocket bypass is wrapped OUTSIDE the pipeline so WS hijacks
 	// don't traverse the response router (which doesn't implement
 	// http.Hijacker for the body capture path).
-	httpsHandler := buildEdgePipelineWithStore(
+	httpsHandler := buildEdgePipelineWithTor(
 		analyticsEngine,
 		geoReader,
 		asnReader,
@@ -1886,11 +1950,45 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		nebulaMW,
 		probeInjector.Wrap,
 		domainStore,
+		torMgr,
+		false,
 		proxySrv.HTTPSHandler(),
 		logger.With("component", "pipeline"),
 	)
 	httpsHandler = proxySrv.WithWebSocketRouter(httpsHandler, wsChain)
 	httpsHandler = proxy.SovereigntyMiddleware(node.Store(), nodeID, httpsHandler)
+
+	// Loopback .onion HTTP pipeline: scrub untrusted headers first, then let
+	// torMgr.OnionHandler stamp authoritative X-Flaron-Tor: onion + X-Forwarded-Proto: https
+	// and rewrite Host/Origin/Referer before traversing the inner edge pipeline.
+	onionInnerPipeline := buildEdgePipelineWithTor(
+		analyticsEngine,
+		geoReader,
+		asnReader,
+		wafMW,
+		haloMW,
+		auroraMW,
+		coronaMW,
+		shieldMW,
+		responseCache,
+		cacheChecker,
+		cometMgr,
+		nebulaMW,
+		probeInjector.Wrap,
+		domainStore,
+		nil,
+		true,
+		proxySrv.HTTPSHandler(),
+		logger.With("component", "onion-pipeline"),
+	)
+	onionHandler := proxy.ScrubIngressHeaders(torMgr.OnionHandler(onionInnerPipeline))
+	onionServer := &http.Server{
+		Addr:              onionListenAddr,
+		Handler:           onionHandler,
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      0,
+		IdleTimeout:       120 * time.Second,
+	}
 
 	httpsAddr := envOr("FLARON_HTTPS_ADDR", "0.0.0.0:443")
 	httpAddr := envOr("FLARON_HTTP_ADDR", "0.0.0.0:80")
@@ -1942,6 +2040,9 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		ipv6EgressCapable:    ipv6EgressCapable,
 		nebulaPuller:         nebulaPuller,
 		nebulaHits:           nebulaHits,
+		torMgr:               torMgr,
+		onionServer:          onionServer,
+		onionAddr:            onionListenAddr,
 	}, nil
 }
 
@@ -2068,10 +2169,56 @@ func buildEdgePipelineWithStore(
 	terminal http.Handler,
 	logger *slog.Logger,
 ) http.Handler {
-	pipelineStages := []pipeline.Stage{
-		{Name: "scrub_ingress", Wrap: proxy.ScrubIngressHeaders},
-		{Name: "trace_id", Wrap: proxy.TraceID},
+	return buildEdgePipelineWithTor(
+		analyticsEngine,
+		geoReader,
+		asnReader,
+		wafMW,
+		haloMW,
+		auroraMW,
+		coronaMW,
+		shieldMW,
+		responseCache,
+		cacheChecker,
+		cometMgr,
+		nebulaMW,
+		probeWrap,
+		domainStore,
+		nil,
+		false,
+		terminal,
+		logger,
+	)
+}
+
+func buildEdgePipelineWithTor(
+	analyticsEngine *analytics.Engine,
+	geoReader *dns.GeoReader,
+	asnReader *analytics.ASNReader,
+	wafMW *waf.Middleware,
+	haloMW *halo.Middleware,
+	auroraMW *aurora.Middleware,
+	coronaMW *corona.Middleware,
+	shieldMW *shield.Shield,
+	responseCache *cache.Cache,
+	cacheChecker cache.DomainCacheChecker,
+	cometMgr *comet.Manager,
+	nebulaMW *nebula.Middleware,
+	probeWrap func(http.Handler) http.Handler,
+	domainStore proxy.DomainStore,
+	torMgr *tor.Manager,
+	onionInbound bool,
+	terminal http.Handler,
+	logger *slog.Logger,
+) http.Handler {
+	var pipelineStages []pipeline.Stage
+	if !onionInbound {
+		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "scrub_ingress", Wrap: proxy.ScrubIngressHeaders})
+		if torMgr != nil {
+			pipelineStages = append(pipelineStages, pipeline.Stage{Name: "tor_clearnet", Wrap: torMgr.ClearnetMiddleware})
+		}
 	}
+	pipelineStages = append(pipelineStages, pipeline.Stage{Name: "trace_id", Wrap: proxy.TraceID})
 	if analyticsEngine != nil {
 		pipelineStages = append(pipelineStages, pipeline.Stage{
 			Name: "analytics",
@@ -2617,6 +2764,9 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	if extra.dnsRRLFanout != nil {
 		adminOpts = append(adminOpts, admin.WithDNSRRLFanout(extra.dnsRRLFanout))
 	}
+	if extra.torController != nil {
+		adminOpts = append(adminOpts, admin.WithTorController(extra.torController))
+	}
 	adminOpts = append(adminOpts, admin.WithOriginTLSInsecure(extra.originTLSInsecure))
 	if extra.nodeID != "" {
 		adminOpts = append(adminOpts, admin.WithNodeID(extra.nodeID))
@@ -2712,6 +2862,12 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	if extra.acmeLocalChallenge != nil {
 		internalDNSChallengeHandler = cluster.RequireClusterPeerCN(acme.NewDNSChallengeRelayHandler(extra.acmeLocalChallenge, node), knownNodes)
 	}
+	var internalTorStatusHandler http.Handler
+	var internalTorKeyHandler http.Handler
+	if extra.torMgr != nil {
+		internalTorStatusHandler = cluster.RequireClusterPeerCN(http.HandlerFunc(extra.torMgr.ServeInternalStatus), knownNodes)
+		internalTorKeyHandler = cluster.RequireClusterPeerCN(http.HandlerFunc(extra.torMgr.ServeInternalKey), knownNodes)
+	}
 	var internalPurgeHandler http.Handler = cluster.RequireClusterPeerCN(
 		cache.NewInternalPurgeHandler(extra.localPurge, extra.localPurgeAll),
 		knownNodes,
@@ -2783,6 +2939,12 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		if internalDNSChallengeHandler != nil {
 			internalDNSChallengeHandler = pf.SilentDropHTTPMiddleware(internalDNSChallengeHandler)
 		}
+		if internalTorStatusHandler != nil {
+			internalTorStatusHandler = pf.SilentDropHTTPMiddleware(internalTorStatusHandler)
+		}
+		if internalTorKeyHandler != nil {
+			internalTorKeyHandler = pf.SilentDropHTTPMiddleware(internalTorKeyHandler)
+		}
 	}
 
 	mux.Handle("/internal/join", joinChain)
@@ -2809,6 +2971,14 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	}
 	if internalDNSChallengeHandler != nil {
 		mux.Handle("POST "+acme.InternalDNSChallengePath, internalDNSChallengeHandler)
+	}
+	if internalTorStatusHandler != nil {
+		mux.Handle("GET "+tor.InternalStatusPath, internalTorStatusHandler)
+	}
+	if internalTorKeyHandler != nil {
+		mux.Handle("GET "+tor.InternalKeysPrefix+"{id}", internalTorKeyHandler)
+		mux.Handle("PUT "+tor.InternalKeysPrefix+"{id}", internalTorKeyHandler)
+		mux.Handle("DELETE "+tor.InternalKeysPrefix+"{id}", internalTorKeyHandler)
 	}
 	mux.Handle("PUT /certs/{domain}", certHandler)
 	mux.Handle("GET /certs/{domain}", certHandler)

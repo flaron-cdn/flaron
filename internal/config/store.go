@@ -47,6 +47,7 @@ type Store struct {
 	dnsPools            map[string]*pb.DNSPool
 	dnsTokens           map[string]*pb.DNSToken
 	sovereigntyGroups   map[string]*pb.SovereigntyPolicyGroup
+	onionServices       map[string]*pb.OnionServiceConfig
 	raftIndex           uint64
 }
 
@@ -78,6 +79,7 @@ func NewStore() *Store {
 		dnsPools:          make(map[string]*pb.DNSPool),
 		dnsTokens:         make(map[string]*pb.DNSToken),
 		sovereigntyGroups: make(map[string]*pb.SovereigntyPolicyGroup),
+		onionServices:     make(map[string]*pb.OnionServiceConfig),
 	}
 }
 
@@ -1155,6 +1157,7 @@ func (s *Store) Snapshot() *pb.Snapshot {
 		DnsPools:            make(map[string]*pb.DNSPool, len(s.dnsPools)),
 		DnsTokens:           make(map[string]*pb.DNSToken, len(s.dnsTokens)),
 		SovereigntyGroups:   make(map[string]*pb.SovereigntyPolicyGroup, len(s.sovereigntyGroups)),
+		OnionServices:       make(map[string]*pb.OnionServiceConfig, len(s.onionServices)),
 		GlobalSettings:      s.global,
 		RaftIndex:           s.raftIndex,
 		SchemaVersion:       1,
@@ -1228,6 +1231,9 @@ func (s *Store) Snapshot() *pb.Snapshot {
 	}
 	for k, v := range s.sovereigntyGroups {
 		snap.SovereigntyGroups[k] = v
+	}
+	for k, v := range s.onionServices {
+		snap.OnionServices[k] = v
 	}
 	if len(s.domainSecrets) > 0 {
 		snap.DomainSecrets = make(map[string]*pb.DomainSecretMap, len(s.domainSecrets))
@@ -1480,6 +1486,21 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 			continue
 		}
 		s.sovereigntyGroups[cp.Id] = cp
+	}
+
+	s.onionServices = make(map[string]*pb.OnionServiceConfig, len(snap.OnionServices))
+	for k, v := range snap.OnionServices {
+		if v == nil {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.OnionServiceConfig)
+		if cp.Id == "" {
+			cp.Id = k
+		}
+		if cp.Id == "" {
+			continue
+		}
+		s.onionServices[cp.Id] = cp
 	}
 
 	s.global = snap.GlobalSettings
@@ -2009,4 +2030,67 @@ func (s *Store) DeleteSovereigntyGroup(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.sovereigntyGroups, id)
+}
+
+// --- OnionServiceConfig CRUD ---
+
+// GetOnionService returns a cloned OnionServiceConfig by ID.
+func (s *Store) GetOnionService(id string) (*pb.OnionServiceConfig, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	svc, ok := s.onionServices[id]
+	if !ok || svc == nil {
+		return nil, false
+	}
+	return proto.Clone(svc).(*pb.OnionServiceConfig), true
+}
+
+// GetOnionServiceByAddress returns a cloned OnionServiceConfig matching onionAddress (case-insensitive).
+func (s *Store) GetOnionServiceByAddress(addr string) (*pb.OnionServiceConfig, bool) {
+	norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(addr), "."))
+	if norm == "" {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, svc := range s.onionServices {
+		if svc != nil && strings.ToLower(strings.TrimSuffix(strings.TrimSpace(svc.OnionAddress), ".")) == norm {
+			return proto.Clone(svc).(*pb.OnionServiceConfig), true
+		}
+	}
+	return nil, false
+}
+
+// ListOnionServices returns all OnionServiceConfigs sorted by ID.
+func (s *Store) ListOnionServices() []*pb.OnionServiceConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.OnionServiceConfig, 0, len(s.onionServices))
+	for _, svc := range s.onionServices {
+		if svc != nil {
+			result = append(result, proto.Clone(svc).(*pb.OnionServiceConfig))
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Id < result[j].Id
+	})
+	return result
+}
+
+// SetOnionService stores or updates an OnionServiceConfig.
+func (s *Store) SetOnionService(svc *pb.OnionServiceConfig) {
+	if svc == nil || svc.Id == "" {
+		return
+	}
+	cp := proto.Clone(svc).(*pb.OnionServiceConfig)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onionServices[cp.Id] = cp
+}
+
+// DeleteOnionService removes an OnionServiceConfig by ID.
+func (s *Store) DeleteOnionService(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.onionServices, id)
 }

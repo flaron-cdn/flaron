@@ -33,7 +33,8 @@
 		RateLimitTier,
 		ShieldAssetMeta,
 		ShieldConfig,
-		ShieldThemeConfig
+		ShieldThemeConfig,
+		TorExitPolicy
 	} from '$lib/types';
 
 	interface Props {
@@ -53,6 +54,7 @@
 	let secPowOpen = $state(false);
 	let secAuthOpen = $state(false);
 	let secThemeOpen = $state(false);
+	let secTorOpen = $state(false);
 	let showHtmlOverrides = $state(false);
 	let showUaTuning = $state(false);
 
@@ -98,6 +100,12 @@
 	let powHeadlessThreshold = $state(60);
 	let powHeadlessAction = $state<'log' | 'bump_pow' | 'strict_ratelimit' | 'drop'>('log');
 	let powHeadlessPowBonus = $state(4);
+
+	// Tor Browser & Exit-Node Visitors
+	let torExitPolicy = $state<TorExitPolicy>('');
+	let torRfpTolerance = $state(false);
+	let torPowDifficulty = $state(0);
+	let torRateLimitRpm = $state(0);
 
 	// Auth
 	interface EditableAuthRule extends AuthVerifierRule {
@@ -179,6 +187,38 @@
 		{ value: 'bump_pow', label: 'Require Harder Check', badge: 'bump_pow', description: 'Add extra Proof-of-Work bits to suspicious browsers' },
 		{ value: 'strict_ratelimit', label: 'Apply Strict Rate Limit', badge: 'strict_ratelimit', description: 'Multiply rate limit by strict factor' },
 		{ value: 'drop', label: 'Block Immediately (403)', badge: 'drop', description: 'Reject high-confidence headless browsers' }
+	];
+
+	const TOR_EXIT_POLICY_OPTIONS: SelectOption[] = [
+		{
+			value: '',
+			label: 'Inherit Default Shield Policy',
+			description: 'Apply normal Shield PoW and rate-limit rules to Tor exit nodes'
+		},
+		{
+			value: 'allow',
+			label: 'Allow — Bypass PoW & Keep Rate Limits',
+			badge: 'allow',
+			description: 'Let Tor visitors skip Proof-of-Work while enforcing rate limits and AI-scraper blocks'
+		},
+		{
+			value: 'challenge',
+			label: 'Challenge — Proof-of-Work',
+			badge: 'challenge',
+			description: 'Require Browser Check (PoW) for Tor exit traffic with optional custom difficulty'
+		},
+		{
+			value: 'rate_limit',
+			label: 'Dedicated Rate Limit',
+			badge: 'rate_limit',
+			description: 'Apply a dedicated per-exit-IP requests-per-minute budget without PoW'
+		},
+		{
+			value: 'block',
+			label: 'Block Tor Exit Nodes',
+			badge: 'block',
+			description: 'Deny traffic arriving from known Tor exit IP addresses (403)'
+		}
 	];
 
 	const VERIFY_METHOD_OPTIONS: SelectOption[] = [
@@ -304,6 +344,10 @@
 			exempt_machine_metadata: exemptMachineMetadata,
 			exempt_non_get_from_pow: exemptNonGetFromPow,
 			exempt_accept_headers: splitLinesOrCommas(exemptAcceptHeaders),
+			tor_exit_policy: torExitPolicy,
+			tor_rfp_tolerance: torRfpTolerance,
+			tor_pow_difficulty: Math.min(32, Math.max(0, Number(torPowDifficulty) || 0)),
+			tor_rate_limit_rpm: Math.max(0, Number(torRateLimitRpm) || 0),
 			rate_limit: {
 				enabled: rlEnabled,
 				scope: rlScope,
@@ -455,6 +499,16 @@
 		themeCustom429Html = th?.custom_429_html ?? '';
 		assets = th?.assets ? { ...th.assets } : {};
 
+		const tp = cfg?.tor_exit_policy;
+		torExitPolicy =
+			tp === 'allow' || tp === 'challenge' || tp === 'rate_limit' || tp === 'block' ? tp : '';
+		torRfpTolerance = Boolean(cfg?.tor_rfp_tolerance);
+		torPowDifficulty = cfg?.tor_pow_difficulty ?? 0;
+		torRateLimitRpm = cfg?.tor_rate_limit_rpm ?? 0;
+		secTorOpen = Boolean(
+			torExitPolicy !== '' || torRfpTolerance || torPowDifficulty > 0 || torRateLimitRpm > 0
+		);
+
 		initialSnap = JSON.stringify(buildConfigPayload());
 		onStatusChange?.(enabled, mode, underAttack);
 	}
@@ -524,6 +578,35 @@
 		if (!custom && assetCount === 0) return 'Default neutral page';
 		return `${custom ? 'Custom branding' : 'Default styling'}${assetCount > 0 ? ` · ${assetCount} asset${assetCount === 1 ? '' : 's'}` : ''}`;
 	});
+
+	let torSummary = $derived.by(() => {
+		const policyLabels: Record<string, string> = {
+			'': 'Default',
+			allow: 'Allow',
+			challenge: 'Challenge',
+			rate_limit: 'Rate Limit',
+			block: 'Block'
+		};
+		const parts = [policyLabels[torExitPolicy] ?? 'Default'];
+		if (torRfpTolerance) parts.push('RFP Tolerant');
+		if ((torExitPolicy === '' || torExitPolicy === 'challenge') && torPowDifficulty > 0) {
+			parts.push(`PoW ${torPowDifficulty}b`);
+		}
+		if (torExitPolicy !== 'block' && torRateLimitRpm > 0) {
+			parts.push(`${torRateLimitRpm} req/min`);
+		}
+		return parts.join(' · ');
+	});
+
+	let torSummaryTone = $derived<'neutral' | 'success' | 'warning' | 'danger' | 'primary'>(
+		torExitPolicy === 'block'
+			? 'danger'
+			: torExitPolicy === 'allow'
+				? 'success'
+				: torExitPolicy !== '' || torRfpTolerance || torPowDifficulty > 0 || torRateLimitRpm > 0
+					? 'primary'
+					: 'neutral'
+	);
 
 	function addTier() {
 		rlTiers = [
@@ -1667,6 +1750,99 @@
 							style="border-color: var(--border-strong);"
 						></iframe>
 					{/if}
+				</div>
+			</div>
+		</CollapsibleSection>
+
+		<!-- Accordion 6: Tor Browser & Exit-Node Visitors -->
+		<CollapsibleSection
+			title="Tor Browser &amp; Exit-Node Visitors"
+			subtitle="Tailor Bot Shield treatment for Tor exit traffic and prevent false-positive headless penalties from Tor Browser's ResistFingerprinting."
+			summary={torSummary}
+			summaryTone={torSummaryTone}
+			disabled={!enabled}
+			bind:open={secTorOpen}
+		>
+			<div class="space-y-4">
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+					<div>
+						<label class="label text-xs" for="tor-exit-policy">Tor Exit Policy</label>
+						<FilterableSelect
+							id="tor-exit-policy"
+							value={torExitPolicy}
+							options={TOR_EXIT_POLICY_OPTIONS}
+							disabled={!enabled}
+							onchange={(v) => (torExitPolicy = (v as TorExitPolicy) || '')}
+						/>
+						<p class="field-hint">
+							Controls how requests arriving from known Tor exit IP addresses are handled.
+						</p>
+					</div>
+
+					<div
+						class="rounded-xl border p-3.5"
+						style="background: var(--bg-raised); border-color: var(--border);"
+					>
+						<ToggleSwitch
+							id="tor-rfp-tolerance"
+							compact
+							disabled={!enabled}
+							bind:checked={torRfpTolerance}
+							label="Tor Browser RFP Tolerance"
+							description="Prevents Tor Browser's ResistFingerprinting canvas/WebGL/screen rounding from triggering false-positive Headless Bot penalties."
+						/>
+					</div>
+				</div>
+
+				{#if torExitPolicy !== 'block'}
+					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+						{#if torExitPolicy === '' || torExitPolicy === 'challenge'}
+							<div>
+								<label class="label text-xs" for="tor-pow-diff">
+									Tor PoW Difficulty (0 = inherit site difficulty)
+								</label>
+								<input
+									id="tor-pow-diff"
+									type="number"
+									min="0"
+									max="32"
+									disabled={!enabled}
+									class="input font-mono"
+									bind:value={torPowDifficulty}
+								/>
+								<p class="field-hint">
+									Overrides Browser Check difficulty (1–32 bits) specifically for Tor exit visitors.
+								</p>
+							</div>
+						{/if}
+
+						<div>
+							<label class="label text-xs" for="tor-rl-rpm">
+								Tor Rate Limit (req/min, 0 = inherit site limit)
+							</label>
+							<input
+								id="tor-rl-rpm"
+								type="number"
+								min="0"
+								disabled={!enabled}
+								class="input font-mono"
+								bind:value={torRateLimitRpm}
+							/>
+							<p class="field-hint">
+								Dedicated per-exit-IP requests-per-minute cap for Tor exit traffic.
+							</p>
+						</div>
+					</div>
+				{/if}
+
+				<div class="flex items-center justify-between border-t pt-3 text-xs" style="border-color: var(--border);">
+					<span style="color: var(--text-muted);">
+						Want to publish a native v3 <code class="font-mono">.onion</code> address for {domainName}?
+					</span>
+					<a href="/tor" class="btn btn-sm btn-secondary shrink-0">
+						<span>Tor &amp; Onion Services</span>
+						<ExternalLink class="h-3.5 w-3.5" />
+					</a>
 				</div>
 			</div>
 		</CollapsibleSection>

@@ -92,6 +92,7 @@ type RequestEvent struct {
 	HeadlessScore   int
 	HeadlessSignals []string
 	PoWSolveMs      int64
+	TorSource       string // "exit" | "onion" | ""
 }
 
 type CacheStatus int
@@ -129,6 +130,8 @@ type Bucket struct {
 	ShieldPoWPassed    int64                      `json:"shield_pow_passed,omitempty"`
 	ShieldPoWFailed    int64                      `json:"shield_pow_failed,omitempty"`
 	ShieldAuthBypasses int64                      `json:"shield_auth_bypasses,omitempty"`
+	TorExitRequests    int64                      `json:"tor_exit_requests,omitempty"`
+	TorOnionRequests   int64                      `json:"tor_onion_requests,omitempty"`
 	Domains            map[string]int64           `json:"domains,omitempty"`
 	DomainStats        map[string]DomainStat      `json:"domain_stats,omitempty"`
 	Countries          map[string]int64           `json:"countries,omitempty"`
@@ -370,6 +373,12 @@ func (e *Engine) Record(ev RequestEvent) {
 	if savedRAM > 0 || savedComet > 0 {
 		e.accum.BytesSaved += savedRAM + savedComet
 	}
+	switch strings.ToLower(strings.TrimSpace(ev.TorSource)) {
+	case "exit":
+		e.accum.TorExitRequests++
+	case "onion":
+		e.accum.TorOnionRequests++
+	}
 
 	if ev.DurationMs > 0 {
 		e.accum.LatencyHist.ObserveMs(ev.DurationMs)
@@ -470,6 +479,12 @@ func (e *Engine) Record(ev RequestEvent) {
 				}
 			} else if sg == Status5xx {
 				ds.Err5xx++
+			}
+			switch strings.ToLower(strings.TrimSpace(ev.TorSource)) {
+			case "exit":
+				ds.TorExitRequests++
+			case "onion":
+				ds.TorOnionRequests++
 			}
 			if ev.DurationMs > 0 {
 				ds.LatencyHist.ObserveMs(ev.DurationMs)
@@ -789,6 +804,8 @@ func (e *Engine) QueryFiltered(from, to time.Time, tier Tier, domain string) []B
 					b.CometHits = ds.CometHits
 					b.CometPeerHits = ds.CometPeerHits
 					b.CometMisses = ds.CometMisses
+					b.TorExitRequests = ds.TorExitRequests
+					b.TorOnionRequests = ds.TorOnionRequests
 					b.LatencyHist = ds.LatencyHist
 					if !ds.LatencyHist.IsEmpty() {
 						p := ds.LatencyHist.Percentiles()
@@ -906,6 +923,8 @@ func mergeBucketInto(dst, src *Bucket) {
 	dst.ShieldPoWPassed += src.ShieldPoWPassed
 	dst.ShieldPoWFailed += src.ShieldPoWFailed
 	dst.ShieldAuthBypasses += src.ShieldAuthBypasses
+	dst.TorExitRequests += src.TorExitRequests
+	dst.TorOnionRequests += src.TorOnionRequests
 
 	dst.LatencyHist.Merge(src.LatencyHist)
 	if !dst.LatencyHist.IsEmpty() {

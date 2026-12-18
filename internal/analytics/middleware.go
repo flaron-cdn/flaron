@@ -65,6 +65,7 @@ func MiddlewareWithOptions(engine *Engine, opts MiddlewareOptions, next http.Han
 		cacheStatus := parseCacheHeader(rw.Header().Get("X-Cache-Status"))
 		cometStatus := parseCometHeader(rw.Header().Get("X-Comet-Status"))
 		tlsVersion := tlsVersionLabel(r.TLS)
+		torSource := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Flaron-Tor")))
 
 		bytesIn := r.ContentLength
 		if bytesIn < 0 {
@@ -102,6 +103,7 @@ func MiddlewareWithOptions(engine *Engine, opts MiddlewareOptions, next http.Han
 			HeadlessScore:   snap.headlessScore,
 			HeadlessSignals: snap.headlessSignals,
 			PoWSolveMs:      snap.powSolveMs,
+			TorSource:       torSource,
 		})
 	})
 }

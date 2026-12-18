@@ -111,6 +111,10 @@ type DNSZoneChangeFunc func(zone string)
 // zone, global setting, or edge node changes or is restored from a snapshot.
 type SovereigntyChangeFunc func()
 
+// OnionServiceChangeFunc is called by the FSM whenever Tor v3 onion services are
+// added, updated, deleted, or restored from a snapshot.
+type OnionServiceChangeFunc func()
+
 type fsmCallbacks struct {
 	onAuroraChange              AuroraChangeFunc
 	onAuroraMapChange           AuroraMapChangeFunc
@@ -137,6 +141,7 @@ type fsmCallbacks struct {
 	onDNSTokenChange            DNSTokenChangeFunc
 	onDNSZoneChange             DNSZoneChangeFunc
 	onSovereigntyChange         SovereigntyChangeFunc
+	onOnionServiceChange        OnionServiceChangeFunc
 }
 
 // FSM implements raft.FSM backed by a config.Store.
@@ -341,6 +346,13 @@ func (f *FSM) SetSovereigntyChangeFunc(fn SovereigntyChangeFunc) {
 	f.cbMu.Unlock()
 }
 
+// SetOnionServiceChangeFunc sets a callback invoked whenever Tor onion services change or restore.
+func (f *FSM) SetOnionServiceChangeFunc(fn OnionServiceChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onOnionServiceChange = fn
+	f.cbMu.Unlock()
+}
+
 func (f *FSM) Store() *config.Store {
 	return f.store
 }
@@ -450,6 +462,10 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 		err = f.applySovereigntyGroupUpsert(entry.Payload)
 	case pb.EntryType_SOVEREIGNTY_GROUP_DELETE:
 		err = f.applySovereigntyGroupDelete(entry.Payload)
+	case pb.EntryType_ONION_SERVICE_UPSERT:
+		err = f.applyOnionServiceUpsert(entry.Payload)
+	case pb.EntryType_ONION_SERVICE_DELETE:
+		err = f.applyOnionServiceDelete(entry.Payload)
 	default:
 		// Rolling upgrade safety: an old binary must skip entry types introduced
 		// in a newer binary rather than wedge the FSM.
@@ -593,6 +609,9 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	}
 	if cbs.onSovereigntyChange != nil {
 		cbs.onSovereigntyChange()
+	}
+	if cbs.onOnionServiceChange != nil {
+		cbs.onOnionServiceChange()
 	}
 	f.logger.Info("restored snapshot", "raft_index", snap.RaftIndex, "domains", len(snap.Domains), "quasar_buckets", len(f.store.ListBuckets()))
 	return nil
@@ -1802,6 +1821,59 @@ func (f *FSM) applySovereigntyGroupDelete(payload []byte) error {
 		cbs.onSovereigntyChange()
 	}
 	f.logger.Info("sovereignty group deleted", "id", g.Id)
+	return nil
+}
+
+func (f *FSM) applyOnionServiceUpsert(payload []byte) error {
+	cbs := f.callbacks()
+	var svc pb.OnionServiceConfig
+	if err := proto.Unmarshal(payload, &svc); err != nil {
+		return fmt.Errorf("unmarshal onion service: %w", err)
+	}
+	if svc.Id == "" {
+		return fmt.Errorf("onion service missing id")
+	}
+	now := timestamppb.Now()
+	if existing, ok := f.store.GetOnionService(svc.Id); ok && existing.CreatedAt != nil && svc.CreatedAt == nil {
+		svc.CreatedAt = existing.CreatedAt
+	}
+	if svc.CreatedAt == nil {
+		svc.CreatedAt = now
+	}
+	if svc.UpdatedAt == nil {
+		svc.UpdatedAt = now
+	}
+	if svc.Sovereignty != nil {
+		svc.Sovereignty = config.NormalizeSovereigntyPolicy(svc.Sovereignty)
+	}
+	f.store.SetOnionService(&svc)
+	if cbs.onOnionServiceChange != nil {
+		cbs.onOnionServiceChange()
+	}
+	if cbs.onSovereigntyChange != nil {
+		cbs.onSovereigntyChange()
+	}
+	f.logger.Info("onion service updated", "id", svc.Id, "onion_address", svc.OnionAddress, "enabled", svc.Enabled)
+	return nil
+}
+
+func (f *FSM) applyOnionServiceDelete(payload []byte) error {
+	cbs := f.callbacks()
+	var svc pb.OnionServiceConfig
+	if err := proto.Unmarshal(payload, &svc); err != nil {
+		return fmt.Errorf("unmarshal onion service delete: %w", err)
+	}
+	if svc.Id == "" {
+		return fmt.Errorf("onion service delete missing id")
+	}
+	f.store.DeleteOnionService(svc.Id)
+	if cbs.onOnionServiceChange != nil {
+		cbs.onOnionServiceChange()
+	}
+	if cbs.onSovereigntyChange != nil {
+		cbs.onSovereigntyChange()
+	}
+	f.logger.Info("onion service deleted", "id", svc.Id)
 	return nil
 }
 

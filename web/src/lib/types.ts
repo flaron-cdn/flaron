@@ -1,4 +1,4 @@
-// Complete TypeScript contracts matching Flaron Admin REST API & SSE (#120, #322, #379, #453, #480, #530)
+// Complete TypeScript contracts matching Flaron Admin REST API & SSE (#120, #322, #379, #453, #480, #530, #588)
 
 export type TriState = '' | 'enabled' | 'disabled';
 export type OriginTLSVerifyMode = '' | 'strict' | 'permissive_warn' | 'insecure';
@@ -6,6 +6,7 @@ export type OriginCATrustPolicy = '' | 'system_and_cluster' | 'pinned_only' | 's
 export type OriginHTTPProtocol = '' | 'auto' | 'http1' | 'http2';
 export type LogLevel = '' | 'debug' | 'info' | 'warn' | 'error';
 export type EdgeSovereigntyMode = '' | 'allow' | 'deny' | 'unrestricted';
+export type TorExitPolicy = '' | 'allow' | 'challenge' | 'rate_limit' | 'block';
 
 export interface EdgeSovereigntyPolicy {
 	mode: EdgeSovereigntyMode;
@@ -379,6 +380,82 @@ export interface ShieldConfig {
 	under_attack?: boolean;
 	under_attack_pow_bonus?: number;
 	under_attack_rps_factor?: number;
+	tor_exit_policy?: TorExitPolicy;
+	tor_rfp_tolerance?: boolean;
+	tor_pow_difficulty?: number;
+	tor_rate_limit_rpm?: number;
+}
+
+// --- Tor & v3 Onion Services ---
+export interface OnionServiceConfig {
+	id: string;
+	name: string;
+	enabled: boolean;
+	onion_address: string;
+	base_domain: string;
+	domain_aliases?: Record<string, string>;
+	advertise_onion_location?: boolean;
+	rewrite_response_bodies?: boolean;
+	include_subdomains?: boolean;
+	key_version?: number;
+	has_key?: boolean;
+	active_node_id?: string;
+	sovereignty?: EdgeSovereigntyPolicy | null;
+	sovereignty_group_id?: string;
+	effective_sovereignty?: EffectiveSovereigntySummary | null;
+	created_at?: string;
+	updated_at?: string;
+}
+
+export interface OnionServiceRequest {
+	id?: string;
+	name: string;
+	enabled: boolean;
+	base_domain: string;
+	domain_aliases?: Record<string, string>;
+	advertise_onion_location?: boolean;
+	rewrite_response_bodies?: boolean;
+	include_subdomains?: boolean;
+	key_mode?: 'generate' | 'import' | '';
+	private_key_b64?: string;
+	sovereignty?: EdgeSovereigntyPolicy | null;
+	sovereignty_group_id?: string;
+	force_empty_fleet?: boolean;
+}
+
+export interface TorActiveServiceStatus {
+	id: string;
+	onion_address: string;
+	active: boolean;
+	error?: string;
+}
+
+export interface TorNodeStatus {
+	node_id: string;
+	tor_onion_eligible?: TriState;
+	connected: boolean;
+	tor_version?: string;
+	single_onion_mode: boolean;
+	active_services?: TorActiveServiceStatus[];
+	exit_list_count?: number;
+	exit_list_updated_at?: string;
+	error?: string;
+}
+
+export interface TorPeerError {
+	node_id: string;
+	error: string;
+}
+
+export interface TorFleetStatus {
+	exit_list_enabled: boolean;
+	exit_list_count: number;
+	exit_list_updated_at?: string;
+	connected_nodes: number;
+	total_nodes: number;
+	active_onion_count: number;
+	nodes: TorNodeStatus[];
+	peer_errors?: TorPeerError[];
 }
 
 // --- Cache Policy ---
@@ -1043,6 +1120,7 @@ export interface EdgeNode {
 	comet_cache_max_files?: number;
 	comet_enabled?: TriState;
 	comet_shield_eligible?: TriState;
+	tor_onion_eligible?: TriState;
 }
 
 export interface AllowedPeer {
@@ -1085,6 +1163,8 @@ export interface GlobalSettings {
 	default_comet_cache_max_bytes?: number;
 	dns_rrl?: DNSRRLConfig | null;
 	default_sovereignty?: EdgeSovereigntyPolicy | null;
+	tor_exit_list_enabled?: TriState;
+	tor_exit_list_url?: string;
 }
 
 export interface AdminUser {
@@ -1185,6 +1265,8 @@ export interface AnalyticsBucket {
 	shield_pow_passed?: number;
 	shield_pow_failed?: number;
 	shield_auth_bypasses?: number;
+	tor_exit_requests?: number;
+	tor_onion_requests?: number;
 	latency_p50_ms?: number;
 	latency_p95_ms?: number;
 	latency_p99_ms?: number;
@@ -1238,6 +1320,8 @@ export interface AnalyticsSummary {
 	latency_p99_ms: number;
 	active_nodes: number;
 	total_nodes: number;
+	tor_exit_requests?: number;
+	tor_onion_requests?: number;
 }
 
 export interface AnalyticsNodeSummary {

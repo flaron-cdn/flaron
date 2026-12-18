@@ -61,6 +61,16 @@ func EvaluateHeadlessSignals(sig *ClientPoWSignals, ua string) HeadlessAssessmen
 // EvaluateHeadlessSignalsWithElapsed computes the headless score while also
 // incorporating server-side elapsed solve time (now - challenge issuedAt).
 func EvaluateHeadlessSignalsWithElapsed(sig *ClientPoWSignals, ua string, solvedDiff uint8, serverElapsedMs int64) HeadlessAssessment {
+	return EvaluateHeadlessSignalsWithOptions(sig, ua, solvedDiff, serverElapsedMs, false)
+}
+
+// EvaluateHeadlessSignalsWithOptions computes the headless score with optional
+// Tor Browser ResistFingerprinting (RFP) tolerance. When torRFPTolerance is
+// true, signals routinely produced by Tor Browser's RFP protections
+// (software WebGL / Mesa / SwiftShader, letterboxed viewport / zero outerWidth,
+// empty plugin list, and minimal language count) are exempted while true
+// automation signals (webdriver, impossible solve speeds) remain enforced.
+func EvaluateHeadlessSignalsWithOptions(sig *ClientPoWSignals, ua string, solvedDiff uint8, serverElapsedMs int64, torRFPTolerance bool) HeadlessAssessment {
 	if sig == nil {
 		return HeadlessAssessment{
 			Score:   defaultHeadlessThreshold,
@@ -79,21 +89,31 @@ func EvaluateHeadlessSignalsWithElapsed(sig *ClientPoWSignals, ua string, solved
 		add(55, "webdriver")
 	}
 
-	renderer := strings.ToLower(strings.TrimSpace(sig.WebGLRenderer))
-	if renderer != "" && (strings.Contains(renderer, "swiftshader") ||
-		strings.Contains(renderer, "llvmpipe") ||
-		strings.Contains(renderer, "mesa") ||
-		strings.Contains(renderer, "softpipe") ||
-		strings.Contains(renderer, "software")) {
-		add(35, "software_webgl")
-	}
+	if !torRFPTolerance {
+		renderer := strings.ToLower(strings.TrimSpace(sig.WebGLRenderer))
+		if renderer != "" && (strings.Contains(renderer, "swiftshader") ||
+			strings.Contains(renderer, "llvmpipe") ||
+			strings.Contains(renderer, "mesa") ||
+			strings.Contains(renderer, "softpipe") ||
+			strings.Contains(renderer, "software")) {
+			add(35, "software_webgl")
+		}
 
-	if sig.OuterWidth != nil && *sig.OuterWidth == 0 {
-		add(25, "zero_outer_width")
-	}
+		if sig.OuterWidth != nil && *sig.OuterWidth == 0 {
+			add(25, "zero_outer_width")
+		}
 
-	if sig.LangCount != nil && *sig.LangCount == 0 {
-		add(20, "no_languages")
+		if sig.LangCount != nil && *sig.LangCount == 0 {
+			add(20, "no_languages")
+		}
+
+		if sig.PluginCount != nil && *sig.PluginCount == 0 && sig.LangCount != nil && *sig.LangCount <= 1 {
+			add(10, "no_plugins")
+		}
+
+		if sig.ScreenMatch && sig.OuterWidth != nil && *sig.OuterWidth > 0 && *sig.OuterWidth <= 800 {
+			add(10, "headless_viewport")
+		}
 	}
 
 	lowerUA := strings.ToLower(ua)
@@ -103,14 +123,6 @@ func EvaluateHeadlessSignalsWithElapsed(sig *ClientPoWSignals, ua string, solved
 		!strings.Contains(lowerUA, "mobile")
 	if isDesktopChrome && sig.HasChrome != nil && !*sig.HasChrome {
 		add(25, "missing_window_chrome")
-	}
-
-	if sig.PluginCount != nil && *sig.PluginCount == 0 && sig.LangCount != nil && *sig.LangCount <= 1 {
-		add(10, "no_plugins")
-	}
-
-	if sig.ScreenMatch && sig.OuterWidth != nil && *sig.OuterWidth > 0 && *sig.OuterWidth <= 800 {
-		add(10, "headless_viewport")
 	}
 
 	// Extremely fast PoW solve (>5 MH/s in <15ms) indicates native/non-JS solver.
