@@ -3,6 +3,7 @@ package tor
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"io"
 	"mime"
 	"net"
@@ -33,13 +34,37 @@ const (
 	maxRewriteBodyBytes = 4 << 20 // 4 MiB safety cap for optional body rewriting
 )
 
-// onionHTTPShimJS is a minimal same-origin compatibility shim served on .onion
-// hosts. Some browser frameworks synthesize https:// or wss:// URLs from
-// location.hostname or server config even when loaded over http://*.onion;
-// this shim downgrades only same-root .onion targets to http:// / ws:// while
-// leaving external/clearnet hosts and relative URLs completely untouched.
-const onionHTTPShimJS = `(function(){
-"use strict";
+type onionShimConfig struct {
+	OnionBase         string            `json:"onionBase"`
+	BaseDomain        string            `json:"baseDomain,omitempty"`
+	IncludeSubdomains bool              `json:"includeSubdomains,omitempty"`
+	HostMap           map[string]string `json:"hostMap,omitempty"`
+}
+
+func buildOnionHTTPShimJS(rw *onionRewriter) string {
+	cfg := onionShimConfig{}
+	if rw != nil {
+		cfg.OnionBase = rw.onionBase
+		cfg.BaseDomain = rw.baseDomain
+		cfg.IncludeSubdomains = rw.includeSubdomains
+		if len(rw.c2o) > 0 {
+			cfg.HostMap = rw.c2o
+		}
+	}
+	rawCfg, err := json.Marshal(cfg)
+	if err != nil {
+		rawCfg = []byte("{}")
+	}
+	return "(function(cfg){\n" + onionHTTPShimJSBody + "})(" + string(rawCfg) + ");\n"
+}
+
+// onionHTTPShimJSBody is the body of the per-service same-origin compatibility
+// shim served on .onion hosts. It downgrades https:// and wss:// on same-root
+// .onion targets and rewrites mapped clearnet hosts (current domain, base
+// domain, explicit domain_aliases, and *.baseDomain when includeSubdomains is
+// enabled) to their http:// / ws:// .onion equivalents while leaving external
+// hosts and relative URLs untouched.
+const onionHTTPShimJSBody = `"use strict";
 if(typeof window==="undefined"||window.__flaronOnionHTTPShim)return;
 var loc=window.location;
 if(!loc||loc.protocol!=="http:")return;
@@ -47,12 +72,32 @@ var host=(loc.hostname||"").toLowerCase();
 if(!host.endsWith(".onion"))return;
 var labels=host.split(".");
 if(labels.length<2)return;
-var base=labels.slice(-2).join(".");
+var onionBase=((cfg&&cfg.onionBase)||labels.slice(-2).join(".")).toLowerCase().replace(/\.$/,"");
+var baseDomain=((cfg&&cfg.baseDomain)||"").toLowerCase().replace(/\.$/,"");
+var includeSubdomains=Boolean(cfg&&cfg.includeSubdomains);
+var hostMap=(cfg&&cfg.hostMap&&typeof cfg.hostMap==="object")?cfg.hostMap:{};
+var subRe=/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/;
 window.__flaronOnionHTTPShim=true;
 
-function isTargetHost(h){
-  h=(h||"").toLowerCase();
-  return h===base||h.endsWith("."+base);
+function mapHost(h){
+  h=(h||"").toLowerCase().replace(/\.$/,"");
+  if(!h)return null;
+  if(h===onionBase||h.endsWith("."+onionBase)){
+    return {host:h,isClearnet:false};
+  }
+  if(Object.prototype.hasOwnProperty.call(hostMap,h)){
+    var mapped=hostMap[h];
+    if(typeof mapped==="string"&&mapped){
+      return {host:mapped,isClearnet:true};
+    }
+  }
+  if(includeSubdomains&&baseDomain&&h.endsWith("."+baseDomain)){
+    var sub=h.slice(0,-(baseDomain.length+1));
+    if(sub&&subRe.test(sub)){
+      return {host:sub+"."+onionBase,isClearnet:true};
+    }
+  }
+  return null;
 }
 
 function rewrite(raw,allowWS){
@@ -60,21 +105,39 @@ function rewrite(raw,allowWS){
   var s=isURL?raw.href:raw;
   if(typeof s!=="string")return raw;
   var trimmed=s.trim();
+  var isProtoRel=/^\/\/[^/]/.test(trimmed);
   var isHTTPS=/^https:/i.test(trimmed);
+  var isHTTP=/^http:/i.test(trimmed);
   var isWSS=allowWS&&/^wss:/i.test(trimmed);
-  if(!isHTTPS&&!isWSS)return raw;
+  var isWS=allowWS&&/^ws:/i.test(trimmed);
+  if(!isProtoRel&&!isHTTPS&&!isHTTP&&!isWSS&&!isWS)return raw;
   try{
-    var u=new URL(trimmed);
-    if(!isTargetHost(u.hostname))return raw;
-    if(u.protocol==="https:"){
+    var parseInput=isProtoRel?((allowWS?"ws:":"http:")+trimmed):trimmed;
+    var u=new URL(parseInput);
+    var mapped=mapHost(u.hostname);
+    if(!mapped)return raw;
+    if(!mapped.isClearnet){
+      if(isProtoRel)return raw;
+      if(u.protocol==="https:"){
+        u.protocol="http:";
+        if(u.port==="443")u.port="";
+      }else if(allowWS&&u.protocol==="wss:"){
+        u.protocol="ws:";
+        if(u.port==="443")u.port="";
+      }else{
+        return raw;
+      }
+      return isURL?u:u.toString();
+    }
+    if(u.protocol==="https:"||u.protocol==="http:"){
       u.protocol="http:";
-      if(u.port==="443")u.port="";
-    }else if(allowWS&&u.protocol==="wss:"){
+    }else if(allowWS&&(u.protocol==="wss:"||u.protocol==="ws:")){
       u.protocol="ws:";
-      if(u.port==="443")u.port="";
     }else{
       return raw;
     }
+    u.hostname=mapped.host;
+    if(u.port==="443"||u.port==="80")u.port="";
     return isURL?u:u.toString();
   }catch(_){
     return raw;
@@ -196,7 +259,6 @@ if(typeof navigator!=="undefined"&&typeof navigator.sendBeacon==="function"){
     return arguments.length>1?origSendBeacon(next,data):origSendBeacon(next);
   };
 }
-})();
 `
 
 // ClearnetMiddleware runs on the clearnet HTTPS pipeline:
@@ -305,22 +367,24 @@ func (m *Manager) OnionHandler(pipeline http.Handler) http.Handler {
 			}
 		}
 
-		// Serve static same-origin .onion HTTP-scheme compatibility shim after
-		// host resolution and Edge Sovereignty checks.
+		rewriter := newOnionRewriter(svc, reqHost, targetDomain)
+
+		// Serve per-service same-origin .onion HTTP-scheme compatibility shim
+		// after host resolution and Edge Sovereignty checks.
 		if r.URL.Path == onionHTTPShimPath && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			shimJS := buildOnionHTTPShimJS(rewriter)
 			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-			w.Header().Set("Cache-Control", "public, max-age=300")
+			w.Header().Set("Cache-Control", "public, max-age=60")
+			w.Header().Set("Vary", "Host")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-			w.Header().Set("Content-Length", strconv.Itoa(len(onionHTTPShimJS)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(shimJS)))
 			w.WriteHeader(http.StatusOK)
 			if r.Method != http.MethodHead {
-				_, _ = io.WriteString(w, onionHTTPShimJS)
+				_, _ = io.WriteString(w, shimJS)
 			}
 			return
 		}
-
-		rewriter := newOnionRewriter(svc, reqHost, targetDomain)
 
 		// Rewrite inbound request to target clearnet domain.
 		req := r.Clone(r.Context())
