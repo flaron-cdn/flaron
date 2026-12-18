@@ -16,7 +16,11 @@ import (
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 )
 
-var urlHostTokenRe = regexp.MustCompile(`(?i)(https?:|wss?:|)//([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)`)
+var (
+	urlHostTokenRe    = regexp.MustCompile(`(?i)(https?:|wss?:|)//([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)`)
+	htmlHeadOpenTagRe = regexp.MustCompile(`(?i)<head(?:\s[^>]*)?>`)
+	cspNonceValRe     = regexp.MustCompile(`^[A-Za-z0-9+/=_-]+$`)
+)
 
 const (
 	// HeaderFlaronTor is stamped authoritatively by Flaron on Tor traffic:
@@ -25,8 +29,175 @@ const (
 	HeaderFlaronTor     = "X-Flaron-Tor"
 	HeaderOnionLocation = "Onion-Location"
 
+	onionHTTPShimPath   = "/.flaron/onion-http-shim.js"
 	maxRewriteBodyBytes = 4 << 20 // 4 MiB safety cap for optional body rewriting
 )
+
+// onionHTTPShimJS is a minimal same-origin compatibility shim served on .onion
+// hosts. Some browser frameworks synthesize https:// or wss:// URLs from
+// location.hostname or server config even when loaded over http://*.onion;
+// this shim downgrades only same-root .onion targets to http:// / ws:// while
+// leaving external/clearnet hosts and relative URLs completely untouched.
+const onionHTTPShimJS = `(function(){
+"use strict";
+if(typeof window==="undefined"||window.__flaronOnionHTTPShim)return;
+var loc=window.location;
+if(!loc||loc.protocol!=="http:")return;
+var host=(loc.hostname||"").toLowerCase();
+if(!host.endsWith(".onion"))return;
+var labels=host.split(".");
+if(labels.length<2)return;
+var base=labels.slice(-2).join(".");
+window.__flaronOnionHTTPShim=true;
+
+function isTargetHost(h){
+  h=(h||"").toLowerCase();
+  return h===base||h.endsWith("."+base);
+}
+
+function rewrite(raw,allowWS){
+  var isURL=typeof URL!=="undefined"&&raw instanceof URL;
+  var s=isURL?raw.href:raw;
+  if(typeof s!=="string")return raw;
+  var trimmed=s.trim();
+  var isHTTPS=/^https:/i.test(trimmed);
+  var isWSS=allowWS&&/^wss:/i.test(trimmed);
+  if(!isHTTPS&&!isWSS)return raw;
+  try{
+    var u=new URL(trimmed);
+    if(!isTargetHost(u.hostname))return raw;
+    if(u.protocol==="https:"){
+      u.protocol="http:";
+      if(u.port==="443")u.port="";
+    }else if(allowWS&&u.protocol==="wss:"){
+      u.protocol="ws:";
+      if(u.port==="443")u.port="";
+    }else{
+      return raw;
+    }
+    return isURL?u:u.toString();
+  }catch(_){
+    return raw;
+  }
+}
+
+var OrigRequest=window.Request;
+function cloneRequestWithURL(req,nextURL,init){
+  var opts={
+    method:req.method,
+    headers:req.headers,
+    mode:req.mode==="navigate"?"same-origin":req.mode,
+    credentials:req.credentials,
+    cache:req.cache,
+    redirect:req.redirect,
+    referrer:rewrite(req.referrer,false),
+    referrerPolicy:req.referrerPolicy,
+    integrity:req.integrity,
+    keepalive:req.keepalive,
+    signal:req.signal
+  };
+  if(req.method!=="GET"&&req.method!=="HEAD"&&req.body!=null&&(!init||init.body===undefined)){
+    opts.body=req.body;
+    opts.duplex="half";
+  }
+  var rebuilt=new OrigRequest(nextURL,opts);
+  return init!==undefined?new OrigRequest(rebuilt,init):rebuilt;
+}
+
+if(typeof OrigRequest==="function"&&typeof Proxy==="function"){
+  var WrappedRequest=new Proxy(OrigRequest,{
+    construct:function(target,args,newTarget){
+      if(args.length>0){
+        var input=args[0];
+        var init=args.length>1?args[1]:undefined;
+        if(typeof input==="string"||(typeof URL!=="undefined"&&input instanceof URL)){
+          var next=rewrite(input,false);
+          if(next!==input){
+            args=init!==undefined?[next,init]:[next];
+          }
+        }else if(input instanceof OrigRequest){
+          var nextURL=rewrite(input.url,false);
+          if(nextURL!==input.url){
+            return cloneRequestWithURL(input,nextURL,init);
+          }
+        }
+      }
+      return Reflect.construct(target,args,newTarget===WrappedRequest?target:newTarget);
+    }
+  });
+  window.Request=WrappedRequest;
+}
+
+var origFetch=window.fetch;
+if(typeof origFetch==="function"){
+  window.fetch=function(input,init){
+    if(typeof input==="string"||(typeof URL!=="undefined"&&input instanceof URL)){
+      input=rewrite(input,false);
+    }else if(typeof OrigRequest==="function"&&input instanceof OrigRequest){
+      var nextURL=rewrite(input.url,false);
+      if(nextURL!==input.url){
+        input=cloneRequestWithURL(input,nextURL,init);
+        init=undefined;
+      }
+    }
+    return init!==undefined?origFetch.call(window,input,init):origFetch.call(window,input);
+  };
+}
+
+if(typeof XMLHttpRequest==="function"&&XMLHttpRequest.prototype&&typeof XMLHttpRequest.prototype.open==="function"){
+  var origXHROpen=XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open=function(method,url){
+    var args=Array.prototype.slice.call(arguments);
+    if(args.length>=2){
+      args[1]=rewrite(args[1],false);
+    }
+    return origXHROpen.apply(this,args);
+  };
+}
+
+var OrigWebSocket=window.WebSocket;
+if(typeof OrigWebSocket==="function"&&typeof Proxy==="function"){
+  var WrappedWebSocket=new Proxy(OrigWebSocket,{
+    construct:function(target,args,newTarget){
+      if(args.length>0){
+        var next=rewrite(args[0],true);
+        if(next!==args[0]){
+          args=Array.prototype.slice.call(args);
+          args[0]=next;
+        }
+      }
+      return Reflect.construct(target,args,newTarget===WrappedWebSocket?target:newTarget);
+    }
+  });
+  window.WebSocket=WrappedWebSocket;
+}
+
+var OrigEventSource=window.EventSource;
+if(typeof OrigEventSource==="function"&&typeof Proxy==="function"){
+  var WrappedEventSource=new Proxy(OrigEventSource,{
+    construct:function(target,args,newTarget){
+      if(args.length>0){
+        var next=rewrite(args[0],false);
+        if(next!==args[0]){
+          args=Array.prototype.slice.call(args);
+          args[0]=next;
+        }
+      }
+      return Reflect.construct(target,args,newTarget===WrappedEventSource?target:newTarget);
+    }
+  });
+  window.EventSource=WrappedEventSource;
+}
+
+if(typeof navigator!=="undefined"&&typeof navigator.sendBeacon==="function"){
+  var origSendBeacon=navigator.sendBeacon.bind(navigator);
+  navigator.sendBeacon=function(url,data){
+    var next=rewrite(url,false);
+    return arguments.length>1?origSendBeacon(next,data):origSendBeacon(next);
+  };
+}
+})();
+`
 
 // ClearnetMiddleware runs on the clearnet HTTPS pipeline:
 //  1. Strips spoofed client X-Flaron-Tor headers and stamps X-Flaron-Tor: exit
@@ -134,6 +305,21 @@ func (m *Manager) OnionHandler(pipeline http.Handler) http.Handler {
 			}
 		}
 
+		// Serve static same-origin .onion HTTP-scheme compatibility shim after
+		// host resolution and Edge Sovereignty checks.
+		if r.URL.Path == onionHTTPShimPath && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			w.Header().Set("Cache-Control", "public, max-age=300")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+			w.Header().Set("Content-Length", strconv.Itoa(len(onionHTTPShimJS)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, onionHTTPShimJS)
+			}
+			return
+		}
+
 		rewriter := newOnionRewriter(svc, reqHost, targetDomain)
 
 		// Rewrite inbound request to target clearnet domain.
@@ -150,9 +336,12 @@ func (m *Manager) OnionHandler(pipeline http.Handler) http.Handler {
 		if ref := req.Header.Get("Referer"); ref != "" {
 			req.Header.Set("Referer", rewriteURLHost(ref, rewriter.mapOnionHost, "https"))
 		}
-		if svc.RewriteResponseBodies {
-			// Request uncompressed responses so optional body rewriting operates cleanly.
+		acceptsHTML := r.Method == http.MethodGet && strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+		if svc.RewriteResponseBodies || acceptsHTML {
+			// Request fresh uncompressed responses so body rewriting and HTML
+			// .onion shim injection operate cleanly without br/zstd or stale 304.
 			req.Header.Del("Accept-Encoding")
+			req.Header.Del("If-None-Match")
 		}
 
 		rw := &onionResponseWriter{
@@ -405,7 +594,10 @@ func (rw *onionRewriter) rewriteCSPToken(tok string) string {
 // rewriteCSPHeader strips upgrade-insecure-requests and block-all-mixed-content
 // (which break http://*.onion sites in Tor Browser) and rewrites clearnet host
 // sources (including *.baseDomain sibling subdomains) to their .onion equivalents.
-func (rw *onionRewriter) rewriteCSPHeader(csp string) string {
+// When keepClearnetSources is true (i.e. rewrite_response_bodies is disabled),
+// both the rewritten .onion source and the original clearnet source are emitted
+// (deduplicated) so unrewritten media/asset URLs in HTML/JSON remain permitted.
+func (rw *onionRewriter) rewriteCSPHeader(csp string, keepClearnetSources bool) string {
 	rawDirectives := strings.Split(csp, ";")
 	out := make([]string, 0, len(rawDirectives))
 	for _, rawDir := range rawDirectives {
@@ -421,12 +613,77 @@ func (rw *onionRewriter) rewriteCSPHeader(csp string) string {
 		if name == "upgrade-insecure-requests" || name == "block-all-mixed-content" {
 			continue
 		}
-		for i := 1; i < len(tokens); i++ {
-			tokens[i] = rw.rewriteCSPToken(tokens[i])
+		seen := make(map[string]struct{}, len(tokens)*2)
+		rebuilt := make([]string, 0, len(tokens)*2)
+		rebuilt = append(rebuilt, tokens[0])
+		addToken := func(t string) {
+			if _, dup := seen[t]; dup {
+				return
+			}
+			seen[t] = struct{}{}
+			rebuilt = append(rebuilt, t)
 		}
-		out = append(out, strings.Join(tokens, " "))
+		for _, origTok := range tokens[1:] {
+			rewritten := rw.rewriteCSPToken(origTok)
+			addToken(rewritten)
+			if keepClearnetSources && rewritten != origTok {
+				addToken(origTok)
+			}
+		}
+		out = append(out, strings.Join(rebuilt, " "))
 	}
 	return strings.Join(out, "; ")
+}
+
+func extractCSPScriptNonce(cspValues []string) string {
+	for _, csp := range cspValues {
+		for _, rawDir := range strings.Split(csp, ";") {
+			tokens := strings.Fields(strings.TrimSpace(rawDir))
+			if len(tokens) < 2 || !strings.EqualFold(tokens[0], "script-src") {
+				continue
+			}
+			for _, tok := range tokens[1:] {
+				if len(tok) <= len("'nonce-'") || !strings.HasSuffix(tok, "'") {
+					continue
+				}
+				if !strings.HasPrefix(strings.ToLower(tok), "'nonce-") {
+					continue
+				}
+				val := tok[len("'nonce-") : len(tok)-1]
+				if cspNonceValRe.MatchString(val) {
+					return val
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func isHTMLContentType(ct string) bool {
+	if ct == "" {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		mt = strings.TrimSpace(strings.Split(ct, ";")[0])
+	}
+	mt = strings.ToLower(strings.TrimSpace(mt))
+	return mt == "text/html" || mt == "application/xhtml+xml"
+}
+
+func injectOnionHTTPShim(html, nonce string) string {
+	if strings.Contains(html, onionHTTPShimPath) {
+		return html
+	}
+	loc := htmlHeadOpenTagRe.FindStringIndex(html)
+	if loc == nil {
+		return html
+	}
+	tag := `<script src="` + onionHTTPShimPath + `"></script>`
+	if nonce != "" && cspNonceValRe.MatchString(nonce) {
+		tag = `<script src="` + onionHTTPShimPath + `" nonce="` + nonce + `"></script>`
+	}
+	return html[:loc[1]] + tag + html[loc[1]:]
 }
 
 func isRewritableContentType(ct string) bool {
@@ -458,11 +715,14 @@ type onionResponseWriter struct {
 	rewriteBodies bool
 	isHead        bool
 
-	headerDone bool
-	buffering  bool
-	isGzip     bool
-	statusCode int
-	buf        bytes.Buffer
+	headerDone     bool
+	buffering      bool
+	rewriteBody    bool
+	injectShim     bool
+	isGzip         bool
+	cspScriptNonce string
+	statusCode     int
+	buf            bytes.Buffer
 }
 
 func (w *onionResponseWriter) WriteHeader(code int) {
@@ -471,13 +731,16 @@ func (w *onionResponseWriter) WriteHeader(code int) {
 	}
 	w.headerDone = true
 	w.statusCode = code
+	w.cspScriptNonce = extractCSPScriptNonce(w.Header().Values("Content-Security-Policy"))
 	w.rewriteHeaders()
 
 	h := w.Header()
+	ct := h.Get("Content-Type")
 	ce := strings.ToLower(strings.TrimSpace(h.Get("Content-Encoding")))
 	canDecompress := ce == "" || ce == "gzip"
-	if w.rewriteBodies && !w.isHead && code != http.StatusNoContent && code != http.StatusNotModified &&
-		canDecompress && isRewritableContentType(h.Get("Content-Type")) {
+	w.rewriteBody = w.rewriteBodies && !w.isHead && code != http.StatusNoContent && code != http.StatusNotModified && isRewritableContentType(ct)
+	w.injectShim = !w.isHead && code >= 200 && code < 300 && isHTMLContentType(ct)
+	if (w.rewriteBody || w.injectShim) && canDecompress {
 		if cl, err := strconv.ParseInt(h.Get("Content-Length"), 10, 64); err != nil || cl <= maxRewriteBodyBytes {
 			w.buffering = true
 			w.isGzip = ce == "gzip"
@@ -498,6 +761,8 @@ func (w *onionResponseWriter) Write(p []byte) (int, error) {
 	if w.buf.Len()+len(p) > maxRewriteBodyBytes {
 		// Exceeded cap: flush unrewritten bytes and switch to direct streaming.
 		w.buffering = false
+		w.rewriteBody = false
+		w.injectShim = false
 		w.isGzip = false
 		w.ResponseWriter.WriteHeader(w.statusCode)
 		if w.buf.Len() > 0 {
@@ -542,17 +807,25 @@ func (w *onionResponseWriter) finish() {
 			return
 		}
 		w.Header().Del("Content-Encoding")
-		w.Header().Del("ETag")
 		bodyStr = string(decompressed)
 	} else {
 		bodyStr = string(rawBytes)
 	}
 	w.buf.Reset()
 
-	rewritten := w.rewriter.rewriteStringHosts(bodyStr)
-	w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
+	out := bodyStr
+	if w.rewriteBody {
+		out = w.rewriter.rewriteStringHosts(out)
+	}
+	if w.injectShim {
+		out = injectOnionHTTPShim(out, w.cspScriptNonce)
+	}
+	if w.isGzip || out != bodyStr {
+		w.Header().Del("ETag")
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
 	w.ResponseWriter.WriteHeader(w.statusCode)
-	_, _ = w.ResponseWriter.Write([]byte(rewritten))
+	_, _ = w.ResponseWriter.Write([]byte(out))
 }
 
 func (w *onionResponseWriter) Flush() {
@@ -575,11 +848,12 @@ func (w *onionResponseWriter) rewriteHeaders() {
 	if acao := h.Get("Access-Control-Allow-Origin"); acao != "" && acao != "*" {
 		h.Set("Access-Control-Allow-Origin", rewriteURLHost(acao, w.rewriter.mapClearnetHost, "http"))
 	}
+	keepClearnetSources := !w.rewriteBodies
 	for _, cspKey := range []string{"Content-Security-Policy", "Content-Security-Policy-Report-Only"} {
 		if vals := h.Values(cspKey); len(vals) > 0 {
 			h.Del(cspKey)
 			for _, v := range vals {
-				if cleaned := w.rewriter.rewriteCSPHeader(v); cleaned != "" {
+				if cleaned := w.rewriter.rewriteCSPHeader(v, keepClearnetSources); cleaned != "" {
 					h.Add(cspKey, cleaned)
 				}
 			}
