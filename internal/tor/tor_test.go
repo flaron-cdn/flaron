@@ -13,6 +13,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1034,8 +1036,11 @@ func TestMiddleware_OnionHTTPShim_HTMLInjection_AndCSPClearnetPreservation(t *te
 	if ct := recShim.Header().Get("Content-Type"); ct != "application/javascript; charset=utf-8" {
 		t.Fatalf("shim Content-Type = %q", ct)
 	}
-	if cc := recShim.Header().Get("Cache-Control"); cc != "public, max-age=300" {
-		t.Fatalf("shim Cache-Control = %q", cc)
+	if cc := recShim.Header().Get("Cache-Control"); cc != "public, max-age=60" {
+		t.Fatalf("shim Cache-Control = %q, want public, max-age=60", cc)
+	}
+	if vary := recShim.Header().Get("Vary"); vary != "Host" {
+		t.Fatalf("shim Vary = %q, want Host", vary)
 	}
 	if xcto := recShim.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
 		t.Fatalf("shim X-Content-Type-Options = %q", xcto)
@@ -1049,6 +1054,24 @@ func TestMiddleware_OnionHTTPShim_HTMLInjection_AndCSPClearnetPreservation(t *te
 			t.Fatalf("shim JS missing %q", needle)
 		}
 	}
+	// Parse embedded JSON config argument from `})(<json>);\n`.
+	cfgStart := strings.LastIndex(shimBody, "})(")
+	cfgEnd := strings.LastIndex(shimBody, ");")
+	if cfgStart < 0 || cfgEnd <= cfgStart+3 {
+		t.Fatalf("could not locate embedded shim config JSON in %q", shimBody)
+	}
+	var gotCfg onionShimConfig
+	if err := json.Unmarshal([]byte(shimBody[cfgStart+3:cfgEnd]), &gotCfg); err != nil {
+		t.Fatalf("unmarshal embedded shim config: %v", err)
+	}
+	if gotCfg.OnionBase != onionAddr || gotCfg.BaseDomain != "example.com" || !gotCfg.IncludeSubdomains {
+		t.Fatalf("unexpected embedded shim config: %+v", gotCfg)
+	}
+	if gotCfg.HostMap["example.com"] != onionAddr ||
+		gotCfg.HostMap["photos.example.com"] != "photos."+onionAddr ||
+		gotCfg.HostMap["cdn.example.com"] != "media."+onionAddr {
+		t.Fatalf("unexpected embedded shim hostMap: %+v", gotCfg.HostMap)
+	}
 
 	reqShimHead := httptest.NewRequest(http.MethodHead, "http://photos."+onionAddr+onionHTTPShimPath, nil)
 	recShimHead := httptest.NewRecorder()
@@ -1056,8 +1079,11 @@ func TestMiddleware_OnionHTTPShim_HTMLInjection_AndCSPClearnetPreservation(t *te
 	if recShimHead.Code != http.StatusOK || recShimHead.Body.Len() != 0 {
 		t.Fatalf("HEAD shim = (code=%d, len=%d), want (200, 0)", recShimHead.Code, recShimHead.Body.Len())
 	}
-	if recShimHead.Header().Get("Content-Length") != strconv.Itoa(len(onionHTTPShimJS)) {
-		t.Fatalf("HEAD shim Content-Length = %q, want %d", recShimHead.Header().Get("Content-Length"), len(onionHTTPShimJS))
+	if recShimHead.Header().Get("Vary") != "Host" {
+		t.Fatalf("HEAD shim Vary = %q, want Host", recShimHead.Header().Get("Vary"))
+	}
+	if recShimHead.Header().Get("Content-Length") != strconv.Itoa(len(shimBody)) {
+		t.Fatalf("HEAD shim Content-Length = %q, want %d", recShimHead.Header().Get("Content-Length"), len(shimBody))
 	}
 
 	// Excluded PoP returns 451 even on shim path.
@@ -1193,5 +1219,230 @@ func TestMiddleware_OnionHTTPShim_HTMLInjection_AndCSPClearnetPreservation(t *te
 	wantKeep := "connect-src 'self' https://fonts.gstatic.com http://photos.cdn." + onionAddr + " https://photos.cdn.example.com"
 	if gotKeep != wantKeep {
 		t.Fatalf("rewriteCSPHeader(keepClearnet=true) = %q, want %q", gotKeep, wantKeep)
+	}
+}
+
+func TestBuildOnionHTTPShimJS_ClearnetRewriting_AndRuntimeVM(t *testing.T) {
+	key, err := GenerateV3Key()
+	if err != nil {
+		t.Fatalf("GenerateV3Key: %v", err)
+	}
+	defer key.Zero()
+	onionAddr := key.OnionAddress
+
+	svcWithSubs := &pb.OnionServiceConfig{
+		Id:                "subs-on",
+		Enabled:           true,
+		OnionAddress:      onionAddr,
+		BaseDomain:        "example.com",
+		DomainAliases:     map[string]string{"custom": "custom.other.org"},
+		IncludeSubdomains: true,
+	}
+	rwWithSubs := newOnionRewriter(svcWithSubs, "photos."+onionAddr, "photos.example.com")
+	jsWithSubs := buildOnionHTTPShimJS(rwWithSubs)
+
+	svcNoSubs := &pb.OnionServiceConfig{
+		Id:                "subs-off",
+		Enabled:           true,
+		OnionAddress:      onionAddr,
+		BaseDomain:        "example.com",
+		DomainAliases:     map[string]string{"custom": "custom.other.org"},
+		IncludeSubdomains: false,
+	}
+	rwNoSubs := newOnionRewriter(svcNoSubs, "photos."+onionAddr, "photos.example.com")
+	jsNoSubs := buildOnionHTTPShimJS(rwNoSubs)
+
+	parseCfg := func(js string) onionShimConfig {
+		t.Helper()
+		start := strings.LastIndex(js, "})(")
+		end := strings.LastIndex(js, ");")
+		if start < 0 || end <= start+3 {
+			t.Fatalf("missing embedded config in shim JS")
+		}
+		var cfg onionShimConfig
+		if err := json.Unmarshal([]byte(js[start+3:end]), &cfg); err != nil {
+			t.Fatalf("unmarshal config: %v", err)
+		}
+		return cfg
+	}
+
+	cfgOn := parseCfg(jsWithSubs)
+	if !cfgOn.IncludeSubdomains || cfgOn.HostMap["custom.other.org"] != "custom."+onionAddr || cfgOn.HostMap["photos.example.com"] != "photos."+onionAddr {
+		t.Fatalf("unexpected subs-on config: %+v", cfgOn)
+	}
+	cfgOff := parseCfg(jsNoSubs)
+	if cfgOff.IncludeSubdomains || cfgOff.HostMap["custom.other.org"] != "custom."+onionAddr || cfgOff.HostMap["photos.example.com"] != "photos."+onionAddr || cfgOff.HostMap["example.com"] != onionAddr {
+		t.Fatalf("unexpected subs-off config: %+v", cfgOff)
+	}
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not found in PATH; skipping JS runtime VM verification")
+	}
+
+	harness := `
+const vm = require("vm");
+const assert = require("assert");
+const input = JSON.parse(process.env.SHIM_TEST_INPUT);
+const base = input.onionBase;
+
+function runInCtx(js, proto, hostname) {
+  const calls = { fetch: [], xhr: [], ws: [], es: [], beacon: [] };
+  class FakeRequest {
+    constructor(inp, init) {
+      if (inp instanceof FakeRequest) {
+        this.url = inp.url;
+        this.method = (init && init.method) || inp.method;
+        this.headers = (init && init.headers) || inp.headers;
+      } else {
+        this.url = String(inp);
+        this.method = (init && init.method) || "GET";
+        this.headers = (init && init.headers) || {};
+      }
+      this.mode = "cors";
+      this.credentials = "same-origin";
+      this.cache = "default";
+      this.redirect = "follow";
+      this.referrer = "about:client";
+      this.referrerPolicy = "";
+      this.integrity = "";
+      this.keepalive = false;
+      this.signal = null;
+      this.body = (init && init.body) || null;
+    }
+  }
+  function FakeXHR() {}
+  FakeXHR.prototype.open = function(method, url) { calls.xhr.push([method, String(url)]); };
+  class FakeWS { constructor(url, protos) { calls.ws.push([String(url), protos]); } }
+  FakeWS.OPEN = 1;
+  class FakeES { constructor(url) { calls.es.push(String(url)); } }
+  const nav = { sendBeacon(url, data) { calls.beacon.push([String(url), data]); return true; } };
+  const win = {
+    location: { protocol: proto, hostname },
+    URL,
+    Request: FakeRequest,
+    fetch(inp) { calls.fetch.push(inp instanceof FakeRequest ? inp.url : String(inp)); return Promise.resolve(); },
+    XMLHttpRequest: FakeXHR,
+    WebSocket: FakeWS,
+    EventSource: FakeES,
+    navigator: nav,
+  };
+  win.window = win;
+  const ctx = vm.createContext({ window: win, URL, XMLHttpRequest: FakeXHR, navigator: nav, Proxy, Reflect, Array });
+  vm.runInContext(js, ctx);
+  return { win, calls, FakeRequest };
+}
+
+// 1. includeSubdomains: true
+{
+  const { win, calls, FakeRequest } = runInCtx(input.jsWithSubs, "http:", "photos." + base);
+  assert.strictEqual(win.__flaronOnionHTTPShim, true);
+
+  // Same-root .onion https -> http
+  assert.strictEqual(new win.Request("https://photos." + base + "/api").url, "http://photos." + base + "/api");
+  assert.strictEqual(new win.Request("https://photos." + base + ":443/api").url, "http://photos." + base + "/api");
+
+  // Current domain mapping
+  assert.strictEqual(new win.Request("https://photos.example.com/api?x=1").url, "http://photos." + base + "/api?x=1");
+  // Base domain
+  assert.strictEqual(new win.Request("https://example.com/feed").url, "http://" + base + "/feed");
+  // Wildcard multi-label subdomain
+  assert.strictEqual(new win.Request("https://photos.cdn.example.com/img.jpg").url, "http://photos.cdn." + base + "/img.jpg");
+  assert.strictEqual(new win.Request(new URL("https://photos.cdn.example.com/img.jpg")).url, "http://photos.cdn." + base + "/img.jpg");
+  // Protocol-relative
+  assert.strictEqual(new win.Request("//cdn.example.com/a.png").url, "http://cdn." + base + "/a.png");
+  // Explicit alias
+  assert.strictEqual(new win.Request("https://custom.other.org/v1").url, "http://custom." + base + "/v1");
+  // External & relative untouched
+  assert.strictEqual(new win.Request("https://thirdparty.org/x").url, "https://thirdparty.org/x");
+  assert.strictEqual(new win.Request("//thirdparty.org/x").url, "//thirdparty.org/x");
+  assert.strictEqual(new win.Request("/api/v1/articles").url, "/api/v1/articles");
+  assert.strictEqual(new win.Request("///not-proto-rel").url, "///not-proto-rel");
+
+  // fetch with string, URL, and unwrapped Request
+  const rawReq = new FakeRequest("https://photos.example.com/raw", { method: "POST", body: "ok" });
+  win.fetch("https://photos.cdn.example.com/f1");
+  win.fetch(new URL("http://example.com:80/f2"));
+  win.fetch(rawReq);
+  win.fetch("//cdn.example.com/a.png");
+  win.fetch("https://thirdparty.org/x");
+  win.fetch("/api/v1/articles");
+  assert.deepStrictEqual(calls.fetch, [
+    "http://photos.cdn." + base + "/f1",
+    "http://" + base + "/f2",
+    "http://photos." + base + "/raw",
+    "http://cdn." + base + "/a.png",
+    "https://thirdparty.org/x",
+    "/api/v1/articles",
+  ]);
+
+  // XHR
+  const x = new win.XMLHttpRequest();
+  x.open("GET", "https://photos.example.com/api?x=1");
+  x.open("GET", "https://thirdparty.org/x");
+  x.open("GET", "/api/v1/articles");
+  assert.deepStrictEqual(calls.xhr, [
+    ["GET", "http://photos." + base + "/api?x=1"],
+    ["GET", "https://thirdparty.org/x"],
+    ["GET", "/api/v1/articles"],
+  ]);
+
+  // WebSocket
+  new win.WebSocket("wss://chat.example.com/ws", ["json"]);
+  new win.WebSocket("wss://photos." + base + ":443/live");
+  new win.WebSocket("wss://thirdparty.org/ws");
+  assert.strictEqual(win.WebSocket.OPEN, 1);
+  assert.deepStrictEqual(calls.ws, [
+    ["ws://chat." + base + "/ws", ["json"]],
+    ["ws://photos." + base + "/live", undefined],
+    ["wss://thirdparty.org/ws", undefined],
+  ]);
+
+  // EventSource & sendBeacon
+  new win.EventSource("https://events.example.com/sse");
+  new win.EventSource("https://thirdparty.org/sse");
+  assert.deepStrictEqual(calls.es, [
+    "http://events." + base + "/sse",
+    "https://thirdparty.org/sse",
+  ]);
+  win.navigator.sendBeacon("https://custom.other.org/b", "1");
+  win.navigator.sendBeacon("https://thirdparty.org/b", "1");
+  assert.deepStrictEqual(calls.beacon, [
+    ["http://custom." + base + "/b", "1"],
+    ["https://thirdparty.org/b", "1"],
+  ]);
+}
+
+// 2. includeSubdomains: false
+{
+  const { win } = runInCtx(input.jsNoSubs, "http:", "photos." + base);
+  assert.strictEqual(win.__flaronOnionHTTPShim, true);
+  // Arbitrary subdomain MUST NOT be rewritten
+  assert.strictEqual(new win.Request("https://other.example.com/x").url, "https://other.example.com/x");
+  assert.strictEqual(new win.Request("//other.example.com/x").url, "//other.example.com/x");
+  // Current domain, base domain, explicit alias, and same-root .onion STILL rewritten
+  assert.strictEqual(new win.Request("https://photos.example.com/api?x=1").url, "http://photos." + base + "/api?x=1");
+  assert.strictEqual(new win.Request("https://example.com/feed").url, "http://" + base + "/feed");
+  assert.strictEqual(new win.Request("https://custom.other.org/v1").url, "http://custom." + base + "/v1");
+  assert.strictEqual(new win.Request("https://photos." + base + "/api").url, "http://photos." + base + "/api");
+}
+
+// 3. Inactive on https:// or non-.onion
+assert.strictEqual(runInCtx(input.jsWithSubs, "https:", "photos." + base).win.__flaronOnionHTTPShim, undefined);
+assert.strictEqual(runInCtx(input.jsWithSubs, "http:", "photos.example.com").win.__flaronOnionHTTPShim, undefined);
+`
+
+	payload, err := json.Marshal(map[string]string{
+		"onionBase":  onionAddr,
+		"jsWithSubs": jsWithSubs,
+		"jsNoSubs":   jsNoSubs,
+	})
+	if err != nil {
+		t.Fatalf("marshal node test payload: %v", err)
+	}
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Env = append(os.Environ(), "SHIM_TEST_INPUT="+string(payload))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node shim runtime VM test failed: %v\noutput:\n%s", err, string(out))
 	}
 }
