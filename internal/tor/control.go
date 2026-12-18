@@ -143,20 +143,56 @@ func (c *ControlClient) IsSingleOnionMode(ctx context.Context) (bool, error) {
 	return singleHop && nonAnon, nil
 }
 
+// IsNonAnonymousMode checks whether Tor is configured with
+// HiddenServiceNonAnonymousMode=1, in which case ADD_ONION must include the
+// NonAnonymous flag per Tor control-spec.txt §3.27.
+func (c *ControlClient) IsNonAnonymousMode(ctx context.Context) (bool, error) {
+	lines, err := c.doCommand(ctx, "GETCONF HiddenServiceNonAnonymousMode")
+	if err != nil {
+		return false, err
+	}
+	for _, line := range lines {
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(k) == "HiddenServiceNonAnonymousMode" {
+			return strings.TrimSpace(v) == "1", nil
+		}
+	}
+	return false, nil
+}
+
 // AddOnion registers a detached v3 onion service with Tor using key, forwarding
-// virtualPort (e.g. 80) to targetAddr (e.g. "127.0.0.1:8053"). Returns the
-// 56-character ServiceID (without ".onion").
-func (c *ControlClient) AddOnion(ctx context.Context, key *V3Key, virtualPort int, targetAddr string) (string, error) {
+// virtualPort (e.g. 80) to targetAddr (e.g. "127.0.0.1:8053"). When
+// nonAnonymous is true (Single Onion / HiddenServiceNonAnonymousMode=1),
+// Flags=Detach,NonAnonymous is sent per Tor control-spec.txt §3.27. Returns
+// the 56-character ServiceID (without ".onion").
+func (c *ControlClient) AddOnion(ctx context.Context, key *V3Key, virtualPort int, targetAddr string, nonAnonymous bool) (string, error) {
 	if key == nil {
 		return "", ErrInvalidV3Key
 	}
 	if virtualPort <= 0 || virtualPort > 65535 {
 		virtualPort = 80
 	}
-	cmd := fmt.Sprintf("ADD_ONION %s Flags=Detach Port=%d,%s", key.ControlBlob(), virtualPort, strings.TrimSpace(targetAddr))
+	flags := "Detach"
+	if nonAnonymous {
+		flags = "Detach,NonAnonymous"
+	}
+	cmd := fmt.Sprintf("ADD_ONION %s Flags=%s Port=%d,%s", key.ControlBlob(), flags, virtualPort, strings.TrimSpace(targetAddr))
 	lines, err := c.doCommand(ctx, cmd)
 	if err != nil {
-		return "", err
+		// If flaron restarted while a detached onion stayed registered in Tor,
+		// Tor returns 550 Onion address collision; replace it cleanly so the
+		// target loopback port is guaranteed up to date.
+		var protoErr *controlProtoError
+		if errors.As(err, &protoErr) && protoErr.code == 550 && strings.Contains(strings.ToLower(protoErr.msg), "collision") {
+			_ = c.DelOnion(ctx, key.ServiceID())
+			lines, err = c.doCommand(ctx, cmd)
+		}
+		if err != nil {
+			return "", err
+		}
 	}
 	for _, line := range lines {
 		if strings.HasPrefix(line, "ServiceID=") {

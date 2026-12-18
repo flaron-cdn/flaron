@@ -451,10 +451,15 @@ func (m *Manager) Reconcile(ctx context.Context) {
 
 	// 4. Probe Tor ControlPort.
 	ver, pingErr := m.control.GetVersion(ctx)
-	var singleOnion bool
+	var singleOnion, nonAnonymous bool
 	if pingErr == nil {
 		if so, err := m.control.IsSingleOnionMode(ctx); err == nil {
 			singleOnion = so
+		}
+		if na, err := m.control.IsNonAnonymousMode(ctx); err == nil {
+			nonAnonymous = na
+		} else {
+			nonAnonymous = singleOnion
 		}
 	}
 	m.mu.Lock()
@@ -531,7 +536,7 @@ func (m *Manager) Reconcile(ctx context.Context) {
 			continue
 		}
 
-		sid, err := m.control.AddOnion(ctx, key, 80, listenAddr)
+		sid, err := m.control.AddOnion(ctx, key, 80, listenAddr, nonAnonymous)
 		if err != nil {
 			m.setServiceError(id, err.Error())
 			m.logger.Warn("tor: ADD_ONION failed", "service", id, "err", err)
