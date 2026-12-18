@@ -2,16 +2,21 @@ package tor
 
 import (
 	"bytes"
+	"compress/gzip"
+	"io"
 	"mime"
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 )
+
+var urlHostTokenRe = regexp.MustCompile(`(?i)(https?:|wss?:|)//([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)`)
 
 const (
 	// HeaderFlaronTor is stamped authoritatively by Flaron on Tor traffic:
@@ -129,7 +134,7 @@ func (m *Manager) OnionHandler(pipeline http.Handler) http.Handler {
 			}
 		}
 
-		clearnetToOnion, onionToClearnet := buildRewriteMaps(svc, reqHost, targetDomain)
+		rewriter := newOnionRewriter(svc, reqHost, targetDomain)
 
 		// Rewrite inbound request to target clearnet domain.
 		req := r.Clone(r.Context())
@@ -140,10 +145,10 @@ func (m *Manager) OnionHandler(pipeline http.Handler) http.Handler {
 		req.Header.Set("X-Forwarded-Host", targetDomain)
 
 		if orig := req.Header.Get("Origin"); orig != "" {
-			req.Header.Set("Origin", rewriteURLHost(orig, onionToClearnet, "https"))
+			req.Header.Set("Origin", rewriteURLHost(orig, rewriter.mapOnionHost, "https"))
 		}
 		if ref := req.Header.Get("Referer"); ref != "" {
-			req.Header.Set("Referer", rewriteURLHost(ref, onionToClearnet, "https"))
+			req.Header.Set("Referer", rewriteURLHost(ref, rewriter.mapOnionHost, "https"))
 		}
 		if svc.RewriteResponseBodies {
 			// Request uncompressed responses so optional body rewriting operates cleanly.
@@ -151,9 +156,10 @@ func (m *Manager) OnionHandler(pipeline http.Handler) http.Handler {
 		}
 
 		rw := &onionResponseWriter{
-			ResponseWriter:  w,
-			clearnetToOnion: clearnetToOnion,
-			rewriteBodies:   svc.RewriteResponseBodies,
+			ResponseWriter: w,
+			rewriter:       rewriter,
+			rewriteBodies:  svc.RewriteResponseBodies,
+			isHead:         r.Method == http.MethodHead,
 		}
 		pipeline.ServeHTTP(rw, req)
 		rw.finish()
@@ -201,73 +207,117 @@ func (m *Manager) resolveOnionInboundHost(onionHost string) (*pb.OnionServiceCon
 	return nil, "", false
 }
 
-type hostPair struct {
-	from string
-	to   string
+type onionRewriter struct {
+	c2o               map[string]string
+	o2c               map[string]string
+	baseDomain        string
+	onionBase         string
+	includeSubdomains bool
 }
 
-func buildRewriteMaps(svc *pb.OnionServiceConfig, reqOnionHost, targetDomain string) (clearnetToOnion, onionToClearnet []hostPair) {
-	c2o := make(map[string]string)
-	o2c := make(map[string]string)
+func newOnionRewriter(svc *pb.OnionServiceConfig, reqOnionHost, targetDomain string) *onionRewriter {
+	rw := &onionRewriter{
+		c2o:               make(map[string]string),
+		o2c:               make(map[string]string),
+		baseDomain:        normalizeHost(svc.BaseDomain),
+		onionBase:         normalizeHost(svc.OnionAddress),
+		includeSubdomains: svc.IncludeSubdomains,
+	}
 	add := func(clearnet, onion string) {
 		clearnet = normalizeHost(clearnet)
 		onion = normalizeHost(onion)
 		if clearnet == "" || onion == "" {
 			return
 		}
-		c2o[clearnet] = onion
-		o2c[onion] = clearnet
+		rw.c2o[clearnet] = onion
+		rw.o2c[onion] = clearnet
 	}
 
-	onionBase := normalizeHost(svc.OnionAddress)
-	add(svc.BaseDomain, onionBase)
+	add(rw.baseDomain, rw.onionBase)
 	add(targetDomain, reqOnionHost)
-	for sub, dom := range svc.DomainAliases {
-		subClean := strings.ToLower(strings.Trim(strings.TrimSpace(sub), "."))
-		if subClean == "" || subClean == "@" {
-			add(dom, onionBase)
-		} else {
-			add(dom, subClean+"."+onionBase)
+	// Explicit domain_aliases take precedence over generic subdomain mappings.
+	if len(svc.DomainAliases) > 0 {
+		keys := make([]string, 0, len(svc.DomainAliases))
+		for k := range svc.DomainAliases {
+			keys = append(keys, k)
 		}
-	}
-
-	toSortedPairs := func(m map[string]string) []hostPair {
-		out := make([]hostPair, 0, len(m))
-		for k, v := range m {
-			out = append(out, hostPair{from: k, to: v})
-		}
-		// Longest host first so subdomains match before apex domain.
-		sort.Slice(out, func(i, j int) bool {
-			if len(out[i].from) != len(out[j].from) {
-				return len(out[i].from) > len(out[j].from)
+		sort.Strings(keys)
+		for _, sub := range keys {
+			dom := svc.DomainAliases[sub]
+			subClean := strings.ToLower(strings.Trim(strings.TrimSpace(sub), "."))
+			if subClean == "" || subClean == "@" {
+				add(dom, rw.onionBase)
+			} else {
+				add(dom, subClean+"."+rw.onionBase)
 			}
-			return out[i].from < out[j].from
-		})
-		return out
+		}
 	}
-
-	return toSortedPairs(c2o), toSortedPairs(o2c)
+	return rw
 }
 
-func rewriteURLHost(raw string, pairs []hostPair, targetScheme string) string {
+func isValidSubdomainPrefix(sub string) bool {
+	if sub == "" || strings.HasPrefix(sub, ".") || strings.HasSuffix(sub, ".") || strings.Contains(sub, "..") {
+		return false
+	}
+	for i := 0; i < len(sub); i++ {
+		c := sub[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func (rw *onionRewriter) mapClearnetHost(raw string) (string, bool) {
+	h := normalizeHost(raw)
+	if h == "" {
+		return "", false
+	}
+	if mapped, ok := rw.c2o[h]; ok {
+		return mapped, true
+	}
+	if rw.includeSubdomains && rw.baseDomain != "" && rw.onionBase != "" && strings.HasSuffix(h, "."+rw.baseDomain) {
+		sub := strings.TrimSuffix(h, "."+rw.baseDomain)
+		if isValidSubdomainPrefix(sub) {
+			return sub + "." + rw.onionBase, true
+		}
+	}
+	return "", false
+}
+
+func (rw *onionRewriter) mapOnionHost(raw string) (string, bool) {
+	h := normalizeHost(raw)
+	if h == "" {
+		return "", false
+	}
+	if mapped, ok := rw.o2c[h]; ok {
+		return mapped, true
+	}
+	if rw.includeSubdomains && rw.baseDomain != "" && rw.onionBase != "" && strings.HasSuffix(h, "."+rw.onionBase) {
+		sub := strings.TrimSuffix(h, "."+rw.onionBase)
+		if isValidSubdomainPrefix(sub) {
+			return sub + "." + rw.baseDomain, true
+		}
+	}
+	return "", false
+}
+
+func rewriteURLHost(raw string, mapHost func(string) (string, bool), targetScheme string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {
 		return raw
 	}
-	h := normalizeHost(u.Host)
-	for _, p := range pairs {
-		if h == p.from {
-			u.Host = p.to
-			if targetScheme != "" {
-				u.Scheme = targetScheme
-			}
-			return u.String()
+	if mapped, ok := mapHost(u.Host); ok {
+		u.Host = mapped
+		if targetScheme != "" {
+			u.Scheme = targetScheme
 		}
+		return u.String()
 	}
 	return raw
 }
 
-func rewriteSetCookie(raw string, pairs []hostPair) string {
+func rewriteSetCookie(raw string, mapHost func(string) (string, bool)) string {
 	parts := strings.Split(raw, ";")
 	out := make([]string, 0, len(parts))
 	for i, part := range parts {
@@ -279,12 +329,8 @@ func rewriteSetCookie(raw string, pairs []hostPair) string {
 		lower := strings.ToLower(trimmed)
 		if strings.HasPrefix(lower, "domain=") {
 			domVal := strings.TrimPrefix(trimmed[7:], ".")
-			normDom := normalizeHost(domVal)
-			for _, p := range pairs {
-				if normDom == p.from {
-					trimmed = "Domain=" + p.to
-					break
-				}
+			if mapped, ok := mapHost(domVal); ok {
+				trimmed = "Domain=" + mapped
 			}
 		}
 		out = append(out, " "+trimmed)
@@ -292,14 +338,95 @@ func rewriteSetCookie(raw string, pairs []hostPair) string {
 	return strings.Join(out, ";")
 }
 
-func rewriteStringHosts(s string, pairs []hostPair) string {
-	out := s
-	for _, p := range pairs {
-		out = strings.ReplaceAll(out, "https://"+p.from, "http://"+p.to)
-		out = strings.ReplaceAll(out, "http://"+p.from, "http://"+p.to)
-		out = strings.ReplaceAll(out, "//"+p.from, "//"+p.to)
+func (rw *onionRewriter) rewriteStringHosts(s string) string {
+	return urlHostTokenRe.ReplaceAllStringFunc(s, func(match string) string {
+		idx := strings.Index(match, "//")
+		if idx < 0 {
+			return match
+		}
+		scheme := match[:idx]
+		host := match[idx+2:]
+		mapped, ok := rw.mapClearnetHost(host)
+		if !ok {
+			return match
+		}
+		switch strings.ToLower(scheme) {
+		case "https:", "http:":
+			return "http://" + mapped
+		case "wss:", "ws:":
+			return "ws://" + mapped
+		default:
+			return "//" + mapped
+		}
+	})
+}
+
+func (rw *onionRewriter) rewriteCSPToken(tok string) string {
+	// First rewrite any scheme://host[/path] occurrences.
+	if strings.Contains(tok, "://") {
+		// Handle wildcard CSP sources like https://*.example.com.
+		if rw.includeSubdomains && rw.baseDomain != "" && rw.onionBase != "" {
+			if idx := strings.Index(tok, "://"); idx > 0 {
+				scheme := strings.ToLower(tok[:idx+1])
+				rest := tok[idx+3:]
+				hostPart, suffix := rest, ""
+				if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+					hostPart, suffix = rest[:slash], rest[slash:]
+				}
+				if strings.EqualFold(hostPart, "*."+rw.baseDomain) {
+					outScheme := "http:"
+					if scheme == "wss:" || scheme == "ws:" {
+						outScheme = "ws:"
+					}
+					return outScheme + "//*." + rw.onionBase + suffix
+				}
+			}
+		}
+		return rw.rewriteStringHosts(tok)
 	}
-	return out
+
+	// Bare wildcard source like *.example.com.
+	if rw.includeSubdomains && rw.baseDomain != "" && rw.onionBase != "" && strings.EqualFold(tok, "*."+rw.baseDomain) {
+		return "*." + rw.onionBase
+	}
+	// Bare host source like photos.cdn.example.com or example.com.
+	if !strings.HasPrefix(tok, "'") && strings.Contains(tok, ".") && !strings.Contains(tok, ":") {
+		hostPart, suffix := tok, ""
+		if slash := strings.IndexByte(tok, '/'); slash >= 0 {
+			hostPart, suffix = tok[:slash], tok[slash:]
+		}
+		if mapped, ok := rw.mapClearnetHost(hostPart); ok {
+			return mapped + suffix
+		}
+	}
+	return tok
+}
+
+// rewriteCSPHeader strips upgrade-insecure-requests and block-all-mixed-content
+// (which break http://*.onion sites in Tor Browser) and rewrites clearnet host
+// sources (including *.baseDomain sibling subdomains) to their .onion equivalents.
+func (rw *onionRewriter) rewriteCSPHeader(csp string) string {
+	rawDirectives := strings.Split(csp, ";")
+	out := make([]string, 0, len(rawDirectives))
+	for _, rawDir := range rawDirectives {
+		dir := strings.TrimSpace(rawDir)
+		if dir == "" {
+			continue
+		}
+		tokens := strings.Fields(dir)
+		if len(tokens) == 0 {
+			continue
+		}
+		name := strings.ToLower(tokens[0])
+		if name == "upgrade-insecure-requests" || name == "block-all-mixed-content" {
+			continue
+		}
+		for i := 1; i < len(tokens); i++ {
+			tokens[i] = rw.rewriteCSPToken(tokens[i])
+		}
+		out = append(out, strings.Join(tokens, " "))
+	}
+	return strings.Join(out, "; ")
 }
 
 func isRewritableContentType(ct string) bool {
@@ -327,11 +454,13 @@ func isRewritableContentType(ct string) bool {
 
 type onionResponseWriter struct {
 	http.ResponseWriter
-	clearnetToOnion []hostPair
-	rewriteBodies   bool
+	rewriter      *onionRewriter
+	rewriteBodies bool
+	isHead        bool
 
 	headerDone bool
 	buffering  bool
+	isGzip     bool
 	statusCode int
 	buf        bytes.Buffer
 }
@@ -345,9 +474,13 @@ func (w *onionResponseWriter) WriteHeader(code int) {
 	w.rewriteHeaders()
 
 	h := w.Header()
-	if w.rewriteBodies && h.Get("Content-Encoding") == "" && isRewritableContentType(h.Get("Content-Type")) {
+	ce := strings.ToLower(strings.TrimSpace(h.Get("Content-Encoding")))
+	canDecompress := ce == "" || ce == "gzip"
+	if w.rewriteBodies && !w.isHead && code != http.StatusNoContent && code != http.StatusNotModified &&
+		canDecompress && isRewritableContentType(h.Get("Content-Type")) {
 		if cl, err := strconv.ParseInt(h.Get("Content-Length"), 10, 64); err != nil || cl <= maxRewriteBodyBytes {
 			w.buffering = true
+			w.isGzip = ce == "gzip"
 			h.Del("Content-Length")
 			return
 		}
@@ -365,6 +498,7 @@ func (w *onionResponseWriter) Write(p []byte) (int, error) {
 	if w.buf.Len()+len(p) > maxRewriteBodyBytes {
 		// Exceeded cap: flush unrewritten bytes and switch to direct streaming.
 		w.buffering = false
+		w.isGzip = false
 		w.ResponseWriter.WriteHeader(w.statusCode)
 		if w.buf.Len() > 0 {
 			_, _ = w.ResponseWriter.Write(w.buf.Bytes())
@@ -380,8 +514,42 @@ func (w *onionResponseWriter) finish() {
 		return
 	}
 	w.buffering = false
-	rewritten := rewriteStringHosts(w.buf.String(), w.clearnetToOnion)
+	rawBytes := w.buf.Bytes()
+	if len(rawBytes) == 0 {
+		w.ResponseWriter.WriteHeader(w.statusCode)
+		return
+	}
+
+	bodyStr := ""
+	if w.isGzip {
+		gz, err := gzip.NewReader(bytes.NewReader(rawBytes))
+		if err != nil {
+			// Invalid gzip payload: pass through untouched.
+			w.Header().Set("Content-Length", strconv.Itoa(len(rawBytes)))
+			w.ResponseWriter.WriteHeader(w.statusCode)
+			_, _ = w.ResponseWriter.Write(rawBytes)
+			w.buf.Reset()
+			return
+		}
+		decompressed, readErr := io.ReadAll(io.LimitReader(gz, maxRewriteBodyBytes+1))
+		_ = gz.Close()
+		if readErr != nil || len(decompressed) > maxRewriteBodyBytes {
+			// Exceeded decompressed cap or read error: pass through original gzip bytes safely.
+			w.Header().Set("Content-Length", strconv.Itoa(len(rawBytes)))
+			w.ResponseWriter.WriteHeader(w.statusCode)
+			_, _ = w.ResponseWriter.Write(rawBytes)
+			w.buf.Reset()
+			return
+		}
+		w.Header().Del("Content-Encoding")
+		w.Header().Del("ETag")
+		bodyStr = string(decompressed)
+	} else {
+		bodyStr = string(rawBytes)
+	}
 	w.buf.Reset()
+
+	rewritten := w.rewriter.rewriteStringHosts(bodyStr)
 	w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
 	w.ResponseWriter.WriteHeader(w.statusCode)
 	_, _ = w.ResponseWriter.Write([]byte(rewritten))
@@ -402,18 +570,25 @@ func (w *onionResponseWriter) rewriteHeaders() {
 	h.Del(HeaderOnionLocation)
 
 	if loc := h.Get("Location"); loc != "" {
-		h.Set("Location", rewriteURLHost(loc, w.clearnetToOnion, "http"))
+		h.Set("Location", rewriteURLHost(loc, w.rewriter.mapClearnetHost, "http"))
 	}
 	if acao := h.Get("Access-Control-Allow-Origin"); acao != "" && acao != "*" {
-		h.Set("Access-Control-Allow-Origin", rewriteURLHost(acao, w.clearnetToOnion, "http"))
+		h.Set("Access-Control-Allow-Origin", rewriteURLHost(acao, w.rewriter.mapClearnetHost, "http"))
 	}
-	if csp := h.Get("Content-Security-Policy"); csp != "" {
-		h.Set("Content-Security-Policy", rewriteStringHosts(csp, w.clearnetToOnion))
+	for _, cspKey := range []string{"Content-Security-Policy", "Content-Security-Policy-Report-Only"} {
+		if vals := h.Values(cspKey); len(vals) > 0 {
+			h.Del(cspKey)
+			for _, v := range vals {
+				if cleaned := w.rewriter.rewriteCSPHeader(v); cleaned != "" {
+					h.Add(cspKey, cleaned)
+				}
+			}
+		}
 	}
 	if cookies := h.Values("Set-Cookie"); len(cookies) > 0 {
 		h.Del("Set-Cookie")
 		for _, c := range cookies {
-			h.Add("Set-Cookie", rewriteSetCookie(c, w.clearnetToOnion))
+			h.Add("Set-Cookie", rewriteSetCookie(c, w.rewriter.mapClearnetHost))
 		}
 	}
 }
