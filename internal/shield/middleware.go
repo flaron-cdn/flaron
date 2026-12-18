@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -109,6 +110,8 @@ type Shield struct {
 	replayTracker  *ClearanceReplayTracker
 	suspicion      *ClientSuspicionTracker
 	edgeLimiter    *ipBucketMap
+	torRLMu        sync.Mutex
+	torRLBuckets   map[string]*torRPMBucket
 	pow            ChallengeEngine
 	themes         ThemeProvider
 	signer         *CookieSigner
@@ -164,6 +167,7 @@ func New(cfg Config) *Shield {
 		replayTracker:  NewClearanceReplayTracker(0, 0),
 		suspicion:      newClientSuspicionTracker(0),
 		edgeLimiter:    newIPBucketMap(edgeEndpointRPS, edgeEndpointBurst, nowFn()),
+		torRLBuckets:   make(map[string]*torRPMBucket),
 		pow:            powEngine,
 		themes:         cfg.Themes,
 		signer:         NewCookieSigner(cfg.ClusterSecret),
@@ -356,6 +360,23 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 		// Classify request (exemptions & hard drops).
 		class := Classify(r, cfg)
 
+		// Apply Tor exit-node policies (block / allow / challenge / rate_limit).
+		_, isTorExit, _ := torProvenance(r)
+		if isTorExit {
+			switch strings.ToLower(strings.TrimSpace(cfg.TorExitPolicy)) {
+			case TorPolicyBlock:
+				class.Drop = true
+				class.DropReason = "tor_exit_block"
+			case TorPolicyAllow:
+				class.ExemptPoW = true
+				if class.ExemptReason == "" {
+					class.ExemptReason = "tor_exit_allow"
+				}
+			case TorPolicyChallenge:
+				secState.forcePoW = true
+			}
+		}
+
 		ctx := context.WithValue(r.Context(), classCtxKey, class)
 		ctx = context.WithValue(ctx, reqSecurityCtxKey, secState)
 		r = r.WithContext(ctx)
@@ -390,6 +411,19 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 					http.Error(w, "Forbidden", http.StatusForbidden)
 					return
 				}
+			}
+		}
+
+		// Dedicated Tor exit per-IP RPM cap when configured (tor_rate_limit_rpm > 0).
+		if isTorExit && !class.ExemptRateLimit && cfg.TorRateLimitRPM > 0 && cfg.TorExitPolicy != TorPolicyBlock {
+			if !s.allowTorRPM(cfgDomain, clientIP, cfg.TorRateLimitRPM) {
+				s.recordDecisionWithAnalytics(r, host, "rate_limit", "tor_exit_rpm", "")
+				if cfg.EffectiveMode() == ModeEnforce {
+					s.serveRateLimit(w, r, cfg, 60)
+					return
+				}
+				s.logger.Info("shield monitor: would rate limit Tor exit request",
+					"domain", host, "ip", clientIP, "rpm", cfg.TorRateLimitRPM)
 			}
 		}
 
@@ -600,7 +634,9 @@ func (s *Shield) effectivePoWDifficulty(r *http.Request, host, cfgDomain, client
 	if diff == 0 {
 		diff = defaultPoWDifficulty
 	}
-	if cfg.PoW.MaxDifficulty > diff {
+	if isTor, _, _ := torProvenance(r); isTor && cfg.TorPoWDifficulty > 0 {
+		diff = cfg.TorPoWDifficulty
+	} else if cfg.PoW.MaxDifficulty > diff {
 		diff = s.pow.AdaptiveDifficulty(cfgDomain, diff, cfg.PoW.MaxDifficulty, s.adaptiveLoadPM)
 	}
 
@@ -761,7 +797,8 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 		}
 	}
 
-	assessment := EvaluateHeadlessSignalsWithElapsed(req.Signals, r.UserAgent(), solvedDiff, serverElapsedMs)
+	isTor, _, _ := torProvenance(r)
+	assessment := EvaluateHeadlessSignalsWithOptions(req.Signals, r.UserAgent(), solvedDiff, serverElapsedMs, isTor && cfg.TorRFPTolerance)
 	threshold := cfg.PoW.HeadlessThreshold
 	if threshold <= 0 {
 		threshold = defaultHeadlessThreshold
@@ -1042,4 +1079,57 @@ func markShieldGenerator(r *http.Request) {
 	if state := pipeline.FromContext(r.Context()); state != nil {
 		state.MarkCurrent("shield")
 	}
+}
+
+func torProvenance(r *http.Request) (isTor, isExit, isOnion bool) {
+	if r == nil {
+		return false, false, false
+	}
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get(HeaderFlaronTor))) {
+	case "exit":
+		return true, true, false
+	case "onion":
+		return true, false, true
+	default:
+		return false, false, false
+	}
+}
+
+type torRPMBucket struct {
+	count   int
+	resetAt time.Time
+}
+
+func (s *Shield) allowTorRPM(domain, clientIP string, rpm int) bool {
+	if rpm <= 0 {
+		return true
+	}
+	now := s.now()
+	key := domain + "|" + clientIP
+
+	s.torRLMu.Lock()
+	defer s.torRLMu.Unlock()
+	if len(s.torRLBuckets) > 16384 {
+		for k, b := range s.torRLBuckets {
+			if now.After(b.resetAt) {
+				delete(s.torRLBuckets, k)
+			}
+		}
+		if len(s.torRLBuckets) > 16384 {
+			for k := range s.torRLBuckets {
+				delete(s.torRLBuckets, k)
+				break
+			}
+		}
+	}
+	b, ok := s.torRLBuckets[key]
+	if !ok || now.After(b.resetAt) {
+		s.torRLBuckets[key] = &torRPMBucket{count: 1, resetAt: now.Add(time.Minute)}
+		return true
+	}
+	if b.count >= rpm {
+		return false
+	}
+	b.count++
+	return true
 }

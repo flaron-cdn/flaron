@@ -166,6 +166,16 @@ func ConfigFromProto(domain string, sc *pb.ShieldConfig) *DomainShieldConfig {
 		UnderAttack:           sc.UnderAttack,
 		UnderAttackPoWBonus:   uint8(max(0, sc.UnderAttackPowBonus)),
 		UnderAttackRPSFactor:  sc.UnderAttackRpsFactor,
+		TorExitPolicy:         strings.ToLower(strings.TrimSpace(sc.TorExitPolicy)),
+		TorRFPTolerance:       sc.TorRfpTolerance,
+		TorRateLimitRPM:       int(sc.TorRateLimitRpm),
+	}
+	if sc.TorPowDifficulty > 0 {
+		d := sc.TorPowDifficulty
+		if d > maxPoWDifficultyCap {
+			d = maxPoWDifficultyCap
+		}
+		cfg.TorPoWDifficulty = uint8(d)
 	}
 
 	if sc.Theme != nil {

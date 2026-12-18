@@ -28,22 +28,24 @@ const (
 // DomainStat tracks bounded per-domain traffic, cache, error, latency, and HLL
 // telemetry inside a Bucket (internal storage & :4648 fan-out).
 type DomainStat struct {
-	Requests        int64            `json:"requests"`
-	BytesIn         int64            `json:"bytes_in,omitempty"`
-	BytesOut        int64            `json:"bytes_out,omitempty"`
-	BytesSaved      int64            `json:"bytes_saved,omitempty"`
-	BytesSavedRAM   int64            `json:"bytes_saved_ram,omitempty"`
-	BytesSavedComet int64            `json:"bytes_saved_comet,omitempty"`
-	CacheHits       int64            `json:"cache_hits,omitempty"`
-	CacheMisses     int64            `json:"cache_misses,omitempty"`
-	CometHits       int64            `json:"comet_hits,omitempty"`
-	CometPeerHits   int64            `json:"comet_peer_hits,omitempty"`
-	CometMisses     int64            `json:"comet_misses,omitempty"`
-	Err4xx          int64            `json:"err_4xx,omitempty"`
-	Err4xxNon418    int64            `json:"err_4xx_non_418,omitempty"`
-	Err5xx          int64            `json:"err_5xx,omitempty"`
-	LatencyHist     LatencyHistogram `json:"latency_hist,omitzero"`
-	UniqueHLL       string           `json:"unique_hll,omitempty"`
+	Requests         int64            `json:"requests"`
+	BytesIn          int64            `json:"bytes_in,omitempty"`
+	BytesOut         int64            `json:"bytes_out,omitempty"`
+	BytesSaved       int64            `json:"bytes_saved,omitempty"`
+	BytesSavedRAM    int64            `json:"bytes_saved_ram,omitempty"`
+	BytesSavedComet  int64            `json:"bytes_saved_comet,omitempty"`
+	CacheHits        int64            `json:"cache_hits,omitempty"`
+	CacheMisses      int64            `json:"cache_misses,omitempty"`
+	CometHits        int64            `json:"comet_hits,omitempty"`
+	CometPeerHits    int64            `json:"comet_peer_hits,omitempty"`
+	CometMisses      int64            `json:"comet_misses,omitempty"`
+	Err4xx           int64            `json:"err_4xx,omitempty"`
+	Err4xxNon418     int64            `json:"err_4xx_non_418,omitempty"`
+	Err5xx           int64            `json:"err_5xx,omitempty"`
+	TorExitRequests  int64            `json:"tor_exit_requests,omitempty"`
+	TorOnionRequests int64            `json:"tor_onion_requests,omitempty"`
+	LatencyHist      LatencyHistogram `json:"latency_hist,omitzero"`
+	UniqueHLL        string           `json:"unique_hll,omitempty"`
 }
 
 // NodeMeta carries optional geographic/location metadata for an EdgeNode.
@@ -87,6 +89,8 @@ type ReportSummary struct {
 	LatencyP99Ms           int64    `json:"latency_p99_ms"`
 	ActiveNodes            int      `json:"active_nodes"`
 	TotalNodes             int      `json:"total_nodes"`
+	TorExitRequests        int64    `json:"tor_exit_requests"`
+	TorOnionRequests       int64    `json:"tor_onion_requests"`
 }
 
 // NodeSummary summarizes a single edge PoP's utilisation during the queried window.
@@ -226,6 +230,8 @@ func mergeDomainStats(dst, src map[string]DomainStat, limit int) map[string]Doma
 		dv.Err4xx += sv.Err4xx
 		dv.Err4xxNon418 += sv.Err4xxNon418
 		dv.Err5xx += sv.Err5xx
+		dv.TorExitRequests += sv.TorExitRequests
+		dv.TorOnionRequests += sv.TorOnionRequests
 		dv.LatencyHist.Merge(sv.LatencyHist)
 		dv.UniqueHLL = MergeHLLBase64(dv.UniqueHLL, sv.UniqueHLL)
 		dst[dom] = dv
@@ -417,6 +423,8 @@ func BuildReport(
 		sum.ShieldDrops += b.ShieldDrops
 		sum.ShieldRateLimits += b.ShieldRateLimits
 		sum.ShieldChallenges += b.ShieldChallenges
+		sum.TorExitRequests += b.TorExitRequests
+		sum.TorOnionRequests += b.TorOnionRequests
 		fleetHist.Merge(b.LatencyHist)
 
 		for d, cnt := range b.Domains {
@@ -443,6 +451,8 @@ func BuildReport(
 				cur.Err4xx += ds.Err4xx
 				cur.Err4xxNon418 += ds.Err4xxNon418
 				cur.Err5xx += ds.Err5xx
+				cur.TorExitRequests += ds.TorExitRequests
+				cur.TorOnionRequests += ds.TorOnionRequests
 				cur.LatencyHist.Merge(ds.LatencyHist)
 			}
 			if ds.UniqueHLL != "" {

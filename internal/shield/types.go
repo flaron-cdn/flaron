@@ -20,6 +20,18 @@ const (
 	ModeMonitor = "monitor"
 )
 
+// Tor exit traffic handling policies.
+const (
+	TorPolicyAllow     = "allow"
+	TorPolicyChallenge = "challenge"
+	TorPolicyRateLimit = "rate_limit"
+	TorPolicyBlock     = "block"
+
+	// HeaderFlaronTor carries the authoritative Tor provenance stamped by
+	// internal/tor ("exit" or "onion").
+	HeaderFlaronTor = "X-Flaron-Tor"
+)
+
 // Credential placement modes for generic origin auth verification rules.
 const (
 	PlacementBearerHeader   = "bearer_header"
@@ -244,6 +256,10 @@ type DomainShieldConfig struct {
 	Auth                  AuthConfig
 	RateLimit             RateLimitConfig
 	PoW                   DomainPoWConfig
+	TorExitPolicy         string // "" | "allow" | "challenge" | "rate_limit" | "block"
+	TorRFPTolerance       bool
+	TorPoWDifficulty      uint8 // 0 = inherit domain PoW difficulty
+	TorRateLimitRPM       int   // 0 = inherit domain rate limit
 }
 
 // RequestMeta supplies optional geo/ASN/JA4 request signals to Shield.

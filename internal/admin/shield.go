@@ -191,6 +191,10 @@ type ShieldConfigResponse struct {
 	UnderAttack           bool                `json:"under_attack"`
 	UnderAttackPoWBonus   int32               `json:"under_attack_pow_bonus,omitempty"`
 	UnderAttackRPSFactor  float64             `json:"under_attack_rps_factor,omitempty"`
+	TorExitPolicy         string              `json:"tor_exit_policy,omitempty"`
+	TorRFPTolerance       bool                `json:"tor_rfp_tolerance,omitempty"`
+	TorPoWDifficulty      int32               `json:"tor_pow_difficulty,omitempty"`
+	TorRateLimitRPM       int32               `json:"tor_rate_limit_rpm,omitempty"`
 	Auth                  *ShieldAuthDTO      `json:"auth,omitempty"`
 	RateLimit             *ShieldRateLimitDTO `json:"rate_limit,omitempty"`
 	PoW                   *ShieldPoWDTO       `json:"pow,omitempty"`
@@ -213,6 +217,10 @@ type ShieldConfigUpdateRequest struct {
 	UnderAttack           bool                  `json:"under_attack"`
 	UnderAttackPoWBonus   int32                 `json:"under_attack_pow_bonus,omitempty"`
 	UnderAttackRPSFactor  float64               `json:"under_attack_rps_factor,omitempty"`
+	TorExitPolicy         string                `json:"tor_exit_policy,omitempty"`
+	TorRFPTolerance       bool                  `json:"tor_rfp_tolerance,omitempty"`
+	TorPoWDifficulty      int32                 `json:"tor_pow_difficulty,omitempty"`
+	TorRateLimitRPM       int32                 `json:"tor_rate_limit_rpm,omitempty"`
 	Auth                  *ShieldAuthDTO        `json:"auth,omitempty"`
 	RateLimit             *ShieldRateLimitDTO   `json:"rate_limit,omitempty"`
 	PoW                   *ShieldPoWDTO         `json:"pow,omitempty"`
@@ -248,6 +256,10 @@ func shieldConfigToResponse(sc *pb.ShieldConfig) ShieldConfigResponse {
 		UnderAttack:           sc.GetUnderAttack(),
 		UnderAttackPoWBonus:   sc.GetUnderAttackPowBonus(),
 		UnderAttackRPSFactor:  sc.GetUnderAttackRpsFactor(),
+		TorExitPolicy:         sc.GetTorExitPolicy(),
+		TorRFPTolerance:       sc.GetTorRfpTolerance(),
+		TorPoWDifficulty:      sc.GetTorPowDifficulty(),
+		TorRateLimitRPM:       sc.GetTorRateLimitRpm(),
 	}
 
 	if t := sc.GetTheme(); t != nil {
@@ -379,6 +391,17 @@ func shieldConfigFromRequest(req *ShieldConfigUpdateRequest, existing *pb.Shield
 		return nil, errors.New("under_attack_rps_factor must be between 0 and 1")
 	}
 
+	torPolicy := strings.ToLower(strings.TrimSpace(req.TorExitPolicy))
+	if !validTorExitPolicy[torPolicy] {
+		return nil, fmt.Errorf("invalid tor_exit_policy %q: must be \"\", \"allow\", \"challenge\", \"rate_limit\", or \"block\"", req.TorExitPolicy)
+	}
+	if req.TorPoWDifficulty < 0 || req.TorPoWDifficulty > 32 {
+		return nil, errors.New("tor_pow_difficulty must be between 0 and 32")
+	}
+	if req.TorRateLimitRPM < 0 {
+		return nil, errors.New("tor_rate_limit_rpm must be >= 0")
+	}
+
 	pbCfg := &pb.ShieldConfig{
 		Enabled:               req.Enabled,
 		Mode:                  mode,
@@ -395,6 +418,10 @@ func shieldConfigFromRequest(req *ShieldConfigUpdateRequest, existing *pb.Shield
 		UnderAttack:           req.UnderAttack,
 		UnderAttackPowBonus:   req.UnderAttackPoWBonus,
 		UnderAttackRpsFactor:  req.UnderAttackRPSFactor,
+		TorExitPolicy:         torPolicy,
+		TorRfpTolerance:       req.TorRFPTolerance,
+		TorPowDifficulty:      req.TorPoWDifficulty,
+		TorRateLimitRpm:       req.TorRateLimitRPM,
 	}
 
 	if req.Theme != nil {

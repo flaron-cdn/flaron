@@ -113,6 +113,7 @@ func (r RegisterRequest) MergeExistingNodeConfig(existing *pb.EdgeNode, certCN s
 		out.CometCacheMaxFiles = existing.CometCacheMaxFiles
 		out.CometEnabled = existing.CometEnabled
 		out.CometShieldEligible = existing.CometShieldEligible
+		out.TorOnionEligible = existing.TorOnionEligible
 	}
 	return out
 }

@@ -1,0 +1,643 @@
+package tor
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha512"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/flaron-cdn/flaron/internal/config"
+	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+)
+
+func TestV3Key_CrossVerifyWithStdlibEd25519_AndParseFormats(t *testing.T) {
+	// 1. Cross-verify pure-Go ed25519PublicKeyFromScalar against stdlib crypto/ed25519 for 20 random seeds.
+	for i := 0; i < 20; i++ {
+		var seed [ed25519.SeedSize]byte
+		if _, err := io.ReadFull(rand.Reader, seed[:]); err != nil {
+			t.Fatalf("rand seed: %v", err)
+		}
+		stdPriv := ed25519.NewKeyFromSeed(seed[:])
+		stdPub := stdPriv.Public().(ed25519.PublicKey)
+
+		h := sha512.Sum512(seed[:])
+		h[0] &= 248
+		h[31] &= 63
+		h[31] |= 64
+		gotPub := ed25519PublicKeyFromScalar(h[:32])
+		if !bytes.Equal(gotPub[:], stdPub) {
+			t.Fatalf("iter %d: derived pubkey mismatch\ngot:  %x\nwant: %x", i, gotPub, stdPub)
+		}
+	}
+
+	// 2. Generate a v3 key and round-trip across ALL supported import formats:
+	//    - mkp224o / tor 96-byte hs_ed25519_secret_key (raw & base64)
+	//    - ED25519-V3:<b64> (plain & base64-wrapped)
+	//    - raw 64-byte expanded key (base64)
+	gen, err := GenerateV3Key()
+	if err != nil {
+		t.Fatalf("GenerateV3Key: %v", err)
+	}
+	if len(gen.OnionAddress) != 62 || !strings.HasSuffix(gen.OnionAddress, ".onion") {
+		t.Fatalf("unexpected onion address %q (len=%d)", gen.OnionAddress, len(gen.OnionAddress))
+	}
+
+	// Build authentic 96-byte mkp224o / tor hs_ed25519_secret_key payload.
+	hsFile := make([]byte, hsSecretFileLen)
+	copy(hsFile[:32], []byte(hsEd25519SecretHeader))
+	copy(hsFile[32:], gen.ExpandedSecret[:])
+
+	inputs := map[string]string{
+		"hs_ed25519_raw":   string(hsFile),
+		"hs_ed25519_b64":   base64.StdEncoding.EncodeToString(hsFile),
+		"ed25519_v3_plain": gen.ControlBlob(),
+		"ed25519_v3_b64":   base64.StdEncoding.EncodeToString([]byte(gen.ControlBlob())),
+		"expanded_64_b64":  base64.StdEncoding.EncodeToString(gen.ExpandedSecret[:]),
+	}
+	for name, in := range inputs {
+		parsed, err := ParseV3Key(in)
+		if err != nil {
+			t.Fatalf("ParseV3Key(%s) failed: %v", name, err)
+		}
+		if parsed.OnionAddress != gen.OnionAddress {
+			t.Fatalf("ParseV3Key(%s) onion=%q, want %q", name, parsed.OnionAddress, gen.OnionAddress)
+		}
+		if parsed.PublicKey != gen.PublicKey {
+			t.Fatalf("ParseV3Key(%s) pubkey mismatch", name)
+		}
+	}
+
+	// 3. KeyStore AES-256-GCM persist, reload, and PurgeAndScrub.
+	ksDir := filepath.Join(t.TempDir(), "keys")
+	secret := []byte("unit-test-cluster-secret-32bytes!")
+	ks, err := NewKeyStore(ksDir, secret)
+	if err != nil {
+		t.Fatalf("NewKeyStore: %v", err)
+	}
+	if err := ks.Put("svc-1", gen); err != nil {
+		t.Fatalf("KeyStore.Put: %v", err)
+	}
+	// Reload from disk with same secret.
+	ks2, err := NewKeyStore(ksDir, secret)
+	if err != nil {
+		t.Fatalf("NewKeyStore reload: %v", err)
+	}
+	loaded, err := ks2.Get("svc-1")
+	if err != nil || loaded.OnionAddress != gen.OnionAddress {
+		t.Fatalf("KeyStore reload Get: err=%v loaded=%v", err, loaded)
+	}
+	if !ks2.PurgeAndScrub("svc-1") {
+		t.Fatal("PurgeAndScrub should return true for existing key")
+	}
+	if ks2.Has("svc-1") {
+		t.Fatal("key should be absent after PurgeAndScrub")
+	}
+	if _, err := os.Stat(filepath.Join(ksDir, "svc-1.key.enc")); !os.IsNotExist(err) {
+		t.Fatalf("key file should be deleted after PurgeAndScrub, stat err=%v", err)
+	}
+}
+
+func startMockTorControlPort(t *testing.T, singleOnion bool) (addr string, cookiePath string, added *sync.Map, stop func()) {
+	t.Helper()
+	cookieBytes := []byte("0123456789abcdef0123456789abcdef")
+	cookiePath = filepath.Join(t.TempDir(), "control.authcookie")
+	if err := os.WriteFile(cookiePath, cookieBytes, 0o600); err != nil {
+		t.Fatalf("write cookie: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock control: %v", err)
+	}
+	added = &sync.Map{}
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				var expectedClientHash []byte
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					line = strings.TrimSpace(line)
+					switch {
+					case strings.HasPrefix(line, "PROTOCOLINFO"):
+						fmt.Fprintf(c, "250-PROTOCOLINFO 1\r\n250-AUTH METHODS=SAFECOOKIE COOKIEFILE=%q\r\n250 OK\r\n", cookiePath)
+					case strings.HasPrefix(line, "AUTHCHALLENGE SAFECOOKIE "):
+						cNonceHex := strings.TrimSpace(strings.TrimPrefix(line, "AUTHCHALLENGE SAFECOOKIE "))
+						cNonce, _ := hex.DecodeString(cNonceHex)
+						sNonce := []byte("server-nonce-test-bytes-12345678")
+						sHash := safeCookieHMAC(safeCookieServerKey, cookieBytes, cNonce, sNonce)
+						expectedClientHash = safeCookieHMAC(safeCookieClientKey, cookieBytes, cNonce, sNonce)
+						fmt.Fprintf(c, "250 AUTHCHALLENGE SERVERHASH=%X SERVERNONCE=%X\r\n", sHash, sNonce)
+					case strings.HasPrefix(line, "AUTHENTICATE "):
+						gotHex := strings.TrimSpace(strings.TrimPrefix(line, "AUTHENTICATE "))
+						got, _ := hex.DecodeString(gotHex)
+						if bytes.Equal(got, expectedClientHash) {
+							_, _ = io.WriteString(c, "250 OK\r\n")
+						} else {
+							_, _ = io.WriteString(c, "515 Bad authentication\r\n")
+						}
+					case line == "GETINFO version":
+						_, _ = io.WriteString(c, "250-version=0.4.8.12\r\n250 OK\r\n")
+					case strings.HasPrefix(line, "GETCONF HiddenServiceSingleHopMode"):
+						val := "0"
+						if singleOnion {
+							val = "1"
+						}
+						fmt.Fprintf(c, "250-HiddenServiceSingleHopMode=%s\r\n250-HiddenServiceNonAnonymousMode=%s\r\n250 OK\r\n", val, val)
+					case strings.HasPrefix(line, "ADD_ONION "):
+						fields := strings.Fields(line)
+						k, err := ParseV3Key(fields[1])
+						if err != nil {
+							_, _ = io.WriteString(c, "512 Invalid key\r\n")
+							continue
+						}
+						added.Store(k.ServiceID(), line)
+						fmt.Fprintf(c, "250-ServiceID=%s\r\n250 OK\r\n", k.ServiceID())
+					case strings.HasPrefix(line, "DEL_ONION "):
+						sid := strings.TrimSpace(strings.TrimPrefix(line, "DEL_ONION "))
+						added.Delete(sid)
+						_, _ = io.WriteString(c, "250 OK\r\n")
+					default:
+						_, _ = io.WriteString(c, "510 Unrecognized command\r\n")
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	return ln.Addr().String(), cookiePath, added, func() { _ = ln.Close() }
+}
+
+func TestControlClient_SafeCookieAuth_AddAndDelOnion(t *testing.T) {
+	addr, _, added, stop := startMockTorControlPort(t, true)
+	defer stop()
+
+	cc := NewControlClient(ControlConfig{Addr: addr})
+	defer cc.Close()
+
+	ctx := context.Background()
+	ver, err := cc.GetVersion(ctx)
+	if err != nil || ver != "0.4.8.12" {
+		t.Fatalf("GetVersion = (%q, %v), want 0.4.8.12", ver, err)
+	}
+	so, err := cc.IsSingleOnionMode(ctx)
+	if err != nil || !so {
+		t.Fatalf("IsSingleOnionMode = (%v, %v), want true", so, err)
+	}
+
+	key, err := GenerateV3Key()
+	if err != nil {
+		t.Fatalf("GenerateV3Key: %v", err)
+	}
+	sid, err := cc.AddOnion(ctx, key, 80, "127.0.0.1:8053")
+	if err != nil || sid != key.ServiceID() {
+		t.Fatalf("AddOnion = (%q, %v), want %q", sid, err, key.ServiceID())
+	}
+	if _, ok := added.Load(sid); !ok {
+		t.Fatal("expected service registered on mock Tor ControlPort")
+	}
+
+	if err := cc.DelOnion(ctx, sid); err != nil {
+		t.Fatalf("DelOnion: %v", err)
+	}
+	if _, ok := added.Load(sid); ok {
+		t.Fatal("expected service deleted from mock Tor ControlPort")
+	}
+}
+
+func TestExitList_FetchDiskCacheAndLockFreeLookup(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "# comment\n198.51.100.42\n2001:db8::42\nnot-an-ip\n")
+	}))
+	defer srv.Close()
+
+	cachePath := filepath.Join(t.TempDir(), "exits.txt")
+	el := NewExitList(ExitListConfig{
+		CachePath: cachePath,
+		URL:       srv.URL,
+		Enabled:   true,
+		Client:    srv.Client(),
+	})
+	if err := el.Refresh(context.Background()); err != nil {
+		t.Fatalf("ExitList.Refresh: %v", err)
+	}
+	if !el.IsExitIPString("198.51.100.42") || !el.IsExitIPString("2001:db8::42") {
+		t.Fatal("expected both IPv4 and IPv6 Tor exit IPs matched")
+	}
+	if el.IsExitIPString("203.0.113.1") {
+		t.Fatal("non-exit IP should not match")
+	}
+	if cnt, ts := el.Stats(); cnt != 2 || ts.IsZero() {
+		t.Fatalf("unexpected exit list stats: cnt=%d ts=%v", cnt, ts)
+	}
+
+	// Reload from disk cache without network.
+	el2 := NewExitList(ExitListConfig{CachePath: cachePath, Enabled: true})
+	if !el2.IsExitIPString("198.51.100.42") {
+		t.Fatal("expected disk-cached exit IP loaded on startup")
+	}
+}
+
+func TestManager_SovereigntyKeyResidency_AndPeerCNEnforcement(t *testing.T) {
+	ctrlAddr, _, _, stopCtrl := startMockTorControlPort(t, true)
+	defer stopCtrl()
+
+	store := config.NewStore()
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-eu", Country: "DE", Continent: "EU", TorOnionEligible: pb.TriState_TRI_STATE_ENABLED})
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-us", Country: "US", Continent: "NA", TorOnionEligible: pb.TriState_TRI_STATE_ENABLED})
+
+	key, err := GenerateV3Key()
+	if err != nil {
+		t.Fatalf("GenerateV3Key: %v", err)
+	}
+	svc := &pb.OnionServiceConfig{
+		Id:           "eu-onion",
+		Name:         "EU Only Onion",
+		Enabled:      true,
+		OnionAddress: key.OnionAddress,
+		BaseDomain:   "eu.example.com",
+		KeyVersion:   1,
+		Sovereignty: &pb.EdgeSovereigntyPolicy{
+			Mode:                pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_DENY,
+			Countries:           []string{"US"},
+			StrictCertResidency: true,
+		},
+	}
+	store.SetOnionService(svc)
+
+	mgrEU, err := NewManager(ManagerConfig{
+		DataDir:         filepath.Join(t.TempDir(), "tor-eu"),
+		NodeID:          "edge-eu",
+		ClusterSecret:   []byte("secret-for-tor-test-0123456789ab"),
+		Store:           store,
+		ControlAddr:     ctrlAddr,
+		OnionListenAddr: "127.0.0.1:8053",
+		Logger:          slog.Default(),
+	})
+	if err != nil {
+		t.Fatalf("NewManager(eu): %v", err)
+	}
+	defer mgrEU.Stop()
+
+	if err := mgrEU.StoreKeyAndDistribute(context.Background(), svc, key); err != nil {
+		t.Fatalf("StoreKeyAndDistribute: %v", err)
+	}
+	mgrEU.Reconcile(context.Background())
+
+	st := mgrEU.Status()
+	if !st.Connected || !st.SingleOnionMode || len(st.ActiveServices) != 1 || !st.ActiveServices[0].Active {
+		t.Fatalf("expected active single onion on edge-eu, got %+v", st)
+	}
+
+	// Internal :4648 key fetch from excluded peer CN edge-us.flaron.internal -> 403 Forbidden!
+	reqUS := httptest.NewRequest(http.MethodGet, InternalKeysPrefix+"eu-onion", nil)
+	reqUS.TLS = &tls.ConnectionState{
+		PeerCertificates: []*x509.Certificate{{Subject: pkix.Name{CommonName: "edge-us.flaron.internal"}}},
+	}
+	recUS := httptest.NewRecorder()
+	mgrEU.ServeInternalKey(recUS, reqUS)
+	if recUS.Code != http.StatusForbidden {
+		t.Fatalf("excluded peer CN GET key: want 403, got %d", recUS.Code)
+	}
+
+	// Compliant peer CN edge-eu.flaron.internal -> 200 OK!
+	reqEU := httptest.NewRequest(http.MethodGet, InternalKeysPrefix+"eu-onion", nil)
+	reqEU.TLS = &tls.ConnectionState{
+		PeerCertificates: []*x509.Certificate{{Subject: pkix.Name{CommonName: "edge-eu.flaron.internal"}}},
+	}
+	recEU := httptest.NewRecorder()
+	mgrEU.ServeInternalKey(recEU, reqEU)
+	if recEU.Code != http.StatusOK || !strings.HasPrefix(recEU.Body.String(), "ED25519-V3:") {
+		t.Fatalf("compliant peer CN GET key failed: code=%d body=%q", recEU.Code, recEU.Body.String())
+	}
+
+	// Flip sovereignty to DENY DE -> ScrubExcludedKeys immediately scrubs key from edge-eu!
+	svcDenied := &pb.OnionServiceConfig{
+		Id:           "eu-onion",
+		Enabled:      true,
+		OnionAddress: key.OnionAddress,
+		BaseDomain:   "eu.example.com",
+		Sovereignty: &pb.EdgeSovereigntyPolicy{
+			Mode:      pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_DENY,
+			Countries: []string{"DE"},
+		},
+	}
+	store.SetOnionService(svcDenied)
+	if scrubbed := mgrEU.ScrubExcludedKeys(); scrubbed != 1 {
+		t.Fatalf("ScrubExcludedKeys() = %d, want 1", scrubbed)
+	}
+	if mgrEU.HasKey("eu-onion") {
+		t.Fatal("expected key scrubbed from edge-eu after exclusion")
+	}
+}
+
+func TestMiddleware_ClearnetOnionLocation_AndLoopbackRewrite(t *testing.T) {
+	store := config.NewStore()
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-eu", Country: "DE", Continent: "EU"})
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-us", Country: "US", Continent: "NA"})
+
+	key, err := GenerateV3Key()
+	if err != nil {
+		t.Fatalf("GenerateV3Key: %v", err)
+	}
+	onionAddr := key.OnionAddress
+	store.SetOnionService(&pb.OnionServiceConfig{
+		Id:                     "main",
+		Enabled:                true,
+		OnionAddress:           onionAddr,
+		BaseDomain:             "example.com",
+		DomainAliases:          map[string]string{"media": "cdn.example.com"},
+		AdvertiseOnionLocation: true,
+		RewriteResponseBodies:  true,
+		IncludeSubdomains:      true,
+		Sovereignty: &pb.EdgeSovereigntyPolicy{
+			Mode:      pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_DENY,
+			Countries: []string{"US"},
+		},
+	})
+
+	mgr, err := NewManager(ManagerConfig{
+		DataDir:       filepath.Join(t.TempDir(), "tor"),
+		NodeID:        "edge-eu",
+		ClusterSecret: []byte("secret-for-tor-mw-0123456789abcd"),
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Stop()
+	mgr.ExitList().LoadStatic([]string{"198.51.100.77"})
+
+	// 1. Clearnet middleware tags Tor exit IP, strips spoofed header, injects Onion-Location on HTTPS.
+	var sawTorHdr string
+	clearnet := mgr.ClearnetMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawTorHdr = r.Header.Get(HeaderFlaronTor)
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	reqExit := httptest.NewRequest(http.MethodGet, "https://example.com/posts?page=2", nil)
+	reqExit.RemoteAddr = "198.51.100.77:54321"
+	reqExit.TLS = &tls.ConnectionState{}
+	recExit := httptest.NewRecorder()
+	clearnet.ServeHTTP(recExit, reqExit)
+	if sawTorHdr != "exit" {
+		t.Fatalf("expected X-Flaron-Tor=exit, got %q", sawTorHdr)
+	}
+	wantOL := "http://" + onionAddr + "/posts?page=2"
+	if got := recExit.Header().Get(HeaderOnionLocation); got != wantOL {
+		t.Fatalf("Onion-Location = %q, want %q", got, wantOL)
+	}
+
+	// Non-exit client cannot spoof X-Flaron-Tor.
+	reqSpoof := httptest.NewRequest(http.MethodGet, "https://cdn.example.com/img.png", nil)
+	reqSpoof.RemoteAddr = "203.0.113.5:1234"
+	reqSpoof.TLS = &tls.ConnectionState{}
+	reqSpoof.Header.Set(HeaderFlaronTor, "onion")
+	recSpoof := httptest.NewRecorder()
+	clearnet.ServeHTTP(recSpoof, reqSpoof)
+	if sawTorHdr != "" {
+		t.Fatalf("spoofed X-Flaron-Tor was not stripped: %q", sawTorHdr)
+	}
+	wantAliasOL := "http://media." + onionAddr + "/img.png"
+	if got := recSpoof.Header().Get(HeaderOnionLocation); got != wantAliasOL {
+		t.Fatalf("alias Onion-Location = %q, want %q", got, wantAliasOL)
+	}
+
+	// 2. Loopback OnionHandler rewrites Host/Origin/Referer inbound, Location/Set-Cookie/HTML outbound,
+	//    and STRICTLY skips ActivityPub JSON-LD bodies!
+	upstreamPipeline := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(HeaderFlaronTor) != "onion" {
+			t.Errorf("expected X-Flaron-Tor=onion, got %q", r.Header.Get(HeaderFlaronTor))
+		}
+		if r.Host != "example.com" {
+			t.Errorf("expected rewritten Host=example.com, got %q", r.Host)
+		}
+		if r.Header.Get("Origin") != "https://example.com" {
+			t.Errorf("expected rewritten Origin=https://example.com, got %q", r.Header.Get("Origin"))
+		}
+		switch r.URL.Path {
+		case "/page":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Location", "https://example.com/login")
+			w.Header().Set("Set-Cookie", "sid=abc; Domain=.example.com; Path=/; HttpOnly")
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+			_, _ = io.WriteString(w, `<a href="https://example.com/about">about</a><img src="https://cdn.example.com/a.png">`)
+		case "/ap":
+			w.Header().Set("Content-Type", "application/activity+json")
+			_, _ = io.WriteString(w, `{"id":"https://example.com/users/alice","type":"Person"}`)
+		}
+	})
+
+	onionH := mgr.OnionHandler(upstreamPipeline)
+
+	// HTML page: headers + body rewritten, HSTS removed.
+	reqPage := httptest.NewRequest(http.MethodGet, "http://"+onionAddr+"/page", nil)
+	reqPage.Header.Set("Origin", "http://"+onionAddr)
+	recPage := httptest.NewRecorder()
+	onionH.ServeHTTP(recPage, reqPage)
+	if recPage.Header().Get("Location") != "http://"+onionAddr+"/login" {
+		t.Fatalf("Location not rewritten: %q", recPage.Header().Get("Location"))
+	}
+	if !strings.Contains(recPage.Header().Get("Set-Cookie"), "Domain="+onionAddr) {
+		t.Fatalf("Set-Cookie Domain not rewritten: %q", recPage.Header().Get("Set-Cookie"))
+	}
+	if recPage.Header().Get("Strict-Transport-Security") != "" {
+		t.Fatal("HSTS should be stripped on .onion responses")
+	}
+	wantBody := `<a href="http://` + onionAddr + `/about">about</a><img src="http://media.` + onionAddr + `/a.png">`
+	if recPage.Body.String() != wantBody {
+		t.Fatalf("HTML body rewrite mismatch:\ngot:  %s\nwant: %s", recPage.Body.String(), wantBody)
+	}
+
+	// ActivityPub JSON: MUST NOT be rewritten!
+	reqAP := httptest.NewRequest(http.MethodGet, "http://"+onionAddr+"/ap", nil)
+	reqAP.Header.Set("Origin", "http://"+onionAddr)
+	recAP := httptest.NewRecorder()
+	onionH.ServeHTTP(recAP, reqAP)
+	wantAP := `{"id":"https://example.com/users/alice","type":"Person"}`
+	if recAP.Body.String() != wantAP {
+		t.Fatalf("ActivityPub JSON must NOT be rewritten:\ngot:  %s\nwant: %s", recAP.Body.String(), wantAP)
+	}
+
+	// 3. Excluded PoP (edge-us) returns 451 on loopback .onion requests.
+	mgrUS, err := NewManager(ManagerConfig{
+		DataDir:       filepath.Join(t.TempDir(), "tor-us"),
+		NodeID:        "edge-us",
+		ClusterSecret: []byte("secret-for-tor-us-0123456789abcd"),
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatalf("NewManager(us): %v", err)
+	}
+	defer mgrUS.Stop()
+	recUS := httptest.NewRecorder()
+	mgrUS.OnionHandler(upstreamPipeline).ServeHTTP(recUS, httptest.NewRequest(http.MethodGet, "http://"+onionAddr+"/page", nil))
+	if recUS.Code != http.StatusUnavailableForLegalReasons {
+		t.Fatalf("excluded edge-us onion request: want 451, got %d", recUS.Code)
+	}
+}
+
+func TestManager_StagedKeySurvivesPreRaftReconcile(t *testing.T) {
+	store := config.NewStore()
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-eu", Country: "DE", Continent: "EU"})
+
+	mgr, err := NewManager(ManagerConfig{
+		DataDir:       filepath.Join(t.TempDir(), "tor-stage"),
+		NodeID:        "edge-eu",
+		ClusterSecret: []byte("secret-for-staged-key-test-01234"),
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Stop()
+
+	key, err := GenerateV3Key()
+	if err != nil {
+		t.Fatalf("GenerateV3Key: %v", err)
+	}
+	defer key.Zero()
+
+	svc := &pb.OnionServiceConfig{
+		Id:           "staged-onion",
+		Enabled:      true,
+		OnionAddress: key.OnionAddress,
+		BaseDomain:   "example.com",
+	}
+
+	// 1. StoreKeyAndDistribute BEFORE Raft commits svc into store.
+	if err := mgr.StoreKeyAndDistribute(context.Background(), svc, key); err != nil {
+		t.Fatalf("StoreKeyAndDistribute: %v", err)
+	}
+	// Immediate ScrubExcludedKeys + Reconcile must NOT destroy the staged key.
+	if scrubbed := mgr.ScrubExcludedKeys(); scrubbed != 0 {
+		t.Fatalf("ScrubExcludedKeys before Raft commit = %d, want 0", scrubbed)
+	}
+	mgr.Reconcile(context.Background())
+	if !mgr.HasKey(svc.Id) {
+		t.Fatal("staged key was scrubbed before Raft commit")
+	}
+
+	// 2. Follower receiving PUT /internal/tor/keys/{id} before Raft commit also keeps key across Reconcile.
+	followerKey, err := GenerateV3Key()
+	if err != nil {
+		t.Fatalf("GenerateV3Key(follower): %v", err)
+	}
+	defer followerKey.Zero()
+	putReq := httptest.NewRequest(http.MethodPut, InternalKeysPrefix+"follower-staged", strings.NewReader(followerKey.ControlBlob()))
+	putRec := httptest.NewRecorder()
+	mgr.ServeInternalKey(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT internal key status = %d, want 200", putRec.Code)
+	}
+	if scrubbed := mgr.ScrubExcludedKeys(); scrubbed != 0 {
+		t.Fatalf("ScrubExcludedKeys scrubbed follower staged key: %d", scrubbed)
+	}
+	if !mgr.HasKey("follower-staged") {
+		t.Fatal("follower staged key was lost before Raft commit")
+	}
+
+	// Explicit DELETE immediately clears staging and scrubs the key.
+	delReq := httptest.NewRequest(http.MethodDelete, InternalKeysPrefix+"follower-staged", nil)
+	delRec := httptest.NewRecorder()
+	mgr.ServeInternalKey(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("DELETE internal key status = %d, want 200", delRec.Code)
+	}
+	if mgr.HasKey("follower-staged") {
+		t.Fatal("explicit internal DELETE did not scrub staged key")
+	}
+
+	// 3. Once Raft commits svc, ScrubExcludedKeys keeps the key and clears staging so a subsequent delete scrubs immediately.
+	store.SetOnionService(svc)
+	if scrubbed := mgr.ScrubExcludedKeys(); scrubbed != 0 {
+		t.Fatalf("ScrubExcludedKeys after compliant commit = %d, want 0", scrubbed)
+	}
+	if !mgr.HasKey(svc.Id) {
+		t.Fatal("expected key retained after compliant Raft commit")
+	}
+
+	// Sovereignty exclusion scrubs immediately even if re-staged.
+	svcExcluded := &pb.OnionServiceConfig{
+		Id:           svc.Id,
+		Enabled:      true,
+		OnionAddress: svc.OnionAddress,
+		BaseDomain:   svc.BaseDomain,
+		Sovereignty: &pb.EdgeSovereigntyPolicy{
+			Mode:      pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_DENY,
+			Countries: []string{"DE"},
+		},
+	}
+	store.SetOnionService(svcExcluded)
+	if scrubbed := mgr.ScrubExcludedKeys(); scrubbed != 1 {
+		t.Fatalf("ScrubExcludedKeys after sovereignty exclusion = %d, want 1", scrubbed)
+	}
+	if mgr.HasKey(svc.Id) {
+		t.Fatal("excluded key should be scrubbed immediately")
+	}
+
+	// 4. Re-store, commit, then delete from Raft store (without waiting for 30s TTL): must scrub immediately.
+	store.DeleteOnionService(svc.Id)
+	if err := mgr.StoreKeyAndDistribute(context.Background(), svc, key); err != nil {
+		t.Fatalf("StoreKeyAndDistribute (2nd): %v", err)
+	}
+	store.SetOnionService(svc)
+	mgr.ScrubExcludedKeys() // commits + unstages
+	store.DeleteOnionService(svc.Id)
+	if scrubbed := mgr.ScrubExcludedKeys(); scrubbed != 1 {
+		t.Fatalf("ScrubExcludedKeys after Raft delete = %d, want 1", scrubbed)
+	}
+	if mgr.HasKey(svc.Id) {
+		t.Fatal("deleted service key should be scrubbed immediately")
+	}
+
+	// 5. Explicit DeleteKeyClusterWide immediately scrubs an uncommitted staged key.
+	if err := mgr.StoreKeyAndDistribute(context.Background(), svc, key); err != nil {
+		t.Fatalf("StoreKeyAndDistribute (3rd): %v", err)
+	}
+	mgr.DeleteKeyClusterWide(context.Background(), svc.Id)
+	if mgr.HasKey(svc.Id) {
+		t.Fatal("DeleteKeyClusterWide did not scrub staged key")
+	}
+
+	// 6. Orphaned uncommitted key IS scrubbed once staging TTL expires.
+	mgr.stagingTTL = 20 * time.Millisecond
+	if err := mgr.StoreKeyAndDistribute(context.Background(), svc, key); err != nil {
+		t.Fatalf("StoreKeyAndDistribute (orphan): %v", err)
+	}
+	time.Sleep(35 * time.Millisecond)
+	if scrubbed := mgr.ScrubExcludedKeys(); scrubbed != 1 {
+		t.Fatalf("ScrubExcludedKeys after staging TTL expiry = %d, want 1", scrubbed)
+	}
+	if mgr.HasKey(svc.Id) {
+		t.Fatal("expired orphan key should be scrubbed")
+	}
+}

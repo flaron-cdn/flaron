@@ -83,7 +83,12 @@
 			items: [
 				{ label: 'Overview', href: '/', icon: LayoutDashboard, exact: true },
 				{ label: 'Traffic & Analytics', href: '/analytics', icon: BarChart3 },
-				{ label: 'Security Center', href: '/security', icon: ShieldAlert, matchPrefixes: ['/waf'] }
+				{
+					label: 'Security Center',
+					href: '/security',
+					icon: ShieldAlert,
+					matchPrefixes: ['/waf', '/tor']
+				}
 			]
 		},
 		{
@@ -188,6 +193,7 @@
 		// Secondary sub-pages accessible directly
 		const subPages: Array<{ label: string; href: string; adminOnly?: boolean }> = [
 			{ label: 'Global Firewall (WAF)', href: '/waf', adminOnly: true },
+			{ label: 'Tor & Onion Services', href: '/tor' },
 			{ label: 'DNS Failover Pools', href: '/dns/pools' },
 			{ label: 'Nameserver Groups', href: '/nameservers' },
 			{ label: 'Geo-Routing Policies', href: '/georouting', adminOnly: true },

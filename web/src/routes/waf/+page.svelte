@@ -57,7 +57,8 @@
 
 	const SECURITY_TABS: SectionTabItem[] = [
 		{ id: 'security', label: 'Threats & Bot Defense', href: '/security' },
-		{ id: 'waf', label: 'Global Firewall (WAF)', href: '/waf' }
+		{ id: 'waf', label: 'Global Firewall (WAF)', href: '/waf' },
+		{ id: 'tor', label: 'Tor & Onion Services', href: '/tor' }
 	];
 
 	let loading = $state(true);

@@ -49,6 +49,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/secrets"
 	"github.com/flaron-cdn/flaron/internal/shield"
 	"github.com/flaron-cdn/flaron/internal/spark"
+	"github.com/flaron-cdn/flaron/internal/tor"
 	"github.com/flaron-cdn/flaron/internal/waf"
 	webrtcpkg "github.com/flaron-cdn/flaron/internal/webrtc"
 )
@@ -60,6 +61,8 @@ var (
 	_ admin.CertStoreManager    = (*certStoreManagerAdapter)(nil)
 	_ admin.CometFanout         = (*cometFanoutAdapter)(nil)
 	_ admin.DNSRRLFanout        = (*dnsRRLFanoutAdapter)(nil)
+	_ admin.TorController       = (*torControllerAdapter)(nil)
+	_ tor.PeerResolver          = (*torPeerResolver)(nil)
 )
 
 // resolveTriState resolves a protobuf TriState with a boolean fallback.
@@ -819,6 +822,8 @@ type adminExtraDeps struct {
 	dnsPoolHealth      admin.DNSPoolHealthProvider
 	dnsRRLFanout       admin.DNSRRLFanout
 	acmeLocalChallenge *acme.RaftChallengeProvider
+	torMgr             *tor.Manager
+	torController      admin.TorController
 	clusterRL          *shield.ClusterRateCoordinator
 	isDraining         func() bool
 	localPurge         func(string)
@@ -841,6 +846,7 @@ type runtimeReloader struct {
 	shieldVerifier          *shield.OriginVerifier
 	responseCache           *cache.Cache
 	cometMgr                *comet.Manager
+	torMgr                  *tor.Manager
 	acmeChallengeSetter     acme.ChallengeSetter
 	probeInjector           *dynamicProbeInjector
 	analyticsEngine         *analytics.Engine
@@ -1047,6 +1053,9 @@ func (r *runtimeReloader) Apply(g *pb.GlobalSettings) {
 			}
 		}
 	}
+	if r.torMgr != nil {
+		r.torMgr.TriggerReconcile()
+	}
 }
 
 // ApplyEdgeNode applies per-node Raft configuration overrides for the local
@@ -1058,6 +1067,9 @@ func (r *runtimeReloader) ApplyEdgeNode(n *pb.EdgeNode) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.applyLocalNodeLocked(n, true)
+	if r.torMgr != nil {
+		r.torMgr.TriggerReconcile()
+	}
 }
 
 func (r *runtimeReloader) applyLocalNodeLocked(n *pb.EdgeNode, applyDrain bool) {
@@ -2259,6 +2271,7 @@ type sovereigntyResidencyReconciler struct {
 	certStore     *certstore.Store
 	responseCache *cache.Cache
 	cometMgr      *comet.Manager
+	torMgr        *tor.Manager
 	logger        *slog.Logger
 	triggerCh     chan struct{}
 }
@@ -2269,6 +2282,7 @@ func newSovereigntyResidencyReconciler(
 	certStore *certstore.Store,
 	responseCache *cache.Cache,
 	cometMgr *comet.Manager,
+	torMgr *tor.Manager,
 	logger *slog.Logger,
 ) *sovereigntyResidencyReconciler {
 	if logger == nil {
@@ -2280,6 +2294,7 @@ func newSovereigntyResidencyReconciler(
 		certStore:     certStore,
 		responseCache: responseCache,
 		cometMgr:      cometMgr,
+		torMgr:        torMgr,
 		logger:        logger,
 		triggerCh:     make(chan struct{}, 1),
 	}
@@ -2368,5 +2383,265 @@ func (r *sovereigntyResidencyReconciler) Reconcile() (certsPurged int, ramPurged
 		}
 	}
 
+	// 4. Strict Tor v3 .onion private key residency scrub & re-election.
+	if r.torMgr != nil {
+		if scrubbed := r.torMgr.ScrubExcludedKeys(); scrubbed > 0 {
+			r.logger.Info("sovereignty_tor_keys_scrubbed", "count", scrubbed, "node_id", r.localNodeID)
+		}
+		r.torMgr.TriggerReconcile()
+	}
+
 	return certsPurged, ramPurged, cometPurged
+}
+
+// --- Tor Manager Adapters & Fleet Status Fan-Out ---
+
+type torPeerResolver struct {
+	store  *config.Store
+	scheme string
+}
+
+func (r *torPeerResolver) ListPeers() []tor.PeerNode {
+	if r == nil || r.store == nil {
+		return nil
+	}
+	scheme := r.scheme
+	if scheme == "" {
+		scheme = "https"
+	}
+	nodes := r.store.ListEdgeNodes()
+	out := make([]tor.PeerNode, 0, len(nodes))
+	for _, n := range nodes {
+		if n == nil || n.Id == "" || n.RaftAddress == "" {
+			continue
+		}
+		out = append(out, tor.PeerNode{
+			ID:           n.Id,
+			InternalAddr: fmt.Sprintf("%s://%s", scheme, cluster.InternalAddrFromRaft(n.RaftAddress)),
+		})
+	}
+	return out
+}
+
+type torControllerAdapter struct {
+	store       *config.Store
+	localNodeID string
+	mgr         *tor.Manager
+	client      *http.Client
+	scheme      string
+}
+
+func newTorControllerAdapter(store *config.Store, localNodeID string, mgr *tor.Manager, httpClient *http.Client, clusterTLS *cluster.TLSConfig) *torControllerAdapter {
+	scheme := "http"
+	if clusterTLS != nil {
+		scheme = "https"
+	}
+	return &torControllerAdapter{
+		store:       store,
+		localNodeID: localNodeID,
+		mgr:         mgr,
+		client:      httpClient,
+		scheme:      scheme,
+	}
+}
+
+func (a *torControllerAdapter) GenerateAndStoreKey(ctx context.Context, svc *pb.OnionServiceConfig) (string, error) {
+	if a.mgr == nil {
+		return "", fmt.Errorf("tor manager not initialized")
+	}
+	if svc == nil || svc.Id == "" {
+		return "", fmt.Errorf("onion service id required")
+	}
+	key, err := tor.GenerateV3Key()
+	if err != nil {
+		return "", err
+	}
+	defer key.Zero()
+	if err := a.mgr.StoreKeyAndDistribute(ctx, svc, key); err != nil {
+		return "", err
+	}
+	return key.OnionAddress, nil
+}
+
+func (a *torControllerAdapter) ImportAndStoreKey(ctx context.Context, svc *pb.OnionServiceConfig, rawOrB64 string) (string, error) {
+	if a.mgr == nil {
+		return "", fmt.Errorf("tor manager not initialized")
+	}
+	if svc == nil || svc.Id == "" {
+		return "", fmt.Errorf("onion service id required")
+	}
+	key, err := tor.ParseV3Key(rawOrB64)
+	if err != nil {
+		return "", err
+	}
+	defer key.Zero()
+	if err := a.mgr.StoreKeyAndDistribute(ctx, svc, key); err != nil {
+		return "", err
+	}
+	return key.OnionAddress, nil
+}
+
+func (a *torControllerAdapter) HasKey(serviceID string) bool {
+	if a.mgr == nil {
+		return false
+	}
+	return a.mgr.HasKey(serviceID)
+}
+
+func (a *torControllerAdapter) ActiveNodeID(serviceID string) string {
+	if a.mgr == nil || a.store == nil {
+		return ""
+	}
+	svc, ok := a.store.GetOnionService(serviceID)
+	if !ok || svc == nil {
+		return ""
+	}
+	return a.mgr.ElectActiveNode(svc)
+}
+
+func (a *torControllerAdapter) DeleteKey(ctx context.Context, serviceID string) error {
+	if a.mgr == nil {
+		return nil
+	}
+	a.mgr.DeleteKeyClusterWide(ctx, serviceID)
+	return nil
+}
+
+func convertTorNodeStatus(st tor.NodeStatus) admin.TorNodeStatus {
+	svcs := make([]admin.TorServiceStatus, 0, len(st.ActiveServices))
+	for _, s := range st.ActiveServices {
+		svcs = append(svcs, admin.TorServiceStatus{
+			ID:           s.ID,
+			OnionAddress: s.OnionAddress,
+			Active:       s.Active,
+			Error:        s.Error,
+		})
+	}
+	return admin.TorNodeStatus{
+		NodeID:           st.NodeID,
+		TorOnionEligible: st.TorOnionEligible,
+		Connected:        st.Connected,
+		TorVersion:       st.TorVersion,
+		SingleOnionMode:  st.SingleOnionMode,
+		ActiveServices:   svcs,
+		ExitListCount:    st.ExitListCount,
+		ExitListUpdated:  st.ExitListUpdatedAt,
+		Error:            st.Error,
+	}
+}
+
+func (a *torControllerAdapter) FleetStatus(ctx context.Context, node string) (admin.TorFleetStatus, error) {
+	node = strings.TrimSpace(node)
+	allNodes := node == "" || node == "all"
+
+	exitEnabled := true
+	if a.store != nil {
+		if g := a.store.GetGlobalSettings(); g != nil && g.TorExitListEnabled == pb.TriState_TRI_STATE_DISABLED {
+			exitEnabled = false
+		}
+	}
+
+	var (
+		mu         sync.Mutex
+		nodesOut   []admin.TorNodeStatus
+		peerErrors []admin.TorPeerError
+	)
+
+	if a.mgr != nil && (allNodes || node == a.localNodeID) {
+		nodesOut = append(nodesOut, convertTorNodeStatus(a.mgr.Status()))
+	}
+
+	if a.store != nil && a.client != nil && (allNodes || node != a.localNodeID) {
+		var wg sync.WaitGroup
+		for _, peer := range a.store.ListEdgeNodes() {
+			if peer == nil || peer.Id == "" || peer.Id == a.localNodeID || peer.RaftAddress == "" {
+				continue
+			}
+			if !allNodes && peer.Id != node {
+				continue
+			}
+			targetURL := fmt.Sprintf("%s://%s%s", a.scheme, cluster.InternalAddrFromRaft(peer.RaftAddress), tor.InternalStatusPath)
+			wg.Add(1)
+			go func(peerID, u string) {
+				defer wg.Done()
+				reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
+				if err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.TorPeerError{NodeID: peerID, Error: err.Error()})
+					mu.Unlock()
+					return
+				}
+				resp, err := a.client.Do(req)
+				if err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.TorPeerError{NodeID: peerID, Error: err.Error()})
+					mu.Unlock()
+					return
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.TorPeerError{NodeID: peerID, Error: fmt.Sprintf("HTTP %d", resp.StatusCode)})
+					mu.Unlock()
+					return
+				}
+				var st tor.NodeStatus
+				if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&st); err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.TorPeerError{NodeID: peerID, Error: err.Error()})
+					mu.Unlock()
+					return
+				}
+				if st.NodeID == "" {
+					st.NodeID = peerID
+				}
+				mu.Lock()
+				nodesOut = append(nodesOut, convertTorNodeStatus(st))
+				mu.Unlock()
+			}(peer.Id, targetURL)
+		}
+		wg.Wait()
+	}
+
+	sort.Slice(nodesOut, func(i, j int) bool { return nodesOut[i].NodeID < nodesOut[j].NodeID })
+	sort.Slice(peerErrors, func(i, j int) bool { return peerErrors[i].NodeID < peerErrors[j].NodeID })
+
+	var connectedNodes, activeOnions, maxExitCount int
+	var latestExitUpdated string
+	for _, n := range nodesOut {
+		if n.Connected {
+			connectedNodes++
+		}
+		for _, svc := range n.ActiveServices {
+			if svc.Active {
+				activeOnions++
+			}
+		}
+		if n.ExitListCount > maxExitCount {
+			maxExitCount = n.ExitListCount
+		}
+		if n.ExitListUpdated > latestExitUpdated {
+			latestExitUpdated = n.ExitListUpdated
+		}
+	}
+
+	totalNodes := len(nodesOut) + len(peerErrors)
+	if allNodes && a.store != nil {
+		if reg := len(a.store.ListEdgeNodes()); reg > totalNodes {
+			totalNodes = reg
+		}
+	}
+
+	return admin.TorFleetStatus{
+		ExitListEnabled:  exitEnabled,
+		ExitListCount:    maxExitCount,
+		ExitListUpdated:  latestExitUpdated,
+		ConnectedNodes:   connectedNodes,
+		TotalNodes:       totalNodes,
+		ActiveOnionCount: activeOnions,
+		Nodes:            nodesOut,
+		PeerErrors:       peerErrors,
+	}, nil
 }

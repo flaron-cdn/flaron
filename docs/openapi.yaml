@@ -28,6 +28,8 @@ tags:
     description: Scoped zone tokens and public token-authenticated DDNS / ACME DNS-01 endpoints.
   - name: Edge Sovereignty
     description: Reusable jurisdiction policy groups and live fleet blast-radius previews.
+  - name: "Tor & Onion Services"
+    description: Tor exit-node awareness status and native v3 .onion Single Onion service management.
   - name: TLS Certificates
     description: "ACME DNS-01 certificates, custom PEM uploads, renewal locks, and key residency posture."
   - name: Comet Media Cache
@@ -1364,6 +1366,8 @@ components:
           "$ref": "#/components/schemas/TriState"
         comet_shield_eligible:
           "$ref": "#/components/schemas/TriState"
+        tor_onion_eligible:
+          "$ref": "#/components/schemas/TriState"
     GlobalSettings:
       type: object
       properties:
@@ -1419,6 +1423,10 @@ components:
           "$ref": "#/components/schemas/DNSRRLConfig"
         default_sovereignty:
           "$ref": "#/components/schemas/EdgeSovereigntyPolicy"
+        tor_exit_list_enabled:
+          "$ref": "#/components/schemas/TriState"
+        tor_exit_list_url:
+          type: string
         force_empty_fleet:
           type: boolean
           writeOnly: true
@@ -1632,6 +1640,10 @@ components:
           type: integer
         shield_challenges:
           type: integer
+        tor_exit_requests:
+          type: integer
+        tor_onion_requests:
+          type: integer
       additionalProperties: true
     AnalyticsReport:
       type: object
@@ -1708,6 +1720,10 @@ components:
             active_nodes:
               type: integer
             total_nodes:
+              type: integer
+            tor_exit_requests:
+              type: integer
+            tor_onion_requests:
               type: integer
           additionalProperties: true
         buckets:
@@ -1961,6 +1977,23 @@ components:
           type: boolean
         drop_ai_scrapers:
           type: boolean
+        tor_exit_policy:
+          type: string
+          enum:
+            - ""
+            - allow
+            - challenge
+            - rate_limit
+            - block
+        tor_rfp_tolerance:
+          type: boolean
+        tor_pow_difficulty:
+          type: integer
+          minimum: 0
+          maximum: 32
+        tor_rate_limit_rpm:
+          type: integer
+          minimum: 0
         pow:
           type: object
           properties:
@@ -2111,6 +2144,151 @@ components:
             min_copies:
               type: integer
       additionalProperties: true
+    OnionServiceRequest:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        enabled:
+          type: boolean
+        base_domain:
+          type: string
+        domain_aliases:
+          type: object
+          additionalProperties:
+            type: string
+        advertise_onion_location:
+          type: boolean
+        rewrite_response_bodies:
+          type: boolean
+        include_subdomains:
+          type: boolean
+        key_mode:
+          type: string
+          enum:
+            - ""
+            - generate
+            - import
+        private_key_b64:
+          type: string
+          writeOnly: true
+          description: Write-only base64 96-byte hs_ed25519_secret_key or ED25519-V3:... key. Never returned by GET.
+        sovereignty:
+          "$ref": "#/components/schemas/EdgeSovereigntyPolicy"
+        sovereignty_group_id:
+          type: string
+        force_empty_fleet:
+          type: boolean
+          writeOnly: true
+    OnionServiceDTO:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        enabled:
+          type: boolean
+        onion_address:
+          type: string
+        base_domain:
+          type: string
+        domain_aliases:
+          type: object
+          additionalProperties:
+            type: string
+        advertise_onion_location:
+          type: boolean
+        rewrite_response_bodies:
+          type: boolean
+        include_subdomains:
+          type: boolean
+        key_version:
+          type: integer
+        has_key:
+          type: boolean
+        active_node_id:
+          type: string
+        sovereignty:
+          "$ref": "#/components/schemas/EdgeSovereigntyPolicy"
+        sovereignty_group_id:
+          type: string
+        effective_sovereignty:
+          "$ref": "#/components/schemas/EffectiveSovereigntySummary"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    TorServiceStatus:
+      type: object
+      properties:
+        id:
+          type: string
+        onion_address:
+          type: string
+        active:
+          type: boolean
+        error:
+          type: string
+    TorNodeStatus:
+      type: object
+      properties:
+        node_id:
+          type: string
+        tor_onion_eligible:
+          "$ref": "#/components/schemas/TriState"
+        connected:
+          type: boolean
+        tor_version:
+          type: string
+        single_onion_mode:
+          type: boolean
+        active_services:
+          type: array
+          items:
+            "$ref": "#/components/schemas/TorServiceStatus"
+        exit_list_count:
+          type: integer
+        exit_list_updated_at:
+          type: string
+          format: date-time
+        error:
+          type: string
+    TorPeerError:
+      type: object
+      properties:
+        node_id:
+          type: string
+        error:
+          type: string
+    TorFleetStatus:
+      type: object
+      properties:
+        exit_list_enabled:
+          type: boolean
+        exit_list_count:
+          type: integer
+        exit_list_updated_at:
+          type: string
+          format: date-time
+        connected_nodes:
+          type: integer
+        total_nodes:
+          type: integer
+        active_onion_count:
+          type: integer
+        nodes:
+          type: array
+          items:
+            "$ref": "#/components/schemas/TorNodeStatus"
+        peer_errors:
+          type: array
+          items:
+            "$ref": "#/components/schemas/TorPeerError"
 paths:
   /login:
     post:
@@ -7354,6 +7532,306 @@ paths:
                 "$ref": "#/components/schemas/ErrorResponse"
         "307":
           description: Temporary Redirect to current Raft leader when called on a follower
+  /api/v1/tor/services:
+    get:
+      tags:
+        - "Tor & Onion Services"
+      operationId: get_tor_services
+      summary: "List configured Tor v3 Onion Services (private keys are never returned)"
+      x-flaron-rbac: authenticated
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  "$ref": "#/components/schemas/OnionServiceDTO"
+        "400":
+          description: Bad request / validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: "Forbidden (insufficient role/scope or missing X-Flaron-Admin header)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    post:
+      tags:
+        - "Tor & Onion Services"
+      operationId: post_tor_services
+      summary: "Create a Tor v3 Onion Service (auto-generate Ed25519 key or import vanity key)"
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/OnionServiceRequest"
+      responses:
+        "201":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/OnionServiceDTO"
+        "400":
+          description: Bad request / validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: "Forbidden (insufficient role/scope or missing X-Flaron-Admin header)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+        "409":
+          description: Duplicate service ID or onion_address
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "422":
+          description: Zero-compliant edge fleet unless force_empty_fleet is true
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/tor/services/{id}":
+    get:
+      tags:
+        - "Tor & Onion Services"
+      operationId: get_tor_services_id
+      summary: "Get Tor v3 Onion Service details (private key never returned)"
+      x-flaron-rbac: authenticated
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Path parameter 'id'"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/OnionServiceDTO"
+        "400":
+          description: Bad request / validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: "Forbidden (insufficient role/scope or missing X-Flaron-Admin header)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    put:
+      tags:
+        - "Tor & Onion Services"
+      operationId: put_tor_services_id
+      summary: Update Tor v3 Onion Service configuration or rotate/import key
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Path parameter 'id'"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/OnionServiceRequest"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/OnionServiceDTO"
+        "400":
+          description: Bad request / validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: "Forbidden (insufficient role/scope or missing X-Flaron-Admin header)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+        "409":
+          description: onion_address already assigned to another service
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "422":
+          description: Zero-compliant edge fleet unless force_empty_fleet is true
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    delete:
+      tags:
+        - "Tor & Onion Services"
+      operationId: delete_tor_services_id
+      summary: Delete Tor v3 Onion Service and zero-scrub encrypted private keys
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Path parameter 'id'"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/StatusResponse"
+        "400":
+          description: Bad request / validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: "Forbidden (insufficient role/scope or missing X-Flaron-Admin header)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  /api/v1/tor/status:
+    get:
+      tags:
+        - "Tor & Onion Services"
+      operationId: get_tor_status
+      summary: "Query per-node Tor daemon connectivity, Single Onion mode, active services, and exit-list status"
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: node
+          in: query
+          description: "Target node ID or 'all' for fleet fan-out"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/TorFleetStatus"
+        "400":
+          description: Bad request / validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: "Forbidden (insufficient role/scope or missing X-Flaron-Admin header)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
   /api/v1/analytics:
     get:
       tags:

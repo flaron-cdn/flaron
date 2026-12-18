@@ -67,6 +67,7 @@ type Handler struct {
 	dnsSecondarySyncer  DNSSecondarySyncer
 	dnsPoolHealth       DNSPoolHealthProvider
 	dnsRRLFanout        DNSRRLFanout
+	torController       TorController
 	ddnsLimiter         *ddnsRateLimiter
 	originTLSInsecure   bool
 	nodeID              string
@@ -221,6 +222,16 @@ func WithDNSPoolHealthProvider(p DNSPoolHealthProvider) Option {
 // WithDNSRRLFanout enables cluster-wide DNS Response Rate Limiting telemetry fan-out.
 func WithDNSRRLFanout(f DNSRRLFanout) Option {
 	return func(h *Handler) { h.dnsRRLFanout = f }
+}
+
+// WithTorController attaches the Tor manager for v3 .onion key lifecycle and fleet status.
+func WithTorController(tc TorController) Option {
+	return func(h *Handler) { h.torController = tc }
+}
+
+// SetTorController attaches or replaces the TorController after Handler construction.
+func (h *Handler) SetTorController(tc TorController) {
+	h.torController = tc
 }
 
 // WithOriginTLSInsecure records whether FLARON_ORIGIN_TLS_INSECURE is enabled so
@@ -386,6 +397,14 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("PUT /api/v1/sovereignty/groups/{id}", h.requireAuth(h.requireAdmin(h.handleUpdateSovereigntyGroup)))
 	mux.HandleFunc("DELETE /api/v1/sovereignty/groups/{id}", h.requireAuth(h.requireAdmin(h.handleDeleteSovereigntyGroup)))
 	mux.HandleFunc("POST /api/v1/sovereignty/preview", h.requireAuth(h.handlePreviewSovereignty))
+
+	// Tor v3 Onion Services & Exit-Node Fleet Status
+	mux.HandleFunc("GET /api/v1/tor/services", h.requireAuth(h.handleListTorServices))
+	mux.HandleFunc("POST /api/v1/tor/services", h.requireAuth(h.requireAdmin(h.handleCreateTorService)))
+	mux.HandleFunc("GET /api/v1/tor/services/{id}", h.requireAuth(h.handleGetTorService))
+	mux.HandleFunc("PUT /api/v1/tor/services/{id}", h.requireAuth(h.requireAdmin(h.handleUpdateTorService)))
+	mux.HandleFunc("DELETE /api/v1/tor/services/{id}", h.requireAuth(h.requireAdmin(h.handleDeleteTorService)))
+	mux.HandleFunc("GET /api/v1/tor/status", h.requireAuth(h.requireAdmin(h.handleTorStatus)))
 
 	// Analytics, Reports, Security Telemetry, Dynamic Mitigations & Audit
 	mux.HandleFunc("GET /api/v1/analytics", h.requireAuth(h.handleAnalytics))

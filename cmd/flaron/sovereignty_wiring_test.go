@@ -101,7 +101,7 @@ func TestSovereigntyWiring_TLSProviderAndActiveReconciler(t *testing.T) {
 	}
 
 	// 3. Reconciler on excluded edge-us-1 scrubs restricted cert & RAM cache while preserving public.example.net!
-	reconciler := newSovereigntyResidencyReconciler(cfgStore, "edge-us-1", cs, rc, nil, slog.Default())
+	reconciler := newSovereigntyResidencyReconciler(cfgStore, "edge-us-1", cs, rc, nil, nil, slog.Default())
 	certsPurged, ramPurged, _ := reconciler.Reconcile()
 	if certsPurged != 1 {
 		t.Fatalf("expected 1 restricted cert purged on edge-us-1, got %d", certsPurged)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
@@ -38,6 +39,8 @@ type SettingsRequest struct {
 	DefaultCometCacheMaxBytes    int64                     `json:"default_comet_cache_max_bytes,omitempty"`
 	DNSRRL                       *DNSRRLConfigDTO          `json:"dns_rrl,omitempty"`
 	DefaultSovereignty           *EdgeSovereigntyPolicyDTO `json:"default_sovereignty,omitempty"`
+	TorExitListEnabled           string                    `json:"tor_exit_list_enabled,omitempty"`
+	TorExitListURL               string                    `json:"tor_exit_list_url,omitempty"`
 	ForceEmptyFleet              bool                      `json:"force_empty_fleet,omitempty"`
 }
 
@@ -68,6 +71,8 @@ type SettingsResponse struct {
 	DefaultCometCacheMaxBytes    int64                     `json:"default_comet_cache_max_bytes,omitempty"`
 	DNSRRL                       *DNSRRLConfigDTO          `json:"dns_rrl,omitempty"`
 	DefaultSovereignty           *EdgeSovereigntyPolicyDTO `json:"default_sovereignty,omitempty"`
+	TorExitListEnabled           string                    `json:"tor_exit_list_enabled,omitempty"`
+	TorExitListURL               string                    `json:"tor_exit_list_url,omitempty"`
 }
 
 func settingsToResponse(g *pb.GlobalSettings) SettingsResponse {
@@ -100,6 +105,8 @@ func settingsToResponse(g *pb.GlobalSettings) SettingsResponse {
 		DefaultCometCacheMaxBytes:    g.DefaultCometCacheMaxBytes,
 		DNSRRL:                       dnsRRLToDTO(g.DnsRrl),
 		DefaultSovereignty:           sovereigntyPolicyToDTO(g.DefaultSovereignty),
+		TorExitListEnabled:           formatTriState(g.TorExitListEnabled),
+		TorExitListURL:               g.TorExitListUrl,
 	}
 }
 
@@ -177,6 +184,19 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if !h.checkZeroCompliantGuard(w, defaultSov, req.ForceEmptyFleet) {
 		return
 	}
+	torExitListEnabled, err := parseTriState(req.TorExitListEnabled)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("tor_exit_list_enabled: %v", err))
+		return
+	}
+	torExitListURL := strings.TrimSpace(req.TorExitListURL)
+	if torExitListURL != "" {
+		u, err := url.Parse(torExitListURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			writeError(w, http.StatusBadRequest, "tor_exit_list_url must be a valid http:// or https:// URL")
+			return
+		}
+	}
 
 	// Preserve the session signing key from existing settings — it must only
 	// be rotated via POST /api/v1/settings/rotate-session-key.
@@ -211,6 +231,8 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		DefaultCometCacheMaxBytes:    req.DefaultCometCacheMaxBytes,
 		DnsRrl:                       dnsRRL,
 		DefaultSovereignty:           defaultSov,
+		TorExitListEnabled:           torExitListEnabled,
+		TorExitListUrl:               torExitListURL,
 		SessionSigningKey:            signingKey,
 	}
 
