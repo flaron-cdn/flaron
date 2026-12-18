@@ -172,11 +172,39 @@ func startMockTorControlPort(t *testing.T, singleOnion bool) (addr string, cooki
 							val = "1"
 						}
 						fmt.Fprintf(c, "250-HiddenServiceSingleHopMode=%s\r\n250-HiddenServiceNonAnonymousMode=%s\r\n250 OK\r\n", val, val)
+					case line == "GETCONF HiddenServiceNonAnonymousMode":
+						val := "0"
+						if singleOnion {
+							val = "1"
+						}
+						fmt.Fprintf(c, "250 HiddenServiceNonAnonymousMode=%s\r\n", val)
 					case strings.HasPrefix(line, "ADD_ONION "):
 						fields := strings.Fields(line)
 						k, err := ParseV3Key(fields[1])
 						if err != nil {
 							_, _ = io.WriteString(c, "512 Invalid key\r\n")
+							continue
+						}
+						hasNonAnon := false
+						for _, f := range fields[2:] {
+							if strings.HasPrefix(f, "Flags=") {
+								for _, flag := range strings.Split(strings.TrimPrefix(f, "Flags="), ",") {
+									if flag == "NonAnonymous" {
+										hasNonAnon = true
+									}
+								}
+							}
+						}
+						if singleOnion && !hasNonAnon {
+							_, _ = io.WriteString(c, "512 Tor is in non-anonymous hidden service mode\r\n")
+							continue
+						}
+						if !singleOnion && hasNonAnon {
+							_, _ = io.WriteString(c, "512 Tor is in anonymous hidden service mode\r\n")
+							continue
+						}
+						if _, exists := added.Load(k.ServiceID()); exists {
+							_, _ = io.WriteString(c, "550 Onion address collision\r\n")
 							continue
 						}
 						added.Store(k.ServiceID(), line)
@@ -197,39 +225,124 @@ func startMockTorControlPort(t *testing.T, singleOnion bool) (addr string, cooki
 }
 
 func TestControlClient_SafeCookieAuth_AddAndDelOnion(t *testing.T) {
-	addr, _, added, stop := startMockTorControlPort(t, true)
-	defer stop()
-
-	cc := NewControlClient(ControlConfig{Addr: addr})
-	defer cc.Close()
-
 	ctx := context.Background()
-	ver, err := cc.GetVersion(ctx)
+
+	// 1. Single Onion Service mode (HiddenServiceNonAnonymousMode=1):
+	//    ADD_ONION MUST send Flags=Detach,NonAnonymous; omitting it fails with 512.
+	addrSO, _, addedSO, stopSO := startMockTorControlPort(t, true)
+	defer stopSO()
+
+	ccSO := NewControlClient(ControlConfig{Addr: addrSO})
+	defer ccSO.Close()
+
+	ver, err := ccSO.GetVersion(ctx)
 	if err != nil || ver != "0.4.8.12" {
 		t.Fatalf("GetVersion = (%q, %v), want 0.4.8.12", ver, err)
 	}
-	so, err := cc.IsSingleOnionMode(ctx)
+	so, err := ccSO.IsSingleOnionMode(ctx)
 	if err != nil || !so {
 		t.Fatalf("IsSingleOnionMode = (%v, %v), want true", so, err)
+	}
+	na, err := ccSO.IsNonAnonymousMode(ctx)
+	if err != nil || !na {
+		t.Fatalf("IsNonAnonymousMode = (%v, %v), want true", na, err)
 	}
 
 	key, err := GenerateV3Key()
 	if err != nil {
 		t.Fatalf("GenerateV3Key: %v", err)
 	}
-	sid, err := cc.AddOnion(ctx, key, 80, "127.0.0.1:8053")
-	if err != nil || sid != key.ServiceID() {
-		t.Fatalf("AddOnion = (%q, %v), want %q", sid, err, key.ServiceID())
-	}
-	if _, ok := added.Load(sid); !ok {
-		t.Fatal("expected service registered on mock Tor ControlPort")
+	defer key.Zero()
+
+	if _, err := ccSO.AddOnion(ctx, key, 80, "127.0.0.1:8053", false); err == nil {
+		t.Fatal("expected 512 error when calling AddOnion(nonAnonymous=false) against Single Onion Tor")
 	}
 
-	if err := cc.DelOnion(ctx, sid); err != nil {
+	sid, err := ccSO.AddOnion(ctx, key, 80, "127.0.0.1:8053", true)
+	if err != nil || sid != key.ServiceID() {
+		t.Fatalf("AddOnion(nonAnonymous=true) = (%q, %v), want %q", sid, err, key.ServiceID())
+	}
+	rawCmd, ok := addedSO.Load(sid)
+	if !ok || !strings.Contains(rawCmd.(string), "Flags=Detach,NonAnonymous") {
+		t.Fatalf("expected Flags=Detach,NonAnonymous on Single Onion Tor, got %v", rawCmd)
+	}
+
+	// Re-adding an already detached onion (e.g. after flaron restart) recovers cleanly from 550 collision.
+	sid2, err := ccSO.AddOnion(ctx, key, 80, "127.0.0.1:8053", true)
+	if err != nil || sid2 != key.ServiceID() {
+		t.Fatalf("AddOnion collision recovery = (%q, %v), want %q", sid2, err, key.ServiceID())
+	}
+
+	if err := ccSO.DelOnion(ctx, sid); err != nil {
 		t.Fatalf("DelOnion: %v", err)
 	}
-	if _, ok := added.Load(sid); ok {
+	if _, ok := addedSO.Load(sid); ok {
 		t.Fatal("expected service deleted from mock Tor ControlPort")
+	}
+
+	// 2. Standard 3-hop anonymous mode (HiddenServiceNonAnonymousMode=0):
+	//    ADD_ONION MUST send Flags=Detach (without NonAnonymous).
+	addr3H, _, added3H, stop3H := startMockTorControlPort(t, false)
+	defer stop3H()
+
+	cc3H := NewControlClient(ControlConfig{Addr: addr3H})
+	defer cc3H.Close()
+
+	so3H, err := cc3H.IsSingleOnionMode(ctx)
+	if err != nil || so3H {
+		t.Fatalf("3-hop IsSingleOnionMode = (%v, %v), want false", so3H, err)
+	}
+	na3H, err := cc3H.IsNonAnonymousMode(ctx)
+	if err != nil || na3H {
+		t.Fatalf("3-hop IsNonAnonymousMode = (%v, %v), want false", na3H, err)
+	}
+	if _, err := cc3H.AddOnion(ctx, key, 80, "127.0.0.1:8053", true); err == nil {
+		t.Fatal("expected 512 error when calling AddOnion(nonAnonymous=true) against 3-hop anonymous Tor")
+	}
+	sid3H, err := cc3H.AddOnion(ctx, key, 80, "127.0.0.1:8053", false)
+	if err != nil || sid3H != key.ServiceID() {
+		t.Fatalf("3-hop AddOnion(nonAnonymous=false) = (%q, %v), want %q", sid3H, err, key.ServiceID())
+	}
+	rawCmd3H, ok := added3H.Load(sid3H)
+	if !ok || !strings.Contains(rawCmd3H.(string), "Flags=Detach ") || strings.Contains(rawCmd3H.(string), "NonAnonymous") {
+		t.Fatalf("expected Flags=Detach without NonAnonymous on 3-hop Tor, got %v", rawCmd3H)
+	}
+
+	// 3. End-to-end Manager.Reconcile against Single Onion ControlPort registers onion cleanly.
+	store := config.NewStore()
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-eu", Country: "DE", Continent: "EU"})
+	mgr, err := NewManager(ManagerConfig{
+		DataDir:         filepath.Join(t.TempDir(), "tor-so-mgr"),
+		NodeID:          "edge-eu",
+		ClusterSecret:   []byte("secret-for-single-onion-mgr-0123"),
+		Store:           store,
+		ControlAddr:     addrSO,
+		OnionListenAddr: "127.0.0.1:8053",
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Stop()
+
+	svc := &pb.OnionServiceConfig{
+		Id:           "so-onion",
+		Enabled:      true,
+		OnionAddress: key.OnionAddress,
+		BaseDomain:   "example.com",
+		KeyVersion:   1,
+	}
+	if err := mgr.StoreKeyAndDistribute(ctx, svc, key); err != nil {
+		t.Fatalf("StoreKeyAndDistribute: %v", err)
+	}
+	store.SetOnionService(svc)
+	mgr.Reconcile(ctx)
+
+	st := mgr.Status()
+	if !st.Connected || !st.SingleOnionMode {
+		t.Fatalf("expected Connected=true SingleOnionMode=true, got %+v", st)
+	}
+	if len(st.ActiveServices) != 1 || !st.ActiveServices[0].Active || st.ActiveServices[0].Error != "" {
+		t.Fatalf("expected 1 active onion service with no error, got %+v", st.ActiveServices)
 	}
 }
 
