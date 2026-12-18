@@ -3,6 +3,7 @@ package tor
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -20,6 +21,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -752,5 +754,156 @@ func TestManager_StagedKeySurvivesPreRaftReconcile(t *testing.T) {
 	}
 	if mgr.HasKey(svc.Id) {
 		t.Fatal("expired orphan key should be scrubbed")
+	}
+}
+
+func TestMiddleware_CSPStripping_SiblingSubdomains_AndGzipBodyRewrite(t *testing.T) {
+	store := config.NewStore()
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-eu", Country: "DE", Continent: "EU"})
+
+	key, err := GenerateV3Key()
+	if err != nil {
+		t.Fatalf("GenerateV3Key: %v", err)
+	}
+	defer key.Zero()
+	onionAddr := key.OnionAddress
+
+	store.SetOnionService(&pb.OnionServiceConfig{
+		Id:                    "sub-onion",
+		Enabled:               true,
+		OnionAddress:          onionAddr,
+		BaseDomain:            "example.com",
+		DomainAliases:         map[string]string{"media": "cdn.example.com"},
+		IncludeSubdomains:     true,
+		RewriteResponseBodies: true,
+	})
+
+	mgr, err := NewManager(ManagerConfig{
+		DataDir:       filepath.Join(t.TempDir(), "tor-csp"),
+		NodeID:        "edge-eu",
+		ClusterSecret: []byte("secret-for-csp-sub-gzip-test-012"),
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Stop()
+
+	var gotOrigin, gotReferer, gotAcceptEnc string
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotOrigin = r.Header.Get("Origin")
+		gotReferer = r.Header.Get("Referer")
+		gotAcceptEnc = r.Header.Get("Accept-Encoding")
+
+		switch r.URL.Path {
+		case "/csp":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Access-Control-Allow-Origin", "https://photos.cdn.example.com")
+			w.Header().Set("Location", "https://auth.example.com/callback")
+			w.Header().Set("Set-Cookie", "sid=xyz; Domain=photos.example.com; Path=/; HttpOnly")
+			w.Header().Set("Content-Security-Policy",
+				"base-uri 'self'; default-src 'none'; connect-src 'self' https://fonts.gstatic.com https://photos.cdn.example.com https://cdn.example.com wss://live.example.com; img-src 'self' data: https://*.example.com; block-all-mixed-content; Upgrade-Insecure-Requests;")
+			w.Header().Set("Content-Security-Policy-Report-Only", "upgrade-insecure-requests; block-all-mixed-content")
+			_, _ = io.WriteString(w, `<img src="https://photos.cdn.example.com/1.jpg"><img src="https://cdn.example.com/2.jpg"><a href="https://example.com.other.org/keep">k</a>`)
+
+		case "/gzip-json":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("ETag", `"v1"`)
+			var gzBuf bytes.Buffer
+			gz := gzip.NewWriter(&gzBuf)
+			_, _ = gz.Write([]byte(`{"img":"https://photos.cdn.example.com/a.webp","ext":"https://fonts.gstatic.com/f.woff2","alias":"https://cdn.example.com/b.webp"}`))
+			_ = gz.Close()
+			w.Header().Set("Content-Length", strconv.Itoa(gzBuf.Len()))
+			_, _ = w.Write(gzBuf.Bytes())
+
+		case "/gzip-ap":
+			w.Header().Set("Content-Type", "application/activity+json")
+			w.Header().Set("Content-Encoding", "gzip")
+			var gzBuf bytes.Buffer
+			gz := gzip.NewWriter(&gzBuf)
+			_, _ = gz.Write([]byte(`{"id":"https://photos.example.com/users/alice"}`))
+			_ = gz.Close()
+			_, _ = w.Write(gzBuf.Bytes())
+		}
+	})
+
+	h := mgr.OnionHandler(upstream)
+
+	// 1. CSP stripping + multi-level sibling subdomain rewriting (Origin, Referer, ACAO, Location, Set-Cookie, CSP, HTML body).
+	req := httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+"/csp", nil)
+	req.Header.Set("Origin", "http://photos.cdn."+onionAddr)
+	req.Header.Set("Referer", "http://auth."+onionAddr+"/login")
+	req.Header.Set("Accept-Encoding", "gzip, br")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if gotOrigin != "https://photos.cdn.example.com" {
+		t.Fatalf("inbound sibling Origin = %q, want https://photos.cdn.example.com", gotOrigin)
+	}
+	if gotReferer != "https://auth.example.com/login" {
+		t.Fatalf("inbound sibling Referer = %q, want https://auth.example.com/login", gotReferer)
+	}
+	if gotAcceptEnc != "" {
+		t.Fatalf("expected Accept-Encoding stripped when rewrite_response_bodies=true, got %q", gotAcceptEnc)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "http://photos.cdn."+onionAddr {
+		t.Fatalf("ACAO = %q, want http://photos.cdn.%s", got, onionAddr)
+	}
+	if got := rec.Header().Get("Location"); got != "http://auth."+onionAddr+"/callback" {
+		t.Fatalf("Location = %q, want http://auth.%s/callback", got, onionAddr)
+	}
+	if got := rec.Header().Get("Set-Cookie"); !strings.Contains(got, "Domain=photos."+onionAddr) {
+		t.Fatalf("Set-Cookie = %q, want Domain=photos.%s", got, onionAddr)
+	}
+
+	csp := rec.Header().Get("Content-Security-Policy")
+	if strings.Contains(strings.ToLower(csp), "upgrade-insecure-requests") || strings.Contains(strings.ToLower(csp), "block-all-mixed-content") {
+		t.Fatalf("CSP must strip upgrade-insecure-requests & block-all-mixed-content, got: %q", csp)
+	}
+	wantCSP := "base-uri 'self'; default-src 'none'; connect-src 'self' https://fonts.gstatic.com http://photos.cdn." + onionAddr + " http://media." + onionAddr + " ws://live." + onionAddr + "; img-src 'self' data: http://*." + onionAddr
+	if csp != wantCSP {
+		t.Fatalf("CSP mismatch:\ngot:  %q\nwant: %q", csp, wantCSP)
+	}
+	if ro := rec.Header().Get("Content-Security-Policy-Report-Only"); ro != "" {
+		t.Fatalf("expected Report-Only CSP deleted when all directives stripped, got %q", ro)
+	}
+
+	wantHTML := `<img src="http://photos.cdn.` + onionAddr + `/1.jpg"><img src="http://media.` + onionAddr + `/2.jpg"><a href="https://example.com.other.org/keep">k</a>`
+	if rec.Body.String() != wantHTML {
+		t.Fatalf("HTML body mismatch:\ngot:  %s\nwant: %s", rec.Body.String(), wantHTML)
+	}
+
+	// 2. Transparent gzip decompression & sibling subdomain + alias body rewriting.
+	reqGZ := httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+"/gzip-json", nil)
+	recGZ := httptest.NewRecorder()
+	h.ServeHTTP(recGZ, reqGZ)
+
+	if ce := recGZ.Header().Get("Content-Encoding"); ce != "" {
+		t.Fatalf("expected Content-Encoding removed after gzip rewrite, got %q", ce)
+	}
+	wantJSON := `{"img":"http://photos.cdn.` + onionAddr + `/a.webp","ext":"https://fonts.gstatic.com/f.woff2","alias":"http://media.` + onionAddr + `/b.webp"}`
+	if recGZ.Body.String() != wantJSON {
+		t.Fatalf("gzip JSON rewrite mismatch:\ngot:  %s\nwant: %s", recGZ.Body.String(), wantJSON)
+	}
+	if cl := recGZ.Header().Get("Content-Length"); cl != strconv.Itoa(len(wantJSON)) {
+		t.Fatalf("Content-Length = %q, want %d", cl, len(wantJSON))
+	}
+
+	// 3. ActivityPub JSON-LD remains untouched even when gzipped.
+	reqAP := httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+"/gzip-ap", nil)
+	recAP := httptest.NewRecorder()
+	h.ServeHTTP(recAP, reqAP)
+	if ce := recAP.Header().Get("Content-Encoding"); ce != "gzip" {
+		t.Fatalf("ActivityPub gzip response should pass through untouched, got Content-Encoding=%q", ce)
+	}
+	gzR, err := gzip.NewReader(bytes.NewReader(recAP.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("gunzip ActivityPub: %v", err)
+	}
+	apBytes, _ := io.ReadAll(gzR)
+	_ = gzR.Close()
+	if string(apBytes) != `{"id":"https://photos.example.com/users/alice"}` {
+		t.Fatalf("ActivityPub body must not be rewritten, got %s", string(apBytes))
 	}
 }
