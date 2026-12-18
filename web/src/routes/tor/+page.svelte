@@ -56,11 +56,13 @@
 		targetHost: string;
 	}
 
-	const TORRC_SNIPPET = `HiddenServiceSingleHopMode 1
+	const TORRC_SNIPPET = `SocksPort 0
+HiddenServiceSingleHopMode 1
 HiddenServiceNonAnonymousMode 1
-ControlSocket /run/tor/control
-ControlSocketsGroupWritable 1
-CookieAuthentication 0`;
+ControlSocket /run/tor/control GroupWritable RelaxDirModeCheck
+CookieAuthentication 1
+CookieAuthFile /run/tor/control.authcookie
+CookieAuthFileGroupReadable 1`;
 
 	let topSectionTabs = $derived<SectionTabItem[]>([
 		{ id: 'security', label: 'Threats & Bot Defense', href: '/security' },
@@ -739,11 +741,11 @@ CookieAuthentication 0`;
 			{#snippet rowSnippet(row)}
 				{@const aliases = aliasCount(row)}
 				{@const sovLabel = sovereigntyBadgeLabel(row)}
-				<td>
+				<td class="px-4 py-3">
 					<div class="font-medium">{row.name}</div>
 					<div class="font-mono text-xs" style="color: var(--text-muted);">{row.id}</div>
 				</td>
-				<td>
+				<td class="px-4 py-3">
 					<div class="flex items-center gap-1.5">
 						<span
 							class="font-mono text-xs"
@@ -769,7 +771,7 @@ CookieAuthentication 0`;
 						<Badge variant="neutral" mono>v{row.key_version ?? 1}</Badge>
 					</div>
 				</td>
-				<td>
+				<td class="px-4 py-3">
 					<div class="flex flex-wrap items-center gap-1.5">
 						<a
 							href="/domains/{enc(row.base_domain)}"
@@ -786,7 +788,7 @@ CookieAuthentication 0`;
 						{/if}
 					</div>
 				</td>
-				<td class="hidden sm:table-cell">
+				<td class="hidden px-4 py-3 md:table-cell">
 					{#if row.active_node_id}
 						<div class="inline-flex items-center gap-1.5 font-mono text-xs">
 							<span
@@ -799,7 +801,7 @@ CookieAuthentication 0`;
 						<Badge variant="warning" dot>Unassigned</Badge>
 					{/if}
 				</td>
-				<td class="hidden sm:table-cell">
+				<td class="hidden px-4 py-3 md:table-cell">
 					<div class="flex flex-wrap gap-1">
 						{#if row.advertise_onion_location}
 							<Badge variant="primary">Onion-Location</Badge>
@@ -815,7 +817,7 @@ CookieAuthentication 0`;
 						{/if}
 					</div>
 				</td>
-				<td>
+				<td class="px-4 py-3">
 					{#if row.has_key === false}
 						<Badge variant="danger" dot>No Key</Badge>
 					{:else if row.enabled}
@@ -824,7 +826,7 @@ CookieAuthentication 0`;
 						<Badge variant="neutral" dot>Paused</Badge>
 					{/if}
 				</td>
-				<td class="text-right">
+				<td class="px-4 py-3 text-right">
 					{#if authStore.isAdmin}
 						<div class="inline-flex items-center justify-end gap-1">
 							<button
@@ -904,31 +906,34 @@ CookieAuthentication 0`;
 				</div>
 			{:else}
 				<div class="overflow-x-auto">
-					<table class="data-table">
+					<table class="w-full border-collapse text-left text-sm">
 						<thead>
-							<tr>
-								<th>Edge Node</th>
-								<th>Eligible</th>
-								<th>Tor Daemon</th>
-								<th>Version</th>
-								<th>Active Services</th>
-								<th class="text-right">Exit List</th>
+							<tr
+								class="border-b text-[11px] font-semibold uppercase tracking-wider"
+								style="background: var(--bg-raised); border-color: var(--border); color: var(--text-muted);"
+							>
+								<th class="px-4 py-2.5">Edge Node</th>
+								<th class="px-4 py-2.5">Eligible</th>
+								<th class="px-4 py-2.5">Tor Daemon</th>
+								<th class="px-4 py-2.5">Version</th>
+								<th class="px-4 py-2.5">Active Services</th>
+								<th class="px-4 py-2.5 text-right">Exit List</th>
 							</tr>
 						</thead>
-						<tbody>
+						<tbody class="divide-y" style="border-color: var(--border);">
 							{#each fleetStatus.nodes as node (node.node_id)}
 								{@const activeList = node.active_services ?? []}
-								<tr>
-									<td>
+								<tr class="transition-colors hover:bg-[var(--bg-raised)]/60">
+									<td class="whitespace-nowrap px-4 py-3">
 										<div class="inline-flex items-center gap-2 font-mono text-xs font-semibold">
 											<span
-												class="h-2.5 w-2.5 rounded-full"
+												class="h-2.5 w-2.5 shrink-0 rounded-full"
 												style="background: {nodeColor(node.node_id)};"
 											></span>
 											{node.node_id}
 										</div>
 									</td>
-									<td>
+									<td class="whitespace-nowrap px-4 py-3">
 										{#if node.tor_onion_eligible === 'enabled'}
 											<Badge variant="success">Enabled</Badge>
 										{:else if node.tor_onion_eligible === 'disabled'}
@@ -937,7 +942,7 @@ CookieAuthentication 0`;
 											<Badge variant="neutral">Inherit</Badge>
 										{/if}
 									</td>
-									<td>
+									<td class="px-4 py-3">
 										<div class="space-y-1">
 											{#if node.connected && node.single_onion_mode}
 												<Badge variant="success" dot>Single Onion (Fast)</Badge>
@@ -953,10 +958,10 @@ CookieAuthentication 0`;
 											{/if}
 										</div>
 									</td>
-									<td class="font-mono text-xs">
+									<td class="whitespace-nowrap px-4 py-3 font-mono text-xs tabular-nums">
 										{node.tor_version || '—'}
 									</td>
-									<td>
+									<td class="px-4 py-3">
 										{#if activeList.length === 0}
 											<span class="text-xs" style="color: var(--text-muted);">0 active</span>
 										{:else}
@@ -972,8 +977,8 @@ CookieAuthentication 0`;
 											</div>
 										{/if}
 									</td>
-									<td class="text-right">
-										<div class="font-mono text-xs">{formatNumber(node.exit_list_count ?? 0)}</div>
+									<td class="whitespace-nowrap px-4 py-3 text-right tabular-nums">
+										<div class="font-mono text-xs font-medium">{formatNumber(node.exit_list_count ?? 0)}</div>
 										{#if node.exit_list_updated_at}
 											<div class="text-[11px]" style="color: var(--text-muted);">
 												{formatRelativeTime(node.exit_list_updated_at)}
@@ -1002,8 +1007,8 @@ CookieAuthentication 0`;
 					Install the <code class="font-mono">tor</code> daemon on your edge node, add the following
 					lines to <code class="font-mono">/etc/tor/torrc</code>, restart Tor, and ensure the
 					<code class="font-mono">flaron</code> service user can access
-					<code class="font-mono">/run/tor/control</code> (or pass
-					<code class="font-mono">--tor-control-addr</code>):
+					<code class="font-mono">/run/tor/control</code> (or set
+					<code class="font-mono">FLARON_TOR_CONTROL_ADDR</code>):
 				</p>
 				<div class="relative">
 					<pre
