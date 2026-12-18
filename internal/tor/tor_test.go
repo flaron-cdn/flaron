@@ -1446,3 +1446,158 @@ assert.strictEqual(runInCtx(input.jsWithSubs, "http:", "photos.example.com").win
 		t.Fatalf("node shim runtime VM test failed: %v\noutput:\n%s", err, string(out))
 	}
 }
+
+type hijackableResponseWriter struct {
+	*httptest.ResponseRecorder
+	hijacked bool
+	conn     net.Conn
+}
+
+func (h *hijackableResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h.hijacked = true
+	return h.conn, bufio.NewReadWriter(bufio.NewReader(h.conn), bufio.NewWriter(h.conn)), nil
+}
+
+func TestMiddleware_NullOriginCORS_AltSvcStrip_AndHijacker(t *testing.T) {
+	store := config.NewStore()
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-eu", Country: "DE", Continent: "EU"})
+
+	key, err := GenerateV3Key()
+	if err != nil {
+		t.Fatalf("GenerateV3Key: %v", err)
+	}
+	defer key.Zero()
+	onionAddr := key.OnionAddress
+
+	store.SetOnionService(&pb.OnionServiceConfig{
+		Id:                "cors-ws-onion",
+		Enabled:           true,
+		OnionAddress:      onionAddr,
+		BaseDomain:        "example.com",
+		IncludeSubdomains: true,
+	})
+
+	mgr, err := NewManager(ManagerConfig{
+		DataDir:       filepath.Join(t.TempDir(), "tor-cors-ws"),
+		NodeID:        "edge-eu",
+		ClusterSecret: []byte("secret-for-cors-ws-test-01234567"),
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Stop()
+
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/null-cors":
+			w.Header().Set("Access-Control-Allow-Origin", "null")
+			w.Header().Set("Alt-Svc", `h3=":443"; ma=2592000`)
+			w.WriteHeader(http.StatusOK)
+		case "/null-cors-cred":
+			w.Header().Set("Access-Control-Allow-Origin", "null")
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Alt-Svc", `h3=":443"; ma=2592000`)
+			w.WriteHeader(http.StatusOK)
+		case "/no-cors":
+			w.Header().Set("Alt-Svc", `h3=":443"; ma=2592000`)
+			w.WriteHeader(http.StatusOK)
+		case "/explicit-cors":
+			w.Header().Set("Access-Control-Allow-Origin", "https://photos.example.com")
+			w.WriteHeader(http.StatusOK)
+		case "/ws":
+			rc := http.NewResponseController(w)
+			conn, rw, err := rc.Hijack()
+			if err != nil {
+				http.Error(w, "hijack failed: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n\r\n")
+			_ = rw.Flush()
+			_ = conn.Close()
+		}
+	})
+
+	h := mgr.OnionHandler(upstream)
+
+	// 1. Origin: null + ACAO: null (no credentials) on OPTIONS and GET -> upgraded to "*"; Alt-Svc stripped.
+	for _, method := range []string{http.MethodOptions, http.MethodGet} {
+		req := httptest.NewRequest(method, "http://photos.cdn."+onionAddr+"/null-cors", nil)
+		req.Header.Set("Origin", "null")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+			t.Fatalf("%s /null-cors ACAO = %q, want *", method, got)
+		}
+		if alt := rec.Header().Get("Alt-Svc"); alt != "" {
+			t.Fatalf("%s /null-cors Alt-Svc should be stripped, got %q", method, alt)
+		}
+	}
+
+	// 2. Origin: null + ACAO: null + ACAC: true -> stays "null" (MUST NOT become "*").
+	reqCred := httptest.NewRequest(http.MethodGet, "http://photos.cdn."+onionAddr+"/null-cors-cred", nil)
+	reqCred.Header.Set("Origin", "null")
+	recCred := httptest.NewRecorder()
+	h.ServeHTTP(recCred, reqCred)
+	if got := recCred.Header().Get("Access-Control-Allow-Origin"); got != "null" {
+		t.Fatalf("/null-cors-cred ACAO = %q, want null", got)
+	}
+	if alt := recCred.Header().Get("Alt-Svc"); alt != "" {
+		t.Fatalf("/null-cors-cred Alt-Svc should be stripped, got %q", alt)
+	}
+
+	// 3. Origin: null with NO upstream ACAO -> remains absent; Alt-Svc stripped.
+	reqNoCORS := httptest.NewRequest(http.MethodGet, "http://photos.cdn."+onionAddr+"/no-cors", nil)
+	reqNoCORS.Header.Set("Origin", "null")
+	recNoCORS := httptest.NewRecorder()
+	h.ServeHTTP(recNoCORS, reqNoCORS)
+	if got := recNoCORS.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("/no-cors ACAO should remain absent, got %q", got)
+	}
+	if alt := recNoCORS.Header().Get("Alt-Svc"); alt != "" {
+		t.Fatalf("/no-cors Alt-Svc should be stripped, got %q", alt)
+	}
+
+	// 4. Origin: null with non-null upstream ACAO -> rewritten to .onion (not "*").
+	reqExplicit := httptest.NewRequest(http.MethodGet, "http://photos.cdn."+onionAddr+"/explicit-cors", nil)
+	reqExplicit.Header.Set("Origin", "null")
+	recExplicit := httptest.NewRecorder()
+	h.ServeHTTP(recExplicit, reqExplicit)
+	if got := recExplicit.Header().Get("Access-Control-Allow-Origin"); got != "http://photos."+onionAddr {
+		t.Fatalf("/explicit-cors ACAO = %q, want http://photos.%s", got, onionAddr)
+	}
+
+	// 5. http.Hijacker + Unwrap() via http.NewResponseController(rw).Hijack().
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	go func() {
+		_, _ = io.ReadAll(c2)
+	}()
+	hjRW := &hijackableResponseWriter{ResponseRecorder: httptest.NewRecorder(), conn: c1}
+	reqWS := httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+"/ws", nil)
+	h.ServeHTTP(hjRW, reqWS)
+	if !hjRW.hijacked {
+		t.Fatal("expected WebSocket handler to hijack underlying ResponseWriter through onionResponseWriter")
+	}
+
+	// 6. Direct Unwrap(), ErrNotSupported when inner lacks http.Hijacker, and error when buffering.
+	innerRec := httptest.NewRecorder()
+	orw := &onionResponseWriter{ResponseWriter: innerRec}
+	if orw.Unwrap() != innerRec {
+		t.Fatal("Unwrap() did not return inner ResponseWriter")
+	}
+	if _, _, err := orw.Hijack(); err != http.ErrNotSupported {
+		t.Fatalf("Hijack() on non-hijacker inner = %v, want http.ErrNotSupported", err)
+	}
+	c3, c4 := net.Pipe()
+	defer c3.Close()
+	defer c4.Close()
+	orwBuf := &onionResponseWriter{
+		ResponseWriter: &hijackableResponseWriter{ResponseRecorder: httptest.NewRecorder(), conn: c3},
+		buffering:      true,
+	}
+	if _, _, err := orwBuf.Hijack(); err == nil {
+		t.Fatal("expected error when Hijack() called while buffering=true")
+	}
+}

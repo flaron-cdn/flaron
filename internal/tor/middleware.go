@@ -1,9 +1,11 @@
 package tor
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net"
@@ -386,6 +388,8 @@ func (m *Manager) OnionHandler(pipeline http.Handler) http.Handler {
 			return
 		}
 
+		reqOrigin := strings.TrimSpace(r.Header.Get("Origin"))
+
 		// Rewrite inbound request to target clearnet domain.
 		req := r.Clone(r.Context())
 		req.Host = targetDomain
@@ -413,6 +417,7 @@ func (m *Manager) OnionHandler(pipeline http.Handler) http.Handler {
 			rewriter:       rewriter,
 			rewriteBodies:  svc.RewriteResponseBodies,
 			isHead:         r.Method == http.MethodHead,
+			reqOrigin:      reqOrigin,
 		}
 		pipeline.ServeHTTP(rw, req)
 		rw.finish()
@@ -778,6 +783,7 @@ type onionResponseWriter struct {
 	rewriter      *onionRewriter
 	rewriteBodies bool
 	isHead        bool
+	reqOrigin     string
 
 	headerDone     bool
 	buffering      bool
@@ -900,17 +906,38 @@ func (w *onionResponseWriter) Flush() {
 	}
 }
 
+func (w *onionResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *onionResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if w.buffering {
+		return nil, nil, errors.New("tor: cannot hijack buffered response")
+	}
+	if hj, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return hj.Hijack()
+	}
+	return nil, nil, http.ErrNotSupported
+}
+
 func (w *onionResponseWriter) rewriteHeaders() {
 	h := w.Header()
-	// HSTS and Onion-Location do not apply to .onion responses.
+	// HSTS, Alt-Svc (e.g. h3=":443"), and Onion-Location do not apply to .onion responses.
 	h.Del("Strict-Transport-Security")
+	h.Del("Alt-Svc")
 	h.Del(HeaderOnionLocation)
 
 	if loc := h.Get("Location"); loc != "" {
 		h.Set("Location", rewriteURLHost(loc, w.rewriter.mapClearnetHost, "http"))
 	}
-	if acao := h.Get("Access-Control-Allow-Origin"); acao != "" && acao != "*" {
-		h.Set("Access-Control-Allow-Origin", rewriteURLHost(acao, w.rewriter.mapClearnetHost, "http"))
+	if acao := strings.TrimSpace(h.Get("Access-Control-Allow-Origin")); acao != "" && acao != "*" {
+		if strings.EqualFold(w.reqOrigin, "null") &&
+			strings.EqualFold(acao, "null") &&
+			!strings.EqualFold(strings.TrimSpace(h.Get("Access-Control-Allow-Credentials")), "true") {
+			h.Set("Access-Control-Allow-Origin", "*")
+		} else {
+			h.Set("Access-Control-Allow-Origin", rewriteURLHost(acao, w.rewriter.mapClearnetHost, "http"))
+		}
 	}
 	keepClearnetSources := !w.rewriteBodies
 	for _, cspKey := range []string{"Content-Security-Policy", "Content-Security-Policy-Report-Only"} {
