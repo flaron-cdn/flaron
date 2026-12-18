@@ -907,3 +907,291 @@ func TestMiddleware_CSPStripping_SiblingSubdomains_AndGzipBodyRewrite(t *testing
 		t.Fatalf("ActivityPub body must not be rewritten, got %s", string(apBytes))
 	}
 }
+
+func TestMiddleware_OnionHTTPShim_HTMLInjection_AndCSPClearnetPreservation(t *testing.T) {
+	store := config.NewStore()
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-eu", Country: "DE", Continent: "EU"})
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-us", Country: "US", Continent: "NA"})
+
+	key, err := GenerateV3Key()
+	if err != nil {
+		t.Fatalf("GenerateV3Key: %v", err)
+	}
+	defer key.Zero()
+	onionAddr := key.OnionAddress
+
+	// RewriteResponseBodies=false: CSP must preserve clearnet sources alongside .onion,
+	// while HTML responses still get the same-origin HTTP-scheme shim injected.
+	store.SetOnionService(&pb.OnionServiceConfig{
+		Id:                    "spa-onion",
+		Enabled:               true,
+		OnionAddress:          onionAddr,
+		BaseDomain:            "example.com",
+		DomainAliases:         map[string]string{"media": "cdn.example.com"},
+		IncludeSubdomains:     true,
+		RewriteResponseBodies: false,
+		Sovereignty: &pb.EdgeSovereigntyPolicy{
+			Mode:      pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_DENY,
+			Countries: []string{"US"},
+		},
+	})
+
+	mgrEU, err := NewManager(ManagerConfig{
+		DataDir:       filepath.Join(t.TempDir(), "tor-shim-eu"),
+		NodeID:        "edge-eu",
+		ClusterSecret: []byte("secret-for-shim-test-eu-01234567"),
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatalf("NewManager(eu): %v", err)
+	}
+	defer mgrEU.Stop()
+
+	mgrUS, err := NewManager(ManagerConfig{
+		DataDir:       filepath.Join(t.TempDir(), "tor-shim-us"),
+		NodeID:        "edge-us",
+		ClusterSecret: []byte("secret-for-shim-test-us-01234567"),
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatalf("NewManager(us): %v", err)
+	}
+	defer mgrUS.Stop()
+
+	var upstreamHits int
+	var lastAcceptEnc, lastIfNoneMatch string
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		lastAcceptEnc = r.Header.Get("Accept-Encoding")
+		lastIfNoneMatch = r.Header.Get("If-None-Match")
+
+		switch r.URL.Path {
+		case "/app":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("ETag", `"html-v1"`)
+			w.Header().Set("Content-Security-Policy",
+				"default-src 'none'; script-src 'self'; connect-src 'self' https://fonts.gstatic.com https://photos.cdn.example.com https://cdn.example.com wss://live.example.com; img-src 'self' https://*.example.com https://photos.cdn.example.com https://photos.cdn.example.com; block-all-mixed-content; upgrade-insecure-requests")
+			body := `<!doctype html><html><HEAD lang="en"><script type="importmap" integrity="sha384-abc">{"imports":{}}</script><title>App</title></HEAD><body><img src="https://photos.cdn.example.com/p.jpg"></body></html>`
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			_, _ = io.WriteString(w, body)
+
+		case "/gzip-html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("ETag", `"gz-html-v1"`)
+			var gzBuf bytes.Buffer
+			gz := gzip.NewWriter(&gzBuf)
+			_, _ = gz.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"></head><body>ok</body></html>`))
+			_ = gz.Close()
+			w.Header().Set("Content-Length", strconv.Itoa(gzBuf.Len()))
+			_, _ = w.Write(gzBuf.Bytes())
+
+		case "/nonce-html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("ETag", `"nonce-v1"`)
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'nonce-AbCd1234+/=_-'")
+			_, _ = io.WriteString(w, `<html><head><title>N</title></head><body></body></html>`)
+
+		case "/bad-nonce-html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", `script-src 'nonce-bad"quote'`)
+			_, _ = io.WriteString(w, `<html><head></head><body></body></html>`)
+
+		case "/already-injected":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<html><head><script src="/.flaron/onion-http-shim.js"></script></head><body></body></html>`)
+
+		case "/fragment":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("ETag", `"frag-v1"`)
+			_, _ = io.WriteString(w, `<header>nav</header><section>partial</section>`)
+
+		case "/json":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"json-v1"`)
+			_, _ = io.WriteString(w, `{"html":"<head></head>"}`)
+
+		case "/not-found":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `<html><head></head><body>404</body></html>`)
+		}
+	})
+
+	hEU := mgrEU.OnionHandler(upstream)
+	hUS := mgrUS.OnionHandler(upstream)
+
+	// 1. Shim serving: GET, HEAD, 451 sovereignty, 404 unknown .onion.
+	reqShim := httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+onionHTTPShimPath, nil)
+	recShim := httptest.NewRecorder()
+	hEU.ServeHTTP(recShim, reqShim)
+	if recShim.Code != http.StatusOK {
+		t.Fatalf("GET shim status = %d, want 200", recShim.Code)
+	}
+	if upstreamHits != 0 {
+		t.Fatalf("shim GET should not hit upstream, hits=%d", upstreamHits)
+	}
+	if ct := recShim.Header().Get("Content-Type"); ct != "application/javascript; charset=utf-8" {
+		t.Fatalf("shim Content-Type = %q", ct)
+	}
+	if cc := recShim.Header().Get("Cache-Control"); cc != "public, max-age=300" {
+		t.Fatalf("shim Cache-Control = %q", cc)
+	}
+	if xcto := recShim.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
+		t.Fatalf("shim X-Content-Type-Options = %q", xcto)
+	}
+	if corp := recShim.Header().Get("Cross-Origin-Resource-Policy"); corp != "same-origin" {
+		t.Fatalf("shim CORP = %q", corp)
+	}
+	shimBody := recShim.Body.String()
+	for _, needle := range []string{"window.Request", "window.fetch", "XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon"} {
+		if !strings.Contains(shimBody, needle) {
+			t.Fatalf("shim JS missing %q", needle)
+		}
+	}
+
+	reqShimHead := httptest.NewRequest(http.MethodHead, "http://photos."+onionAddr+onionHTTPShimPath, nil)
+	recShimHead := httptest.NewRecorder()
+	hEU.ServeHTTP(recShimHead, reqShimHead)
+	if recShimHead.Code != http.StatusOK || recShimHead.Body.Len() != 0 {
+		t.Fatalf("HEAD shim = (code=%d, len=%d), want (200, 0)", recShimHead.Code, recShimHead.Body.Len())
+	}
+	if recShimHead.Header().Get("Content-Length") != strconv.Itoa(len(onionHTTPShimJS)) {
+		t.Fatalf("HEAD shim Content-Length = %q, want %d", recShimHead.Header().Get("Content-Length"), len(onionHTTPShimJS))
+	}
+
+	// Excluded PoP returns 451 even on shim path.
+	recShimUS := httptest.NewRecorder()
+	hUS.ServeHTTP(recShimUS, httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+onionHTTPShimPath, nil))
+	if recShimUS.Code != http.StatusUnavailableForLegalReasons {
+		t.Fatalf("excluded PoP GET shim status = %d, want 451", recShimUS.Code)
+	}
+
+	// Unknown .onion returns 404 on shim path.
+	recShim404 := httptest.NewRecorder()
+	hEU.ServeHTTP(recShim404, httptest.NewRequest(http.MethodGet, "http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion"+onionHTTPShimPath, nil))
+	if recShim404.Code != http.StatusNotFound {
+		t.Fatalf("unknown .onion GET shim status = %d, want 404", recShim404.Code)
+	}
+
+	// 2. Plain HTML: strips Accept-Encoding & If-None-Match on Accept: text/html,
+	//    injects shim after <HEAD lang="en">, preserves SRI importmap, removes ETag,
+	//    updates Content-Length, and CSP keeps BOTH .onion and clearnet sources (deduplicated).
+	reqApp := httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+"/app", nil)
+	reqApp.Header.Set("Accept", "text/html,application/xhtml+xml")
+	reqApp.Header.Set("Accept-Encoding", "br, gzip")
+	reqApp.Header.Set("If-None-Match", `"html-v1"`)
+	recApp := httptest.NewRecorder()
+	hEU.ServeHTTP(recApp, reqApp)
+	if lastAcceptEnc != "" || lastIfNoneMatch != "" {
+		t.Fatalf("expected Accept-Encoding & If-None-Match stripped for text/html, got ae=%q inm=%q", lastAcceptEnc, lastIfNoneMatch)
+	}
+	if etag := recApp.Header().Get("ETag"); etag != "" {
+		t.Fatalf("expected ETag deleted after HTML shim injection, got %q", etag)
+	}
+	wantAppBody := `<!doctype html><html><HEAD lang="en"><script src="/.flaron/onion-http-shim.js"></script><script type="importmap" integrity="sha384-abc">{"imports":{}}</script><title>App</title></HEAD><body><img src="https://photos.cdn.example.com/p.jpg"></body></html>`
+	if recApp.Body.String() != wantAppBody {
+		t.Fatalf("plain HTML shim injection mismatch:\ngot:  %s\nwant: %s", recApp.Body.String(), wantAppBody)
+	}
+	if cl := recApp.Header().Get("Content-Length"); cl != strconv.Itoa(len(wantAppBody)) {
+		t.Fatalf("plain HTML Content-Length = %q, want %d", cl, len(wantAppBody))
+	}
+
+	// CSP with RewriteResponseBodies=false: stripped directives + both .onion and clearnet sources, deduplicated.
+	csp := recApp.Header().Get("Content-Security-Policy")
+	wantCSP := "default-src 'none'; script-src 'self'; " +
+		"connect-src 'self' https://fonts.gstatic.com " +
+		"http://photos.cdn." + onionAddr + " https://photos.cdn.example.com " +
+		"http://media." + onionAddr + " https://cdn.example.com " +
+		"ws://live." + onionAddr + " wss://live.example.com; " +
+		"img-src 'self' http://*." + onionAddr + " https://*.example.com " +
+		"http://photos.cdn." + onionAddr + " https://photos.cdn.example.com"
+	if csp != wantCSP {
+		t.Fatalf("CSP (keepClearnetSources=true) mismatch:\ngot:  %q\nwant: %q", csp, wantCSP)
+	}
+
+	// 3. Gzip HTML: transparently decompressed, shim injected, Content-Encoding & ETag removed.
+	recGZ := httptest.NewRecorder()
+	hEU.ServeHTTP(recGZ, httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+"/gzip-html", nil))
+	if recGZ.Header().Get("Content-Encoding") != "" || recGZ.Header().Get("ETag") != "" {
+		t.Fatalf("gzip HTML should strip Content-Encoding & ETag, got ce=%q etag=%q", recGZ.Header().Get("Content-Encoding"), recGZ.Header().Get("ETag"))
+	}
+	wantGZBody := `<!doctype html><html><head><script src="/.flaron/onion-http-shim.js"></script><meta charset="utf-8"></head><body>ok</body></html>`
+	if recGZ.Body.String() != wantGZBody {
+		t.Fatalf("gzip HTML injection mismatch:\ngot:  %s\nwant: %s", recGZ.Body.String(), wantGZBody)
+	}
+	if cl := recGZ.Header().Get("Content-Length"); cl != strconv.Itoa(len(wantGZBody)) {
+		t.Fatalf("gzip HTML Content-Length = %q, want %d", cl, len(wantGZBody))
+	}
+
+	// 4. Nonce propagation from script-src (and rejection of invalid nonce chars).
+	recNonce := httptest.NewRecorder()
+	hEU.ServeHTTP(recNonce, httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+"/nonce-html", nil))
+	wantNonceBody := `<html><head><script src="/.flaron/onion-http-shim.js" nonce="AbCd1234+/=_-"></script><title>N</title></head><body></body></html>`
+	if recNonce.Body.String() != wantNonceBody {
+		t.Fatalf("nonce HTML mismatch:\ngot:  %s\nwant: %s", recNonce.Body.String(), wantNonceBody)
+	}
+	if recNonce.Header().Get("ETag") != "" {
+		t.Fatalf("expected ETag removed on nonce HTML injection")
+	}
+
+	recBadNonce := httptest.NewRecorder()
+	hEU.ServeHTTP(recBadNonce, httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+"/bad-nonce-html", nil))
+	wantBadNonceBody := `<html><head><script src="/.flaron/onion-http-shim.js"></script></head><body></body></html>`
+	if recBadNonce.Body.String() != wantBadNonceBody {
+		t.Fatalf("invalid nonce should be ignored:\ngot:  %s\nwant: %s", recBadNonce.Body.String(), wantBadNonceBody)
+	}
+
+	// 5. Idempotency: HTML already containing shim path is not double-injected.
+	recDup := httptest.NewRecorder()
+	hEU.ServeHTTP(recDup, httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+"/already-injected", nil))
+	if count := strings.Count(recDup.Body.String(), onionHTTPShimPath); count != 1 {
+		t.Fatalf("expected shim path once, got %d in %s", count, recDup.Body.String())
+	}
+
+	// 6. Non-HTML, HTML fragment without <head>, HEAD request, and 404 HTML are NOT injected.
+	recFrag := httptest.NewRecorder()
+	hEU.ServeHTTP(recFrag, httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+"/fragment", nil))
+	if recFrag.Body.String() != `<header>nav</header><section>partial</section>` {
+		t.Fatalf("HTML fragment should not be modified, got %s", recFrag.Body.String())
+	}
+	if recFrag.Header().Get("ETag") != `"frag-v1"` {
+		t.Fatalf("unmutated fragment should keep ETag, got %q", recFrag.Header().Get("ETag"))
+	}
+
+	recJSON := httptest.NewRecorder()
+	hEU.ServeHTTP(recJSON, httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+"/json", nil))
+	if recJSON.Body.String() != `{"html":"<head></head>"}` {
+		t.Fatalf("JSON must not be injected, got %s", recJSON.Body.String())
+	}
+	if recJSON.Header().Get("ETag") != `"json-v1"` {
+		t.Fatalf("unmutated JSON should keep ETag, got %q", recJSON.Header().Get("ETag"))
+	}
+
+	rec404 := httptest.NewRecorder()
+	hEU.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+"/not-found", nil))
+	if strings.Contains(rec404.Body.String(), onionHTTPShimPath) {
+		t.Fatalf("404 HTML should not be injected, got %s", rec404.Body.String())
+	}
+
+	recHead := httptest.NewRecorder()
+	hEU.ServeHTTP(recHead, httptest.NewRequest(http.MethodHead, "http://photos."+onionAddr+"/app", nil))
+	if recHead.Code != http.StatusOK || strings.Contains(recHead.Body.String(), onionHTTPShimPath) {
+		t.Fatalf("HEAD HTML should not inject shim, code=%d body=%q", recHead.Code, recHead.Body.String())
+	}
+
+	// 7. Direct rewriteCSPHeader comparison: RewriteResponseBodies=true (keepClearnetSources=false)
+	//    strictly replaces clearnet host tokens with .onion equivalents.
+	rw := newOnionRewriter(store.ListOnionServices()[0], "photos."+onionAddr, "photos.example.com")
+	rawCSP := "connect-src 'self' https://fonts.gstatic.com https://photos.cdn.example.com; upgrade-insecure-requests; block-all-mixed-content"
+	gotStrict := rw.rewriteCSPHeader(rawCSP, false)
+	wantStrict := "connect-src 'self' https://fonts.gstatic.com http://photos.cdn." + onionAddr
+	if gotStrict != wantStrict {
+		t.Fatalf("rewriteCSPHeader(keepClearnet=false) = %q, want %q", gotStrict, wantStrict)
+	}
+	gotKeep := rw.rewriteCSPHeader(rawCSP, true)
+	wantKeep := "connect-src 'self' https://fonts.gstatic.com http://photos.cdn." + onionAddr + " https://photos.cdn.example.com"
+	if gotKeep != wantKeep {
+		t.Fatalf("rewriteCSPHeader(keepClearnet=true) = %q, want %q", gotKeep, wantKeep)
+	}
+}
