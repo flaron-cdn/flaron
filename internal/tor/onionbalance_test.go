@@ -420,15 +420,15 @@ func startMockOBTorControlPort(t *testing.T, validAfter string) *mockOBControlSe
 							continue
 						}
 						fmt.Fprintf(c, "250-sr/previous=%s\r\n250 OK\r\n", base64.StdEncoding.EncodeToString(val[:]))
-					case line == "GETINFO ns/all":
+					case line == "GETINFO dir/status-vote/current/consensus-microdesc":
 						srv.mu.Lock()
 						body := srv.nsAllBody
 						srv.mu.Unlock()
 						if body == "" {
-							_, _ = io.WriteString(c, "250-ns/all=\r\n250 OK\r\n")
+							_, _ = io.WriteString(c, "250-dir/status-vote/current/consensus-microdesc=\r\n250 OK\r\n")
 							continue
 						}
-						fmt.Fprintf(c, "250+ns/all=\r\n%s\r\n.\r\n250 OK\r\n", dotStuffControlBody(body))
+						fmt.Fprintf(c, "250+dir/status-vote/current/consensus-microdesc=\r\n%s\r\n.\r\n250 OK\r\n", dotStuffControlBody(body))
 					case line == "GETINFO md/all":
 						srv.mdAllCount.Add(1)
 						srv.mu.Lock()
