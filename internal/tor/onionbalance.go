@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -353,21 +354,149 @@ func DeriveSubcredential(masterPub, blindedPub [ed25519.PublicKeySize]byte) [32]
 	return out
 }
 
+// TPTarget pairs an active Tor v3 HSDir time period with the Shared Random
+// Value (SRV) used to compute that period's responsible HSDir hash ring.
+type TPTarget struct {
+	PeriodNum uint64
+	SRV       [32]byte
+	HasSRV    bool
+}
+
+func timePeriodForTime(t time.Time) uint64 {
+	minutes := t.UTC().Unix() / 60
+	if minutes <= int64(timePeriodRotationOffsetMin) {
+		return 0
+	}
+	return uint64(minutes-int64(timePeriodRotationOffsetMin)) / DefaultTimePeriodLength
+}
+
 // ActiveTimePeriods computes the active HSDir time period numbers for validAfter
 // (periodLen = 1440 min, rotation offset = 720 min / 12:00 UTC).
 // During the 00:00–12:00 UTC overlap window, returns [curTP, curTP+1]; during
 // 12:00–24:00 UTC, returns [curTP].
 func ActiveTimePeriods(validAfter time.Time) []uint64 {
 	utc := validAfter.UTC()
-	minutes := utc.Unix() / 60
-	var curTP uint64
-	if minutes > int64(timePeriodRotationOffsetMin) {
-		curTP = uint64(minutes-int64(timePeriodRotationOffsetMin)) / DefaultTimePeriodLength
-	}
+	curTP := timePeriodForTime(utc)
 	if utc.Hour() < 12 {
 		return []uint64{curTP, curTP + 1}
 	}
 	return []uint64{curTP}
+}
+
+// ActiveTimePeriodTargets returns the active time period + SRV targets for
+// validAfter per rend-spec-v3 §2.2.1:
+//   - 00:00–11:59 UTC (overlap): {curTP, prevSRV} and {curTP+1, curSRV}
+//   - 12:00–13:59 UTC (post-rotation grace): {curTP, curSRV} and {curTP-1, prevSRV} (when hasPrev)
+//   - 14:00–23:59 UTC (steady-state): {curTP, curSRV}
+func ActiveTimePeriodTargets(validAfter time.Time, curSRV, prevSRV [32]byte, hasCur, hasPrev bool) []TPTarget {
+	utc := validAfter.UTC()
+	curTP := timePeriodForTime(utc)
+	if utc.Hour() < 12 {
+		return []TPTarget{
+			{PeriodNum: curTP, SRV: prevSRV, HasSRV: hasPrev},
+			{PeriodNum: curTP + 1, SRV: curSRV, HasSRV: hasCur},
+		}
+	}
+	targets := []TPTarget{
+		{PeriodNum: curTP, SRV: curSRV, HasSRV: hasCur},
+	}
+	if utc.Hour() < 14 && hasPrev && curTP > 0 {
+		targets = append(targets, TPTarget{
+			PeriodNum: curTP - 1,
+			SRV:       prevSRV,
+			HasSRV:    true,
+		})
+	}
+	return targets
+}
+
+// ComputeResponsibleHSDirs computes the responsible Tor v3 HSDir fingerprints
+// for (blindedPub, srv, periodNum, periodLen) per rend-spec-v3 §2.2.3 and
+// Tor's hs_common.c:
+//   - nodeIdx = SHA3-256("node-idx" || node.Ed25519ID || srv || BE64(periodNum) || BE64(periodLen))
+//   - hsIdx   = SHA3-256("store-at-idx" || blindedPub || BE64(replica) || BE64(periodLen) || BE64(periodNum))
+func ComputeResponsibleHSDirs(hsdirs []HSDirNode, blindedPub, srv [32]byte, periodNum, periodLen uint64, nReplicas, spreadStore int) []string {
+	if len(hsdirs) == 0 {
+		return nil
+	}
+	if periodLen == 0 {
+		periodLen = DefaultTimePeriodLength
+	}
+	if nReplicas <= 0 {
+		nReplicas = 2
+	}
+	if spreadStore <= 0 {
+		spreadStore = 4
+	}
+
+	type ringEntry struct {
+		fp  string
+		idx [32]byte
+	}
+	ring := make([]ringEntry, 0, len(hsdirs))
+	var tail [16]byte
+	binary.BigEndian.PutUint64(tail[0:8], periodNum)
+	binary.BigEndian.PutUint64(tail[8:16], periodLen)
+
+	for _, node := range hsdirs {
+		fp := normalizeHexFingerprint(node.Fingerprint)
+		if fp == "" {
+			continue
+		}
+		h := sha3.New256()
+		_, _ = h.Write([]byte("node-idx"))
+		_, _ = h.Write(node.Ed25519ID[:])
+		_, _ = h.Write(srv[:])
+		_, _ = h.Write(tail[:])
+		var idx [32]byte
+		copy(idx[:], h.Sum(nil))
+		ring = append(ring, ringEntry{fp: fp, idx: idx})
+	}
+	if len(ring) == 0 {
+		return nil
+	}
+
+	sort.Slice(ring, func(i, j int) bool {
+		if cmp := bytes.Compare(ring[i].idx[:], ring[j].idx[:]); cmp != 0 {
+			return cmp < 0
+		}
+		return ring[i].fp < ring[j].fp
+	})
+
+	selected := make([]string, 0, nReplicas*spreadStore)
+	seen := make(map[string]struct{}, nReplicas*spreadStore)
+	var hsTail [24]byte
+	binary.BigEndian.PutUint64(hsTail[8:16], periodLen)
+	binary.BigEndian.PutUint64(hsTail[16:24], periodNum)
+
+	for replica := uint64(1); replica <= uint64(nReplicas); replica++ {
+		binary.BigEndian.PutUint64(hsTail[0:8], replica)
+		h := sha3.New256()
+		_, _ = h.Write([]byte("store-at-idx"))
+		_, _ = h.Write(blindedPub[:])
+		_, _ = h.Write(hsTail[:])
+		var hsIdx [32]byte
+		copy(hsIdx[:], h.Sum(nil))
+
+		start := sort.Search(len(ring), func(i int) bool {
+			return bytes.Compare(ring[i].idx[:], hsIdx[:]) >= 0
+		})
+		if start == len(ring) {
+			start = 0
+		}
+
+		added := 0
+		for step := 0; step < len(ring) && added < spreadStore; step++ {
+			entry := ring[(start+step)%len(ring)]
+			if _, dup := seen[entry.fp]; dup {
+				continue
+			}
+			seen[entry.fp] = struct{}{}
+			selected = append(selected, entry.fp)
+			added++
+		}
+	}
+	return selected
 }
 
 // --- Tor Ed25519 Certificates (cert-spec.txt §2.1) ---
