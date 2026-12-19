@@ -617,6 +617,24 @@ func (c *ControlClient) sendRawLocked(ctx context.Context, rawPayload string) ([
 		sep := line[3]
 		body := line[4:]
 
+		// Skip unsolicited asynchronous 650 events (single-line, continuation,
+		// or dot-terminated multi-line blocks) so concurrent ControlPort events
+		// never abort synchronous command replies.
+		if code == 650 {
+			if sep == '+' {
+				for {
+					dataLine, derr := c.reader.ReadString('\n')
+					if derr != nil {
+						return nil, derr
+					}
+					if strings.TrimRight(dataLine, "\r\n") == "." {
+						break
+					}
+				}
+			}
+			continue
+		}
+
 		switch sep {
 		case '-':
 			out = append(out, body)

@@ -626,11 +626,13 @@ func (m *Manager) Reconcile(ctx context.Context) {
 	desiredOB := make(map[string]*pb.OnionServiceConfig)
 
 	// 4b. Sync <dataDir>/ob_config for OnionBalance v3 backends on this node.
-	obConfigChanged, obConfigErr := m.syncOBConfig(services)
+	obConfigChanged, obActiveCount, obConfigErr := m.syncOBConfig(services)
 	if obConfigErr != nil {
 		m.logger.Warn("tor: sync ob_config failed", "err", obConfigErr)
 	} else if obConfigChanged && pingErr == nil && localOBAddr != "" {
-		if err := m.control.SignalReload(ctx); err != nil {
+		if obActiveCount == 0 {
+			m.logger.Warn("tor: skipping SIGNAL HUP for empty ob_config to avoid upstream Tor SIGSEGV", "path", m.OBConfigPath())
+		} else if err := m.control.SignalReload(ctx); err != nil {
 			m.logger.Warn("tor: SIGNAL HUP after ob_config update failed", "err", err)
 		}
 	}
@@ -760,9 +762,9 @@ func (m *Manager) OBConfigPath() string {
 	return filepath.Join(m.dataDir, "ob_config")
 }
 
-func (m *Manager) syncOBConfig(services []*pb.OnionServiceConfig) (changed bool, err error) {
+func (m *Manager) syncOBConfig(services []*pb.OnionServiceConfig) (changed bool, activeCount int, err error) {
 	if strings.TrimSpace(m.dataDir) == "" {
-		return false, nil
+		return false, 0, nil
 	}
 	addrSet := make(map[string]struct{})
 	for _, svc := range services {
@@ -803,19 +805,19 @@ func (m *Manager) syncOBConfig(services []*pb.OnionServiceConfig) (changed bool,
 	cfgPath := m.OBConfigPath()
 	existing, readErr := os.ReadFile(cfgPath)
 	if readErr == nil && bytes.Equal(existing, desiredBytes) {
-		return false, nil
+		return false, len(addrs), nil
 	}
 	if errors.Is(readErr, os.ErrNotExist) && len(addrs) == 0 {
 		// No OB services assigned to this node and no existing file to clear.
-		return false, nil
+		return false, 0, nil
 	}
 
 	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
-		return false, err
+		return false, len(addrs), err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(cfgPath), ".tmp-ob-config-*")
 	if err != nil {
-		return false, err
+		return false, len(addrs), err
 	}
 	tmpName := tmp.Name()
 	cleanup := true
@@ -826,22 +828,22 @@ func (m *Manager) syncOBConfig(services []*pb.OnionServiceConfig) (changed bool,
 		}
 	}()
 	if err := tmp.Chmod(0o644); err != nil {
-		return false, err
+		return false, len(addrs), err
 	}
 	if _, err := tmp.Write(desiredBytes); err != nil {
-		return false, err
+		return false, len(addrs), err
 	}
 	if err := tmp.Sync(); err != nil {
-		return false, err
+		return false, len(addrs), err
 	}
 	if err := tmp.Close(); err != nil {
-		return false, err
+		return false, len(addrs), err
 	}
 	if err := os.Rename(tmpName, cfgPath); err != nil {
-		return false, err
+		return false, len(addrs), err
 	}
 	cleanup = false
-	return true, nil
+	return true, len(addrs), nil
 }
 
 func (m *Manager) reconcileOnionBalanceService(ctx context.Context, svc *pb.OnionServiceConfig, localOBAddr string, localSingleOnion bool) {

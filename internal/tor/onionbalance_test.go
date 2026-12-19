@@ -672,7 +672,8 @@ func TestOnionBalance_Manager_OBConfig_HUP_AndEndToEndPublish(t *testing.T) {
 		t.Fatalf("expected no extra SIGNAL HUP when ob_config unchanged, got %d", ctrlSrv.hupCount.Load())
 	}
 
-	// 3. Sovereignty flip denying DE -> removes MasterOnionAddress from ob_config, triggers SIGNAL HUP, scrubs key!
+	// 3. Sovereignty flip denying DE -> removes MasterOnionAddress from ob_config,
+	//    skips SIGNAL HUP when ob_config has 0 addresses (Tor SIGSEGV guard), and scrubs key!
 	svcDeniedDE := &pb.OnionServiceConfig{
 		Id:                  "ob-svc",
 		Enabled:             true,
@@ -696,13 +697,107 @@ func TestOnionBalance_Manager_OBConfig_HUP_AndEndToEndPublish(t *testing.T) {
 	if strings.Contains(string(obCfgAfter), masterKey.OnionAddress) {
 		t.Fatalf("excluded node ob_config must not contain master address, got:\n%s", string(obCfgAfter))
 	}
-	if ctrlSrv.hupCount.Load() != 2 {
-		t.Fatalf("expected 2nd SIGNAL HUP after sovereignty exclusion, got %d", ctrlSrv.hupCount.Load())
+	if ctrlSrv.hupCount.Load() != 1 {
+		t.Fatalf("expected SIGNAL HUP skipped when ob_config becomes empty (0 addresses), got count=%d", ctrlSrv.hupCount.Load())
 	}
 	if mgr.HasKey("ob-svc") {
 		t.Fatal("expected master key scrubbed from excluded DE node")
 	}
 	if stAfter := mgr.Status(); len(stAfter.ActiveServices) != 0 {
 		t.Fatalf("expected 0 active services after exclusion, got %+v", stAfter.ActiveServices)
+	}
+}
+
+func TestControlClient_SkipsAsync650EventsDuringSyncCommandsAndHSFetch(t *testing.T) {
+	ctx := context.Background()
+
+	targetKey, err := GenerateV3Key()
+	if err != nil {
+		t.Fatalf("GenerateV3Key(target): %v", err)
+	}
+	defer targetKey.Zero()
+	otherKey, err := GenerateV3Key()
+	if err != nil {
+		t.Fatalf("GenerateV3Key(other): %v", err)
+	}
+	defer otherKey.Zero()
+
+	targetDesc, err := BuildMasterV3Descriptor(targetKey, 20801, DefaultTimePeriodLength, 42, []IntroPoint{
+		makeSyntheticIntroPoint(t, "edge-ams", 7),
+	}, true)
+	if err != nil {
+		t.Fatalf("BuildMasterV3Descriptor: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					line = strings.TrimRight(line, "\r\n")
+					switch {
+					case strings.HasPrefix(line, "PROTOCOLINFO"):
+						_, _ = io.WriteString(c, "250-PROTOCOLINFO 1\r\n250-AUTH METHODS=NULL\r\n250 OK\r\n")
+					case strings.HasPrefix(line, "AUTHENTICATE"):
+						_, _ = io.WriteString(c, "250 OK\r\n")
+					case line == "GETINFO version":
+						// Emit unsolicited 650 single-line and multi-line events right before 250 reply.
+						fmt.Fprintf(c, "650 HS_DESC REQUESTED %s NO_AUTH $OTHER~hsdir\r\n", otherKey.ServiceID())
+						fmt.Fprintf(c, "650+HS_DESC_CONTENT %s otherdesc $OTHER~hsdir\r\nnoise-line-1\r\n..escaped-dot\r\n.\r\n650 OK\r\n", otherKey.ServiceID())
+						_, _ = io.WriteString(c, "250-version=0.4.9.11\r\n250 OK\r\n")
+					case strings.HasPrefix(line, "SETEVENTS "):
+						fmt.Fprintf(c, "650 HS_DESC REQUESTED %s NO_AUTH $OTHER~hsdir\r\n", otherKey.ServiceID())
+						_, _ = io.WriteString(c, "250 OK\r\n")
+					case strings.HasPrefix(line, "HSFETCH "):
+						target := strings.TrimSpace(strings.TrimPrefix(line, "HSFETCH "))
+						// Simulate sibling concurrent fetch emitting 650 single-line & multi-line events BEFORE 250 OK.
+						fmt.Fprintf(c, "650 HS_DESC REQUESTED %s NO_AUTH $OTHER~hsdir\r\n", otherKey.ServiceID())
+						fmt.Fprintf(c, "650+HS_DESC_CONTENT %s otherdesc $OTHER~hsdir\r\nother-body\r\n.\r\n650 OK\r\n", otherKey.ServiceID())
+						_, _ = io.WriteString(c, "250 OK\r\n")
+						fmt.Fprintf(c, "650 HS_DESC RECEIVED %s NO_AUTH $TARGET~hsdir\r\n", target)
+						fmt.Fprintf(c, "650+HS_DESC_CONTENT %s descid $TARGET~hsdir\r\n%s\r\n.\r\n650 OK\r\n", target, dotStuffControlBody(targetDesc))
+					default:
+						_, _ = io.WriteString(c, "510 Unrecognized\r\n")
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	cc := NewControlClient(ControlConfig{Addr: ln.Addr().String()})
+	defer cc.Close()
+
+	// 1. Shared connection synchronous command skips unsolicited 650 single-line + multi-line events.
+	ver, err := cc.GetVersion(ctx)
+	if err != nil || ver != "0.4.9.11" {
+		t.Fatalf("GetVersion with interleaved 650 = (%q, %v), want 0.4.9.11", ver, err)
+	}
+
+	// 2. Ephemeral FetchDescriptor skips interleaved 650 events before 250 OK and parses target descriptor.
+	gotDesc, err := cc.FetchDescriptor(ctx, targetKey.OnionAddress)
+	if err != nil {
+		t.Fatalf("FetchDescriptor with interleaved 650 failed: %v", err)
+	}
+	parsed, err := ParseAndDecryptV3Descriptor(gotDesc, targetKey.OnionAddress)
+	if err != nil {
+		t.Fatalf("ParseAndDecryptV3Descriptor: %v", err)
+	}
+	if len(parsed.IntroPoints) != 1 || parsed.RevisionCounter != 42 {
+		t.Fatalf("unexpected parsed descriptor: intros=%d rev=%d", len(parsed.IntroPoints), parsed.RevisionCounter)
 	}
 }
