@@ -360,17 +360,28 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 		// Classify request (exemptions & hard drops).
 		class := Classify(r, cfg)
 
-		// Apply Tor exit-node policies (block / allow / challenge / rate_limit).
-		_, isTorExit, _ := torProvenance(r)
-		if isTorExit {
-			switch strings.ToLower(strings.TrimSpace(cfg.TorExitPolicy)) {
+		// Apply Tor visitor policies (clearnet Tor exit nodes and .onion hidden services).
+		isTor, isTorExit, isOnion := torProvenance(r)
+		torPolicy := strings.ToLower(strings.TrimSpace(cfg.TorExitPolicy))
+		if isTor {
+			switch torPolicy {
 			case TorPolicyBlock:
-				class.Drop = true
-				class.DropReason = "tor_exit_block"
+				// Never block .onion visitors when an operator blocks clearnet Tor exits.
+				if isTorExit {
+					class.Drop = true
+					class.DropReason = "tor_exit_block"
+				}
 			case TorPolicyAllow:
 				class.ExemptPoW = true
 				if class.ExemptReason == "" {
-					class.ExemptReason = "tor_exit_allow"
+					if isOnion {
+						class.ExemptReason = "tor_onion_allow"
+					} else {
+						class.ExemptReason = "tor_exit_allow"
+					}
+				}
+				if cfg.TorRateLimitRPM <= 0 {
+					class.ExemptRateLimit = true
 				}
 			case TorPolicyChallenge:
 				secState.forcePoW = true
@@ -414,21 +425,31 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		// Dedicated Tor exit per-IP RPM cap when configured (tor_rate_limit_rpm > 0).
-		if isTorExit && !class.ExemptRateLimit && cfg.TorRateLimitRPM > 0 && cfg.TorExitPolicy != TorPolicyBlock {
-			if !s.allowTorRPM(cfgDomain, clientIP, cfg.TorRateLimitRPM) {
-				s.recordDecisionWithAnalytics(r, host, "rate_limit", "tor_exit_rpm", "")
+		// Dedicated Tor RPM cap when configured (tor_rate_limit_rpm > 0).
+		// Overrides generic per-IP rate limiting so shared exit IPs and loopback
+		// .onion visitors are governed cleanly by the Tor cap instead of stacking.
+		skipGenericRL := false
+		if isTor && !class.ExemptRateLimit && cfg.TorRateLimitRPM > 0 && !(isTorExit && torPolicy == TorPolicyBlock) {
+			skipGenericRL = true
+			torKey := clientIP
+			rlReason := "tor_exit_rpm"
+			if isOnion {
+				torKey = "onion"
+				rlReason = "tor_onion_rpm"
+			}
+			if !s.allowTorRPM(cfgDomain, torKey, cfg.TorRateLimitRPM) {
+				s.recordDecisionWithAnalytics(r, host, "rate_limit", rlReason, "")
 				if cfg.EffectiveMode() == ModeEnforce {
 					s.serveRateLimit(w, r, cfg, 60)
 					return
 				}
-				s.logger.Info("shield monitor: would rate limit Tor exit request",
-					"domain", host, "ip", clientIP, "rpm", cfg.TorRateLimitRPM)
+				s.logger.Info("shield monitor: would rate limit Tor request",
+					"domain", host, "ip", clientIP, "tor_key", torKey, "rpm", cfg.TorRateLimitRPM)
 			}
 		}
 
 		// Global + tiered + per-entity (node or cluster-coordinated) unauthenticated rate limit.
-		if !class.ExemptRateLimit && cfg.RateLimit.Enabled {
+		if !skipGenericRL && !class.ExemptRateLimit && cfg.RateLimit.Enabled {
 			allowed, reason, retryAfter := s.limiter.AllowWithContext(RateLimitRequest{
 				Domain:            cfgDomain,
 				ClientIP:          clientIP,
