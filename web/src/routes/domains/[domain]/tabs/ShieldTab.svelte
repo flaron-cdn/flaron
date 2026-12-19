@@ -101,7 +101,7 @@
 	let powHeadlessAction = $state<'log' | 'bump_pow' | 'strict_ratelimit' | 'drop'>('log');
 	let powHeadlessPowBonus = $state(4);
 
-	// Tor Browser & Exit-Node Visitors
+	// Tor Browser & Onion Visitors
 	let torExitPolicy = $state<TorExitPolicy>('');
 	let torRfpTolerance = $state(false);
 	let torPowDifficulty = $state(0);
@@ -193,31 +193,32 @@
 		{
 			value: '',
 			label: 'Inherit Default Shield Policy',
-			description: 'Apply normal Shield PoW and rate-limit rules to Tor exit nodes'
+			description: 'Apply normal Shield Browser Check and rate-limit rules to Tor exit and .onion visitors'
 		},
 		{
 			value: 'allow',
-			label: 'Allow — Bypass PoW & Keep Rate Limits',
+			label: 'Allow (Skip PoW)',
 			badge: 'allow',
-			description: 'Let Tor visitors skip Proof-of-Work while enforcing rate limits and AI-scraper blocks'
+			description:
+				'Skip Browser Checks and generic per-IP rate limits for Tor exit and .onion visitors (optional Tor Rate Limit still applies)'
 		},
 		{
 			value: 'challenge',
 			label: 'Challenge — Proof-of-Work',
 			badge: 'challenge',
-			description: 'Require Browser Check (PoW) for Tor exit traffic with optional custom difficulty'
+			description: 'Require Browser Check (PoW) for Tor exit and .onion visitors with optional custom difficulty'
 		},
 		{
 			value: 'rate_limit',
 			label: 'Dedicated Rate Limit',
 			badge: 'rate_limit',
-			description: 'Apply a dedicated per-exit-IP requests-per-minute budget without PoW'
+			description: 'Apply a dedicated Tor requests-per-minute cap (per exit IP, or shared for .onion) without PoW'
 		},
 		{
 			value: 'block',
 			label: 'Block Tor Exit Nodes',
 			badge: 'block',
-			description: 'Deny traffic arriving from known Tor exit IP addresses (403)'
+			description: 'Deny traffic arriving from known clearnet Tor exit IPs (403); does not block .onion visitors'
 		}
 	];
 
@@ -1754,10 +1755,10 @@
 			</div>
 		</CollapsibleSection>
 
-		<!-- Accordion 6: Tor Browser & Exit-Node Visitors -->
+		<!-- Accordion 6: Tor Browser & Onion Visitors -->
 		<CollapsibleSection
-			title="Tor Browser &amp; Exit-Node Visitors"
-			subtitle="Tailor Bot Shield treatment for Tor exit traffic and prevent false-positive headless penalties from Tor Browser's ResistFingerprinting."
+			title="Tor Browser &amp; Onion Visitors"
+			subtitle="Tailor Bot Shield treatment for Tor exit and .onion traffic, and prevent false-positive headless penalties from Tor Browser's ResistFingerprinting."
 			summary={torSummary}
 			summaryTone={torSummaryTone}
 			disabled={!enabled}
@@ -1766,7 +1767,7 @@
 			<div class="space-y-4">
 				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 					<div>
-						<label class="label text-xs" for="tor-exit-policy">Tor Exit Policy</label>
+						<label class="label text-xs" for="tor-exit-policy">Tor Visitor Policy</label>
 						<FilterableSelect
 							id="tor-exit-policy"
 							value={torExitPolicy}
@@ -1775,7 +1776,7 @@
 							onchange={(v) => (torExitPolicy = (v as TorExitPolicy) || '')}
 						/>
 						<p class="field-hint">
-							Controls how requests arriving from known Tor exit IP addresses are handled.
+							Allow (Skip PoW) skips Browser Checks and generic per-IP rate limits for both Tor exit nodes and <code class="font-mono">.onion</code> visitors (Block applies to clearnet Tor exits only).
 						</p>
 					</div>
 
@@ -1811,14 +1812,14 @@
 									bind:value={torPowDifficulty}
 								/>
 								<p class="field-hint">
-									Overrides Browser Check difficulty (1–32 bits) specifically for Tor exit visitors.
+									Overrides Browser Check difficulty (1–32 bits) for Tor exit and <code class="font-mono">.onion</code> visitors.
 								</p>
 							</div>
 						{/if}
 
 						<div>
 							<label class="label text-xs" for="tor-rl-rpm">
-								Tor Rate Limit (req/min, 0 = inherit site limit)
+								Tor Rate Limit (req/min, 0 = off / inherit)
 							</label>
 							<input
 								id="tor-rl-rpm"
@@ -1829,7 +1830,7 @@
 								bind:value={torRateLimitRpm}
 							/>
 							<p class="field-hint">
-								Dedicated per-exit-IP requests-per-minute cap for Tor exit traffic.
+								Applies per exit IP for Tor exits, or as a dedicated Tor cap for <code class="font-mono">.onion</code> visitors.
 							</p>
 						</div>
 					</div>
