@@ -6359,6 +6359,8 @@ type OnionServiceConfig struct {
 	UpdatedAt              *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
 	Sovereignty            *EdgeSovereigntyPolicy `protobuf:"bytes,13,opt,name=sovereignty,proto3" json:"sovereignty,omitempty"`
 	SovereigntyGroupId     string                 `protobuf:"bytes,14,opt,name=sovereignty_group_id,json=sovereigntyGroupId,proto3" json:"sovereignty_group_id,omitempty"`
+	OnionbalanceEnabled    bool                   `protobuf:"varint,15,opt,name=onionbalance_enabled,json=onionbalanceEnabled,proto3" json:"onionbalance_enabled,omitempty"`
+	OnionbalanceNodes      []string               `protobuf:"bytes,16,rep,name=onionbalance_nodes,json=onionbalanceNodes,proto3" json:"onionbalance_nodes,omitempty"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
@@ -6489,6 +6491,20 @@ func (x *OnionServiceConfig) GetSovereigntyGroupId() string {
 		return x.SovereigntyGroupId
 	}
 	return ""
+}
+
+func (x *OnionServiceConfig) GetOnionbalanceEnabled() bool {
+	if x != nil {
+		return x.OnionbalanceEnabled
+	}
+	return false
+}
+
+func (x *OnionServiceConfig) GetOnionbalanceNodes() []string {
+	if x != nil {
+		return x.OnionbalanceNodes
+	}
+	return nil
 }
 
 type AuroraCondition struct {
@@ -9943,7 +9959,7 @@ const file_config_proto_rawDesc = "" +
 	"\adns_rrl\x18\x19 \x01(\v2\x14.flaron.DNSRRLConfigR\x06dnsRrl\x12N\n" +
 	"\x13default_sovereignty\x18\x1a \x01(\v2\x1d.flaron.EdgeSovereigntyPolicyR\x12defaultSovereignty\x12C\n" +
 	"\x15tor_exit_list_enabled\x18\x1b \x01(\x0e2\x10.flaron.TriStateR\x12torExitListEnabled\x12)\n" +
-	"\x11tor_exit_list_url\x18\x1c \x01(\tR\x0etorExitListUrl\"\xdb\x05\n" +
+	"\x11tor_exit_list_url\x18\x1c \x01(\tR\x0etorExitListUrl\"\xbd\x06\n" +
 	"\x12OnionServiceConfig\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x18\n" +
@@ -9963,7 +9979,9 @@ const file_config_proto_rawDesc = "" +
 	"\n" +
 	"updated_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12?\n" +
 	"\vsovereignty\x18\r \x01(\v2\x1d.flaron.EdgeSovereigntyPolicyR\vsovereignty\x120\n" +
-	"\x14sovereignty_group_id\x18\x0e \x01(\tR\x12sovereigntyGroupId\x1a@\n" +
+	"\x14sovereignty_group_id\x18\x0e \x01(\tR\x12sovereigntyGroupId\x121\n" +
+	"\x14onionbalance_enabled\x18\x0f \x01(\bR\x13onionbalanceEnabled\x12-\n" +
+	"\x12onionbalance_nodes\x18\x10 \x03(\tR\x11onionbalanceNodes\x1a@\n" +
 	"\x12DomainAliasesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"q\n" +

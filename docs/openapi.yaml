@@ -2182,6 +2182,15 @@ components:
         force_empty_fleet:
           type: boolean
           writeOnly: true
+        onionbalance_enabled:
+          type: boolean
+          description: Enable native pure-Go OnionBalance v3 active-active multi-edge balancing.
+        onionbalance_nodes:
+          type: array
+          maxItems: 10
+          items:
+            type: string
+          description: Optional explicit list of up to 10 compliant eligible edge node IDs to act as OnionBalance v3 backends. Empty auto-selects the top 4 compliant eligible nodes.
     OnionServiceDTO:
       type: object
       properties:
@@ -2211,6 +2220,17 @@ components:
           type: boolean
         active_node_id:
           type: string
+        onionbalance_enabled:
+          type: boolean
+        onionbalance_nodes:
+          type: array
+          items:
+            type: string
+        effective_backend_nodes:
+          type: array
+          items:
+            type: string
+          description: Resolved compliant eligible backend node IDs currently serving this OnionBalance v3 service.
         sovereignty:
           "$ref": "#/components/schemas/EdgeSovereigntyPolicy"
         sovereignty_group_id:
@@ -2223,6 +2243,44 @@ components:
         updated_at:
           type: string
           format: date-time
+    TorOnionBalanceBackendStatus:
+      type: object
+      properties:
+        node_id:
+          type: string
+        backend_address:
+          type: string
+        healthy:
+          type: boolean
+        intro_points:
+          type: integer
+        last_fetched_at:
+          type: string
+          format: date-time
+        error:
+          type: string
+    TorOnionBalanceStatus:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum:
+            - onionbalance
+        coordinator_node_id:
+          type: string
+        backend_count:
+          type: integer
+        healthy_backends:
+          type: integer
+        intro_point_count:
+          type: integer
+        last_published_at:
+          type: string
+          format: date-time
+        backends:
+          type: array
+          items:
+            "$ref": "#/components/schemas/TorOnionBalanceBackendStatus"
     TorServiceStatus:
       type: object
       properties:
@@ -2234,6 +2292,8 @@ components:
           type: boolean
         error:
           type: string
+        onionbalance:
+          "$ref": "#/components/schemas/TorOnionBalanceStatus"
     TorNodeStatus:
       type: object
       properties:
@@ -2247,6 +2307,8 @@ components:
           type: string
         single_onion_mode:
           type: boolean
+        ob_backend_address:
+          type: string
         active_services:
           type: array
           items:

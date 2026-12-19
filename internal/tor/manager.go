@@ -10,8 +10,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,9 +27,15 @@ const (
 	InternalKeysPrefix = "/internal/tor/keys/"
 	InternalStatusPath = "/internal/tor/status"
 
+	// DefaultOBDir is the default Tor HiddenServiceDir for the OnionBalance backend instance.
+	DefaultOBDir = "/var/lib/tor/flaron-ob-backend"
+
 	defaultReconcileInterval = 30 * time.Second
 	defaultPeerHTTPTimeout   = 10 * time.Second
 	defaultKeyStagingTTL     = 30 * time.Second
+	defaultOBPublishInterval = 5 * time.Minute
+	defaultOBRetryInterval   = 30 * time.Second
+	defaultOBMaxBackends     = 4
 )
 
 // PeerNode describes a remote cluster edge node reachable over mTLS (:4648).
@@ -41,12 +49,49 @@ type PeerResolver interface {
 	ListPeers() []PeerNode
 }
 
+// OnionBalanceBackendStatus reports fetch/decryption health of a single
+// OnionBalance backend node contributing introduction points.
+type OnionBalanceBackendStatus struct {
+	NodeID         string `json:"node_id"`
+	BackendAddress string `json:"backend_address,omitempty"`
+	Healthy        bool   `json:"healthy"`
+	IntroPoints    int    `json:"intro_points"`
+	LastFetchedAt  string `json:"last_fetched_at,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
+// OnionBalanceStatus reports live OnionBalance v3 coordinator status for a service.
+type OnionBalanceStatus struct {
+	Mode              string                      `json:"mode"`
+	CoordinatorNodeID string                      `json:"coordinator_node_id"`
+	BackendCount      int                         `json:"backend_count"`
+	HealthyBackends   int                         `json:"healthy_backends"`
+	IntroPointCount   int                         `json:"intro_point_count"`
+	LastPublishedAt   string                      `json:"last_published_at,omitempty"`
+	Backends          []OnionBalanceBackendStatus `json:"backends"`
+}
+
+func (s *OnionBalanceStatus) clone() *OnionBalanceStatus {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if len(s.Backends) > 0 {
+		cp.Backends = make([]OnionBalanceBackendStatus, len(s.Backends))
+		copy(cp.Backends, s.Backends)
+	} else {
+		cp.Backends = []OnionBalanceBackendStatus{}
+	}
+	return &cp
+}
+
 // ActiveServiceStatus reports runtime status of a single onion service on a node.
 type ActiveServiceStatus struct {
-	ID           string `json:"id"`
-	OnionAddress string `json:"onion_address"`
-	Active       bool   `json:"active"`
-	Error        string `json:"error,omitempty"`
+	ID           string              `json:"id"`
+	OnionAddress string              `json:"onion_address"`
+	Active       bool                `json:"active"`
+	Error        string              `json:"error,omitempty"`
+	OnionBalance *OnionBalanceStatus `json:"onionbalance,omitempty"`
 }
 
 // NodeStatus reports a single edge node's Tor daemon & exit-list status,
@@ -57,6 +102,7 @@ type NodeStatus struct {
 	Connected         bool                  `json:"connected"`
 	TorVersion        string                `json:"tor_version,omitempty"`
 	SingleOnionMode   bool                  `json:"single_onion_mode"`
+	OBBackendAddress  string                `json:"ob_backend_address,omitempty"`
 	ActiveServices    []ActiveServiceStatus `json:"active_services"`
 	ExitListCount     int                   `json:"exit_list_count"`
 	ExitListUpdatedAt string                `json:"exit_list_updated_at,omitempty"`
@@ -66,6 +112,7 @@ type NodeStatus struct {
 // ManagerConfig configures the Tor Manager.
 type ManagerConfig struct {
 	DataDir           string // e.g. "<dataDir>/tor"
+	OBDir             string // Tor HiddenServiceDir for OB backend (default /var/lib/tor/flaron-ob-backend)
 	NodeID            string
 	ClusterSecret     []byte
 	Store             *config.Store
@@ -85,29 +132,46 @@ type runningOnion struct {
 	keyVersion   uint64
 }
 
+type obPublishState struct {
+	configSig     string
+	lastPublished time.Time
+	lastAttempt   time.Time
+	lastErr       string
+	onionAddress  string
+	revCounters   map[uint64]uint64 // time period -> last revision counter
+	status        *OnionBalanceStatus
+}
+
 // Manager coordinates Tor Exit awareness, encrypted v3 onion key residency,
-// ControlPort ADD_ONION/DEL_ONION lifecycle, and clearnet/.onion HTTP handling.
+// ControlPort ADD_ONION/DEL_ONION lifecycle, native pure-Go OnionBalance v3
+// descriptor aggregation/publishing, and clearnet/.onion HTTP handling.
 type Manager struct {
-	nodeID          string
-	store           *config.Store
-	keyStore        *KeyStore
-	control         *ControlClient
-	exitList        *ExitList
-	onionListenAddr string
-	peerResolver    PeerResolver
-	peerClient      *http.Client
-	reconcileEvery  time.Duration
-	stagingTTL      time.Duration
-	logger          *slog.Logger
+	dataDir           string
+	obDir             string
+	nodeID            string
+	store             *config.Store
+	keyStore          *KeyStore
+	control           *ControlClient
+	exitList          *ExitList
+	onionListenAddr   string
+	peerResolver      PeerResolver
+	peerClient        *http.Client
+	reconcileEvery    time.Duration
+	stagingTTL        time.Duration
+	obPublishInterval time.Duration
+	obRetryInterval   time.Duration
+	logger            *slog.Logger
 
 	mu              sync.RWMutex
 	connected       bool
 	torVersion      string
 	singleOnionMode bool
+	obBackendAddr   string
 	lastControlErr  string
-	running         map[string]runningOnion // svc.Id -> runningOnion
-	serviceErrors   map[string]string       // svc.Id -> last error
-	stagedKeys      map[string]time.Time    // svc.Id -> staging expiry awaiting Raft commit
+	running         map[string]runningOnion    // svc.Id -> runningOnion
+	serviceErrors   map[string]string          // svc.Id -> last error
+	stagedKeys      map[string]time.Time       // svc.Id -> staging expiry awaiting Raft commit
+	obStates        map[string]*obPublishState // svc.Id -> OnionBalance coordinator state
 
 	triggerCh chan struct{}
 	cancelMu  sync.Mutex
@@ -162,23 +226,35 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		reconcileEvery = defaultReconcileInterval
 	}
 
-	return &Manager{
-		nodeID:          cfg.NodeID,
-		store:           cfg.Store,
-		keyStore:        ks,
-		control:         ctrl,
-		exitList:        exitList,
-		onionListenAddr: strings.TrimSpace(cfg.OnionListenAddr),
-		peerResolver:    cfg.PeerResolver,
-		peerClient:      cfg.PeerHTTPClient,
-		reconcileEvery:  reconcileEvery,
-		stagingTTL:      defaultKeyStagingTTL,
-		logger:          logger,
-		running:         make(map[string]runningOnion),
-		serviceErrors:   make(map[string]string),
-		stagedKeys:      make(map[string]time.Time),
-		triggerCh:       make(chan struct{}, 1),
-	}, nil
+	obDir := strings.TrimSpace(cfg.OBDir)
+	if obDir == "" {
+		obDir = DefaultOBDir
+	}
+
+	m := &Manager{
+		dataDir:           cfg.DataDir,
+		obDir:             obDir,
+		nodeID:            cfg.NodeID,
+		store:             cfg.Store,
+		keyStore:          ks,
+		control:           ctrl,
+		exitList:          exitList,
+		onionListenAddr:   strings.TrimSpace(cfg.OnionListenAddr),
+		peerResolver:      cfg.PeerResolver,
+		peerClient:        cfg.PeerHTTPClient,
+		reconcileEvery:    reconcileEvery,
+		stagingTTL:        defaultKeyStagingTTL,
+		obPublishInterval: defaultOBPublishInterval,
+		obRetryInterval:   defaultOBRetryInterval,
+		logger:            logger,
+		running:           make(map[string]runningOnion),
+		serviceErrors:     make(map[string]string),
+		stagedKeys:        make(map[string]time.Time),
+		obStates:          make(map[string]*obPublishState),
+		triggerCh:         make(chan struct{}, 1),
+	}
+	m.obBackendAddr = m.readLocalOBBackendAddress()
+	return m, nil
 }
 
 // KeyStore returns the underlying encrypted per-node KeyStore.
@@ -285,30 +361,30 @@ func (m *Manager) isKeyStaged(id string) bool {
 	return false
 }
 
-// ElectActiveNode deterministically elects a single compliant, eligible edge node
-// to host svc using Rendezvous (HRW) hashing, preferring nodes explicitly marked
-// tor_onion_eligible=enabled before unspecified nodes.
-func (m *Manager) ElectActiveNode(svc *pb.OnionServiceConfig) string {
+type torNodeCandidate struct {
+	id       string
+	explicit bool
+	hash     [32]byte
+}
+
+func (m *Manager) rankedCompliantNodes(svc *pb.OnionServiceConfig) []torNodeCandidate {
 	if svc == nil || !svc.Enabled {
-		return ""
+		return nil
 	}
 	nodes := m.store.ListEdgeNodes()
 	if len(nodes) == 0 {
-		// Standalone / single-node mode when no EdgeNodes are registered yet.
 		if m.nodeID != "" {
 			if ok, _ := m.store.IsNodeIDCompliantForOnionService(svc, m.nodeID); ok {
-				return m.nodeID
+				return []torNodeCandidate{{
+					id:   m.nodeID,
+					hash: sha256.Sum256([]byte(svc.Id + "\x00" + m.nodeID)),
+				}}
 			}
 		}
-		return ""
+		return nil
 	}
 
-	type candidate struct {
-		id       string
-		explicit bool
-		hash     [32]byte
-	}
-	var cands []candidate
+	var cands []torNodeCandidate
 	for _, n := range nodes {
 		if n == nil || n.Id == "" {
 			continue
@@ -319,14 +395,11 @@ func (m *Manager) ElectActiveNode(svc *pb.OnionServiceConfig) string {
 		if ok, _ := m.store.IsNodeIDCompliantForOnionService(svc, n.Id); !ok {
 			continue
 		}
-		cands = append(cands, candidate{
+		cands = append(cands, torNodeCandidate{
 			id:       n.Id,
 			explicit: n.TorOnionEligible == pb.TriState_TRI_STATE_ENABLED,
 			hash:     sha256.Sum256([]byte(svc.Id + "\x00" + n.Id)),
 		})
-	}
-	if len(cands) == 0 {
-		return ""
 	}
 	sort.Slice(cands, func(i, j int) bool {
 		if cands[i].explicit != cands[j].explicit {
@@ -334,7 +407,79 @@ func (m *Manager) ElectActiveNode(svc *pb.OnionServiceConfig) string {
 		}
 		return bytes.Compare(cands[i].hash[:], cands[j].hash[:]) > 0
 	})
-	return cands[0].id
+	return cands
+}
+
+// ResolveOnionBalanceNodes returns the compliant, eligible edge node IDs that
+// serve as OnionBalance v3 backends for svc. If svc.OnionbalanceNodes is
+// non-empty, returns its compliant eligible subset; otherwise returns the top 4
+// compliant eligible HRW-ranked nodes.
+func (m *Manager) ResolveOnionBalanceNodes(svc *pb.OnionServiceConfig) []string {
+	if svc == nil || !svc.Enabled {
+		return nil
+	}
+	ranked := m.rankedCompliantNodes(svc)
+	if len(ranked) == 0 {
+		return nil
+	}
+	if len(svc.OnionbalanceNodes) > 0 {
+		allowed := make(map[string]struct{}, len(ranked))
+		for _, c := range ranked {
+			allowed[c.id] = struct{}{}
+		}
+		seen := make(map[string]struct{}, len(svc.OnionbalanceNodes))
+		var out []string
+		for _, rawID := range svc.OnionbalanceNodes {
+			id := strings.TrimSpace(rawID)
+			if id == "" {
+				continue
+			}
+			if _, ok := allowed[id]; !ok {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+		return out
+	}
+
+	limit := defaultOBMaxBackends
+	if len(ranked) < limit {
+		limit = len(ranked)
+	}
+	out := make([]string, limit)
+	for i := 0; i < limit; i++ {
+		out[i] = ranked[i].id
+	}
+	return out
+}
+
+// ElectActiveNode deterministically elects a single compliant, eligible edge node
+// to host svc (or act as the OnionBalance coordinator when onionbalance_enabled)
+// using Rendezvous (HRW) hashing, preferring nodes explicitly marked
+// tor_onion_eligible=enabled before unspecified nodes.
+func (m *Manager) ElectActiveNode(svc *pb.OnionServiceConfig) string {
+	ranked := m.rankedCompliantNodes(svc)
+	if len(ranked) == 0 {
+		return ""
+	}
+	if svc.OnionbalanceEnabled {
+		if obNodes := m.ResolveOnionBalanceNodes(svc); len(obNodes) > 0 {
+			obSet := make(map[string]struct{}, len(obNodes))
+			for _, id := range obNodes {
+				obSet[id] = struct{}{}
+			}
+			for _, c := range ranked {
+				if _, ok := obSet[c.id]; ok {
+					return c.id
+				}
+			}
+		}
+	}
+	return ranked[0].id
 }
 
 // StoreKeyAndDistribute persists key on this node (ONLY if compliant under
@@ -449,7 +594,8 @@ func (m *Manager) Reconcile(ctx context.Context) {
 		}
 	}
 
-	// 4. Probe Tor ControlPort.
+	// 4. Probe Tor ControlPort and local OnionBalance backend hostname.
+	localOBAddr := m.readLocalOBBackendAddress()
 	ver, pingErr := m.control.GetVersion(ctx)
 	var singleOnion, nonAnonymous bool
 	if pingErr == nil {
@@ -466,6 +612,7 @@ func (m *Manager) Reconcile(ctx context.Context) {
 	m.connected = pingErr == nil
 	m.torVersion = ver
 	m.singleOnionMode = singleOnion
+	m.obBackendAddr = localOBAddr
 	if pingErr != nil {
 		m.lastControlErr = pingErr.Error()
 	} else {
@@ -476,6 +623,17 @@ func (m *Manager) Reconcile(ctx context.Context) {
 
 	services := m.store.ListOnionServices()
 	desired := make(map[string]*pb.OnionServiceConfig, len(services))
+	desiredOB := make(map[string]*pb.OnionServiceConfig)
+
+	// 4b. Sync <dataDir>/ob_config for OnionBalance v3 backends on this node.
+	obConfigChanged, obConfigErr := m.syncOBConfig(services)
+	if obConfigErr != nil {
+		m.logger.Warn("tor: sync ob_config failed", "err", obConfigErr)
+	} else if obConfigChanged && pingErr == nil && localOBAddr != "" {
+		if err := m.control.SignalReload(ctx); err != nil {
+			m.logger.Warn("tor: SIGNAL HUP after ob_config update failed", "err", err)
+		}
+	}
 
 	for _, svc := range services {
 		if svc == nil || svc.Id == "" {
@@ -489,16 +647,37 @@ func (m *Manager) Reconcile(ctx context.Context) {
 		if !m.keyStore.Has(svc.Id) && m.peerResolver != nil && m.peerClient != nil {
 			m.pullKeyFromCompliantPeers(ctx, svc)
 		}
-		if svc.Enabled && localEligible && m.ElectActiveNode(svc) == m.nodeID {
+		if !svc.Enabled || !localEligible {
+			continue
+		}
+		if svc.OnionbalanceEnabled {
+			// OnionBalance services NEVER run standalone ADD_ONION; only the
+			// elected compliant coordinator publishes the master superdescriptor.
+			if m.ElectActiveNode(svc) == m.nodeID {
+				desiredOB[svc.Id] = svc
+			}
+			continue
+		}
+		if m.ElectActiveNode(svc) == m.nodeID {
 			desired[svc.Id] = svc
 		}
 	}
+
+	// Clean up stale OnionBalance coordinator state for services no longer coordinated here.
+	m.mu.Lock()
+	for id := range m.obStates {
+		if _, want := desiredOB[id]; !want {
+			delete(m.obStates, id)
+			delete(m.serviceErrors, id)
+		}
+	}
+	m.mu.Unlock()
 
 	if pingErr != nil {
 		return
 	}
 
-	// 5. Remove onions that are no longer desired on this node.
+	// 5. Remove standalone onions that are no longer desired (including any switched to OB).
 	m.mu.RLock()
 	var toStop []string
 	for id := range m.running {
@@ -511,20 +690,20 @@ func (m *Manager) Reconcile(ctx context.Context) {
 		m.stopRunningOnion(ctx, id)
 	}
 
-	// 6. Register or rotate desired onions via ADD_ONION.
+	// 6. Register or rotate desired standalone onions via ADD_ONION.
 	for id, svc := range desired {
 		key, err := m.keyStore.Get(id)
 		if err != nil {
 			m.setServiceError(id, "private key not present on node")
 			continue
 		}
-		defer key.Zero()
 
 		m.mu.RLock()
 		cur, isRunning := m.running[id]
 		m.mu.RUnlock()
 
 		if isRunning && cur.keyVersion == svc.KeyVersion && cur.onionAddress == key.OnionAddress {
+			key.Zero()
 			m.setServiceError(id, "")
 			continue
 		}
@@ -532,11 +711,13 @@ func (m *Manager) Reconcile(ctx context.Context) {
 			m.stopRunningOnion(ctx, id)
 		}
 		if listenAddr == "" {
+			key.Zero()
 			m.setServiceError(id, "onion loopback listener not configured")
 			continue
 		}
 
 		sid, err := m.control.AddOnion(ctx, key, 80, listenAddr, nonAnonymous)
+		key.Zero()
 		if err != nil {
 			m.setServiceError(id, err.Error())
 			m.logger.Warn("tor: ADD_ONION failed", "service", id, "err", err)
@@ -552,6 +733,401 @@ func (m *Manager) Reconcile(ctx context.Context) {
 		delete(m.serviceErrors, id)
 		m.mu.Unlock()
 	}
+
+	// 7. Reconcile OnionBalance v3 master superdescriptors on elected coordinator.
+	for _, svc := range desiredOB {
+		m.reconcileOnionBalanceService(ctx, svc, localOBAddr, singleOnion)
+	}
+}
+
+func (m *Manager) readLocalOBBackendAddress() string {
+	if strings.TrimSpace(m.obDir) == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(m.obDir, "hostname"))
+	if err != nil {
+		return ""
+	}
+	addr := strings.ToLower(strings.TrimSpace(string(raw)))
+	if _, err := DecodeOnionAddress(addr); err != nil {
+		return ""
+	}
+	return addr
+}
+
+// OBConfigPath returns the path to this node's managed OnionBalance ob_config file.
+func (m *Manager) OBConfigPath() string {
+	return filepath.Join(m.dataDir, "ob_config")
+}
+
+func (m *Manager) syncOBConfig(services []*pb.OnionServiceConfig) (changed bool, err error) {
+	if strings.TrimSpace(m.dataDir) == "" {
+		return false, nil
+	}
+	addrSet := make(map[string]struct{})
+	for _, svc := range services {
+		if svc == nil || !svc.Enabled || !svc.OnionbalanceEnabled || strings.TrimSpace(svc.OnionAddress) == "" {
+			continue
+		}
+		if ok, _ := m.store.IsNodeIDCompliantForOnionService(svc, m.nodeID); !ok {
+			continue
+		}
+		inBackendSet := false
+		for _, nodeID := range m.ResolveOnionBalanceNodes(svc) {
+			if nodeID == m.nodeID {
+				inBackendSet = true
+				break
+			}
+		}
+		if !inBackendSet {
+			continue
+		}
+		addrSet[strings.ToLower(strings.TrimSpace(svc.OnionAddress))] = struct{}{}
+	}
+
+	addrs := make([]string, 0, len(addrSet))
+	for a := range addrSet {
+		addrs = append(addrs, a)
+	}
+	sort.Strings(addrs)
+
+	var sb strings.Builder
+	sb.WriteString("# Managed by Flaron OnionBalance v3\n")
+	for _, a := range addrs {
+		sb.WriteString("MasterOnionAddress ")
+		sb.WriteString(a)
+		sb.WriteByte('\n')
+	}
+	desiredBytes := []byte(sb.String())
+
+	cfgPath := m.OBConfigPath()
+	existing, readErr := os.ReadFile(cfgPath)
+	if readErr == nil && bytes.Equal(existing, desiredBytes) {
+		return false, nil
+	}
+	if errors.Is(readErr, os.ErrNotExist) && len(addrs) == 0 {
+		// No OB services assigned to this node and no existing file to clear.
+		return false, nil
+	}
+
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		return false, err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(cfgPath), ".tmp-ob-config-*")
+	if err != nil {
+		return false, err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o644); err != nil {
+		return false, err
+	}
+	if _, err := tmp.Write(desiredBytes); err != nil {
+		return false, err
+	}
+	if err := tmp.Sync(); err != nil {
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	if err := os.Rename(tmpName, cfgPath); err != nil {
+		return false, err
+	}
+	cleanup = false
+	return true, nil
+}
+
+func (m *Manager) reconcileOnionBalanceService(ctx context.Context, svc *pb.OnionServiceConfig, localOBAddr string, localSingleOnion bool) {
+	obNodes := m.ResolveOnionBalanceNodes(svc)
+	configSig := svc.OnionAddress + "|" + strconv.FormatUint(svc.KeyVersion, 10) + "|" + strings.Join(obNodes, ",")
+
+	pubInterval := m.obPublishInterval
+	if pubInterval <= 0 {
+		pubInterval = defaultOBPublishInterval
+	}
+	retryInterval := m.obRetryInterval
+	if retryInterval <= 0 {
+		retryInterval = defaultOBRetryInterval
+	}
+
+	now := time.Now().UTC()
+	m.mu.RLock()
+	st := m.obStates[svc.Id]
+	needPublish := st == nil || st.configSig != configSig || st.lastPublished.IsZero() || now.Sub(st.lastPublished) >= pubInterval
+	if !needPublish && st != nil && st.lastErr != "" && now.Sub(st.lastAttempt) >= retryInterval {
+		needPublish = true
+	}
+	m.mu.RUnlock()
+
+	if !needPublish {
+		return
+	}
+
+	key, err := m.keyStore.Get(svc.Id)
+	if err != nil {
+		m.recordOBFailure(svc, obNodes, configSig, now, nil, "private key not present on coordinator node")
+		return
+	}
+	defer key.Zero()
+
+	// 1. Discover backend .onion addresses via local hostname + mTLS :4648 /internal/tor/status.
+	backendAddrs := m.discoverOBBackendAddresses(ctx, obNodes, localOBAddr)
+
+	// 2. Fetch & decrypt backend descriptors concurrently.
+	type fetchResult struct {
+		status      OnionBalanceBackendStatus
+		intros      []IntroPoint
+		singleOnion bool
+	}
+	results := make([]fetchResult, len(obNodes))
+	var wg sync.WaitGroup
+	for i, nodeID := range obNodes {
+		wg.Add(1)
+		go func(idx int, nID string) {
+			defer wg.Done()
+			addr := backendAddrs[nID]
+			bst := OnionBalanceBackendStatus{
+				NodeID:         nID,
+				BackendAddress: addr,
+			}
+			if addr == "" {
+				bst.Error = "backend onion address unavailable"
+				results[idx] = fetchResult{status: bst}
+				return
+			}
+			rawDesc, ferr := m.control.FetchDescriptor(ctx, addr)
+			if ferr != nil {
+				bst.Error = ferr.Error()
+				results[idx] = fetchResult{status: bst}
+				return
+			}
+			parsed, perr := ParseAndDecryptV3Descriptor(rawDesc, addr)
+			if perr != nil {
+				bst.Error = perr.Error()
+				results[idx] = fetchResult{status: bst}
+				return
+			}
+			if len(parsed.IntroPoints) == 0 {
+				bst.Error = "backend descriptor has 0 introduction points"
+				results[idx] = fetchResult{status: bst}
+				return
+			}
+			intros := make([]IntroPoint, len(parsed.IntroPoints))
+			for j, ip := range parsed.IntroPoints {
+				ip.BackendID = nID
+				intros[j] = ip
+			}
+			bst.Healthy = true
+			bst.IntroPoints = len(intros)
+			bst.LastFetchedAt = time.Now().UTC().Format(time.RFC3339)
+			results[idx] = fetchResult{
+				status:      bst,
+				intros:      intros,
+				singleOnion: parsed.SingleOnion,
+			}
+		}(i, nodeID)
+	}
+	wg.Wait()
+
+	backendStatuses := make([]OnionBalanceBackendStatus, 0, len(results))
+	var allIntros []IntroPoint
+	healthyCount := 0
+	anySingleOnion := localSingleOnion
+	for _, r := range results {
+		backendStatuses = append(backendStatuses, r.status)
+		if r.status.Healthy {
+			healthyCount++
+			allIntros = append(allIntros, r.intros...)
+			if r.singleOnion {
+				anySingleOnion = true
+			}
+		}
+	}
+
+	if healthyCount == 0 || len(allIntros) == 0 {
+		m.recordOBFailure(svc, obNodes, configSig, now, backendStatuses, "no healthy onionbalance backends with introduction points")
+		return
+	}
+
+	// 3. Determine active HSDir time periods and publish master superdescriptor(s).
+	validAfter, err := m.control.GetConsensusValidAfter(ctx)
+	if err != nil {
+		validAfter = now
+	}
+	periods := ActiveTimePeriods(validAfter)
+	selectedCount := min(len(allIntros), MaxDescriptorIntroPoints)
+
+	m.mu.Lock()
+	curState := m.obStates[svc.Id]
+	if curState == nil {
+		curState = &obPublishState{revCounters: make(map[uint64]uint64)}
+		m.obStates[svc.Id] = curState
+	}
+	if curState.revCounters == nil {
+		curState.revCounters = make(map[uint64]uint64)
+	}
+	revs := make(map[uint64]uint64, len(periods))
+	baseRev := uint64(now.Unix())
+	for _, tp := range periods {
+		rev := baseRev
+		if prev := curState.revCounters[tp]; rev <= prev {
+			rev = prev + 1
+		}
+		curState.revCounters[tp] = rev
+		revs[tp] = rev
+	}
+	m.mu.Unlock()
+
+	var pubErrs []string
+	publishedAny := false
+	for _, tp := range periods {
+		descBody, berr := BuildMasterV3Descriptor(key, tp, DefaultTimePeriodLength, revs[tp], allIntros, anySingleOnion)
+		if berr != nil {
+			pubErrs = append(pubErrs, fmt.Sprintf("tp %d build: %v", tp, berr))
+			continue
+		}
+		if perr := m.control.PostDescriptor(ctx, key.OnionAddress, descBody); perr != nil {
+			pubErrs = append(pubErrs, fmt.Sprintf("tp %d post: %v", tp, perr))
+			continue
+		}
+		publishedAny = true
+	}
+
+	pubAt := time.Now().UTC()
+	obStatus := &OnionBalanceStatus{
+		Mode:              "onionbalance",
+		CoordinatorNodeID: m.nodeID,
+		BackendCount:      len(obNodes),
+		HealthyBackends:   healthyCount,
+		IntroPointCount:   selectedCount,
+		Backends:          backendStatuses,
+	}
+	if publishedAny {
+		obStatus.LastPublishedAt = pubAt.Format(time.RFC3339)
+	}
+
+	errMsg := strings.Join(pubErrs, "; ")
+	m.mu.Lock()
+	state := m.obStates[svc.Id]
+	if state == nil {
+		state = &obPublishState{revCounters: make(map[uint64]uint64)}
+		m.obStates[svc.Id] = state
+	}
+	state.configSig = configSig
+	state.lastAttempt = pubAt
+	state.onionAddress = key.OnionAddress
+	state.status = obStatus
+	state.lastErr = errMsg
+	if publishedAny {
+		state.lastPublished = pubAt
+	}
+	if errMsg != "" {
+		m.serviceErrors[svc.Id] = errMsg
+	} else {
+		delete(m.serviceErrors, svc.Id)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) recordOBFailure(svc *pb.OnionServiceConfig, obNodes []string, configSig string, now time.Time, backends []OnionBalanceBackendStatus, errMsg string) {
+	if backends == nil {
+		backends = make([]OnionBalanceBackendStatus, 0, len(obNodes))
+		for _, id := range obNodes {
+			backends = append(backends, OnionBalanceBackendStatus{NodeID: id, Error: errMsg})
+		}
+	}
+	m.mu.Lock()
+	state := m.obStates[svc.Id]
+	if state == nil {
+		state = &obPublishState{revCounters: make(map[uint64]uint64)}
+		m.obStates[svc.Id] = state
+	}
+	lastPubStr := ""
+	if !state.lastPublished.IsZero() {
+		lastPubStr = state.lastPublished.UTC().Format(time.RFC3339)
+	}
+	state.configSig = configSig
+	state.lastAttempt = now
+	state.lastErr = errMsg
+	state.onionAddress = svc.OnionAddress
+	state.status = &OnionBalanceStatus{
+		Mode:              "onionbalance",
+		CoordinatorNodeID: m.nodeID,
+		BackendCount:      len(obNodes),
+		HealthyBackends:   0,
+		IntroPointCount:   0,
+		LastPublishedAt:   lastPubStr,
+		Backends:          backends,
+	}
+	m.serviceErrors[svc.Id] = errMsg
+	m.mu.Unlock()
+}
+
+func (m *Manager) discoverOBBackendAddresses(ctx context.Context, nodeIDs []string, localOBAddr string) map[string]string {
+	addrs := make(map[string]string, len(nodeIDs))
+	if localOBAddr != "" && m.nodeID != "" {
+		addrs[m.nodeID] = localOBAddr
+	}
+	if m.peerResolver == nil || m.peerClient == nil {
+		return addrs
+	}
+	peerByID := make(map[string]PeerNode)
+	for _, p := range m.peerResolver.ListPeers() {
+		if p.ID != "" && strings.TrimSpace(p.InternalAddr) != "" {
+			peerByID[p.ID] = p
+		}
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, id := range nodeIDs {
+		if id == m.nodeID {
+			continue
+		}
+		peer, ok := peerByID[id]
+		if !ok {
+			continue
+		}
+		wg.Add(1)
+		go func(p PeerNode) {
+			defer wg.Done()
+			reqCtx, cancel := context.WithTimeout(ctx, defaultPeerHTTPTimeout)
+			defer cancel()
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, peerBaseURL(p.InternalAddr)+InternalStatusPath, nil)
+			if err != nil {
+				return
+			}
+			resp, err := m.peerClient.Do(req)
+			if err != nil {
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				return
+			}
+			var st NodeStatus
+			if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&st); err != nil {
+				return
+			}
+			addr := strings.ToLower(strings.TrimSpace(st.OBBackendAddress))
+			if _, err := DecodeOnionAddress(addr); err != nil {
+				return
+			}
+			mu.Lock()
+			addrs[p.ID] = addr
+			mu.Unlock()
+		}(peer)
+	}
+	wg.Wait()
+	return addrs
 }
 
 func (m *Manager) stopRunningOnion(ctx context.Context, id string) {
@@ -560,6 +1136,7 @@ func (m *Manager) stopRunningOnion(ctx context.Context, id string) {
 	if ok {
 		delete(m.running, id)
 	}
+	delete(m.obStates, id)
 	delete(m.serviceErrors, id)
 	m.mu.Unlock()
 
@@ -605,20 +1182,38 @@ func (m *Manager) Status() NodeStatus {
 		Connected:         m.connected,
 		TorVersion:        m.torVersion,
 		SingleOnionMode:   m.singleOnionMode,
-		ActiveServices:    make([]ActiveServiceStatus, 0, len(m.running)),
+		OBBackendAddress:  m.obBackendAddr,
+		ActiveServices:    make([]ActiveServiceStatus, 0, len(m.running)+len(m.obStates)),
 		ExitListCount:     exitCount,
 		ExitListUpdatedAt: exitUpdatedStr,
 		Error:             m.lastControlErr,
 	}
+	emitted := make(map[string]struct{}, len(m.running)+len(m.obStates))
 	for id, run := range m.running {
+		emitted[id] = struct{}{}
 		st.ActiveServices = append(st.ActiveServices, ActiveServiceStatus{
 			ID:           id,
 			OnionAddress: run.onionAddress,
 			Active:       true,
 		})
 	}
+	for id, ob := range m.obStates {
+		if ob == nil {
+			continue
+		}
+		emitted[id] = struct{}{}
+		errMsg := m.serviceErrors[id]
+		active := ob.status != nil && ob.status.HealthyBackends > 0 && ob.status.LastPublishedAt != "" && errMsg == ""
+		st.ActiveServices = append(st.ActiveServices, ActiveServiceStatus{
+			ID:           id,
+			OnionAddress: ob.onionAddress,
+			Active:       active,
+			Error:        errMsg,
+			OnionBalance: ob.status.clone(),
+		})
+	}
 	for id, errMsg := range m.serviceErrors {
-		if _, isRun := m.running[id]; isRun {
+		if _, done := emitted[id]; done {
 			continue
 		}
 		addr := ""

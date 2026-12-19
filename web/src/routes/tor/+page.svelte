@@ -24,11 +24,12 @@
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
 	import { nodeColor } from '$lib/theme.svelte';
-	import { formatNumber, formatRelativeTime } from '$lib/format';
+	import { formatNodeRegion, formatNumber, formatRelativeTime } from '$lib/format';
 	import {
 		Badge,
 		CollapsibleSection,
 		DataTable,
+		FilterableMultiSelect,
 		FilterableSelect,
 		PageHeader,
 		SectionTabs,
@@ -45,7 +46,8 @@
 		OnionServiceConfig,
 		OnionServiceRequest,
 		SovereigntyPolicyGroup,
-		TorFleetStatus
+		TorFleetStatus,
+		TorOnionBalanceStatus
 	} from '$lib/types';
 
 	type OnionServiceRow = OnionServiceConfig & Record<string, unknown>;
@@ -64,6 +66,11 @@ CookieAuthentication 1
 CookieAuthFile /run/tor/control.authcookie
 CookieAuthFileGroupReadable 1`;
 
+	const OB_TORRC_SNIPPET = `HiddenServiceDir /var/lib/tor/flaron-ob-backend
+HiddenServicePort 80 127.0.0.1:8053
+HiddenServiceDirGroupReadable 1
+HiddenServiceOnionBalanceInstance 1`;
+
 	let topSectionTabs = $derived<SectionTabItem[]>([
 		{ id: 'security', label: 'Threats & Bot Defense', href: '/security' },
 		...(authStore.isAdmin
@@ -81,7 +88,9 @@ CookieAuthFileGroupReadable 1`;
 	let edges = $state<EdgeNode[]>([]);
 
 	let copiedAddressId = $state<string | null>(null);
+	let copiedObNodeId = $state<string | null>(null);
 	let copiedTorrc = $state(false);
+	let copiedObTorrc = $state(false);
 	let busyServiceId = $state<string | null>(null);
 	let setupGuideOpen = $state(false);
 	let setupGuideInitialized = $state(false);
@@ -100,6 +109,8 @@ CookieAuthFileGroupReadable 1`;
 	let formAdvertiseOnionLocation = $state(true);
 	let formIncludeSubdomains = $state(true);
 	let formRewriteResponseBodies = $state(false);
+	let formOnionBalanceEnabled = $state(false);
+	let formOnionBalanceNodes = $state<string[]>([]);
 
 	// Key management state (write-only; cleared on close/save)
 	let formRotateKey = $state(false);
@@ -146,6 +157,109 @@ CookieAuthFileGroupReadable 1`;
 		if (mode === 'deny') return 'Denylist';
 		return '';
 	}
+
+	function findOnionBalanceStatus(svcId: string): TorOnionBalanceStatus | null {
+		for (const node of fleetStatus?.nodes ?? []) {
+			for (const active of node.active_services ?? []) {
+				if (active.id === svcId && active.onionbalance) {
+					return active.onionbalance;
+				}
+			}
+		}
+		return null;
+	}
+
+	function formatObTooltip(svc: OnionServiceConfig, ob: TorOnionBalanceStatus | null): string {
+		if (!ob) {
+			const nodes = svc.effective_backend_nodes?.length
+				? svc.effective_backend_nodes.join(', ')
+				: 'auto top 4 compliant edges';
+			return `OnionBalance v3 pending initial publish (${nodes})`;
+		}
+		const parts: string[] = [];
+		if (ob.coordinator_node_id) parts.push(`Coordinator: ${ob.coordinator_node_id}`);
+		parts.push(`${ob.healthy_backends}/${ob.backend_count} healthy backends`);
+		parts.push(`${ob.intro_point_count} introduction points`);
+		if (ob.last_published_at) parts.push(`Published ${formatRelativeTime(ob.last_published_at)}`);
+		return parts.join(' · ');
+	}
+
+	function isEdgeCompliantWithPolicy(
+		edge: EdgeNode,
+		pol: EdgeSovereigntyPolicy | null | undefined
+	): boolean {
+		if (!pol || !pol.mode || pol.mode === 'unrestricted') return true;
+		const countries = new Set((pol.countries ?? []).map((c) => c.trim().toUpperCase()).filter(Boolean));
+		const continents = new Set(
+			(pol.continents ?? []).map((c) => c.trim().toUpperCase()).filter(Boolean)
+		);
+		const nodeIds = new Set((pol.node_ids ?? []).map((n) => n.trim()).filter(Boolean));
+		const edgeCountry = (edge.country ?? '').trim().toUpperCase();
+		const edgeContinent = (edge.continent ?? '').trim().toUpperCase();
+		const hasGeo = Boolean(edgeCountry || edgeContinent);
+
+		if (pol.mode === 'allow') {
+			if (nodeIds.has(edge.id)) return true;
+			if (!hasGeo && pol.fail_closed_unknown_geo) return false;
+			if (edgeCountry && countries.has(edgeCountry)) return true;
+			if (edgeContinent && continents.has(edgeContinent)) return true;
+			return countries.size === 0 && continents.size === 0 && nodeIds.size === 0;
+		}
+		if (pol.mode === 'deny') {
+			if (nodeIds.has(edge.id)) return false;
+			if (!hasGeo && pol.fail_closed_unknown_geo) return false;
+			if (edgeCountry && countries.has(edgeCountry)) return false;
+			if (edgeContinent && continents.has(edgeContinent)) return false;
+			return true;
+		}
+		return true;
+	}
+
+	let activeFormSovereigntyPolicy = $derived.by<EdgeSovereigntyPolicy | null>(() => {
+		if (formSovereigntyGroupId) {
+			return groups.find((g) => g.id === formSovereigntyGroupId)?.policy ?? null;
+		}
+		if (formSovereignty && formSovereignty.mode) {
+			return formSovereignty;
+		}
+		const baseDom = domains.find((d) => d.domain === formBaseDomain);
+		if (baseDom?.effective_sovereignty?.policy) {
+			return baseDom.effective_sovereignty.policy;
+		}
+		if (editingService?.effective_sovereignty?.policy) {
+			return editingService.effective_sovereignty.policy;
+		}
+		return null;
+	});
+
+	let obEligibleNodeOptions = $derived.by<SelectOption[]>(() => {
+		const statusByNode = new Map((fleetStatus?.nodes ?? []).map((n) => [n.node_id, n]));
+		const pol = activeFormSovereigntyPolicy;
+		const opts: SelectOption[] = [];
+		for (const edge of edges) {
+			if (edge.tor_onion_eligible === 'disabled') continue;
+			if (!isEdgeCompliantWithPolicy(edge, pol)) continue;
+			const st = statusByNode.get(edge.id);
+			const region = formatNodeRegion(edge);
+			const descParts: string[] = [];
+			if (region && region !== '—') descParts.push(region);
+			if (st?.ob_backend_address) descParts.push('OnionBalance backend ready');
+			else if (st?.connected) descParts.push('Tor connected');
+			opts.push({
+				value: edge.id,
+				label: edge.id,
+				description: descParts.join(' · ') || undefined,
+				badge: st?.ob_backend_address ? 'Backend Ready' : st?.single_onion_mode ? 'Single Onion' : undefined
+			});
+		}
+		return opts.sort((a, b) => a.label.localeCompare(b.label));
+	});
+
+	let obExcludedSelectedNodes = $derived.by<string[]>(() => {
+		if (!formOnionBalanceEnabled || formOnionBalanceNodes.length === 0) return [];
+		const allowed = new Set(obEligibleNodeOptions.map((o) => o.value));
+		return formOnionBalanceNodes.filter((id) => !allowed.has(id));
+	});
 
 	let enabledCount = $derived(services.filter((s) => s.enabled).length);
 	let sovereigntyProtectedCount = $derived(
@@ -246,6 +360,11 @@ CookieAuthFileGroupReadable 1`;
 		{ id: 'active', label: 'Active', predicate: (r) => Boolean(r.enabled && r.has_key !== false) },
 		{ id: 'paused', label: 'Paused', predicate: (r) => !r.enabled },
 		{
+			id: 'onionbalance',
+			label: 'OnionBalance',
+			predicate: (r) => Boolean(r.onionbalance_enabled)
+		},
+		{
 			id: 'onion-location',
 			label: 'Onion-Location',
 			predicate: (r) => Boolean(r.advertise_onion_location)
@@ -284,6 +403,8 @@ CookieAuthFileGroupReadable 1`;
 		formAdvertiseOnionLocation = true;
 		formIncludeSubdomains = true;
 		formRewriteResponseBodies = false;
+		formOnionBalanceEnabled = false;
+		formOnionBalanceNodes = [];
 		formRotateKey = false;
 		formKeyMode = 'generate';
 		clearKeyInputs();
@@ -308,6 +429,8 @@ CookieAuthFileGroupReadable 1`;
 		formAdvertiseOnionLocation = Boolean(svc.advertise_onion_location);
 		formIncludeSubdomains = Boolean(svc.include_subdomains);
 		formRewriteResponseBodies = Boolean(svc.rewrite_response_bodies);
+		formOnionBalanceEnabled = Boolean(svc.onionbalance_enabled);
+		formOnionBalanceNodes = [...(svc.onionbalance_nodes ?? [])];
 		formRotateKey = false;
 		formKeyMode = 'generate';
 		clearKeyInputs();
@@ -431,6 +554,19 @@ CookieAuthFileGroupReadable 1`;
 		}
 	}
 
+	async function copyObBackendAddress(nodeId: string, addr: string) {
+		if (!addr) return;
+		try {
+			await navigator.clipboard.writeText(addr);
+			copiedObNodeId = nodeId;
+			setTimeout(() => {
+				if (copiedObNodeId === nodeId) copiedObNodeId = null;
+			}, 1500);
+		} catch {
+			toastStore.error('Failed to copy OB backend address to clipboard.');
+		}
+	}
+
 	async function copyTorrcSnippet() {
 		try {
 			await navigator.clipboard.writeText(TORRC_SNIPPET);
@@ -438,6 +574,16 @@ CookieAuthFileGroupReadable 1`;
 			setTimeout(() => (copiedTorrc = false), 1500);
 		} catch {
 			toastStore.error('Failed to copy torrc snippet.');
+		}
+	}
+
+	async function copyObTorrcSnippet() {
+		try {
+			await navigator.clipboard.writeText(OB_TORRC_SNIPPET);
+			copiedObTorrc = true;
+			setTimeout(() => (copiedObTorrc = false), 1500);
+		} catch {
+			toastStore.error('Failed to copy OnionBalance torrc snippet.');
 		}
 	}
 
@@ -488,6 +634,15 @@ CookieAuthFileGroupReadable 1`;
 			domainAliases[sub] = target;
 		}
 
+		if (formOnionBalanceEnabled && formOnionBalanceNodes.length > 10) {
+			formError = 'OnionBalance v3 supports at most 10 backend edge nodes per service.';
+			return;
+		}
+		if (formOnionBalanceEnabled && obExcludedSelectedNodes.length > 0) {
+			formError = `Remove ineligible or sovereignty-excluded backend node(s): ${obExcludedSelectedNodes.join(', ')}.`;
+			return;
+		}
+
 		const payload: OnionServiceRequest = {
 			name: cleanName,
 			enabled: formEnabled,
@@ -496,6 +651,8 @@ CookieAuthFileGroupReadable 1`;
 			advertise_onion_location: formAdvertiseOnionLocation,
 			rewrite_response_bodies: formRewriteResponseBodies,
 			include_subdomains: formIncludeSubdomains,
+			onionbalance_enabled: formOnionBalanceEnabled,
+			onionbalance_nodes: formOnionBalanceEnabled ? formOnionBalanceNodes : [],
 			sovereignty: formSovereigntyGroupId ? null : formSovereignty,
 			sovereignty_group_id: formSovereigntyGroupId,
 			force_empty_fleet: formForceEmptyFleet
@@ -551,6 +708,8 @@ CookieAuthFileGroupReadable 1`;
 				advertise_onion_location: Boolean(svc.advertise_onion_location),
 				rewrite_response_bodies: Boolean(svc.rewrite_response_bodies),
 				include_subdomains: Boolean(svc.include_subdomains),
+				onionbalance_enabled: Boolean(svc.onionbalance_enabled),
+				onionbalance_nodes: svc.onionbalance_nodes ?? [],
 				sovereignty: svc.sovereignty_group_id ? null : (svc.sovereignty ?? null),
 				sovereignty_group_id: svc.sovereignty_group_id ?? ''
 			};
@@ -741,6 +900,9 @@ CookieAuthFileGroupReadable 1`;
 			{#snippet rowSnippet(row)}
 				{@const aliases = aliasCount(row)}
 				{@const sovLabel = sovereigntyBadgeLabel(row)}
+				{@const obStatus = row.onionbalance_enabled ? findOnionBalanceStatus(row.id) : null}
+				{@const displayNodeId = obStatus?.coordinator_node_id || row.active_node_id}
+				{@const obTargetCount = obStatus?.backend_count ?? row.effective_backend_nodes?.length ?? 0}
 				<td class="px-4 py-3">
 					<div class="font-medium">{row.name}</div>
 					<div class="font-mono text-xs" style="color: var(--text-muted);">{row.id}</div>
@@ -789,13 +951,20 @@ CookieAuthFileGroupReadable 1`;
 					</div>
 				</td>
 				<td class="hidden px-4 py-3 md:table-cell">
-					{#if row.active_node_id}
-						<div class="inline-flex items-center gap-1.5 font-mono text-xs">
-							<span
-								class="h-2 w-2 rounded-full"
-								style="background: {nodeColor(row.active_node_id)};"
-							></span>
-							{row.active_node_id}
+					{#if displayNodeId}
+						<div class="space-y-0.5">
+							<div class="inline-flex items-center gap-1.5 font-mono text-xs">
+								<span
+									class="h-2 w-2 rounded-full"
+									style="background: {nodeColor(displayNodeId)};"
+								></span>
+								{displayNodeId}
+							</div>
+							{#if row.onionbalance_enabled}
+								<div class="text-[11px]" style="color: var(--text-muted);">
+									Coordinator{obTargetCount > 0 ? ` · ${obTargetCount} backend${obTargetCount === 1 ? '' : 's'}` : ''}
+								</div>
+							{/if}
 						</div>
 					{:else}
 						<Badge variant="warning" dot>Unassigned</Badge>
@@ -803,6 +972,21 @@ CookieAuthFileGroupReadable 1`;
 				</td>
 				<td class="hidden px-4 py-3 md:table-cell">
 					<div class="flex flex-wrap gap-1">
+						{#if row.onionbalance_enabled}
+							<span title={formatObTooltip(row, obStatus)}>
+								{#if obStatus && obStatus.healthy_backends > 0}
+									<Badge variant="success" dot>
+										OnionBalance · {obStatus.healthy_backends}/{obStatus.backend_count} nodes · {obStatus.intro_point_count} intro {obStatus.intro_point_count === 1 ? 'pt' : 'pts'}
+									</Badge>
+								{:else if obStatus && obStatus.backend_count > 0}
+									<Badge variant="warning" dot>
+										OnionBalance · 0/{obStatus.backend_count} nodes
+									</Badge>
+								{:else}
+									<Badge variant="primary" dot>OnionBalance · Pending</Badge>
+								{/if}
+							</span>
+						{/if}
 						{#if row.advertise_onion_location}
 							<Badge variant="primary">Onion-Location</Badge>
 						{/if}
@@ -812,7 +996,7 @@ CookieAuthFileGroupReadable 1`;
 						{#if sovLabel}
 							<Badge variant="neutral">{sovLabel}</Badge>
 						{/if}
-						{#if !row.advertise_onion_location && !row.rewrite_response_bodies && !sovLabel}
+						{#if !row.onionbalance_enabled && !row.advertise_onion_location && !row.rewrite_response_bodies && !sovLabel}
 							<span class="text-xs" style="color: var(--text-muted);">Standard</span>
 						{/if}
 					</div>
@@ -916,6 +1100,7 @@ CookieAuthFileGroupReadable 1`;
 								<th class="px-4 py-2.5">Eligible</th>
 								<th class="px-4 py-2.5">Tor Daemon</th>
 								<th class="px-4 py-2.5">Version</th>
+								<th class="px-4 py-2.5">OnionBalance</th>
 								<th class="px-4 py-2.5">Active Services</th>
 								<th class="px-4 py-2.5 text-right">Exit List</th>
 							</tr>
@@ -961,6 +1146,31 @@ CookieAuthFileGroupReadable 1`;
 									<td class="whitespace-nowrap px-4 py-3 font-mono text-xs tabular-nums">
 										{node.tor_version || '—'}
 									</td>
+									<td class="whitespace-nowrap px-4 py-3">
+										{#if node.ob_backend_address}
+											<div class="inline-flex items-center gap-1.5">
+												<span title={node.ob_backend_address}>
+													<Badge variant="success" dot>Ready</Badge>
+												</span>
+												<button
+													type="button"
+													class="btn btn-xs btn-ghost px-1.5"
+													title="Copy OnionBalance backend address ({shortOnion(node.ob_backend_address)})"
+													aria-label="Copy OnionBalance backend address for {node.node_id}"
+													onclick={() =>
+														copyObBackendAddress(node.node_id, node.ob_backend_address ?? '')}
+												>
+													{#if copiedObNodeId === node.node_id}
+														<Check class="h-3.5 w-3.5" style="color: var(--success-text);" />
+													{:else}
+														<Copy class="h-3.5 w-3.5" />
+													{/if}
+												</button>
+											</div>
+										{:else}
+											<span class="text-xs" style="color: var(--text-muted);">—</span>
+										{/if}
+									</td>
 									<td class="px-4 py-3">
 										{#if activeList.length === 0}
 											<span class="text-xs" style="color: var(--text-muted);">0 active</span>
@@ -971,7 +1181,7 @@ CookieAuthFileGroupReadable 1`;
 														variant={svc.active && !svc.error ? 'success' : 'danger'}
 														mono
 													>
-														{svc.id}
+														{svc.id}{svc.onionbalance ? ' · Balanced' : ''}
 													</Badge>
 												{/each}
 											</div>
@@ -1032,6 +1242,38 @@ CookieAuthFileGroupReadable 1`;
 					Single Onion mode reduces latency from 6 hops to 3 hops for non-anonymous CDN mirrors while
 					preserving end-to-end Tor encryption and origin IP hiding.
 				</p>
+
+				<div class="space-y-2 border-t pt-3" style="border-color: var(--border);">
+					<div class="font-semibold" style="color: var(--text-primary);">
+						Optional: OnionBalance v3 Backend Instance (Multi-Node HA)
+					</div>
+					<p>
+						To enable multi-node load balancing across edge PoPs, append the following block to
+						<code class="font-mono">/etc/tor/torrc</code> on each backend PoP and restart Tor:
+					</p>
+					<div class="relative">
+						<pre
+							class="overflow-x-auto rounded-lg border p-3 font-mono text-xs"
+							style="background: var(--bg-surface); border-color: var(--border); color: var(--text-primary);">{OB_TORRC_SNIPPET}</pre>
+						<button
+							type="button"
+							class="btn btn-xs btn-secondary absolute right-2 top-2"
+							onclick={copyObTorrcSnippet}
+						>
+							{#if copiedObTorrc}
+								<Check class="h-3.5 w-3.5" />
+								Copied
+							{:else}
+								<Copy class="h-3.5 w-3.5" />
+								Copy
+							{/if}
+						</button>
+					</div>
+					<p>
+						Symlink the Flaron-managed master allowlist into the backend directory once:
+						<code class="font-mono">ln -s /var/lib/flaron/tor/ob_config /var/lib/tor/flaron-ob-backend/ob_config</code>.
+					</p>
+				</div>
 			</div>
 		</CollapsibleSection>
 	{/if}
@@ -1121,6 +1363,59 @@ CookieAuthFileGroupReadable 1`;
 					description="Automatically maps <sublabel>.<address>.onion to <sublabel>.<base_domain>."
 					bind:checked={formIncludeSubdomains}
 				/>
+			</div>
+
+			<!-- Multi-Node Load Balancing (OnionBalance v3) -->
+			<div class="space-y-3 rounded-lg border p-3.5" style="border-color: var(--border);">
+				<ToggleSwitch
+					id="tor-svc-onionbalance"
+					label="Multi-Node Load Balancing (OnionBalance v3)"
+					description="Distributes introduction points across multiple compliant edge PoPs for high availability and zero single-node failover downtime."
+					bind:checked={formOnionBalanceEnabled}
+				/>
+				{#if formOnionBalanceEnabled}
+					<div class="space-y-2 border-t pt-3" style="border-color: var(--border);">
+						<label class="label" for="tor-svc-ob-nodes">Backend Edge Nodes (Optional)</label>
+						<FilterableMultiSelect
+							id="tor-svc-ob-nodes"
+							mono
+							placeholder="Auto-select up to 4 compliant edges…"
+							searchPlaceholder="Filter compliant edge nodes…"
+							emptyLabel="Auto (top 4 compliant edges)"
+							emptyOptionsText="No compliant, Tor-eligible edge nodes available"
+							options={obEligibleNodeOptions}
+							bind:selected={formOnionBalanceNodes}
+						/>
+						<p class="field-hint">
+							Leave empty to automatically balance across up to 4 compliant edges.
+						</p>
+						{#if obExcludedSelectedNodes.length > 0}
+							<div
+								class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs"
+								style="background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);"
+								role="alert"
+							>
+								<div class="flex items-start gap-2">
+									<AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+									<span>
+										Excluded by sovereignty or Tor eligibility:
+										<span class="font-mono font-semibold">{obExcludedSelectedNodes.join(', ')}</span>.
+									</span>
+								</div>
+								<button
+									type="button"
+									class="btn btn-xs btn-secondary shrink-0"
+									onclick={() =>
+										(formOnionBalanceNodes = formOnionBalanceNodes.filter(
+											(id) => !obExcludedSelectedNodes.includes(id)
+										))}
+								>
+									Remove excluded
+								</button>
+							</div>
+						{/if}
+					</div>
+				{/if}
 			</div>
 		</div>
 

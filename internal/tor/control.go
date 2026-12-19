@@ -19,8 +19,10 @@ import (
 )
 
 const (
-	DefaultControlAddr    = "/run/tor/control"
-	defaultControlTimeout = 5 * time.Second
+	DefaultControlAddr     = "/run/tor/control"
+	defaultControlTimeout  = 5 * time.Second
+	defaultHSFetchTimeout  = 15 * time.Second
+	consensusValidAfterLay = "2006-01-02 15:04:05"
 
 	safeCookieServerKey = "Tor safe cookie authentication server-to-controller hash"
 	safeCookieClientKey = "Tor safe cookie authentication controller-to-server hash"
@@ -235,7 +237,166 @@ func (c *ControlClient) ListOnions(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
+// SignalReload sends SIGNAL HUP to Tor so it reloads torrc and ob_config live
+// without restarting active circuits.
+func (c *ControlClient) SignalReload(ctx context.Context) error {
+	_, err := c.doCommand(ctx, "SIGNAL HUP")
+	return err
+}
+
+// GetConsensusValidAfter queries GETINFO consensus/valid-after and parses the
+// UTC timestamp ("2006-01-02 15:04:05").
+func (c *ControlClient) GetConsensusValidAfter(ctx context.Context) (time.Time, error) {
+	lines, err := c.doCommand(ctx, "GETINFO consensus/valid-after")
+	if err != nil {
+		return time.Time{}, err
+	}
+	for _, line := range lines {
+		if strings.HasPrefix(line, "consensus/valid-after=") {
+			raw := strings.TrimSpace(strings.TrimPrefix(line, "consensus/valid-after="))
+			ts, err := time.ParseInLocation(consensusValidAfterLay, raw, time.UTC)
+			if err != nil {
+				return time.Time{}, fmt.Errorf("tor control parse consensus/valid-after %q: %w", raw, err)
+			}
+			return ts.UTC(), nil
+		}
+	}
+	return time.Time{}, errors.New("tor control: consensus/valid-after missing in reply")
+}
+
+// PostDescriptor uploads a signed v3 hidden service descriptor via +HSPOST
+// with dot-stuffing per Tor control-spec.txt §3.29.
+func (c *ControlClient) PostDescriptor(ctx context.Context, masterOnionAddr, descBody string) error {
+	id := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(masterOnionAddr)), ".onion")
+	if len(id) != 56 {
+		return fmt.Errorf("tor control HSPOST: invalid v3 onion address %q", masterOnionAddr)
+	}
+	payload := "+HSPOST HSADDRESS=" + id + "\r\n" + dotStuffControlBody(descBody) + "\r\n.\r\n"
+	_, err := c.doRawCommand(ctx, payload)
+	return err
+}
+
+func dotStuffControlBody(body string) string {
+	body = strings.ReplaceAll(body, "\r\n", "\n")
+	body = strings.TrimRight(body, "\n")
+	lines := strings.Split(body, "\n")
+	for i, l := range lines {
+		if strings.HasPrefix(l, ".") {
+			lines[i] = "." + l
+		}
+	}
+	return strings.Join(lines, "\r\n")
+}
+
+// FetchDescriptor opens a dedicated short-lived ControlPort connection, enables
+// HS_DESC + HS_DESC_CONTENT events, issues HSFETCH for onionAddr, and waits up
+// to 15s (or ctx deadline) for the full "hs-descriptor 3" document.
+func (c *ControlClient) FetchDescriptor(ctx context.Context, onionAddr string) (string, error) {
+	id := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(onionAddr)), ".onion")
+	if len(id) != 56 {
+		return "", fmt.Errorf("tor control HSFETCH: invalid v3 onion address %q", onionAddr)
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, defaultHSFetchTimeout)
+	defer cancel()
+
+	// Dedicated client instance so async 650 events never pollute c.conn.
+	ephem := &ControlClient{
+		network:  c.network,
+		address:  c.address,
+		password: c.password,
+		timeout:  defaultHSFetchTimeout,
+	}
+	if err := ephem.connectAndAuthLocked(fetchCtx); err != nil {
+		return "", err
+	}
+	defer ephem.resetConnLocked()
+
+	if _, err := ephem.sendCommandLocked(fetchCtx, "SETEVENTS HS_DESC HS_DESC_CONTENT"); err != nil {
+		return "", fmt.Errorf("tor control SETEVENTS: %w", err)
+	}
+	if _, err := ephem.sendCommandLocked(fetchCtx, "HSFETCH "+id); err != nil {
+		return "", fmt.Errorf("tor control HSFETCH %s: %w", id, err)
+	}
+
+	dl, ok := fetchCtx.Deadline()
+	if !ok {
+		dl = time.Now().Add(defaultHSFetchTimeout)
+	}
+	_ = ephem.conn.SetDeadline(dl)
+
+	for {
+		if err := fetchCtx.Err(); err != nil {
+			return "", fmt.Errorf("tor control HSFETCH %s: %w", id, err)
+		}
+		code, sep, body, dataLines, err := readControlFrame(ephem.reader)
+		if err != nil {
+			return "", fmt.Errorf("tor control HSFETCH %s read: %w", id, err)
+		}
+		if code != 650 {
+			continue
+		}
+
+		// Handle async 650+HS_DESC_CONTENT <HSAddress> <DescId> <HsDir>
+		if sep == '+' && strings.HasPrefix(body, "HS_DESC_CONTENT ") {
+			fields := strings.Fields(body)
+			targetMatch := len(fields) >= 2 && (strings.EqualFold(fields[1], id) || strings.EqualFold(fields[1], "UNKNOWN"))
+			doc := strings.TrimSpace(strings.Join(dataLines, "\n"))
+			if targetMatch && strings.HasPrefix(doc, "hs-descriptor 3") {
+				return doc + "\n", nil
+			}
+			continue
+		}
+
+		// Abort early on 650 HS_DESC FAILED <HSAddress> ...
+		if strings.HasPrefix(body, "HS_DESC ") {
+			fields := strings.Fields(body)
+			if len(fields) >= 3 && strings.EqualFold(fields[1], "FAILED") && strings.EqualFold(fields[2], id) {
+				return "", fmt.Errorf("tor control HSFETCH %s failed: %s", id, body)
+			}
+		}
+	}
+}
+
+func readControlFrame(r *bufio.Reader) (code int, sep byte, body string, data []string, err error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return 0, 0, "", nil, err
+	}
+	line = strings.TrimRight(line, "\r\n")
+	if len(line) < 4 {
+		return 0, 0, "", nil, fmt.Errorf("malformed control line: %q", line)
+	}
+	code, err = strconv.Atoi(line[:3])
+	if err != nil {
+		return 0, 0, "", nil, fmt.Errorf("malformed control code: %q", line)
+	}
+	sep = line[3]
+	body = line[4:]
+	if sep == '+' {
+		for {
+			dl, derr := r.ReadString('\n')
+			if derr != nil {
+				return 0, 0, "", nil, derr
+			}
+			dl = strings.TrimRight(dl, "\r\n")
+			if dl == "." {
+				break
+			}
+			if strings.HasPrefix(dl, "..") {
+				dl = dl[1:]
+			}
+			data = append(data, dl)
+		}
+	}
+	return code, sep, body, data, nil
+}
+
 func (c *ControlClient) doCommand(ctx context.Context, cmd string) ([]string, error) {
+	return c.doRawCommand(ctx, cmd+"\r\n")
+}
+
+func (c *ControlClient) doRawCommand(ctx context.Context, rawPayload string) ([]string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -246,7 +407,7 @@ func (c *ControlClient) doCommand(ctx context.Context, cmd string) ([]string, er
 				return nil, err
 			}
 		}
-		lines, err := c.sendCommandLocked(ctx, cmd)
+		lines, err := c.sendRawLocked(ctx, rawPayload)
 		if err == nil {
 			return lines, nil
 		}
@@ -427,11 +588,15 @@ func (e *controlProtoError) Error() string {
 }
 
 func (c *ControlClient) sendCommandLocked(ctx context.Context, cmd string) ([]string, error) {
+	return c.sendRawLocked(ctx, cmd+"\r\n")
+}
+
+func (c *ControlClient) sendRawLocked(ctx context.Context, rawPayload string) ([]string, error) {
 	if c.conn == nil || c.reader == nil {
 		return nil, errors.New("not connected")
 	}
 	_ = c.conn.SetDeadline(c.deadlineFromCtx(ctx))
-	if _, err := io.WriteString(c.conn, cmd+"\r\n"); err != nil {
+	if _, err := io.WriteString(c.conn, rawPayload); err != nil {
 		return nil, err
 	}
 

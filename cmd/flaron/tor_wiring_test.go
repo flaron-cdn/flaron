@@ -58,6 +58,62 @@ func TestTorWiring_ControllerAdapterAndPipelines(t *testing.T) {
 		t.Fatalf("expected non-empty ActiveNodeID for main-onion")
 	}
 
+	// ResolveOnionBalanceNodes delegates to tor.Manager for auto & pinned lists.
+	obAuto := ctrl.ResolveOnionBalanceNodes(&pb.OnionServiceConfig{
+		Id:                  "main-onion",
+		Enabled:             true,
+		OnionbalanceEnabled: true,
+	})
+	if len(obAuto) != 2 {
+		t.Fatalf("expected 2 auto OnionBalance backends, got %v", obAuto)
+	}
+	obPinned := ctrl.ResolveOnionBalanceNodes(&pb.OnionServiceConfig{
+		Id:                  "main-onion",
+		Enabled:             true,
+		OnionbalanceEnabled: true,
+		OnionbalanceNodes:   []string{"edge-us-1"},
+	})
+	if len(obPinned) != 1 || obPinned[0] != "edge-us-1" {
+		t.Fatalf("expected pinned [edge-us-1], got %v", obPinned)
+	}
+
+	// convertTorNodeStatus maps OBBackendAddress and nested OnionBalance status.
+	mapped := convertTorNodeStatus(tor.NodeStatus{
+		NodeID:           "edge-eu-1",
+		Connected:        true,
+		OBBackendAddress: "backendexample234567234567234567234567234567234567234567.onion",
+		ActiveServices: []tor.ActiveServiceStatus{
+			{
+				ID:           "main-onion",
+				OnionAddress: onionAddr,
+				Active:       true,
+				OnionBalance: &tor.OnionBalanceStatus{
+					Mode:              "onionbalance",
+					CoordinatorNodeID: "edge-eu-1",
+					BackendCount:      2,
+					HealthyBackends:   2,
+					IntroPointCount:   6,
+					LastPublishedAt:   "2026-12-19T00:00:00Z",
+					Backends: []tor.OnionBalanceBackendStatus{
+						{
+							NodeID:         "edge-eu-1",
+							BackendAddress: "backendexample234567234567234567234567234567234567234567.onion",
+							Healthy:        true,
+							IntroPoints:    3,
+							LastFetchedAt:  "2026-12-19T00:00:00Z",
+						},
+					},
+				},
+			},
+		},
+	})
+	if mapped.OBBackendAddress == "" || len(mapped.ActiveServices) != 1 || mapped.ActiveServices[0].OnionBalance == nil {
+		t.Fatalf("convertTorNodeStatus dropped OnionBalance fields: %+v", mapped)
+	}
+	if mapped.ActiveServices[0].OnionBalance.IntroPointCount != 6 || len(mapped.ActiveServices[0].OnionBalance.Backends) != 1 {
+		t.Fatalf("convertTorNodeStatus dropped OnionBalance backends: %+v", mapped.ActiveServices[0].OnionBalance)
+	}
+
 	// FleetStatus returns local node status cleanly.
 	fleet, err := ctrl.FleetStatus(context.Background(), "edge-eu-1")
 	if err != nil || len(fleet.Nodes) != 1 || fleet.Nodes[0].NodeID != "edge-eu-1" {
