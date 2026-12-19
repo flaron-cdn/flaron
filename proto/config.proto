@@ -814,6 +814,8 @@ message OnionServiceConfig {
   google.protobuf.Timestamp updated_at = 12;
   EdgeSovereigntyPolicy sovereignty = 13;
   string sovereignty_group_id = 14;
+  bool onionbalance_enabled = 15;
+  repeated string onionbalance_nodes = 16;
 }
 
 // --- Aurora Rules Engine ---

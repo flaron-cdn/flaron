@@ -1912,6 +1912,7 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 	onionListenAddr := envOr("FLARON_TOR_ONION_LISTEN_ADDR", "127.0.0.1:8053")
 	torMgr, err := tor.NewManager(tor.ManagerConfig{
 		DataDir:         filepath.Join(dataDir, "tor"),
+		OBDir:           envOr("FLARON_TOR_OB_DIR", tor.DefaultOBDir),
 		NodeID:          nodeID,
 		ClusterSecret:   shieldSecret,
 		Store:           node.Store(),

@@ -2499,6 +2499,13 @@ func (a *torControllerAdapter) ActiveNodeID(serviceID string) string {
 	return a.mgr.ElectActiveNode(svc)
 }
 
+func (a *torControllerAdapter) ResolveOnionBalanceNodes(svc *pb.OnionServiceConfig) []string {
+	if a.mgr == nil {
+		return nil
+	}
+	return a.mgr.ResolveOnionBalanceNodes(svc)
+}
+
 func (a *torControllerAdapter) DeleteKey(ctx context.Context, serviceID string) error {
 	if a.mgr == nil {
 		return nil
@@ -2510,11 +2517,35 @@ func (a *torControllerAdapter) DeleteKey(ctx context.Context, serviceID string) 
 func convertTorNodeStatus(st tor.NodeStatus) admin.TorNodeStatus {
 	svcs := make([]admin.TorServiceStatus, 0, len(st.ActiveServices))
 	for _, s := range st.ActiveServices {
+		var ob *admin.TorOnionBalanceStatus
+		if s.OnionBalance != nil {
+			backends := make([]admin.TorOnionBalanceBackendStatus, 0, len(s.OnionBalance.Backends))
+			for _, b := range s.OnionBalance.Backends {
+				backends = append(backends, admin.TorOnionBalanceBackendStatus{
+					NodeID:         b.NodeID,
+					BackendAddress: b.BackendAddress,
+					Healthy:        b.Healthy,
+					IntroPoints:    b.IntroPoints,
+					LastFetchedAt:  b.LastFetchedAt,
+					Error:          b.Error,
+				})
+			}
+			ob = &admin.TorOnionBalanceStatus{
+				Mode:              s.OnionBalance.Mode,
+				CoordinatorNodeID: s.OnionBalance.CoordinatorNodeID,
+				BackendCount:      s.OnionBalance.BackendCount,
+				HealthyBackends:   s.OnionBalance.HealthyBackends,
+				IntroPointCount:   s.OnionBalance.IntroPointCount,
+				LastPublishedAt:   s.OnionBalance.LastPublishedAt,
+				Backends:          backends,
+			}
+		}
 		svcs = append(svcs, admin.TorServiceStatus{
 			ID:           s.ID,
 			OnionAddress: s.OnionAddress,
 			Active:       s.Active,
 			Error:        s.Error,
+			OnionBalance: ob,
 		})
 	}
 	return admin.TorNodeStatus{
@@ -2523,6 +2554,7 @@ func convertTorNodeStatus(st tor.NodeStatus) admin.TorNodeStatus {
 		Connected:        st.Connected,
 		TorVersion:       st.TorVersion,
 		SingleOnionMode:  st.SingleOnionMode,
+		OBBackendAddress: st.OBBackendAddress,
 		ActiveServices:   svcs,
 		ExitListCount:    st.ExitListCount,
 		ExitListUpdated:  st.ExitListUpdatedAt,

@@ -387,6 +387,25 @@ export interface ShieldConfig {
 }
 
 // --- Tor & v3 Onion Services ---
+export interface TorOnionBalanceBackendStatus {
+	node_id: string;
+	backend_address?: string;
+	healthy: boolean;
+	intro_points: number;
+	last_fetched_at?: string;
+	error?: string;
+}
+
+export interface TorOnionBalanceStatus {
+	mode: string;
+	coordinator_node_id?: string;
+	backend_count: number;
+	healthy_backends: number;
+	intro_point_count: number;
+	last_published_at?: string;
+	backends?: TorOnionBalanceBackendStatus[];
+}
+
 export interface OnionServiceConfig {
 	id: string;
 	name: string;
@@ -397,6 +416,9 @@ export interface OnionServiceConfig {
 	advertise_onion_location?: boolean;
 	rewrite_response_bodies?: boolean;
 	include_subdomains?: boolean;
+	onionbalance_enabled?: boolean;
+	onionbalance_nodes?: string[];
+	effective_backend_nodes?: string[];
 	key_version?: number;
 	has_key?: boolean;
 	active_node_id?: string;
@@ -416,6 +438,8 @@ export interface OnionServiceRequest {
 	advertise_onion_location?: boolean;
 	rewrite_response_bodies?: boolean;
 	include_subdomains?: boolean;
+	onionbalance_enabled?: boolean;
+	onionbalance_nodes?: string[];
 	key_mode?: 'generate' | 'import' | '';
 	private_key_b64?: string;
 	sovereignty?: EdgeSovereigntyPolicy | null;
@@ -428,6 +452,7 @@ export interface TorActiveServiceStatus {
 	onion_address: string;
 	active: boolean;
 	error?: string;
+	onionbalance?: TorOnionBalanceStatus;
 }
 
 export interface TorNodeStatus {
@@ -436,6 +461,7 @@ export interface TorNodeStatus {
 	connected: boolean;
 	tor_version?: string;
 	single_onion_mode: boolean;
+	ob_backend_address?: string;
 	active_services?: TorActiveServiceStatus[];
 	exit_list_count?: number;
 	exit_list_updated_at?: string;

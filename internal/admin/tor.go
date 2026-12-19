@@ -12,9 +12,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+const maxOnionBalanceNodes = 10
 
 var (
 	onionServiceIDRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
@@ -23,12 +26,35 @@ var (
 	validTorExitPolicy = map[string]bool{"": true, "allow": true, "challenge": true, "rate_limit": true, "block": true}
 )
 
+// TorOnionBalanceBackendStatus reports the health and intro-point count of one
+// OnionBalance v3 backend edge node for a service.
+type TorOnionBalanceBackendStatus struct {
+	NodeID         string `json:"node_id"`
+	BackendAddress string `json:"backend_address,omitempty"`
+	Healthy        bool   `json:"healthy"`
+	IntroPoints    int    `json:"intro_points"`
+	LastFetchedAt  string `json:"last_fetched_at,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
+// TorOnionBalanceStatus reports live native OnionBalance v3 coordinator status for a service.
+type TorOnionBalanceStatus struct {
+	Mode              string                         `json:"mode"`
+	CoordinatorNodeID string                         `json:"coordinator_node_id,omitempty"`
+	BackendCount      int                            `json:"backend_count"`
+	HealthyBackends   int                            `json:"healthy_backends"`
+	IntroPointCount   int                            `json:"intro_point_count"`
+	LastPublishedAt   string                         `json:"last_published_at,omitempty"`
+	Backends          []TorOnionBalanceBackendStatus `json:"backends,omitempty"`
+}
+
 // TorServiceStatus describes the runtime state of a single v3 .onion service on one node.
 type TorServiceStatus struct {
-	ID           string `json:"id"`
-	OnionAddress string `json:"onion_address"`
-	Active       bool   `json:"active"`
-	Error        string `json:"error,omitempty"`
+	ID           string                 `json:"id"`
+	OnionAddress string                 `json:"onion_address"`
+	Active       bool                   `json:"active"`
+	Error        string                 `json:"error,omitempty"`
+	OnionBalance *TorOnionBalanceStatus `json:"onionbalance,omitempty"`
 }
 
 // TorNodeStatus reports Tor daemon connectivity, Single Onion mode, hosted services,
@@ -39,6 +65,7 @@ type TorNodeStatus struct {
 	Connected        bool               `json:"connected"`
 	TorVersion       string             `json:"tor_version,omitempty"`
 	SingleOnionMode  bool               `json:"single_onion_mode"`
+	OBBackendAddress string             `json:"ob_backend_address,omitempty"`
 	ActiveServices   []TorServiceStatus `json:"active_services"`
 	ExitListCount    int                `json:"exit_list_count"`
 	ExitListUpdated  string             `json:"exit_list_updated_at,omitempty"`
@@ -70,6 +97,7 @@ type TorController interface {
 	ImportAndStoreKey(ctx context.Context, svc *pb.OnionServiceConfig, rawOrB64 string) (onionAddr string, err error)
 	HasKey(serviceID string) bool
 	ActiveNodeID(serviceID string) string
+	ResolveOnionBalanceNodes(svc *pb.OnionServiceConfig) []string
 	DeleteKey(ctx context.Context, serviceID string) error
 	FleetStatus(ctx context.Context, node string) (TorFleetStatus, error)
 }
@@ -90,6 +118,8 @@ type OnionServiceRequest struct {
 	Sovereignty            *EdgeSovereigntyPolicyDTO `json:"sovereignty,omitempty"`
 	SovereigntyGroupID     string                    `json:"sovereignty_group_id,omitempty"`
 	ForceEmptyFleet        bool                      `json:"force_empty_fleet,omitempty"`
+	OnionbalanceEnabled    *bool                     `json:"onionbalance_enabled,omitempty"`
+	OnionbalanceNodes      []string                  `json:"onionbalance_nodes,omitempty"`
 }
 
 // OnionServiceDTO is the JSON response representation of a Tor v3 Onion Service.
@@ -107,6 +137,9 @@ type OnionServiceDTO struct {
 	KeyVersion             uint64                          `json:"key_version"`
 	HasKey                 bool                            `json:"has_key"`
 	ActiveNodeID           string                          `json:"active_node_id,omitempty"`
+	OnionbalanceEnabled    bool                            `json:"onionbalance_enabled"`
+	OnionbalanceNodes      []string                        `json:"onionbalance_nodes,omitempty"`
+	EffectiveBackendNodes  []string                        `json:"effective_backend_nodes,omitempty"`
 	Sovereignty            *EdgeSovereigntyPolicyDTO       `json:"sovereignty,omitempty"`
 	SovereigntyGroupID     string                          `json:"sovereignty_group_id,omitempty"`
 	EffectiveSovereignty   *EffectiveSovereigntySummaryDTO `json:"effective_sovereignty,omitempty"`
@@ -153,6 +186,11 @@ func (h *Handler) onionServiceToDTO(svc *pb.OnionServiceConfig) OnionServiceDTO 
 			aliases[k] = v
 		}
 	}
+	var obNodes []string
+	if len(svc.OnionbalanceNodes) > 0 {
+		obNodes = make([]string, len(svc.OnionbalanceNodes))
+		copy(obNodes, svc.OnionbalanceNodes)
+	}
 	eff := h.store.ResolveOnionSovereignty(svc)
 	dto := OnionServiceDTO{
 		ID:                     svc.Id,
@@ -165,6 +203,8 @@ func (h *Handler) onionServiceToDTO(svc *pb.OnionServiceConfig) OnionServiceDTO 
 		RewriteResponseBodies:  svc.RewriteResponseBodies,
 		IncludeSubdomains:      svc.IncludeSubdomains,
 		KeyVersion:             svc.KeyVersion,
+		OnionbalanceEnabled:    svc.OnionbalanceEnabled,
+		OnionbalanceNodes:      obNodes,
 		Sovereignty:            sovereigntyPolicyToDTO(svc.Sovereignty),
 		SovereigntyGroupID:     svc.SovereigntyGroupId,
 		EffectiveSovereignty:   h.effectiveSovereigntySummary(eff, svc.BaseDomain),
@@ -172,6 +212,9 @@ func (h *Handler) onionServiceToDTO(svc *pb.OnionServiceConfig) OnionServiceDTO 
 	if h.torController != nil {
 		dto.HasKey = h.torController.HasKey(svc.Id)
 		dto.ActiveNodeID = h.torController.ActiveNodeID(svc.Id)
+		if svc.OnionbalanceEnabled {
+			dto.EffectiveBackendNodes = h.torController.ResolveOnionBalanceNodes(svc)
+		}
 	}
 	if svc.CreatedAt != nil {
 		dto.CreatedAt = svc.CreatedAt.AsTime().UTC().Format(time.RFC3339)
@@ -182,17 +225,17 @@ func (h *Handler) onionServiceToDTO(svc *pb.OnionServiceConfig) OnionServiceDTO 
 	return dto
 }
 
-func (h *Handler) validateOnionSovereignty(w http.ResponseWriter, req *OnionServiceRequest, baseDomain string) (*pb.EdgeSovereigntyPolicy, string, bool) {
+func (h *Handler) validateOnionSovereignty(w http.ResponseWriter, req *OnionServiceRequest, baseDomain string) (*pb.EdgeSovereigntyPolicy, string, config.EffectiveSovereignty, bool) {
 	policy, err := sovereigntyPolicyFromDTO(req.Sovereignty)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
-		return nil, "", false
+		return nil, "", config.EffectiveSovereignty{}, false
 	}
 	groupID := strings.TrimSpace(req.SovereigntyGroupID)
 	if groupID != "" {
 		if _, exists := h.store.GetSovereigntyGroup(groupID); !exists {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("unknown sovereignty_group_id %q", groupID))
-			return nil, "", false
+			return nil, "", config.EffectiveSovereignty{}, false
 		}
 	}
 	candidate := &pb.OnionServiceConfig{
@@ -203,9 +246,64 @@ func (h *Handler) validateOnionSovereignty(w http.ResponseWriter, req *OnionServ
 	}
 	eff := h.store.ResolveOnionSovereignty(candidate)
 	if !h.checkZeroCompliantGuard(w, eff.Policy, req.ForceEmptyFleet) {
-		return nil, "", false
+		return nil, "", config.EffectiveSovereignty{}, false
 	}
-	return policy, groupID, true
+	return policy, groupID, eff, true
+}
+
+func (h *Handler) validateOnionBalanceNodes(w http.ResponseWriter, raw []string, eff config.EffectiveSovereignty) ([]string, bool) {
+	if len(raw) == 0 {
+		return nil, true
+	}
+	seen := make(map[string]struct{}, len(raw))
+	dedup := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		id := strings.TrimSpace(entry)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		dedup = append(dedup, id)
+	}
+	if len(dedup) == 0 {
+		return nil, true
+	}
+	if len(dedup) > maxOnionBalanceNodes {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("onionbalance_nodes exceeds maximum of %d nodes", maxOnionBalanceNodes))
+		return nil, false
+	}
+
+	edges := h.store.ListEdgeNodes()
+	edgeMap := make(map[string]*pb.EdgeNode, len(edges))
+	for _, e := range edges {
+		if e != nil && e.Id != "" {
+			edgeMap[e.Id] = e
+		}
+	}
+
+	for _, id := range dedup {
+		node, ok := edgeMap[id]
+		if !ok {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("unknown edge node %q in onionbalance_nodes", id))
+			return nil, false
+		}
+		if node.TorOnionEligible == pb.TriState_TRI_STATE_DISABLED {
+			writeError(w, http.StatusUnprocessableEntity, fmt.Sprintf("edge node %q is not eligible for Tor onion hosting (tor_onion_eligible=disabled)", id))
+			return nil, false
+		}
+		if compliant, reason := config.IsNodeCompliant(eff.Policy, node); !compliant {
+			msg := fmt.Sprintf("edge node %q is excluded by the service's effective Edge Sovereignty policy", id)
+			if reason != "" {
+				msg = fmt.Sprintf("%s (%s)", msg, reason)
+			}
+			writeError(w, http.StatusUnprocessableEntity, msg)
+			return nil, false
+		}
+	}
+	return dedup, true
 }
 
 func (h *Handler) handleListTorServices(w http.ResponseWriter, r *http.Request) {
@@ -291,7 +389,11 @@ func (h *Handler) handleCreateTorService(w http.ResponseWriter, r *http.Request)
 	}
 
 	req.ID = id
-	policy, groupID, ok := h.validateOnionSovereignty(w, &req, baseDomain)
+	policy, groupID, eff, ok := h.validateOnionSovereignty(w, &req, baseDomain)
+	if !ok {
+		return
+	}
+	obNodes, ok := h.validateOnionBalanceNodes(w, req.OnionbalanceNodes, eff)
 	if !ok {
 		return
 	}
@@ -317,6 +419,10 @@ func (h *Handler) handleCreateTorService(w http.ResponseWriter, r *http.Request)
 	if req.IncludeSubdomains != nil {
 		includeSubs = *req.IncludeSubdomains
 	}
+	obEnabled := false
+	if req.OnionbalanceEnabled != nil {
+		obEnabled = *req.OnionbalanceEnabled
+	}
 
 	now := timestamppb.Now()
 	svc := &pb.OnionServiceConfig{
@@ -333,6 +439,8 @@ func (h *Handler) handleCreateTorService(w http.ResponseWriter, r *http.Request)
 		UpdatedAt:              now,
 		Sovereignty:            policy,
 		SovereigntyGroupId:     groupID,
+		OnionbalanceEnabled:    obEnabled,
+		OnionbalanceNodes:      obNodes,
 	}
 
 	var onionAddr string
@@ -419,7 +527,7 @@ func (h *Handler) handleUpdateTorService(w http.ResponseWriter, r *http.Request)
 	}
 
 	req.ID = id
-	policy, groupID, ok := h.validateOnionSovereignty(w, &req, baseDomain)
+	policy, groupID, eff, ok := h.validateOnionSovereignty(w, &req, baseDomain)
 	if !ok {
 		return
 	}
@@ -440,6 +548,27 @@ func (h *Handler) handleUpdateTorService(w http.ResponseWriter, r *http.Request)
 	if req.IncludeSubdomains != nil {
 		includeSubs = *req.IncludeSubdomains
 	}
+	obEnabled := existing.OnionbalanceEnabled
+	if req.OnionbalanceEnabled != nil {
+		obEnabled = *req.OnionbalanceEnabled
+	}
+	var obNodes []string
+	if req.OnionbalanceNodes != nil {
+		obNodes, ok = h.validateOnionBalanceNodes(w, req.OnionbalanceNodes, eff)
+		if !ok {
+			return
+		}
+	} else if len(existing.OnionbalanceNodes) > 0 {
+		if obEnabled {
+			obNodes, ok = h.validateOnionBalanceNodes(w, existing.OnionbalanceNodes, eff)
+			if !ok {
+				return
+			}
+		} else {
+			obNodes = make([]string, len(existing.OnionbalanceNodes))
+			copy(obNodes, existing.OnionbalanceNodes)
+		}
+	}
 
 	svc := &pb.OnionServiceConfig{
 		Id:                     id,
@@ -456,6 +585,8 @@ func (h *Handler) handleUpdateTorService(w http.ResponseWriter, r *http.Request)
 		UpdatedAt:              timestamppb.Now(),
 		Sovereignty:            policy,
 		SovereigntyGroupId:     groupID,
+		OnionbalanceEnabled:    obEnabled,
+		OnionbalanceNodes:      obNodes,
 	}
 
 	if keyMode != "" {
