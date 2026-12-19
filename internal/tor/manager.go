@@ -976,7 +976,11 @@ func (m *Manager) reconcileOnionBalanceService(ctx context.Context, svc *pb.Onio
 		curState.revCounters = make(map[uint64]uint64)
 	}
 	revs := make(map[uint64]uint64, len(periods))
-	baseRev := uint64(now.Unix())
+	// Tor standalone ADD_ONION uses 48-bit Order-Preserving Encryption (<= 2^48-1)
+	// for revision-counter (rend-spec-v3 §2.5.3). Offset by 2^48 so OnionBalance
+	// superdescriptors always supersede prior standalone descriptors in the same TP
+	// while remaining strictly monotonic across restarts and coordinator failovers.
+	baseRev := (uint64(1) << 48) + uint64(now.Unix())
 	for _, tp := range periods {
 		rev := baseRev
 		if prev := curState.revCounters[tp]; rev <= prev {
