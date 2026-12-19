@@ -647,6 +647,9 @@ func TestOnionBalance_Manager_OBConfig_HUP_AndEndToEndPublish(t *testing.T) {
 		if !parsedMaster.SingleOnion {
 			t.Fatalf("posted descriptor[%d] expected single-onion-service=true", idx)
 		}
+		if parsedMaster.RevisionCounter <= (uint64(1) << 48) {
+			t.Fatalf("posted descriptor[%d] revision-counter = %d, want > 2^48 to supersede Tor 48-bit OPE standalone descriptors", idx, parsedMaster.RevisionCounter)
+		}
 		if len(parsedMaster.IntroPoints) != 6 {
 			t.Fatalf("posted descriptor[%d] intro points = %d, want 6 (3 from eu1 + 3 from eu2)", idx, len(parsedMaster.IntroPoints))
 		}
