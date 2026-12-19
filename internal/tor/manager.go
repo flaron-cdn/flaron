@@ -977,6 +977,9 @@ func (m *Manager) reconcileOnionBalanceService(ctx context.Context, svc *pb.Onio
 	var hsdirs []HSDirNode
 	if srvErr == nil && (hasCur || hasPrev) {
 		hsdirs = m.getCachedHSDirNodes(ctx, validAfter)
+		if len(hsdirs) == 0 {
+			m.logger.Warn("tor: 0 eligible HSDir nodes resolved from consensus; falling back to default HSPOST without explicit SERVER=", "service", svc.Id, "valid_after", validAfter.Format(time.RFC3339))
+		}
 	}
 
 	selectedCount := min(len(allIntros), MaxDescriptorIntroPoints)

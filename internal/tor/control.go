@@ -358,9 +358,10 @@ func (c *ControlClient) getSharedRandomValue(ctx context.Context, key string) ([
 	return out, false, nil
 }
 
-// GetHSDirNodes fetches GETINFO ns/all and GETINFO md/all over a dedicated
-// short-lived ControlPort connection (25s timeout) and returns all consensus
-// relays with the HSDir flag, HSDir=2 protocol support, and an Ed25519 ID.
+// GetHSDirNodes fetches GETINFO dir/status-vote/current/consensus-microdesc
+// and GETINFO md/all over a dedicated short-lived ControlPort connection (25s
+// timeout) and returns all consensus relays with the HSDir flag, HSDir=2
+// protocol support, and an Ed25519 ID.
 func (c *ControlClient) GetHSDirNodes(ctx context.Context) ([]HSDirNode, error) {
 	fetchCtx, cancel := context.WithTimeout(ctx, defaultHSDirTimeout)
 	defer cancel()
@@ -376,9 +377,9 @@ func (c *ControlClient) GetHSDirNodes(ctx context.Context) ([]HSDirNode, error) 
 	}
 	defer ephem.resetConnLocked()
 
-	nsLines, err := ephem.sendCommandLocked(fetchCtx, "GETINFO ns/all")
+	nsLines, err := ephem.sendCommandLocked(fetchCtx, "GETINFO dir/status-vote/current/consensus-microdesc")
 	if err != nil {
-		return nil, fmt.Errorf("tor control GETINFO ns/all: %w", err)
+		return nil, fmt.Errorf("tor control GETINFO dir/status-vote/current/consensus-microdesc: %w", err)
 	}
 	mdToFP := parseConsensusHSDirDigests(nsLines)
 	if len(mdToFP) == 0 {
@@ -411,7 +412,7 @@ func parseConsensusHSDirDigests(nsLines []string) map[string]string {
 	}
 
 	for _, line := range nsLines {
-		if strings.HasPrefix(line, "ns/all=") {
+		if strings.HasPrefix(line, "dir/status-vote/") || strings.HasPrefix(line, "ns/all=") {
 			continue
 		}
 		switch {
