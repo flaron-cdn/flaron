@@ -36,6 +36,7 @@ const (
 	defaultOBPublishInterval = 5 * time.Minute
 	defaultOBRetryInterval   = 30 * time.Second
 	defaultOBMaxBackends     = 4
+	defaultHSDirCacheTTL     = 15 * time.Minute
 )
 
 // PeerNode describes a remote cluster edge node reachable over mTLS (:4648).
@@ -172,6 +173,10 @@ type Manager struct {
 	serviceErrors   map[string]string          // svc.Id -> last error
 	stagedKeys      map[string]time.Time       // svc.Id -> staging expiry awaiting Raft commit
 	obStates        map[string]*obPublishState // svc.Id -> OnionBalance coordinator state
+
+	hsdirCacheValidAfter time.Time
+	hsdirCacheFetchedAt  time.Time
+	hsdirCache           []HSDirNode
 
 	triggerCh chan struct{}
 	cancelMu  sync.Mutex
@@ -958,12 +963,22 @@ func (m *Manager) reconcileOnionBalanceService(ctx context.Context, svc *pb.Onio
 		return
 	}
 
-	// 3. Determine active HSDir time periods and publish master superdescriptor(s).
+	// 3. Determine active HSDir time periods + SRV targets and publish master superdescriptor(s).
 	validAfter, err := m.control.GetConsensusValidAfter(ctx)
 	if err != nil {
 		validAfter = now
 	}
-	periods := ActiveTimePeriods(validAfter)
+	curSRV, prevSRV, hasCur, hasPrev, srvErr := m.control.GetSharedRandomValues(ctx)
+	if srvErr != nil {
+		m.logger.Warn("tor: fetch shared random values failed; falling back to default HSPOST", "err", srvErr)
+	}
+	targets := ActiveTimePeriodTargets(validAfter, curSRV, prevSRV, hasCur, hasPrev)
+
+	var hsdirs []HSDirNode
+	if srvErr == nil && (hasCur || hasPrev) {
+		hsdirs = m.getCachedHSDirNodes(ctx, validAfter)
+	}
+
 	selectedCount := min(len(allIntros), MaxDescriptorIntroPoints)
 
 	m.mu.Lock()
@@ -975,32 +990,38 @@ func (m *Manager) reconcileOnionBalanceService(ctx context.Context, svc *pb.Onio
 	if curState.revCounters == nil {
 		curState.revCounters = make(map[uint64]uint64)
 	}
-	revs := make(map[uint64]uint64, len(periods))
+	revs := make(map[uint64]uint64, len(targets))
 	// Tor standalone ADD_ONION uses 48-bit Order-Preserving Encryption (<= 2^48-1)
 	// for revision-counter (rend-spec-v3 §2.5.3). Offset by 2^48 so OnionBalance
 	// superdescriptors always supersede prior standalone descriptors in the same TP
 	// while remaining strictly monotonic across restarts and coordinator failovers.
 	baseRev := (uint64(1) << 48) + uint64(now.Unix())
-	for _, tp := range periods {
+	for _, target := range targets {
 		rev := baseRev
-		if prev := curState.revCounters[tp]; rev <= prev {
+		if prev := curState.revCounters[target.PeriodNum]; rev <= prev {
 			rev = prev + 1
 		}
-		curState.revCounters[tp] = rev
-		revs[tp] = rev
+		curState.revCounters[target.PeriodNum] = rev
+		revs[target.PeriodNum] = rev
 	}
 	m.mu.Unlock()
 
 	var pubErrs []string
 	publishedAny := false
-	for _, tp := range periods {
-		descBody, berr := BuildMasterV3Descriptor(key, tp, DefaultTimePeriodLength, revs[tp], allIntros, anySingleOnion)
+	for _, target := range targets {
+		descBody, berr := BuildMasterV3Descriptor(key, target.PeriodNum, DefaultTimePeriodLength, revs[target.PeriodNum], allIntros, anySingleOnion)
 		if berr != nil {
-			pubErrs = append(pubErrs, fmt.Sprintf("tp %d build: %v", tp, berr))
+			pubErrs = append(pubErrs, fmt.Sprintf("tp %d build: %v", target.PeriodNum, berr))
 			continue
 		}
-		if perr := m.control.PostDescriptor(ctx, key.OnionAddress, descBody); perr != nil {
-			pubErrs = append(pubErrs, fmt.Sprintf("tp %d post: %v", tp, perr))
+		var servers []string
+		if target.HasSRV && len(hsdirs) > 0 {
+			if blindedPub, perr := BlindV3PublicKey(key.PublicKey, target.PeriodNum, DefaultTimePeriodLength); perr == nil {
+				servers = ComputeResponsibleHSDirs(hsdirs, blindedPub, target.SRV, target.PeriodNum, DefaultTimePeriodLength, 2, 4)
+			}
+		}
+		if perr := m.control.PostDescriptor(ctx, key.OnionAddress, descBody, servers...); perr != nil {
+			pubErrs = append(pubErrs, fmt.Sprintf("tp %d post: %v", target.PeriodNum, perr))
 			continue
 		}
 		publishedAny = true
@@ -1040,6 +1061,39 @@ func (m *Manager) reconcileOnionBalanceService(ctx context.Context, svc *pb.Onio
 		delete(m.serviceErrors, svc.Id)
 	}
 	m.mu.Unlock()
+}
+
+func (m *Manager) getCachedHSDirNodes(ctx context.Context, validAfter time.Time) []HSDirNode {
+	now := time.Now().UTC()
+	m.mu.RLock()
+	if len(m.hsdirCache) > 0 && m.hsdirCacheValidAfter.Equal(validAfter) && now.Sub(m.hsdirCacheFetchedAt) < defaultHSDirCacheTTL {
+		cached := make([]HSDirNode, len(m.hsdirCache))
+		copy(cached, m.hsdirCache)
+		m.mu.RUnlock()
+		return cached
+	}
+	fallback := m.hsdirCache
+	fallbackAge := now.Sub(m.hsdirCacheFetchedAt)
+	m.mu.RUnlock()
+
+	nodes, err := m.control.GetHSDirNodes(ctx)
+	if err != nil {
+		m.logger.Warn("tor: fetch consensus HSDir nodes failed; using fallback", "err", err)
+		if len(fallback) > 0 && fallbackAge < time.Hour {
+			cp := make([]HSDirNode, len(fallback))
+			copy(cp, fallback)
+			return cp
+		}
+		return nil
+	}
+	if len(nodes) > 0 {
+		m.mu.Lock()
+		m.hsdirCache = append([]HSDirNode(nil), nodes...)
+		m.hsdirCacheValidAfter = validAfter
+		m.hsdirCacheFetchedAt = now
+		m.mu.Unlock()
+	}
+	return nodes
 }
 
 func (m *Manager) recordOBFailure(svc *pb.OnionServiceConfig, obNodes []string, configSig string, now time.Time, backends []OnionBalanceBackendStatus, errMsg string) {

@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +27,7 @@ import (
 
 	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"golang.org/x/crypto/sha3"
 )
 
 func makeSyntheticIntroPoint(t *testing.T, backendID string, seedByte byte) IntroPoint {
@@ -311,15 +315,22 @@ type staticPeerResolver struct {
 func (s staticPeerResolver) ListPeers() []PeerNode { return s.peers }
 
 type mockOBControlServer struct {
-	addr         string
-	stop         func()
-	hupCount     atomic.Int32
-	mu           sync.Mutex
-	validAfter   string
-	backendDescs map[string]string // 56-char id -> raw hs-descriptor 3
-	failIDs      map[string]bool
-	posted       map[string][]string // 56-char master id -> posted descriptors
-	detached     map[string]bool
+	addr          string
+	stop          func()
+	hupCount      atomic.Int32
+	mdAllCount    atomic.Int32
+	mu            sync.Mutex
+	validAfter    string
+	curSRV        [32]byte
+	prevSRV       [32]byte
+	hasSRVs       bool
+	nsAllBody     string
+	mdAllBody     string
+	backendDescs  map[string]string // 56-char id -> raw hs-descriptor 3
+	failIDs       map[string]bool
+	posted        map[string][]string   // 56-char master id -> posted descriptors
+	postedServers map[string][][]string // 56-char master id -> per-post SERVER=$... list
+	detached      map[string]bool
 }
 
 func startMockOBTorControlPort(t *testing.T, validAfter string) *mockOBControlServer {
@@ -335,13 +346,14 @@ func startMockOBTorControlPort(t *testing.T, validAfter string) *mockOBControlSe
 	}
 
 	srv := &mockOBControlServer{
-		addr:         ln.Addr().String(),
-		validAfter:   validAfter,
-		backendDescs: make(map[string]string),
-		failIDs:      make(map[string]bool),
-		posted:       make(map[string][]string),
-		detached:     make(map[string]bool),
-		stop:         func() { _ = ln.Close() },
+		addr:          ln.Addr().String(),
+		validAfter:    validAfter,
+		backendDescs:  make(map[string]string),
+		failIDs:       make(map[string]bool),
+		posted:        make(map[string][]string),
+		postedServers: make(map[string][][]string),
+		detached:      make(map[string]bool),
+		stop:          func() { _ = ln.Close() },
 	}
 
 	go func() {
@@ -388,6 +400,45 @@ func startMockOBTorControlPort(t *testing.T, validAfter string) *mockOBControlSe
 						va := srv.validAfter
 						srv.mu.Unlock()
 						fmt.Fprintf(c, "250-consensus/valid-after=%s\r\n250 OK\r\n", va)
+					case line == "GETINFO sr/current":
+						srv.mu.Lock()
+						has := srv.hasSRVs
+						val := srv.curSRV
+						srv.mu.Unlock()
+						if !has {
+							_, _ = io.WriteString(c, "551 No current SRV\r\n")
+							continue
+						}
+						fmt.Fprintf(c, "250-sr/current=%s\r\n250 OK\r\n", base64.StdEncoding.EncodeToString(val[:]))
+					case line == "GETINFO sr/previous":
+						srv.mu.Lock()
+						has := srv.hasSRVs
+						val := srv.prevSRV
+						srv.mu.Unlock()
+						if !has {
+							_, _ = io.WriteString(c, "551 No previous SRV\r\n")
+							continue
+						}
+						fmt.Fprintf(c, "250-sr/previous=%s\r\n250 OK\r\n", base64.StdEncoding.EncodeToString(val[:]))
+					case line == "GETINFO ns/all":
+						srv.mu.Lock()
+						body := srv.nsAllBody
+						srv.mu.Unlock()
+						if body == "" {
+							_, _ = io.WriteString(c, "250-ns/all=\r\n250 OK\r\n")
+							continue
+						}
+						fmt.Fprintf(c, "250+ns/all=\r\n%s\r\n.\r\n250 OK\r\n", dotStuffControlBody(body))
+					case line == "GETINFO md/all":
+						srv.mdAllCount.Add(1)
+						srv.mu.Lock()
+						body := srv.mdAllBody
+						srv.mu.Unlock()
+						if body == "" {
+							_, _ = io.WriteString(c, "250-md/all=\r\n250 OK\r\n")
+							continue
+						}
+						fmt.Fprintf(c, "250+md/all=\r\n%s\r\n.\r\n250 OK\r\n", dotStuffControlBody(body))
 					case line == "SIGNAL HUP":
 						srv.hupCount.Add(1)
 						_, _ = io.WriteString(c, "250 OK\r\n")
@@ -408,9 +459,12 @@ func startMockOBTorControlPort(t *testing.T, validAfter string) *mockOBControlSe
 						fmt.Fprintf(c, "650+HS_DESC_CONTENT %s descid $AAA~hsdir\r\n%s\r\n.\r\n650 OK\r\n", target, dotStuffControlBody(desc))
 					case strings.HasPrefix(line, "+HSPOST "):
 						hsAddr := ""
+						var postServers []string
 						for _, tok := range strings.Fields(line[len("+HSPOST "):]) {
 							if strings.HasPrefix(tok, "HSADDRESS=") {
 								hsAddr = strings.TrimPrefix(tok, "HSADDRESS=")
+							} else if strings.HasPrefix(tok, "SERVER=") {
+								postServers = append(postServers, strings.TrimPrefix(tok, "SERVER="))
 							}
 						}
 						var bodyLines []string
@@ -431,6 +485,7 @@ func startMockOBTorControlPort(t *testing.T, validAfter string) *mockOBControlSe
 						doc := strings.Join(bodyLines, "\n") + "\n"
 						srv.mu.Lock()
 						srv.posted[hsAddr] = append(srv.posted[hsAddr], doc)
+						srv.postedServers[hsAddr] = append(srv.postedServers[hsAddr], postServers)
 						srv.mu.Unlock()
 						_, _ = io.WriteString(c, "250 OK\r\n")
 					case strings.HasPrefix(line, "ADD_ONION "):
@@ -802,5 +857,360 @@ func TestControlClient_SkipsAsync650EventsDuringSyncCommandsAndHSFetch(t *testin
 	}
 	if len(parsed.IntroPoints) != 1 || parsed.RevisionCounter != 42 {
 		t.Fatalf("unexpected parsed descriptor: intros=%d rev=%d", len(parsed.IntroPoints), parsed.RevisionCounter)
+	}
+}
+
+func makeSyntheticConsensusHSDirs(t *testing.T, eligibleCount int) (nodes []HSDirNode, nsAll string, mdAll string) {
+	t.Helper()
+	var nsSB, mdSB strings.Builder
+
+	addRelay := func(nick string, rsaID [20]byte, edID [32]byte, hasEd, hasHSDirFlag bool, prStr string, corruptMDDigest bool) {
+		var mdBuf strings.Builder
+		mdBuf.WriteString("onion-key\n-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEAtest")
+		mdBuf.WriteString(nick)
+		mdBuf.WriteString("\n-----END RSA PUBLIC KEY-----\n")
+		mdBuf.WriteString("ntor-onion-key AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")
+		if hasEd {
+			mdBuf.WriteString("id ed25519 ")
+			mdBuf.WriteString(base64.RawStdEncoding.EncodeToString(edID[:]))
+			mdBuf.WriteByte('\n')
+		}
+		rawMD := mdBuf.String()
+		mdSB.WriteString(rawMD)
+
+		sum := sha256.Sum256([]byte(rawMD))
+		if corruptMDDigest {
+			sum[0] ^= 0xff
+		}
+		mdDigest := base64.RawStdEncoding.EncodeToString(sum[:])
+
+		flags := "Fast Guard Running Stable Valid"
+		if hasHSDirFlag {
+			flags = "Fast Guard HSDir Running Stable Valid"
+		}
+		fmt.Fprintf(&nsSB, "r %s %s 2026-12-19 06:00:00 198.51.100.1 9001 0\n",
+			nick, base64.RawStdEncoding.EncodeToString(rsaID[:]))
+		fmt.Fprintf(&nsSB, "m %s\n", mdDigest)
+		fmt.Fprintf(&nsSB, "s %s\n", flags)
+		fmt.Fprintf(&nsSB, "pr %s\n", prStr)
+	}
+
+	for i := 0; i < eligibleCount; i++ {
+		var rsaID [20]byte
+		var edID [32]byte
+		rsaID[0] = 0xAA
+		rsaID[19] = byte(i + 1)
+		edID[0] = 0xBB
+		edID[31] = byte(i + 1)
+		pr := "Cons=1-2 HSDir=2 Link=1-5"
+		if i%2 == 1 {
+			pr = "Cons=1-2 HSDir=1-2 Link=1-5"
+		}
+		addRelay(fmt.Sprintf("hsdir%02d", i), rsaID, edID, true, true, pr, false)
+		nodes = append(nodes, HSDirNode{
+			Fingerprint: strings.ToUpper(hex.EncodeToString(rsaID[:])),
+			Ed25519ID:   edID,
+		})
+	}
+
+	// Add 4 ineligible relays that MUST be filtered out.
+	var r1, r2, r3, r4 [20]byte
+	var e1, e2, e3, e4 [32]byte
+	r1[0], e1[0] = 0xF1, 0xE1
+	r2[0], e2[0] = 0xF2, 0xE2
+	r3[0], e3[0] = 0xF3, 0xE3
+	r4[0], e4[0] = 0xF4, 0xE4
+	addRelay("noflag", r1, e1, true, false, "HSDir=2", false)          // missing HSDir flag
+	addRelay("v1only", r2, e2, true, true, "HSDir=1 Relay=1-4", false) // missing HSDir=2
+	addRelay("noed25519", r3, e3, false, true, "HSDir=2", false)       // missing id ed25519
+	addRelay("badmd", r4, e4, true, true, "HSDir=2", true)             // mismatched m digest
+
+	return nodes, nsSB.String(), mdSB.String()
+}
+
+func TestOnionBalance_ActiveTimePeriodTargets(t *testing.T) {
+	var curSRV, prevSRV [32]byte
+	curSRV[0] = 0x11
+	prevSRV[0] = 0x22
+
+	// 1. 00:30 UTC (overlap window) -> [curTP+prevSRV, curTP+1+curSRV]
+	t0030 := time.Date(2026, 12, 19, 0, 30, 0, 0, time.UTC)
+	got0030 := ActiveTimePeriodTargets(t0030, curSRV, prevSRV, true, true)
+	curTP := timePeriodForTime(t0030)
+	if len(got0030) != 2 ||
+		got0030[0].PeriodNum != curTP || got0030[0].SRV != prevSRV || !got0030[0].HasSRV ||
+		got0030[1].PeriodNum != curTP+1 || got0030[1].SRV != curSRV || !got0030[1].HasSRV {
+		t.Fatalf("00:30 UTC targets = %+v, want [{%d prev} {%d cur}]", got0030, curTP, curTP+1)
+	}
+
+	// 2. 11:00 UTC (overlap window) -> [curTP+prevSRV, curTP+1+curSRV]
+	t1100 := time.Date(2026, 12, 19, 11, 0, 0, 0, time.UTC)
+	got1100 := ActiveTimePeriodTargets(t1100, curSRV, prevSRV, true, true)
+	if len(got1100) != 2 || got1100[0].PeriodNum != curTP || got1100[1].PeriodNum != curTP+1 {
+		t.Fatalf("11:00 UTC targets = %+v, want [{%d prev} {%d cur}]", got1100, curTP, curTP+1)
+	}
+
+	// 3. 12:30 UTC (2-hour post-rotation grace window) -> [newTP+curSRV, newTP-1+prevSRV]
+	t1230 := time.Date(2026, 12, 19, 12, 30, 0, 0, time.UTC)
+	newTP := timePeriodForTime(t1230)
+	if newTP != curTP+1 {
+		t.Fatalf("expected 12:30 TP %d == 11:00 TP+1 %d", newTP, curTP+1)
+	}
+	got1230 := ActiveTimePeriodTargets(t1230, curSRV, prevSRV, true, true)
+	if len(got1230) != 2 ||
+		got1230[0].PeriodNum != newTP || got1230[0].SRV != curSRV || !got1230[0].HasSRV ||
+		got1230[1].PeriodNum != newTP-1 || got1230[1].SRV != prevSRV || !got1230[1].HasSRV {
+		t.Fatalf("12:30 UTC targets = %+v, want [{%d cur} {%d prev}]", got1230, newTP, newTP-1)
+	}
+	// Without prevSRV during 12:30 UTC, only curTP is returned.
+	got1230NoPrev := ActiveTimePeriodTargets(t1230, curSRV, prevSRV, true, false)
+	if len(got1230NoPrev) != 1 || got1230NoPrev[0].PeriodNum != newTP {
+		t.Fatalf("12:30 UTC (hasPrev=false) targets = %+v, want 1 target", got1230NoPrev)
+	}
+
+	// 4. 18:00 UTC (steady-state) -> [newTP+curSRV] only
+	t1800 := time.Date(2026, 12, 19, 18, 0, 0, 0, time.UTC)
+	got1800 := ActiveTimePeriodTargets(t1800, curSRV, prevSRV, true, true)
+	if len(got1800) != 1 || got1800[0].PeriodNum != newTP || got1800[0].SRV != curSRV || !got1800[0].HasSRV {
+		t.Fatalf("18:00 UTC targets = %+v, want [{%d cur}]", got1800, newTP)
+	}
+}
+
+func TestOnionBalance_ComputeResponsibleHSDirs(t *testing.T) {
+	nodes, _, _ := makeSyntheticConsensusHSDirs(t, 24)
+	key, err := GenerateV3Key()
+	if err != nil {
+		t.Fatalf("GenerateV3Key: %v", err)
+	}
+	defer key.Zero()
+
+	var srv1, srv2 [32]byte
+	srv1[0], srv2[0] = 0x33, 0x44
+	tp := uint64(20805)
+	blinded, err := BlindV3PublicKey(key.PublicKey, tp, DefaultTimePeriodLength)
+	if err != nil {
+		t.Fatalf("BlindV3PublicKey: %v", err)
+	}
+
+	got := ComputeResponsibleHSDirs(nodes, blinded, srv1, tp, DefaultTimePeriodLength, 2, 4)
+	if len(got) != 8 {
+		t.Fatalf("ComputeResponsibleHSDirs len = %d, want 8", len(got))
+	}
+	// Verify all 8 are distinct 40-char uppercase hex fingerprints.
+	seen := make(map[string]bool)
+	for _, fp := range got {
+		if len(fp) != 40 || seen[fp] {
+			t.Fatalf("invalid or duplicate HSDir fingerprint %q in %v", fp, got)
+		}
+		seen[fp] = true
+	}
+
+	// Independent reference check for replica 1 first HSDir using rend-spec-v3 §2.2.3 exact byte order:
+	//   node-idx:     "node-idx" || Ed25519ID || SRV || BE64(periodNum) || BE64(periodLen)
+	//   store-at-idx: "store-at-idx" || blindedPub || BE64(replica) || BE64(periodLen) || BE64(periodNum)
+	type refNode struct {
+		fp  string
+		idx [32]byte
+	}
+	var refRing []refNode
+	var pTail [16]byte
+	binary.BigEndian.PutUint64(pTail[0:8], tp)
+	binary.BigEndian.PutUint64(pTail[8:16], DefaultTimePeriodLength)
+	for _, n := range nodes {
+		h := sha3.New256()
+		_, _ = h.Write([]byte("node-idx"))
+		_, _ = h.Write(n.Ed25519ID[:])
+		_, _ = h.Write(srv1[:])
+		_, _ = h.Write(pTail[:])
+		var idx [32]byte
+		copy(idx[:], h.Sum(nil))
+		refRing = append(refRing, refNode{fp: n.Fingerprint, idx: idx})
+	}
+	sort.Slice(refRing, func(i, j int) bool { return bytes.Compare(refRing[i].idx[:], refRing[j].idx[:]) < 0 })
+
+	var hsTail [24]byte
+	binary.BigEndian.PutUint64(hsTail[0:8], 1)
+	binary.BigEndian.PutUint64(hsTail[8:16], DefaultTimePeriodLength)
+	binary.BigEndian.PutUint64(hsTail[16:24], tp)
+	h := sha3.New256()
+	_, _ = h.Write([]byte("store-at-idx"))
+	_, _ = h.Write(blinded[:])
+	_, _ = h.Write(hsTail[:])
+	var r1Idx [32]byte
+	copy(r1Idx[:], h.Sum(nil))
+	start := sort.Search(len(refRing), func(i int) bool { return bytes.Compare(refRing[i].idx[:], r1Idx[:]) >= 0 })
+	if start == len(refRing) {
+		start = 0
+	}
+	if got[0] != refRing[start].fp {
+		t.Fatalf("replica-1 first HSDir = %s, want %s", got[0], refRing[start].fp)
+	}
+
+	// Different SRV / next TP yields a different ring selection.
+	blindedNext, _ := BlindV3PublicKey(key.PublicKey, tp+1, DefaultTimePeriodLength)
+	gotNext := ComputeResponsibleHSDirs(nodes, blindedNext, srv2, tp+1, DefaultTimePeriodLength, 2, 4)
+	if strings.Join(got, ",") == strings.Join(gotNext, ",") {
+		t.Fatalf("expected distinct HSDir rings across (tp, srv1) vs (tp+1, srv2)")
+	}
+
+	// Small ring wrap-around & deduplication (6 nodes < 8 requested -> returns 6 unique nodes cleanly).
+	small := ComputeResponsibleHSDirs(nodes[:6], blinded, srv1, tp, DefaultTimePeriodLength, 2, 4)
+	if len(small) != 6 {
+		t.Fatalf("small ring len = %d, want 6 distinct nodes", len(small))
+	}
+}
+
+func TestControlClient_GetHSDirNodes_ExplicitServerHSPost_AndManagerDualRingUpload(t *testing.T) {
+	ctx := context.Background()
+
+	// Consensus at 11:00 UTC (overlap window -> curTP with prevSRV AND curTP+1 with curSRV).
+	validAfterStr := "2026-12-19 11:00:00"
+	validAfterTime, _ := time.ParseInLocation(consensusValidAfterLay, validAfterStr, time.UTC)
+
+	ctrlSrv := startMockOBTorControlPort(t, validAfterStr)
+	defer ctrlSrv.stop()
+
+	expectedNodes, nsAll, mdAll := makeSyntheticConsensusHSDirs(t, 20)
+	var curSRV, prevSRV [32]byte
+	curSRV[0], curSRV[31] = 0xAA, 0x01
+	prevSRV[0], prevSRV[31] = 0xBB, 0x02
+	ctrlSrv.mu.Lock()
+	ctrlSrv.curSRV = curSRV
+	ctrlSrv.prevSRV = prevSRV
+	ctrlSrv.hasSRVs = true
+	ctrlSrv.nsAllBody = nsAll
+	ctrlSrv.mdAllBody = mdAll
+	ctrlSrv.mu.Unlock()
+
+	cc := NewControlClient(ControlConfig{Addr: ctrlSrv.addr})
+	defer cc.Close()
+
+	// 1. Verify GetSharedRandomValues.
+	gotCur, gotPrev, hasCur, hasPrev, err := cc.GetSharedRandomValues(ctx)
+	if err != nil || !hasCur || !hasPrev || gotCur != curSRV || gotPrev != prevSRV {
+		t.Fatalf("GetSharedRandomValues = (hasCur=%v hasPrev=%v err=%v)", hasCur, hasPrev, err)
+	}
+
+	// 2. Verify GetHSDirNodes parses ns/all + md/all and filters out all 4 ineligible relays.
+	gotNodes, err := cc.GetHSDirNodes(ctx)
+	if err != nil {
+		t.Fatalf("GetHSDirNodes: %v", err)
+	}
+	if len(gotNodes) != len(expectedNodes) {
+		t.Fatalf("GetHSDirNodes count = %d, want %d (must exclude non-HSDir/v1/no-ed25519/bad-md)", len(gotNodes), len(expectedNodes))
+	}
+	gotByFP := make(map[string][32]byte, len(gotNodes))
+	for _, n := range gotNodes {
+		gotByFP[n.Fingerprint] = n.Ed25519ID
+	}
+	for _, want := range expectedNodes {
+		if ed, ok := gotByFP[want.Fingerprint]; !ok || ed != want.Ed25519ID {
+			t.Fatalf("missing or mismatched HSDir node %s", want.Fingerprint)
+		}
+	}
+
+	// 3. Verify PostDescriptor with explicit SERVER=$<fp> arguments.
+	masterKey, _ := GenerateV3Key()
+	defer masterKey.Zero()
+	if err := cc.PostDescriptor(ctx, masterKey.OnionAddress, "hs-descriptor 3\n", expectedNodes[0].Fingerprint, "$"+strings.ToLower(expectedNodes[1].Fingerprint)); err != nil {
+		t.Fatalf("PostDescriptor(explicit servers): %v", err)
+	}
+	ctrlSrv.mu.Lock()
+	directServers := ctrlSrv.postedServers[masterKey.ServiceID()][0]
+	ctrlSrv.posted = make(map[string][]string)
+	ctrlSrv.postedServers = make(map[string][][]string)
+	ctrlSrv.mu.Unlock()
+	wantDirect := []string{"$" + expectedNodes[0].Fingerprint, "$" + expectedNodes[1].Fingerprint}
+	if strings.Join(directServers, ",") != strings.Join(wantDirect, ",") {
+		t.Fatalf("PostDescriptor SERVER args = %v, want %v", directServers, wantDirect)
+	}
+
+	// 4. End-to-end Manager OnionBalance publish: verify BOTH overlap TPs upload to
+	//    their exact distinct responsible SERVER=$<fp> HSDir sets, and md/all is cached!
+	beKey, _ := GenerateV3Key()
+	defer beKey.Zero()
+	targets := ActiveTimePeriodTargets(validAfterTime, curSRV, prevSRV, true, true)
+	beDesc, err := BuildMasterV3Descriptor(beKey, targets[0].PeriodNum, DefaultTimePeriodLength, 50, []IntroPoint{
+		makeSyntheticIntroPoint(t, "edge-ams", 1),
+		makeSyntheticIntroPoint(t, "edge-ams", 2),
+		makeSyntheticIntroPoint(t, "edge-ams", 3),
+	}, true)
+	if err != nil {
+		t.Fatalf("build backend desc: %v", err)
+	}
+	ctrlSrv.mu.Lock()
+	ctrlSrv.backendDescs[beKey.ServiceID()] = beDesc
+	ctrlSrv.mu.Unlock()
+
+	obDir := filepath.Join(t.TempDir(), "ob-backend")
+	_ = os.MkdirAll(obDir, 0o700)
+	_ = os.WriteFile(filepath.Join(obDir, "hostname"), []byte(beKey.OnionAddress+"\n"), 0o600)
+
+	store := config.NewStore()
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-ams", Country: "NL", Continent: "EU", TorOnionEligible: pb.TriState_TRI_STATE_ENABLED})
+	svc := &pb.OnionServiceConfig{
+		Id:                  "dual-ring-ob",
+		Enabled:             true,
+		OnionAddress:        masterKey.OnionAddress,
+		BaseDomain:          "example.com",
+		KeyVersion:          1,
+		OnionbalanceEnabled: true,
+		OnionbalanceNodes:   []string{"edge-ams"},
+	}
+
+	mgr, err := NewManager(ManagerConfig{
+		DataDir:         filepath.Join(t.TempDir(), "tor-dual-ring"),
+		OBDir:           obDir,
+		NodeID:          "edge-ams",
+		ClusterSecret:   []byte("secret-for-dual-ring-test-012345"),
+		Store:           store,
+		ControlAddr:     ctrlSrv.addr,
+		OnionListenAddr: "127.0.0.1:8053",
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Stop()
+
+	if err := mgr.StoreKeyAndDistribute(ctx, svc, masterKey); err != nil {
+		t.Fatalf("StoreKeyAndDistribute: %v", err)
+	}
+	store.SetOnionService(svc)
+	beforeMDCalls := ctrlSrv.mdAllCount.Load()
+	mgr.Reconcile(ctx)
+
+	ctrlSrv.mu.Lock()
+	postedDescs := append([]string(nil), ctrlSrv.posted[masterKey.ServiceID()]...)
+	postedSrvs := append([][]string(nil), ctrlSrv.postedServers[masterKey.ServiceID()]...)
+	ctrlSrv.mu.Unlock()
+
+	if len(postedDescs) != 2 || len(postedSrvs) != 2 {
+		t.Fatalf("expected 2 dual-ring HSPOSTs, got descs=%d srvs=%d", len(postedDescs), len(postedSrvs))
+	}
+	for i, target := range targets {
+		blinded, _ := BlindV3PublicKey(masterKey.PublicKey, target.PeriodNum, DefaultTimePeriodLength)
+		wantFPs := ComputeResponsibleHSDirs(expectedNodes, blinded, target.SRV, target.PeriodNum, DefaultTimePeriodLength, 2, 4)
+		wantArgs := make([]string, len(wantFPs))
+		for j, fp := range wantFPs {
+			wantArgs[j] = "$" + fp
+		}
+		if strings.Join(postedSrvs[i], ",") != strings.Join(wantArgs, ",") {
+			t.Fatalf("TP[%d] (%d) HSPOST servers mismatch:\ngot:  %v\nwant: %v", i, target.PeriodNum, postedSrvs[i], wantArgs)
+		}
+		parsed, perr := ParseAndDecryptV3Descriptor(postedDescs[i], masterKey.OnionAddress)
+		if perr != nil || parsed.BlindedPub != blinded {
+			t.Fatalf("TP[%d] posted descriptor failed decrypt/blinded check: err=%v", i, perr)
+		}
+	}
+	if strings.Join(postedSrvs[0], ",") == strings.Join(postedSrvs[1], ",") {
+		t.Fatal("expected distinct SERVER= HSDir sets for overlap TP[0] vs TP[1]")
+	}
+
+	// Verify HSDir cache: force a second publish in the same consensus hour and confirm md/all was fetched only once.
+	mgr.obPublishInterval = time.Nanosecond
+	time.Sleep(2 * time.Millisecond)
+	mgr.Reconcile(ctx)
+	if delta := ctrlSrv.mdAllCount.Load() - beforeMDCalls; delta != 1 {
+		t.Fatalf("expected GETINFO md/all cached for consensus hour (1 fetch), got %d", delta)
 	}
 }
