@@ -284,12 +284,12 @@ func (h *FlowHandler) handleRegister(w http.ResponseWriter, r *http.Request, rc 
 
 func validateUsername(username string) error {
 	if len(username) < 3 || len(username) > 64 {
-		return fmt.Errorf("Username must be between 3 and 64 characters.")
+		return fmt.Errorf("username must be between 3 and 64 characters")
 	}
 	for i := 0; i < len(username); i++ {
 		c := username[i]
 		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '.' && c != '_' && c != '-' {
-			return fmt.Errorf("Username may only contain letters, numbers, dots, underscores, and hyphens.")
+			return fmt.Errorf("username may only contain letters, numbers, dots, underscores, and hyphens")
 		}
 	}
 	return nil
@@ -297,24 +297,24 @@ func validateUsername(username string) error {
 
 func validateEmailAddress(raw string) error {
 	if strings.ContainsAny(raw, "\r\n\x00,") {
-		return fmt.Errorf("Please enter a valid email address.")
+		return fmt.Errorf("please enter a valid email address")
 	}
 	parsed, err := mail.ParseAddress(raw)
 	if err != nil || parsed.Address == "" || !strings.Contains(parsed.Address, "@") {
-		return fmt.Errorf("Please enter a valid email address.")
+		return fmt.Errorf("please enter a valid email address")
 	}
 	return nil
 }
 
 func validateNewPassword(password string, policy *pb.HaloAuthPolicy) error {
 	if len(password) < minPasswordLength {
-		return fmt.Errorf("Password must be at least %d characters long.", minPasswordLength)
+		return fmt.Errorf("password must be at least %d characters long", minPasswordLength)
 	}
 	if len(password) > maxPasswordLength {
-		return fmt.Errorf("Password must be at most %d bytes long.", maxPasswordLength)
+		return fmt.Errorf("password must be at most %d bytes long", maxPasswordLength)
 	}
 	if policy != nil && policy.CheckBreachedPasswords && breachedpw.IsBreached(password) {
-		return fmt.Errorf("That password appears in a known data breach. Please choose a stronger password.")
+		return fmt.Errorf("that password appears in a known data breach; please choose a stronger password")
 	}
 	return nil
 }

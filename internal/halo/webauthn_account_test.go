@@ -69,10 +69,12 @@ func newVirtualAuthenticator(t *testing.T) *virtualAuthenticator {
 
 func (va *virtualAuthenticator) cosePublicKey(t *testing.T) []byte {
 	t.Helper()
-	xBytes := make([]byte, 32)
-	yBytes := make([]byte, 32)
-	va.priv.PublicKey.X.FillBytes(xBytes)
-	va.priv.PublicKey.Y.FillBytes(yBytes)
+	pubBytes, err := va.priv.PublicKey.Bytes()
+	if err != nil || len(pubBytes) != 65 || pubBytes[0] != 0x04 {
+		t.Fatalf("encode p256 public key: len=%d err=%v", len(pubBytes), err)
+	}
+	xBytes := pubBytes[1:33]
+	yBytes := pubBytes[33:65]
 	coseKey := map[int]any{
 		1:  2,      // kty: EC2
 		3:  -7,     // alg: ES256

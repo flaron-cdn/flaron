@@ -323,18 +323,6 @@ func computeMAC(key, data []byte) []byte {
 	return mac.Sum(nil)
 }
 
-func setHaloCookie(w http.ResponseWriter, name, value string, maxAge int) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     name,
-		Value:    value,
-		Path:     "/",
-		MaxAge:   maxAge,
-		HttpOnly: true,
-		Secure:   true,
-		SameSite: http.SameSiteLaxMode,
-	})
-}
-
 // SetSessionCookie writes the Halo session cookie honoring HTTPS __Host-, cross-subdomain
 // cookie_domain SSO, and automatic .onion HTTP relaxation.
 func SetSessionCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm, value string, maxAge int) {

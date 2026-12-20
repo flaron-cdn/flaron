@@ -49,12 +49,12 @@ func GenerateSigningKey(algorithm string) (*pb.HaloSigningKey, error) {
 			return nil, fmt.Errorf("generate ES256 key: %w", err)
 		}
 		privKey = ecKey
-		xBytes := make([]byte, 32)
-		yBytes := make([]byte, 32)
-		ecKey.X.FillBytes(xBytes)
-		ecKey.Y.FillBytes(yBytes)
-		xB64 := base64.RawURLEncoding.EncodeToString(xBytes)
-		yB64 := base64.RawURLEncoding.EncodeToString(yBytes)
+		pubBytes, err := ecKey.PublicKey.Bytes()
+		if err != nil || len(pubBytes) != 65 || pubBytes[0] != 0x04 {
+			return nil, fmt.Errorf("encode ES256 public key: %w", err)
+		}
+		xB64 := base64.RawURLEncoding.EncodeToString(pubBytes[1:33])
+		yB64 := base64.RawURLEncoding.EncodeToString(pubBytes[33:65])
 		// RFC 7638 canonical JSON order for EC keys: crv, kty, x, y
 		canon := fmt.Sprintf(`{"crv":"P-256","kty":"EC","x":"%s","y":"%s"}`, xB64, yB64)
 		sum := sha256.Sum256([]byte(canon))
