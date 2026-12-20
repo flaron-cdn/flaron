@@ -13,6 +13,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/cluster"
 	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	haloemail "github.com/flaron-cdn/flaron/internal/halo/email"
 	nebulastore "github.com/flaron-cdn/flaron/internal/nebula/store"
 	"github.com/flaron-cdn/flaron/internal/plasma"
 	"github.com/flaron-cdn/flaron/internal/quasar/control"
@@ -68,6 +69,7 @@ type Handler struct {
 	dnsPoolHealth       DNSPoolHealthProvider
 	dnsRRLFanout        DNSRRLFanout
 	torController       TorController
+	haloEmailSenderOpts []haloemail.Option
 	ddnsLimiter         *ddnsRateLimiter
 	originTLSInsecure   bool
 	nodeID              string
@@ -232,6 +234,11 @@ func WithTorController(tc TorController) Option {
 // SetTorController attaches or replaces the TorController after Handler construction.
 func (h *Handler) SetTorController(tc TorController) {
 	h.torController = tc
+}
+
+// WithHaloEmailSenderOptions configures optional halo/email.NewSender options (primarily for tests).
+func WithHaloEmailSenderOptions(opts ...haloemail.Option) Option {
+	return func(h *Handler) { h.haloEmailSenderOpts = append(h.haloEmailSenderOpts, opts...) }
 }
 
 // WithOriginTLSInsecure records whether FLARON_ORIGIN_TLS_INSECURE is enabled so
@@ -455,14 +462,39 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/domains/{domain}/plasma/keys/{key}", h.requireAuth(h.requireAdmin(h.handleGetPlasmaKey)))
 	mux.HandleFunc("DELETE /api/v1/domains/{domain}/plasma/keys/{key}", h.requireAuth(h.requireAdmin(h.handleDeletePlasmaKey)))
 
-	// Halo Gateway Auth
+	// Halo Gateway Auth & AAA (Realms, Users, Invites, Tokens, Email Providers, Templates, Keys, Audit)
 	mux.HandleFunc("GET /api/v1/domains/{domain}/halo", h.requireAuth(h.requireAdmin(h.handleGetHaloConfig)))
 	mux.HandleFunc("PUT /api/v1/domains/{domain}/halo", h.requireAuth(h.requireAdmin(h.handleUpdateHaloConfig)))
 	mux.HandleFunc("POST /api/v1/domains/{domain}/halo/users", h.requireAuth(h.requireAdmin(h.handleCreateHaloUser)))
 	mux.HandleFunc("DELETE /api/v1/domains/{domain}/halo/users/{username}", h.requireAuth(h.requireAdmin(h.handleDeleteHaloUser)))
 	mux.HandleFunc("PUT /api/v1/domains/{domain}/halo/users/{username}/password", h.requireAuth(h.requireAdmin(h.handleUpdateHaloUserPassword)))
 
-	// Shield Bot Protection & Theme Preview
+	mux.HandleFunc("GET /api/v1/halo/realms", h.requireAuth(h.requireAdmin(h.handleListHaloRealms)))
+	mux.HandleFunc("POST /api/v1/halo/realms", h.requireAuth(h.requireAdmin(h.handleCreateHaloRealm)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}", h.requireAuth(h.requireAdmin(h.handleGetHaloRealm)))
+	mux.HandleFunc("PUT /api/v1/halo/realms/{id}", h.requireAuth(h.requireAdmin(h.handleUpdateHaloRealm)))
+	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}", h.requireAuth(h.requireAdmin(h.handleDeleteHaloRealm)))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/keys/rotate", h.requireAuth(h.requireAdmin(h.handleRotateHaloRealmKey)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}/jwks", h.requireAuth(h.requireAdmin(h.handleGetHaloRealmJWKS)))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/templates/preview", h.requireAuth(h.requireAdmin(h.handlePreviewHaloTemplates)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}/users", h.requireAuth(h.requireAdmin(h.handleListHaloRealmUsers)))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users", h.requireAuth(h.requireAdmin(h.handleCreateHaloRealmUser)))
+	mux.HandleFunc("PUT /api/v1/halo/realms/{id}/users/{userId}", h.requireAuth(h.requireAdmin(h.handleUpdateHaloRealmUser)))
+	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}/users/{userId}", h.requireAuth(h.requireAdmin(h.handleDeleteHaloRealmUser)))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users/{userId}/revoke", h.requireAuth(h.requireAdmin(h.handleRevokeHaloRealmUserSessions)))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users/{userId}/reset-mfa", h.requireAuth(h.requireAdmin(h.handleResetHaloRealmUserMFA)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}/tokens", h.requireAuth(h.requireAdmin(h.handleListHaloRealmTokens)))
+	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}/tokens/{tokenHash}", h.requireAuth(h.requireAdmin(h.handleDeleteHaloRealmToken)))
+
+	mux.HandleFunc("GET /api/v1/halo/email-providers", h.requireAuth(h.requireAdmin(h.handleListHaloEmailProviders)))
+	mux.HandleFunc("POST /api/v1/halo/email-providers", h.requireAuth(h.requireAdmin(h.handleCreateHaloEmailProvider)))
+	mux.HandleFunc("GET /api/v1/halo/email-providers/{id}", h.requireAuth(h.requireAdmin(h.handleGetHaloEmailProvider)))
+	mux.HandleFunc("PUT /api/v1/halo/email-providers/{id}", h.requireAuth(h.requireAdmin(h.handleUpdateHaloEmailProvider)))
+	mux.HandleFunc("DELETE /api/v1/halo/email-providers/{id}", h.requireAuth(h.requireAdmin(h.handleDeleteHaloEmailProvider)))
+	mux.HandleFunc("POST /api/v1/halo/email-providers/{id}/test", h.requireAuth(h.requireAdmin(h.handleTestHaloEmailProvider)))
+	mux.HandleFunc("GET /api/v1/halo/audit", h.requireAuth(h.requireAdmin(h.handleListHaloAudit)))
+
+	// Shield Bot Protection, Theme Preview, Form-Gate & Privacy Pass Issuer
 	mux.HandleFunc("GET /api/v1/domains/{domain}/shield", h.requireAuth(h.requireAdmin(h.handleGetShieldConfig)))
 	mux.HandleFunc("PUT /api/v1/domains/{domain}/shield", h.requireAuth(h.requireAdmin(h.handleUpdateShieldConfig)))
 	mux.HandleFunc("DELETE /api/v1/domains/{domain}/shield", h.requireAuth(h.requireAdmin(h.handleDeleteShieldConfig)))
@@ -471,6 +503,9 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/domains/{domain}/shield/assets/{name}", h.requireAuth(h.requireAdmin(h.handleDeleteShieldAsset)))
 	mux.HandleFunc("POST /api/v1/domains/{domain}/shield/preview", h.requireAuth(h.requireAdmin(h.handlePreviewShield)))
 	mux.HandleFunc("POST /api/v1/domains/{domain}/shield/under-attack", h.requireAuth(h.requireAdmin(h.handleToggleShieldUnderAttack)))
+	mux.HandleFunc("POST /api/v1/domains/{domain}/shield/rotate-gate-secret", h.requireAuth(h.requireAdmin(h.handleRotateShieldGateSecret)))
+	mux.HandleFunc("GET /api/v1/shield/privacypass", h.requireAuth(h.requireAdmin(h.handleGetShieldPrivacyPassIssuer)))
+	mux.HandleFunc("POST /api/v1/shield/privacypass/rotate", h.requireAuth(h.requireAdmin(h.handleRotateShieldPrivacyPassIssuer)))
 
 	// Cache Policy & Cluster Purge
 	mux.HandleFunc("GET /api/v1/domains/{domain}/cache-policy", h.requireAuth(h.requireAdmin(h.handleGetCachePolicy)))

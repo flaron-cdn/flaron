@@ -39,6 +39,7 @@ import (
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/dns"
 	"github.com/flaron-cdn/flaron/internal/fetchproxy"
+	"github.com/flaron-cdn/flaron/internal/halo"
 	nebulastore "github.com/flaron-cdn/flaron/internal/nebula/store"
 	"github.com/flaron-cdn/flaron/internal/plasma"
 	speed "github.com/flaron-cdn/flaron/internal/probes/speed"
@@ -58,6 +59,7 @@ import (
 var (
 	_ admin.CachePurgeFanout    = (*clusterAdminFanout)(nil)
 	_ admin.NodeDrainController = (*clusterAdminFanout)(nil)
+	_ halo.Proposer             = (*haloClusterProposer)(nil)
 	_ admin.CertStoreManager    = (*certStoreManagerAdapter)(nil)
 	_ admin.CometFanout         = (*cometFanoutAdapter)(nil)
 	_ admin.DNSRRLFanout        = (*dnsRRLFanoutAdapter)(nil)
@@ -817,6 +819,7 @@ type adminExtraDeps struct {
 	acmeLocalChallenge *acme.RaftChallengeProvider
 	torMgr             *tor.Manager
 	torController      admin.TorController
+	haloMutator        halo.Mutator
 	clusterRL          *shield.ClusterRateCoordinator
 	isDraining         func() bool
 	localPurge         func(string)
@@ -2333,6 +2336,18 @@ type torControllerAdapter struct {
 	mgr         *tor.Manager
 	client      *http.Client
 	scheme      string
+}
+
+type haloClusterProposer struct {
+	node *cluster.Node
+}
+
+func (p *haloClusterProposer) Propose(entryType pb.EntryType, msg proto.Message) error {
+	payload, err := proto.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	return p.node.Apply(&pb.RaftLogEntry{Type: entryType, Payload: payload}, 5*time.Second)
 }
 
 func newTorControllerAdapter(store *config.Store, localNodeID string, mgr *tor.Manager, httpClient *http.Client, clusterTLS *cluster.TLSConfig) *torControllerAdapter {

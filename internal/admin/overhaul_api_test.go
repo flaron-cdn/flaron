@@ -562,7 +562,7 @@ func TestShield_AssetGetAndPreview(t *testing.T) {
 			Enabled: true,
 			Theme: &pb.ShieldThemeConfig{
 				Title:   "Verification",
-				LogoUrl: "/_edge/shield/assets/brand.svg",
+				LogoUrl: "/.edge/assets/brand.svg",
 				Assets: map[string]*pb.ShieldAsset{
 					"brand.svg": {
 						ContentType: "image/svg+xml",
@@ -588,7 +588,7 @@ func TestShield_AssetGetAndPreview(t *testing.T) {
 
 	// POST /api/v1/domains/{domain}/shield/preview (challenge + asset URL rewrite)
 	wPrev := doRequest(t, routes, "POST", "/api/v1/domains/example.com/shield/preview",
-		`{"kind":"challenge","theme":{"title":"Preview Title","logo_url":"/_edge/shield/assets/brand.svg"}}`, adminAuth())
+		`{"kind":"challenge","theme":{"title":"Preview Title","logo_url":"/.edge/assets/brand.svg"}}`, adminAuth())
 	if wPrev.Code != http.StatusOK {
 		t.Fatalf("POST shield preview challenge: status=%d body=%s", wPrev.Code, wPrev.Body.String())
 	}
@@ -597,7 +597,7 @@ func TestShield_AssetGetAndPreview(t *testing.T) {
 		t.Error("preview HTML missing custom title")
 	}
 	if !strings.Contains(body, "/api/v1/domains/example.com/shield/assets/brand.svg") {
-		t.Error("preview HTML did not rewrite /_edge/shield/assets/ URL to admin API asset URL")
+		t.Error("preview HTML did not rewrite /.edge/assets/ URL to admin API asset URL")
 	}
 
 	// POST /api/v1/domains/{domain}/shield/preview (429 rate-limit page)

@@ -792,7 +792,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		logger.Debug("cleared origin transports and synced health checks after origin change", "origin", name)
 	})
 	syncHaloStore(node, p.haloStore, logger)
-	syncShieldStore(node, p.shieldStore, p.cachePolicyStore, logger)
+	syncShieldStore(node, p.shieldStore, p.shieldMW, p.cachePolicyStore, logger)
 	syncMitigations(node, p.mitigationStore, logger)
 	syncCachePolicyStore(node, p.cachePolicyStore, logger)
 	syncFlareStore(node, p.coronaRuntime, p.flareStore, logger)
@@ -819,6 +819,89 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		return fmt.Errorf("open audit store: %w", err)
 	}
 	defer func() { _ = auditStore.Close() }()
+
+	// Wire Halo AAA Raft/mTLS mutator, audit recorder, and zero-loopback Shield <-> Halo integration.
+	haloScheme := "http"
+	if clusterTLS != nil {
+		haloScheme = "https"
+	}
+	haloLocalMut := halo.NewLocalMutator(p.haloStore, &haloClusterProposer{node: node}, node.IsLeader)
+	haloRemoteMut := halo.NewRemoteMutator(serveHTTPClient, func() (string, error) {
+		leaderRaft := strings.TrimSpace(node.LeaderAddress())
+		if leaderRaft == "" {
+			return "", fmt.Errorf("no raft leader elected")
+		}
+		return fmt.Sprintf("%s://%s", haloScheme, cluster.InternalAddrFromRaft(leaderRaft)), nil
+	})
+	haloRoutingMut := halo.NewRoutingMutator(node.IsLeader, haloLocalMut, haloRemoteMut)
+	if p.haloMW != nil {
+		haloRenderer := halo.NewRenderer()
+		haloMetrics := halo.NewMetrics(metricsReg)
+		flowOpts := []halo.FlowOption{
+			halo.WithFlowRenderer(haloRenderer),
+			halo.WithEmailMetricHook(func(providerType, templateName, outcome string) {
+				if haloMetrics != nil && haloMetrics.EmailTotal != nil {
+					haloMetrics.EmailTotal.WithLabelValues(providerType, templateName, outcome).Inc()
+				}
+			}),
+		}
+		if p.shieldMW != nil {
+			flowOpts = append(flowOpts, halo.WithFormGateSpecProvider(func(domain string) halo.PageFormGate {
+				spec := p.shieldMW.IssueFormGateWidgetSpec(domain)
+				return halo.PageFormGate{
+					Enabled:       spec.Enabled,
+					SiteKey:       spec.SiteKey,
+					Mode:          spec.Mode,
+					HoneypotField: spec.HoneypotField,
+					HoneypotToken: spec.HoneypotToken,
+					LoadedAtMS:    time.Now().UnixMilli(),
+				}
+			}))
+		}
+		haloFlowH := halo.NewFlowHandler(flowOpts...)
+		haloWebAuthnSvc := halo.NewWebAuthnService(haloRenderer, haloMetrics)
+		haloAccountSvc := halo.NewAccountService(haloRenderer, haloMetrics)
+
+		p.haloMW.SetMutator(haloRoutingMut)
+		p.haloMW.SetTemplateRenderer(haloRenderer)
+		p.haloMW.SetFlowHandler(haloFlowH.ServeRoute)
+		p.haloMW.SetAccountHandler(haloAccountSvc.HandleAccount)
+		p.haloMW.SetWebAuthnHandler(haloWebAuthnSvc.HandleWebAuthn)
+		p.haloMW.SetTOTPHandler(haloWebAuthnSvc.HandleMFA)
+		p.haloMW.SetAuditRecorder(halo.NewSanitizingAuditRecorder(func(ev halo.AuditEvent) {
+			actor := ev.Username
+			if actor == "" {
+				actor = ev.Email
+			}
+			if actor == "" {
+				actor = ev.UserID
+			}
+			action := ev.Event
+			if !strings.HasPrefix(action, "halo.") {
+				action = "halo." + action
+			}
+			resource := ev.RealmID
+			if resource == "" {
+				resource = ev.Domain
+			}
+			_ = auditStore.Record(audit.Entry{
+				Timestamp: ev.Timestamp,
+				Actor:     actor,
+				Action:    action,
+				Resource:  resource,
+				Detail:    ev.Detail,
+				Result:    ev.Outcome,
+				SourceIP:  ev.IPAddress,
+			})
+		}))
+		if p.shieldMW != nil {
+			p.shieldMW.SetVerifiedClientChecker(p.haloMW.IsAuthenticatedRequest)
+			p.haloMW.SetFormGateVerifier(func(domain, clientIP, token string) error {
+				_, err := p.shieldMW.VerifyFormGateToken(domain, clientIP, token, 0)
+				return err
+			})
+		}
+	}
 
 	var localPurgeFn func(string)
 	var localPurgeAllFn func()
@@ -870,6 +953,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		acmeLocalChallenge: acmeSetup.localChallenge,
 		torMgr:             p.torMgr,
 		torController:      torCtrl,
+		haloMutator:        haloLocalMut,
 		clusterRL:          p.clusterRL,
 		isDraining:         p.proxySrv.IsDraining,
 		localPurge:         localPurgeFn,
@@ -1351,6 +1435,7 @@ type proxySetup struct {
 	wafMiddleware        *waf.Middleware
 	auroraStore          *aurora.Store
 	haloStore            *halo.Store
+	haloMW               *halo.Middleware
 	shieldStore          *shield.Store
 	shieldMW             *shield.Shield
 	shieldVerifier       *shield.OriginVerifier
@@ -2017,6 +2102,7 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		wafMiddleware:        wafMW,
 		auroraStore:          auroraStore,
 		haloStore:            haloStore,
+		haloMW:               haloMW,
 		shieldStore:          shieldStore,
 		shieldMW:             shieldMW,
 		shieldVerifier:       shieldVerifier,
@@ -2348,15 +2434,31 @@ func syncHaloStore(node *cluster.Node, hStore *halo.Store, logger *slog.Logger) 
 			count++
 		}
 	}
+	hStore.ReplaceRealms(node.Store().ListHaloRealms())
+	hStore.ReplaceUsers(node.Store().ListHaloUserRecords(""))
+	hStore.ReplaceTokens(node.Store().ListHaloTokens(""))
+	hStore.ReplaceEmailProviders(node.Store().ListHaloEmailProviders())
 
 	node.FSM().SetHaloChangeFunc(func(domain string, haloCfg *pb.HaloConfig) {
 		hStore.Sync(domain, haloCfg)
 	})
+	node.FSM().SetHaloRealmChangeFunc(func() {
+		hStore.ReplaceRealms(node.Store().ListHaloRealms())
+	})
+	node.FSM().SetHaloUserChangeFunc(func() {
+		hStore.ReplaceUsers(node.Store().ListHaloUserRecords(""))
+	})
+	node.FSM().SetHaloTokenChangeFunc(func() {
+		hStore.ReplaceTokens(node.Store().ListHaloTokens(""))
+	})
+	node.FSM().SetHaloEmailProviderChangeFunc(func() {
+		hStore.ReplaceEmailProviders(node.Store().ListHaloEmailProviders())
+	})
 
-	logger.Info("halo store synced", "domains", count)
+	logger.Info("halo store synced", "domains", count, "realms", len(node.Store().ListHaloRealms()))
 }
 
-func syncShieldStore(node *cluster.Node, sStore *shield.Store, cpStore *cache.PolicyStore, logger *slog.Logger) {
+func syncShieldStore(node *cluster.Node, sStore *shield.Store, shieldMW *shield.Shield, cpStore *cache.PolicyStore, logger *slog.Logger) {
 	var count int
 	for _, dc := range node.Store().ListDomains() {
 		if dc.Shield != nil {
@@ -2364,6 +2466,15 @@ func syncShieldStore(node *cluster.Node, sStore *shield.Store, cpStore *cache.Po
 			count++
 		}
 	}
+	syncPP := func() {
+		if shieldMW == nil {
+			return
+		}
+		if err := shieldMW.SyncPrivacyPassIssuerProto(node.Store().GetShieldPPIssuer()); err != nil {
+			logger.Warn("failed to sync shield privacy pass issuer", "error", err)
+		}
+	}
+	syncPP()
 
 	node.FSM().SetShieldChangeFunc(func(domain string, shieldCfg *pb.ShieldConfig) {
 		sStore.Sync(domain, shieldCfg)
@@ -2375,6 +2486,7 @@ func syncShieldStore(node *cluster.Node, sStore *shield.Store, cpStore *cache.Po
 			cpStore.Sync(domain, cachePolicyFromProto(cp, shieldCfg))
 		}
 	})
+	node.FSM().SetShieldPPIssuerChangeFunc(syncPP)
 
 	logger.Info("shield store synced", "domains", count)
 }
@@ -2913,6 +3025,10 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	if extra.dnsHandler != nil {
 		internalDNSRRLStatsHandler = cluster.RequireClusterPeerCN(newInternalDNSRRLStatsHandler(extra.dnsHandler), knownNodes)
 	}
+	var internalHaloMutateHandler http.Handler
+	if extra.haloMutator != nil {
+		internalHaloMutateHandler = cluster.RequireClusterPeerCN(halo.NewInternalMutateHandler(extra.haloMutator), knownNodes)
+	}
 
 	if pf := node.PeerFilter(); pf != nil {
 		joinChain = pf.SilentDropHTTPMiddleware(joinChain)
@@ -2945,6 +3061,9 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		}
 		if internalTorKeyHandler != nil {
 			internalTorKeyHandler = pf.SilentDropHTTPMiddleware(internalTorKeyHandler)
+		}
+		if internalHaloMutateHandler != nil {
+			internalHaloMutateHandler = pf.SilentDropHTTPMiddleware(internalHaloMutateHandler)
 		}
 	}
 
@@ -2980,6 +3099,9 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		mux.Handle("GET "+tor.InternalKeysPrefix+"{id}", internalTorKeyHandler)
 		mux.Handle("PUT "+tor.InternalKeysPrefix+"{id}", internalTorKeyHandler)
 		mux.Handle("DELETE "+tor.InternalKeysPrefix+"{id}", internalTorKeyHandler)
+	}
+	if internalHaloMutateHandler != nil {
+		mux.Handle("POST "+halo.InternalMutatePath, internalHaloMutateHandler)
 	}
 	mux.Handle("PUT /certs/{domain}", certHandler)
 	mux.Handle("GET /certs/{domain}", certHandler)

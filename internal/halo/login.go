@@ -20,6 +20,7 @@ import (
 const (
 	csrfCookieName      = "__Host-halo-csrf"
 	csrfFormField       = "_csrf"
+	csrfHeaderName      = "X-Halo-CSRF"
 	rateLimitWindow     = 15 * time.Minute
 	rateLimitMax        = 5
 	maxRateLimitEntries = 10000
@@ -108,7 +109,7 @@ func (rl *rateLimiter) record(key string, now time.Time) {
 	e.count++
 }
 
-func (m *Middleware) handleLogin(w http.ResponseWriter, r *http.Request, domain string, cfg *pb.HaloConfig) {
+func (m *Middleware) handleLogin(w http.ResponseWriter, r *http.Request, domain string, cfg *pb.HaloConfig, realm *pb.HaloRealm) {
 	markGenerator(r)
 	now := m.timeFn()
 	ip := loginClientIP(r)
@@ -122,25 +123,33 @@ func (m *Middleware) handleLogin(w http.ResponseWriter, r *http.Request, domain 
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodyBytes)
 	if err := r.ParseForm(); err != nil {
-		loginError(w, domain, "", http.StatusBadRequest)
+		loginErrorForRequest(w, r, domain, cfg, "", http.StatusBadRequest)
 		return
 	}
 
 	nextURL := r.FormValue("next")
 
-	csrfCookie, err := r.Cookie(csrfCookieName)
+	csrfCookieVal, err := ReadCSRFCookie(r, cfg)
 	if err != nil {
-		loginError(w, domain, nextURL, http.StatusForbidden)
+		loginErrorForRequest(w, r, domain, cfg, nextURL, http.StatusForbidden)
 		return
 	}
 	csrfForm := r.FormValue(csrfFormField)
-	if subtle.ConstantTimeCompare([]byte(csrfCookie.Value), []byte(csrfForm)) != 1 {
-		loginError(w, domain, nextURL, http.StatusForbidden)
+	if csrfForm == "" {
+		csrfForm = r.Header.Get(csrfHeaderName)
+	}
+	if subtle.ConstantTimeCompare([]byte(csrfCookieVal), []byte(csrfForm)) != 1 {
+		loginErrorForRequest(w, r, domain, cfg, nextURL, http.StatusForbidden)
 		return
 	}
 
-	username := r.FormValue("username")
+	username := strings.TrimSpace(r.FormValue("username"))
 	password := r.FormValue("password")
+
+	if realm != nil {
+		m.handleRealmPasswordLogin(w, r, domain, cfg, realm, username, password, nextURL, limiterKey, now)
+		return
+	}
 
 	var targetUser *pb.HaloUser
 	for _, u := range cfg.Users {
@@ -159,7 +168,15 @@ func (m *Middleware) handleLogin(w http.ResponseWriter, r *http.Request, domain 
 
 	if err := bcrypt.CompareHashAndPassword(passwordHash, []byte(password)); err != nil || targetUser == nil {
 		m.limiter.record(limiterKey, now)
-		loginError(w, domain, nextURL, http.StatusUnauthorized)
+		m.RecordAudit(AuditEvent{
+			Event:     "login_failed",
+			Domain:    domain,
+			Username:  username,
+			IPAddress: ip,
+			UserAgent: r.UserAgent(),
+			Outcome:   "failed",
+		})
+		loginErrorForRequest(w, r, domain, cfg, nextURL, http.StatusUnauthorized)
 		return
 	}
 
@@ -170,17 +187,18 @@ func (m *Middleware) handleLogin(w http.ResponseWriter, r *http.Request, domain 
 	maxAge := ttl * 86400
 
 	cvalue := signCookie(domain, username, targetUser.PasswordHash, cfg.CookieSigningKey, now)
-	setHaloCookie(w, cookieName(cfg.CookieName), cvalue, maxAge)
+	SetSessionCookie(w, r, cfg, nil, cvalue, maxAge)
 
 	// Clear CSRF cookie after successful login
-	http.SetCookie(w, &http.Cookie{
-		Name:     csrfCookieName,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   true,
-		SameSite: http.SameSiteStrictMode,
+	SetCSRFCookie(w, r, cfg, "", -1)
+
+	m.RecordAudit(AuditEvent{
+		Event:     "login_success",
+		Domain:    domain,
+		Username:  username,
+		IPAddress: ip,
+		UserAgent: r.UserAgent(),
+		Outcome:   "success",
 	})
 
 	if !isValidNextURL(nextURL) {
@@ -190,12 +208,153 @@ func (m *Middleware) handleLogin(w http.ResponseWriter, r *http.Request, domain 
 	http.Redirect(w, r, nextURL, http.StatusSeeOther)
 }
 
-func loginError(w http.ResponseWriter, domain, nextURL string, status int) {
+func (m *Middleware) handleRealmPasswordLogin(w http.ResponseWriter, r *http.Request, domain string, cfg *pb.HaloConfig, realm *pb.HaloRealm, identifier, password, nextURL, limiterKey string, now time.Time) {
+	// Fail closed when the full Halo AAA FlowHandler is not attached so realm
+	// MFA/email-verification/policy enforcement can never be bypassed.
+	m.hookMu.RLock()
+	hasFlow := m.flowHandler != nil
+	m.hookMu.RUnlock()
+	if !hasFlow {
+		writeHaloJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "realm authentication unavailable"})
+		return
+	}
+
+	user, ok := m.store.GetUserByUsername(realm.Id, identifier)
+	if !ok {
+		user, ok = m.store.GetUserByEmail(realm.Id, identifier)
+	}
+
+	passwordHash := dummyHash
+	eligible := ok && user != nil && !user.Disabled && !user.PasswordDisabled && len(user.PasswordHash) > 0
+	if eligible {
+		passwordHash = user.PasswordHash
+	}
+
+	if err := bcrypt.CompareHashAndPassword(passwordHash, []byte(password)); err != nil || !eligible {
+		m.limiter.record(limiterKey, now)
+		m.RecordAudit(AuditEvent{
+			Event:     "login_failed",
+			RealmID:   realm.Id,
+			Domain:    domain,
+			Username:  identifier,
+			IPAddress: loginClientIP(r),
+			UserAgent: r.UserAgent(),
+			Outcome:   "failed",
+		})
+		loginErrorForRequest(w, r, domain, cfg, nextURL, http.StatusUnauthorized)
+		return
+	}
+
+	ttlDays := int(realm.SessionTtlDays)
+	if ttlDays <= 0 {
+		ttlDays = int(cfg.SessionTtlDays)
+	}
+	if ttlDays <= 0 {
+		ttlDays = defaultTTLDays
+	}
+	signingKey := effectiveSigningKey(cfg, realm)
+	cvalue := SignCookieV2(SessionClaimsV2{
+		RealmID:      realm.Id,
+		Host:         domain,
+		UserID:       user.Id,
+		SessionEpoch: user.SessionEpoch,
+		AMR:          []string{"pwd"},
+		IssuedAt:     now,
+	}, user.PasswordHash, signingKey)
+
+	SetSessionCookie(w, r, cfg, realm, cvalue, ttlDays*86400)
+	SetCSRFCookie(w, r, cfg, "", -1)
+
+	if mut := m.Mutator(); mut != nil {
+		_ = mut.UpdateLastLogin(r.Context(), realm.Id, user.Id, now.Unix())
+	}
+
+	m.RecordAudit(AuditEvent{
+		Event:     "login_success",
+		RealmID:   realm.Id,
+		Domain:    domain,
+		UserID:    user.Id,
+		Username:  user.Username,
+		Email:     user.Email,
+		IPAddress: loginClientIP(r),
+		UserAgent: r.UserAgent(),
+		Outcome:   "success",
+	})
+
+	if !isValidNextURL(nextURL) {
+		nextURL = "/"
+	}
+	http.Redirect(w, r, nextURL, http.StatusSeeOther)
+}
+
+func (m *Middleware) handleLogout(w http.ResponseWriter, r *http.Request, rc *RouteContext) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodyBytes)
+	_ = r.ParseForm()
+
+	csrfCookieVal, err := ReadCSRFCookie(r, rc.Config)
+	csrfToken := r.FormValue(csrfFormField)
+	if csrfToken == "" {
+		csrfToken = r.FormValue("csrf_token")
+	}
+	if csrfToken == "" {
+		csrfToken = r.Header.Get(csrfHeaderName)
+	}
+	if err != nil || csrfToken == "" || subtle.ConstantTimeCompare([]byte(csrfCookieVal), []byte(csrfToken)) != 1 {
+		writeHaloJSON(w, http.StatusForbidden, map[string]string{"error": "invalid csrf token"})
+		return
+	}
+
+	allDevices := r.URL.Query().Get("all") == "1" || r.FormValue("all") == "1"
+	if allDevices && rc.Realm != nil && rc.User != nil {
+		if mut := m.Mutator(); mut != nil {
+			if _, err := mut.BumpSessionEpoch(r.Context(), rc.Realm.Id, rc.User.Id); err != nil {
+				writeHaloJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to revoke all sessions"})
+				return
+			}
+		}
+	}
+
+	ClearSessionCookie(w, r, rc.Config, rc.Realm)
+	SetCSRFCookie(w, r, rc.Config, "", -1)
+	ClearMFAPendingCookie(w, r, rc.Config)
+	ClearWebAuthnChallengeCookie(w, r, rc.Config)
+	acctClearPendingTOTPCookie(w, r, rc.Config)
+
+	m.RecordAudit(AuditEvent{
+		Event:     "logout",
+		RealmID:   rc.Config.RealmId,
+		Domain:    rc.Host,
+		UserID:    authUserID(authResult{user: rc.User}),
+		Username:  authUsername(authResult{user: rc.User, legacyUser: rc.LegacyUser}),
+		IPAddress: loginClientIP(r),
+		UserAgent: r.UserAgent(),
+		Outcome:   "success",
+		Detail:    fmt.Sprintf("all=%v", allDevices),
+	})
+
+	nextURL := r.FormValue("next")
+	if nextURL == "" {
+		nextURL = r.URL.Query().Get("next")
+	}
+	if wantsHTML(r) || nextURL != "" {
+		if !isValidNextURL(nextURL) {
+			nextURL = "/"
+		}
+		http.Redirect(w, r, nextURL, http.StatusSeeOther)
+		return
+	}
+	writeHaloJSON(w, http.StatusOK, map[string]any{
+		"status":      "logged_out",
+		"all_devices": allDevices,
+	})
+}
+
+func loginErrorForRequest(w http.ResponseWriter, r *http.Request, domain string, cfg *pb.HaloConfig, nextURL string, status int) {
 	if status == http.StatusForbidden {
 		http.Error(w, "Forbidden", status)
 		return
 	}
-	serveLoginForm(w, domain, nextURL, status, "Invalid username or password")
+	serveLoginFormForRequest(w, r, domain, cfg, nextURL, status, "Invalid username or password")
 }
 
 func isValidNextURL(next string) bool {
@@ -234,36 +393,56 @@ func loginClientIP(r *http.Request) string {
 	return host
 }
 
-func generateCSRFToken() string {
-	b := make([]byte, 16)
+// GenerateCSRFToken returns a fresh 128-bit hex CSRF token.
+func GenerateCSRFToken() string {
+	return generateRandomHex(16)
+}
+
+// GenerateCSPNonce returns a fresh 128-bit hex CSP script nonce.
+func GenerateCSPNonce() string {
+	return generateRandomHex(16)
+}
+
+func generateRandomHex(n int) string {
+	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
 
+// BuildHaloCSP returns the strict Content-Security-Policy header using a per-response script nonce.
+func BuildHaloCSP(nonce string) string {
+	return fmt.Sprintf("default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-%s'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'", nonce)
+}
+
 func serveLoginForm(w http.ResponseWriter, domain, nextURL string, status int, errs ...string) {
-	csrf := generateCSRFToken()
-	http.SetCookie(w, &http.Cookie{
-		Name:     csrfCookieName,
-		Value:    csrf,
-		Path:     "/",
-		MaxAge:   600,
-		HttpOnly: true,
-		Secure:   true,
-		SameSite: http.SameSiteStrictMode,
-	})
+	serveLoginFormForRequest(w, nil, domain, nil, nextURL, status, errs...)
+}
+
+func serveLoginFormForRequest(w http.ResponseWriter, r *http.Request, domain string, cfg *pb.HaloConfig, nextURL string, status int, errs ...string) {
+	csrf := GenerateCSRFToken()
+	nonce := GenerateCSPNonce()
+	SetCSRFCookie(w, r, cfg, csrf, 600)
 
 	var errorHTML string
 	if len(errs) > 0 && errs[0] != "" {
-		errorHTML = fmt.Sprintf(`<div class="halo-login__error">%s</div>`, errs[0])
+		errorHTML = fmt.Sprintf(`<div class="halo-login__error">%s</div>`, html.EscapeString(errs[0]))
 	}
+	actionPath := resolveLoginActionPath(cfg)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", BuildHaloCSP(nonce))
 	w.WriteHeader(status)
-	_, _ = fmt.Fprintf(w, loginFormTemplate, html.EscapeString(domain), csrf, errorHTML, html.EscapeString(nextURL))
+	_, _ = fmt.Fprintf(w, loginFormTemplate,
+		html.EscapeString(domain),
+		csrf,
+		errorHTML,
+		html.EscapeString(nextURL),
+		html.EscapeString(actionPath),
+		nonce,
+	)
 }
 
 var loginFormTemplate = `<!DOCTYPE html>
@@ -309,7 +488,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Oxygen,Ubunt
 <div class="halo-login__subtitle">This site requires authentication</div>
 </div>
 %[3]s
-<form method="POST" action="/__halo/login" autocomplete="on">
+<form method="POST" action="%[5]s" autocomplete="on">
 <input type="hidden" name="_csrf" value="%[2]s">
 <input type="hidden" name="next" value="%[4]s">
 <div class="halo-login__field">
@@ -320,7 +499,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Oxygen,Ubunt
 <label class="halo-login__label" for="password">Password</label>
 <div class="halo-login__password-wrap">
 <input class="halo-login__input halo-login__input--password" id="password" name="password" type="password" autocomplete="current-password" required>
-<button class="halo-login__password-toggle" type="button" aria-label="Show password" onclick="togglePass(this)">
+<button class="halo-login__password-toggle" type="button" aria-label="Show password">
 <svg viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
 <svg viewBox="0 0 24 24" style="display:none"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
 </button>
@@ -331,9 +510,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Oxygen,Ubunt
 <div class="halo-login__footer"><span class="halo-login__footer-brand">Protected by FLARON</span></div>
 </div>
 </div>
-<script>
-function togglePass(btn){var i=btn.parentElement.querySelector('input');var p=i.type==='password';i.type=p?'text':'password';btn.setAttribute('aria-label',p?'Hide password':'Show password');var s=btn.querySelectorAll('svg');s[0].style.display=p?'none':'block';s[1].style.display=p?'block':'none'}
-document.querySelector('form').addEventListener('submit',function(){var b=this.querySelector('.halo-login__submit');b.disabled=true;b.textContent='Signing in\u2026'})
+<script nonce="%[6]s">
+(function(){var btn=document.querySelector('.halo-login__password-toggle');if(btn){btn.addEventListener('click',function(){var i=btn.parentElement.querySelector('input');var p=i.type==='password';i.type=p?'text':'password';btn.setAttribute('aria-label',p?'Hide password':'Show password');var s=btn.querySelectorAll('svg');s[0].style.display=p?'none':'block';s[1].style.display=p?'block':'none'})}var f=document.querySelector('form');if(f){f.addEventListener('submit',function(){var b=f.querySelector('.halo-login__submit');if(b){b.disabled=true;b.textContent='Signing in\u2026'}})}})();
 </script>
 </body>
 </html>`

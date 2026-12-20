@@ -1,0 +1,1158 @@
+package halo
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	htmltmpl "html/template"
+	"net/url"
+	"regexp"
+	"strings"
+	texttmpl "text/template"
+
+	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+)
+
+const (
+	// MaxThemeTemplateBytes caps each custom page or email template at 128 KiB.
+	MaxThemeTemplateBytes = 128 << 10
+	// MaxCustomCSSBytes caps custom theme CSS at 64 KiB.
+	MaxCustomCSSBytes = 64 << 10
+	// MaxEmailSubjectBytes caps custom email subject templates.
+	MaxEmailSubjectBytes = 1024
+	// maxRenderedOutputBytes caps rendered HTML/text output to prevent template bombs.
+	maxRenderedOutputBytes = 1 << 20
+
+	defaultAccentColor = "#2563eb"
+	defaultColorMode   = "auto"
+)
+
+// Supported page and email template identifiers.
+var (
+	validPageTemplateNames = map[string]struct{}{
+		"login":    {},
+		"register": {},
+		"mfa":      {},
+		"forgot":   {},
+		"reset":    {},
+		"magic":    {},
+		"account":  {},
+	}
+	validEmailTemplateNames = map[string]struct{}{
+		"invite":              {},
+		"verify":              {},
+		"reset":               {},
+		"magic_link":          {},
+		"email_change_verify": {},
+		"security_alert":      {},
+	}
+)
+
+// PageLinks holds relative navigation URLs for Halo self-service pages.
+type PageLinks struct {
+	LoginURL    string
+	RegisterURL string
+	ForgotURL   string
+	MagicURL    string
+	LogoutURL   string
+	AccountURL  string
+}
+
+// PageAllowedMethods controls which sign-in methods are offered in the UI.
+type PageAllowedMethods struct {
+	Password  bool
+	Passkey   bool
+	MagicLink bool
+	TOTP      bool
+}
+
+// PageFormGate holds non-secret Form-Gate widget & honeypot metadata.
+type PageFormGate struct {
+	Enabled       bool
+	SiteKey       string
+	Mode          string
+	HoneypotField string
+	HoneypotToken string
+	LoadedAtMS    int64
+}
+
+// PageProfileField describes a single profile field rendered on register/account pages.
+type PageProfileField struct {
+	Key       string
+	Label     string
+	FieldType string // "text" | "email" | "tel" | "url" | "select" | "boolean"
+	Options   []string
+	Required  bool
+	Editable  bool
+	Value     string
+}
+
+// PagePasskeyView is a safe public summary of a registered WebAuthn passkey.
+type PagePasskeyView struct {
+	ID         string
+	Name       string
+	CreatedAt  string
+	LastUsedAt string
+}
+
+// PageUserProfile carries non-secret user profile fields for the account page.
+type PageUserProfile struct {
+	ID               string
+	Username         string
+	Email            string
+	EmailVerified    bool
+	PendingEmail     string
+	DisplayName      string
+	GivenName        string
+	FamilyName       string
+	PhoneNumber      string
+	Locale           string
+	Timezone         string
+	TOTPEnabled      bool
+	PasswordDisabled bool
+	Roles            []string
+	Groups           []string
+	CustomFields     map[string]string
+}
+
+// PageData is the strict value-only view model passed to Halo HTML page
+// templates. It intentionally excludes *http.Request, secrets, and raw configs.
+type PageData struct {
+	BrandName      string
+	Domain         string
+	LogoURL        string
+	AccentColor    string
+	ColorMode      string
+	CustomCSS      htmltmpl.CSS
+	SupportURL     string
+	PrivacyURL     string
+	TermsURL       string
+	CSPNonce       string
+	CSRFToken      string
+	NextURL        string
+	Error          string
+	Success        string
+	Notice         string
+	Username       string
+	Email          string
+	ActionURL      string
+	Links          PageLinks
+	AllowedMethods PageAllowedMethods
+	FormGate       PageFormGate
+	ProfileFields  []PageProfileField
+	QRSVG          htmltmpl.HTML
+	TOTPSecret     string
+	RecoveryCodes  []string
+	Passkeys       []PagePasskeyView
+	UserProfile    *PageUserProfile
+	IsOnion        bool
+}
+
+// EmailData is the strict value-only view model passed to Halo email templates.
+type EmailData struct {
+	BrandName   string
+	Domain      string
+	LogoURL     string
+	AccentColor string
+	ActionURL   string
+	Username    string
+	Email       string
+	ExpiresIn   string
+	SupportURL  string
+	IPAddress   string
+	UserAgent   string
+	OccurredAt  string
+}
+
+// Renderer compiles and executes default and per-realm customized Halo page and
+// email templates safely.
+type Renderer struct {
+	defaultPages         map[string]*htmltmpl.Template
+	defaultEmailHTML     map[string]*htmltmpl.Template
+	defaultEmailText     map[string]*texttmpl.Template
+	defaultEmailSubjects map[string]*texttmpl.Template
+}
+
+// NewRenderer constructs a Renderer with all built-in accessible page and email
+// templates pre-compiled.
+func NewRenderer() *Renderer {
+	r := &Renderer{
+		defaultPages:         make(map[string]*htmltmpl.Template, len(defaultPageTemplates)),
+		defaultEmailHTML:     make(map[string]*htmltmpl.Template, len(defaultEmailHTMLTemplates)),
+		defaultEmailText:     make(map[string]*texttmpl.Template, len(defaultEmailTextTemplates)),
+		defaultEmailSubjects: make(map[string]*texttmpl.Template, len(defaultEmailSubjectTemplates)),
+	}
+	for name, src := range defaultPageTemplates {
+		r.defaultPages[name] = htmltmpl.Must(htmltmpl.New(name).Parse(src))
+	}
+	for name, src := range defaultEmailHTMLTemplates {
+		r.defaultEmailHTML[name] = htmltmpl.Must(htmltmpl.New(name).Parse(src))
+	}
+	for name, src := range defaultEmailTextTemplates {
+		r.defaultEmailText[name] = texttmpl.Must(texttmpl.New(name).Parse(src))
+	}
+	for name, src := range defaultEmailSubjectTemplates {
+		r.defaultEmailSubjects[name] = texttmpl.Must(texttmpl.New(name).Parse(src))
+	}
+	return r
+}
+
+// ValidateThemeTemplates validates every branding setting, CSS rule, and custom
+// page/email/subject template on theme before persisting to Raft.
+func ValidateThemeTemplates(theme *pb.HaloThemeConfig) error {
+	if theme == nil {
+		return nil
+	}
+	if accent := strings.TrimSpace(theme.AccentColor); accent != "" && !isValidHexColor(accent) {
+		return fmt.Errorf("halo: invalid accent_color %q (must be #RGB or #RRGGBB)", accent)
+	}
+	switch strings.ToLower(strings.TrimSpace(theme.ColorMode)) {
+	case "", "auto", "light", "dark":
+	default:
+		return fmt.Errorf("halo: invalid color_mode %q (must be auto, light, or dark)", theme.ColorMode)
+	}
+	for field, rawURL := range map[string]string{
+		"logo_url":    theme.LogoUrl,
+		"support_url": theme.SupportUrl,
+		"privacy_url": theme.PrivacyUrl,
+		"terms_url":   theme.TermsUrl,
+	} {
+		if strings.TrimSpace(rawURL) != "" && !isSafeTemplateURL(rawURL) {
+			return fmt.Errorf("halo: unsafe %s %q", field, rawURL)
+		}
+	}
+	if err := validateCustomCSS(theme.CustomCss); err != nil {
+		return err
+	}
+	for name, src := range theme.PageTemplates {
+		if _, ok := validPageTemplateNames[name]; !ok {
+			return fmt.Errorf("halo: unknown page template %q", name)
+		}
+		if len(src) > MaxThemeTemplateBytes {
+			return fmt.Errorf("halo: page template %q exceeds %d bytes", name, MaxThemeTemplateBytes)
+		}
+		if strings.TrimSpace(src) == "" {
+			continue
+		}
+		if _, err := htmltmpl.New(name).Parse(src); err != nil {
+			return fmt.Errorf("halo: invalid page template %q: %w", name, err)
+		}
+	}
+	for name, src := range theme.EmailTemplates {
+		if _, ok := validEmailTemplateNames[name]; !ok {
+			return fmt.Errorf("halo: unknown email template %q", name)
+		}
+		if len(src) > MaxThemeTemplateBytes {
+			return fmt.Errorf("halo: email template %q exceeds %d bytes", name, MaxThemeTemplateBytes)
+		}
+		if strings.TrimSpace(src) == "" {
+			continue
+		}
+		if _, err := htmltmpl.New(name).Parse(src); err != nil {
+			return fmt.Errorf("halo: invalid email template %q: %w", name, err)
+		}
+	}
+	for name, src := range theme.EmailSubjects {
+		if _, ok := validEmailTemplateNames[name]; !ok {
+			return fmt.Errorf("halo: unknown email subject template %q", name)
+		}
+		if len(src) > MaxEmailSubjectBytes {
+			return fmt.Errorf("halo: email subject template %q exceeds %d bytes", name, MaxEmailSubjectBytes)
+		}
+		if strings.ContainsAny(src, "\r\n\x00") {
+			return fmt.Errorf("halo: email subject template %q contains illegal newline characters", name)
+		}
+		if strings.TrimSpace(src) == "" {
+			continue
+		}
+		if _, err := texttmpl.New(name).Parse(src); err != nil {
+			return fmt.Errorf("halo: invalid email subject template %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// RenderPage renders page name ("login", "register", "mfa", "forgot", "reset",
+// "magic", "account") using theme's override when configured or the built-in
+// accessible default template.
+func (r *Renderer) RenderPage(name string, theme *pb.HaloThemeConfig, data PageData) ([]byte, error) {
+	defTmpl, ok := r.defaultPages[name]
+	if !ok {
+		return nil, fmt.Errorf("halo: unknown page template %q", name)
+	}
+
+	data = applyThemeToPageData(theme, data)
+
+	tmpl := defTmpl
+	if theme != nil {
+		if override := strings.TrimSpace(theme.PageTemplates[name]); override != "" {
+			if len(override) > MaxThemeTemplateBytes {
+				return nil, fmt.Errorf("halo: page template %q exceeds %d bytes", name, MaxThemeTemplateBytes)
+			}
+			parsed, err := htmltmpl.New(name).Parse(override)
+			if err != nil {
+				return nil, fmt.Errorf("halo: parse page template %q: %w", name, err)
+			}
+			tmpl = parsed
+		}
+	}
+
+	out := &cappedBuffer{max: maxRenderedOutputBytes}
+	if err := tmpl.Execute(out, data); err != nil {
+		return nil, fmt.Errorf("halo: render page %q: %w", name, err)
+	}
+	return out.buf.Bytes(), nil
+}
+
+// RenderEmail renders an email's subject, HTML body, and plain-text body using
+// theme's overrides when configured or built-in defaults.
+func (r *Renderer) RenderEmail(name string, theme *pb.HaloThemeConfig, data EmailData) (subject, htmlBody, textBody string, err error) {
+	defHTML, ok := r.defaultEmailHTML[name]
+	if !ok {
+		return "", "", "", fmt.Errorf("halo: unknown email template %q", name)
+	}
+	defText := r.defaultEmailText[name]
+	defSubj := r.defaultEmailSubjects[name]
+
+	data = applyThemeToEmailData(theme, data)
+
+	// 1. Render subject via text/template (single line, CR/LF stripped).
+	subjTmpl := defSubj
+	if theme != nil {
+		if override := strings.TrimSpace(theme.EmailSubjects[name]); override != "" {
+			if len(override) > MaxEmailSubjectBytes {
+				return "", "", "", fmt.Errorf("halo: email subject %q exceeds %d bytes", name, MaxEmailSubjectBytes)
+			}
+			parsed, parseErr := texttmpl.New(name + "_subj").Parse(override)
+			if parseErr != nil {
+				return "", "", "", fmt.Errorf("halo: parse email subject %q: %w", name, parseErr)
+			}
+			subjTmpl = parsed
+		}
+	}
+	subjBuf := &cappedBuffer{max: MaxEmailSubjectBytes * 4}
+	if err := subjTmpl.Execute(subjBuf, data); err != nil {
+		return "", "", "", fmt.Errorf("halo: render email subject %q: %w", name, err)
+	}
+	subject = sanitizeSingleLine(subjBuf.buf.String())
+
+	// 2. Render HTML body via html/template.
+	htmlTmpl := defHTML
+	if theme != nil {
+		if override := strings.TrimSpace(theme.EmailTemplates[name]); override != "" {
+			if len(override) > MaxThemeTemplateBytes {
+				return "", "", "", fmt.Errorf("halo: email template %q exceeds %d bytes", name, MaxThemeTemplateBytes)
+			}
+			parsed, parseErr := htmltmpl.New(name + "_html").Parse(override)
+			if parseErr != nil {
+				return "", "", "", fmt.Errorf("halo: parse email template %q: %w", name, parseErr)
+			}
+			htmlTmpl = parsed
+		}
+	}
+	htmlBuf := &cappedBuffer{max: maxRenderedOutputBytes}
+	if err := htmlTmpl.Execute(htmlBuf, data); err != nil {
+		return "", "", "", fmt.Errorf("halo: render email html %q: %w", name, err)
+	}
+	htmlBody = htmlBuf.buf.String()
+
+	// 3. Render plain-text body via text/template.
+	textBuf := &cappedBuffer{max: maxRenderedOutputBytes}
+	if err := defText.Execute(textBuf, data); err != nil {
+		return "", "", "", fmt.Errorf("halo: render email text %q: %w", name, err)
+	}
+	textBody = textBuf.buf.String()
+
+	return subject, htmlBody, textBody, nil
+}
+
+func applyThemeToPageData(theme *pb.HaloThemeConfig, data PageData) PageData {
+	if theme != nil {
+		if data.BrandName == "" {
+			data.BrandName = strings.TrimSpace(theme.BrandName)
+		}
+		if data.LogoURL == "" && isSafeTemplateURL(theme.LogoUrl) {
+			data.LogoURL = strings.TrimSpace(theme.LogoUrl)
+		}
+		if data.AccentColor == "" && isValidHexColor(theme.AccentColor) {
+			data.AccentColor = strings.TrimSpace(theme.AccentColor)
+		}
+		if data.ColorMode == "" {
+			data.ColorMode = strings.ToLower(strings.TrimSpace(theme.ColorMode))
+		}
+		if data.CustomCSS == "" && validateCustomCSS(theme.CustomCss) == nil {
+			data.CustomCSS = htmltmpl.CSS(theme.CustomCss)
+		}
+		if data.SupportURL == "" && isSafeTemplateURL(theme.SupportUrl) {
+			data.SupportURL = strings.TrimSpace(theme.SupportUrl)
+		}
+		if data.PrivacyURL == "" && isSafeTemplateURL(theme.PrivacyUrl) {
+			data.PrivacyURL = strings.TrimSpace(theme.PrivacyUrl)
+		}
+		if data.TermsURL == "" && isSafeTemplateURL(theme.TermsUrl) {
+			data.TermsURL = strings.TrimSpace(theme.TermsUrl)
+		}
+	}
+	if data.BrandName == "" {
+		if data.Domain != "" {
+			data.BrandName = data.Domain
+		} else {
+			data.BrandName = "Sign in"
+		}
+	}
+	if !isValidHexColor(data.AccentColor) {
+		data.AccentColor = defaultAccentColor
+	}
+	switch data.ColorMode {
+	case "light", "dark", "auto":
+	default:
+		data.ColorMode = defaultColorMode
+	}
+	// Sanitize QRSVG strictly: only permit internally generated <svg ...>...</svg>.
+	if data.QRSVG != "" && !isSafeInternalQRSVG(string(data.QRSVG)) {
+		data.QRSVG = ""
+	}
+	return data
+}
+
+func applyThemeToEmailData(theme *pb.HaloThemeConfig, data EmailData) EmailData {
+	if theme != nil {
+		if data.BrandName == "" {
+			data.BrandName = strings.TrimSpace(theme.BrandName)
+		}
+		if data.LogoURL == "" && isSafeTemplateURL(theme.LogoUrl) {
+			data.LogoURL = strings.TrimSpace(theme.LogoUrl)
+		}
+		if data.AccentColor == "" && isValidHexColor(theme.AccentColor) {
+			data.AccentColor = strings.TrimSpace(theme.AccentColor)
+		}
+		if data.SupportURL == "" && isSafeTemplateURL(theme.SupportUrl) {
+			data.SupportURL = strings.TrimSpace(theme.SupportUrl)
+		}
+	}
+	if data.BrandName == "" {
+		if data.Domain != "" {
+			data.BrandName = data.Domain
+		} else {
+			data.BrandName = "Account Security"
+		}
+	}
+	if !isValidHexColor(data.AccentColor) {
+		data.AccentColor = defaultAccentColor
+	}
+	return data
+}
+
+func isValidHexColor(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if len(s) != 4 && len(s) != 7 {
+		return false
+	}
+	if s[0] != '#' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+var (
+	cssURLCallRe = regexp.MustCompile(`(?i)url\s*\(([^)]*)\)`)
+	safeQRSVGRe  = regexp.MustCompile(`^<svg xmlns="http://www\.w3\.org/2000/svg" viewBox="0 0 [0-9]+ [0-9]+" shape-rendering="crispEdges" role="img" aria-label="QR code"><rect width="[0-9]+" height="[0-9]+" fill="#ffffff"/>(<rect x="[0-9]+" y="[0-9]+" width="[0-9]+" height="1" fill="#000000"/>)*</svg>$`)
+)
+
+func isSafeTemplateURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, "\r\n\x00\\") {
+		return false
+	}
+	if strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "//") {
+		return true
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	return scheme == "https" || scheme == "http"
+}
+
+func validateCustomCSS(css string) error {
+	if len(css) > MaxCustomCSSBytes {
+		return fmt.Errorf("halo: custom_css exceeds %d bytes", MaxCustomCSSBytes)
+	}
+	// Reject CSS backslash escapes (blocks @\69mport, expr\65ssion, etc.).
+	if strings.Contains(css, `\`) {
+		return errors.New("halo: custom_css may not contain backslash escapes")
+	}
+	lower := strings.ToLower(css)
+	for _, banned := range []string{"</style", "<script", "javascript:", "expression(", "@import", "behavior:", "-moz-binding"} {
+		if strings.Contains(lower, banned) {
+			return fmt.Errorf("halo: custom_css contains disallowed construct %q", banned)
+		}
+	}
+	// Restrict any url(...) reference strictly to realm-hosted /.edge/halo-assets/.
+	for _, match := range cssURLCallRe.FindAllStringSubmatch(css, -1) {
+		arg := strings.TrimSpace(match[1])
+		arg = strings.Trim(arg, `"'`)
+		arg = strings.TrimSpace(arg)
+		if !strings.HasPrefix(arg, "/.edge/halo-assets/") || strings.Contains(arg, "..") {
+			return fmt.Errorf("halo: custom_css url(%q) must reference /.edge/halo-assets/", arg)
+		}
+	}
+	return nil
+}
+
+func isSafeInternalQRSVG(raw string) bool {
+	return safeQRSVGRe.MatchString(strings.TrimSpace(raw))
+}
+
+func sanitizeSingleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\x00", "")
+	return strings.TrimSpace(s)
+}
+
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if c.buf.Len()+len(p) > c.max {
+		return 0, errors.New("rendered output exceeds maximum allowed size")
+	}
+	return c.buf.Write(p)
+}
+
+// --- Built-in Accessible, Calm, CSP-Nonce-Safe Default Templates ---
+
+const haloBaseCSS = `
+:root {
+  --accent: {{.AccentColor}};
+  --bg: #f8fafc;
+  --card: #ffffff;
+  --border: #e2e8f0;
+  --text: #0f172a;
+  --muted: #475569;
+  --input-bg: #ffffff;
+  --danger-bg: #fef2f2;
+  --danger-text: #b91c1c;
+  --danger-border: #fecaca;
+  --ok-bg: #f0fdf4;
+  --ok-text: #15803d;
+  --ok-border: #bbf7d0;
+  --info-bg: #eff6ff;
+  --info-text: #1d4ed8;
+  --info-border: #bfdbfe;
+}
+@media (prefers-color-scheme: dark) {
+  [data-color-mode="auto"] {
+    --bg: #0b1120;
+    --card: #111827;
+    --border: #1f2937;
+    --text: #f8fafc;
+    --muted: #94a3b8;
+    --input-bg: #0f172a;
+    --danger-bg: #450a0a;
+    --danger-text: #fca5a5;
+    --danger-border: #7f1d1d;
+    --ok-bg: #052e16;
+    --ok-text: #86efac;
+    --ok-border: #166534;
+    --info-bg: #172554;
+    --info-text: #93c5fd;
+    --info-border: #1e40af;
+  }
+}
+[data-color-mode="dark"] {
+  --bg: #0b1120;
+  --card: #111827;
+  --border: #1f2937;
+  --text: #f8fafc;
+  --muted: #94a3b8;
+  --input-bg: #0f172a;
+  --danger-bg: #450a0a;
+  --danger-text: #fca5a5;
+  --danger-border: #7f1d1d;
+  --ok-bg: #052e16;
+  --ok-text: #86efac;
+  --ok-border: #166534;
+  --info-bg: #172554;
+  --info-text: #93c5fd;
+  --info-border: #1e40af;
+}
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+}
+.card {
+  width: 100%;
+  max-width: 420px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 2rem;
+  box-shadow: 0 4px 24px rgba(15, 23, 42, 0.06);
+}
+.card.wide { max-width: 680px; }
+.brand { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 1.25rem; }
+.brand img { height: 32px; width: auto; border-radius: 6px; }
+h1 { margin: 0 0 0.25rem; font-size: 1.35rem; font-weight: 600; }
+h2 { margin: 1.5rem 0 0.75rem; font-size: 1.05rem; font-weight: 600; }
+.sub { margin: 0 0 1.25rem; font-size: 0.9rem; color: var(--muted); }
+.alert { padding: 0.75rem 0.9rem; border-radius: 8px; font-size: 0.875rem; margin-bottom: 1rem; border: 1px solid transparent; }
+.alert-err { background: var(--danger-bg); color: var(--danger-text); border-color: var(--danger-border); }
+.alert-ok { background: var(--ok-bg); color: var(--ok-text); border-color: var(--ok-border); }
+.alert-info { background: var(--info-bg); color: var(--info-text); border-color: var(--info-border); }
+.field { margin-bottom: 1rem; }
+label { display: block; font-size: 0.85rem; font-weight: 500; margin-bottom: 0.35rem; }
+input[type="text"], input[type="email"], input[type="password"], input[type="tel"], input[type="url"], select {
+  width: 100%;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 0.95rem;
+}
+input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.btn {
+  width: 100%;
+  padding: 0.65rem 1rem;
+  border: none;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 0.95rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+.btn-secondary {
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--border);
+  margin-top: 0.6rem;
+}
+.links { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem; margin-top: 1.25rem; font-size: 0.85rem; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.footer { margin-top: 1.5rem; font-size: 0.8rem; color: var(--muted); display: flex; gap: 1rem; }
+.hp-field { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
+.qr-wrap { display: flex; justify-content: center; margin: 1rem 0; }
+.qr-wrap svg { width: 196px; height: 196px; border-radius: 8px; border: 1px solid var(--border); }
+.mono-box { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; padding: 0.75rem; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); word-break: break-all; }
+.codes-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.5rem; margin: 0.75rem 0; }
+.section { padding-top: 1.25rem; margin-top: 1.25rem; border-top: 1px solid var(--border); }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.5rem 0; }
+`
+
+const pageShellStart = `<!DOCTYPE html>
+<html lang="en" data-color-mode="{{.ColorMode}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{.BrandName}}</title>
+<style>` + haloBaseCSS + `{{.CustomCSS}}</style>
+</head>
+<body>
+`
+
+const pageHeaderHTML = `<div class="brand">
+  {{if .LogoURL}}<img src="{{.LogoURL}}" alt="{{.BrandName}}">{{end}}
+  <span><strong>{{.BrandName}}</strong></span>
+</div>
+{{if .Error}}<div class="alert alert-err" role="alert">{{.Error}}</div>{{end}}
+{{if .Success}}<div class="alert alert-ok" role="status">{{.Success}}</div>{{end}}
+{{if .Notice}}<div class="alert alert-info" role="status">{{.Notice}}</div>{{end}}`
+
+const pageFormGateHTML = `{{if .FormGate.HoneypotField}}
+<div class="hp-field" aria-hidden="true">
+  <label for="hp_input">Leave blank</label>
+  <input id="hp_input" name="{{.FormGate.HoneypotField}}" type="text" tabindex="-1" autocomplete="off">
+  <input type="hidden" name="_flaron_hp_token" value="{{.FormGate.HoneypotToken}}">
+  <input type="hidden" name="_flaron_loaded_at" value="{{.FormGate.LoadedAtMS}}">
+</div>
+{{end}}
+{{if .FormGate.Enabled}}
+<div class="field">
+  <div class="flaron-gate" data-sitekey="{{.FormGate.SiteKey}}" data-mode="{{.FormGate.Mode}}"></div>
+</div>
+{{end}}`
+
+const pageShellEnd = `{{if or .SupportURL .PrivacyURL .TermsURL}}
+<footer class="footer">
+  {{if .SupportURL}}<a href="{{.SupportURL}}">Support</a>{{end}}
+  {{if .PrivacyURL}}<a href="{{.PrivacyURL}}">Privacy</a>{{end}}
+  {{if .TermsURL}}<a href="{{.TermsURL}}">Terms</a>{{end}}
+</footer>
+{{end}}
+{{if .FormGate.Enabled}}<script src="/.edge/gate.js" nonce="{{.CSPNonce}}" defer></script>{{end}}
+</body>
+</html>`
+
+var defaultPageTemplates = map[string]string{
+	"login": pageShellStart + `<main class="card">
+` + pageHeaderHTML + `
+<h1>Sign in</h1>
+<p class="sub">Continue to {{.Domain}}</p>
+{{if .AllowedMethods.Password}}
+<form method="post" action="{{.ActionURL}}">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  {{if .NextURL}}<input type="hidden" name="next" value="{{.NextURL}}">{{end}}
+  <div class="field">
+    <label for="username">Username or email</label>
+    <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username webauthn" required autofocus>
+  </div>
+  <div class="field">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+  </div>
+` + pageFormGateHTML + `
+  <button class="btn" type="submit">Sign in</button>
+</form>
+{{end}}
+{{if .AllowedMethods.Passkey}}
+<div id="passkey-err" class="alert alert-err" role="alert" hidden></div>
+<button id="passkey-login-btn" class="btn btn-secondary" type="button" data-begin="/.edge/webauthn/login/begin" data-finish="/.edge/webauthn/login/finish" data-next="{{.NextURL}}">Sign in with a passkey</button>
+{{end}}
+<div class="links">
+  {{if .Links.ForgotURL}}<a href="{{.Links.ForgotURL}}">Forgot password?</a>{{end}}
+  {{if and .AllowedMethods.MagicLink .Links.MagicURL}}<a href="{{.Links.MagicURL}}">Email sign-in link</a>{{end}}
+  {{if .Links.RegisterURL}}<a href="{{.Links.RegisterURL}}">Create account</a>{{end}}
+</div>
+</main>
+{{if .AllowedMethods.Passkey}}
+<script nonce="{{.CSPNonce}}">
+(function(){
+  var btn = document.getElementById("passkey-login-btn");
+  var errBox = document.getElementById("passkey-err");
+  if (!btn) return;
+  function showErr(msg) {
+    if (!errBox) return;
+    errBox.textContent = msg || "Passkey sign-in failed. Please try again.";
+    errBox.hidden = false;
+  }
+  function b64uToBuf(s) {
+    var pad = s.replace(/-/g, "+").replace(/_/g, "/");
+    while (pad.length % 4) pad += "=";
+    var bin = atob(pad);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function bufToB64u(buf) {
+    var bytes = new Uint8Array(buf);
+    var bin = "";
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  }
+  if (!window.PublicKeyCredential) {
+    btn.hidden = true;
+    return;
+  }
+  btn.addEventListener("click", function() {
+    if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
+    btn.disabled = true;
+    var next = btn.dataset.next || "/";
+    fetch(btn.dataset.begin, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: (document.getElementById("username") || {}).value || "", next: next })
+    })
+      .then(function(r){
+        return r.json().then(function(body){
+          if (!r.ok) throw new Error((body && body.error) || "Passkey sign-in is unavailable.");
+          return body;
+        });
+      })
+      .then(function(opts){
+        if (!opts || !opts.publicKey || !opts.publicKey.challenge) {
+          throw new Error("Passkey challenge unavailable.");
+        }
+        var pk = opts.publicKey;
+        pk.challenge = b64uToBuf(pk.challenge);
+        if (Array.isArray(pk.allowCredentials)) {
+          pk.allowCredentials = pk.allowCredentials.map(function(c){
+            return Object.assign({}, c, { id: b64uToBuf(c.id) });
+          });
+        }
+        return navigator.credentials.get({ publicKey: pk });
+      })
+      .then(function(cred){
+        if (!cred || !cred.response) throw new Error("Passkey verification cancelled.");
+        var payload = {
+          id: cred.id,
+          rawId: bufToB64u(cred.rawId),
+          type: cred.type,
+          response: {
+            authenticatorData: bufToB64u(cred.response.authenticatorData),
+            clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+            signature: bufToB64u(cred.response.signature)
+          }
+        };
+        if (cred.response.userHandle && cred.response.userHandle.byteLength) {
+          payload.response.userHandle = bufToB64u(cred.response.userHandle);
+        }
+        return fetch(btn.dataset.finish, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+      })
+      .then(function(r){
+        return r.json().catch(function(){ return {}; }).then(function(body){
+          if (!r.ok) throw new Error((body && body.error) || "Passkey authentication failed.");
+          var dest = (body && body.redirect) || next;
+          if (typeof dest !== "string" || dest.charAt(0) !== "/" || dest.charAt(1) === "/" || dest.indexOf("\\") !== -1) {
+            dest = "/";
+          }
+          window.location.assign(dest);
+        });
+      })
+      .catch(function(e){
+        showErr(e && e.name === "NotAllowedError" ? "Passkey sign-in was cancelled or timed out." : (e && e.message));
+        btn.disabled = false;
+      });
+  });
+})();
+</script>
+{{end}}
+` + pageShellEnd,
+
+	"register": pageShellStart + `<main class="card">
+` + pageHeaderHTML + `
+<h1>Create account</h1>
+<p class="sub">Register for {{.Domain}}</p>
+<form method="post" action="{{.ActionURL}}">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  {{if .NextURL}}<input type="hidden" name="next" value="{{.NextURL}}">{{end}}
+  <div class="field">
+    <label for="username">Username</label>
+    <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username" required autofocus>
+  </div>
+  <div class="field">
+    <label for="email">Email address</label>
+    <input id="email" name="email" type="email" value="{{.Email}}" autocomplete="email">
+  </div>
+  <div class="field">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="new-password" required>
+  </div>
+  {{range .ProfileFields}}
+  <div class="field">
+    <label for="pf_{{.Key}}">{{.Label}}</label>
+    {{if eq .FieldType "select"}}
+    <select id="pf_{{.Key}}" name="field_{{.Key}}"{{if .Required}} required{{end}}>
+      {{range .Options}}<option value="{{.}}">{{.}}</option>{{end}}
+    </select>
+    {{else if eq .FieldType "boolean"}}
+    <input id="pf_{{.Key}}" name="field_{{.Key}}" type="checkbox" value="true">
+    {{else}}
+    <input id="pf_{{.Key}}" name="field_{{.Key}}" type="{{if .FieldType}}{{.FieldType}}{{else}}text{{end}}" value="{{.Value}}"{{if .Required}} required{{end}}>
+    {{end}}
+  </div>
+  {{end}}
+` + pageFormGateHTML + `
+  <button class="btn" type="submit">Create account</button>
+</form>
+<div class="links">
+  {{if .Links.LoginURL}}<a href="{{.Links.LoginURL}}">Back to sign in</a>{{end}}
+</div>
+</main>
+` + pageShellEnd,
+
+	"mfa": pageShellStart + `<main class="card">
+` + pageHeaderHTML + `
+<h1>Two-factor verification</h1>
+<p class="sub">Enter the 6-digit code from your authenticator app or a recovery code.</p>
+<form method="post" action="{{.ActionURL}}">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  {{if .NextURL}}<input type="hidden" name="next" value="{{.NextURL}}">{{end}}
+  <div class="field">
+    <label for="code">Verification or recovery code</label>
+    <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required autofocus>
+  </div>
+  <button class="btn" type="submit">Verify</button>
+</form>
+<div class="links">
+  {{if .Links.LoginURL}}<a href="{{.Links.LoginURL}}">Use another account</a>{{end}}
+</div>
+</main>
+` + pageShellEnd,
+
+	"forgot": pageShellStart + `<main class="card">
+` + pageHeaderHTML + `
+<h1>Reset your password</h1>
+<p class="sub">Enter your email address and we will send a reset link if an account exists.</p>
+<form method="post" action="{{.ActionURL}}">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  <div class="field">
+    <label for="email">Email address</label>
+    <input id="email" name="email" type="email" value="{{.Email}}" autocomplete="email" required autofocus>
+  </div>
+` + pageFormGateHTML + `
+  <button class="btn" type="submit">Send reset link</button>
+</form>
+<div class="links">
+  {{if .Links.LoginURL}}<a href="{{.Links.LoginURL}}">Back to sign in</a>{{end}}
+</div>
+</main>
+` + pageShellEnd,
+
+	"reset": pageShellStart + `<main class="card">
+` + pageHeaderHTML + `
+<h1>Choose a new password</h1>
+<p class="sub">Set a new password for your account on {{.Domain}}.</p>
+<form method="post" action="{{.ActionURL}}">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  <div class="field">
+    <label for="password">New password</label>
+    <input id="password" name="password" type="password" autocomplete="new-password" required autofocus>
+  </div>
+  <div class="field">
+    <label for="password_confirm">Confirm new password</label>
+    <input id="password_confirm" name="password_confirm" type="password" autocomplete="new-password" required>
+  </div>
+  <button class="btn" type="submit">Update password</button>
+</form>
+</main>
+` + pageShellEnd,
+
+	"magic": pageShellStart + `<main class="card">
+` + pageHeaderHTML + `
+<h1>Email sign-in link</h1>
+<p class="sub">We will email a one-time link to sign you in without a password.</p>
+<form method="post" action="{{.ActionURL}}">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  {{if .NextURL}}<input type="hidden" name="next" value="{{.NextURL}}">{{end}}
+  <div class="field">
+    <label for="email">Email address</label>
+    <input id="email" name="email" type="email" value="{{.Email}}" autocomplete="email" required autofocus>
+  </div>
+` + pageFormGateHTML + `
+  <button class="btn" type="submit">Send sign-in link</button>
+</form>
+<div class="links">
+  {{if .Links.LoginURL}}<a href="{{.Links.LoginURL}}">Back to sign in</a>{{end}}
+</div>
+</main>
+` + pageShellEnd,
+
+	"account": pageShellStart + `<main class="card wide">
+` + pageHeaderHTML + `
+<h1>Account</h1>
+{{if .UserProfile}}
+<p class="sub">Signed in as <strong>{{.UserProfile.Username}}</strong>{{if .UserProfile.Email}} ({{.UserProfile.Email}}){{end}}</p>
+{{end}}
+
+{{if .QRSVG}}
+<section class="section">
+  <h2>Set up authenticator app</h2>
+  <p class="sub">Scan this QR code with your authenticator app or enter the setup key manually.</p>
+  <div class="qr-wrap">{{.QRSVG}}</div>
+  {{if .TOTPSecret}}<div class="mono-box">{{.TOTPSecret}}</div>{{end}}
+  <form method="post" action="{{.ActionURL}}" style="margin-top:1rem;">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="confirm_totp">
+    <div class="field">
+      <label for="totp_code">6-digit code</label>
+      <input id="totp_code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+    </div>
+    <button class="btn" type="submit">Enable authenticator app</button>
+  </form>
+</section>
+{{end}}
+
+{{if .RecoveryCodes}}
+<section class="section">
+  <h2>Save your recovery codes</h2>
+  <p class="sub">Each code can be used once if you lose access to your authenticator app.</p>
+  <div class="codes-grid">
+    {{range .RecoveryCodes}}<div class="mono-box">{{.}}</div>{{end}}
+  </div>
+</section>
+{{end}}
+
+{{if .ProfileFields}}
+<section class="section">
+  <h2>Profile</h2>
+  <form method="post" action="{{.ActionURL}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="update_profile">
+    {{range .ProfileFields}}
+    {{$val := .Value}}
+    <div class="field">
+      <label for="acct_{{.Key}}">{{.Label}}</label>
+      {{if eq .FieldType "select"}}
+      <select id="acct_{{.Key}}" name="field_{{.Key}}"{{if not .Editable}} disabled{{end}}{{if .Required}} required{{end}}>
+        {{range .Options}}<option value="{{.}}"{{if eq $val .}} selected{{end}}>{{.}}</option>{{end}}
+      </select>
+      {{else if eq .FieldType "boolean"}}
+      <input id="acct_{{.Key}}" name="field_{{.Key}}" type="checkbox" value="true"{{if eq $val "true"}} checked{{end}}{{if not .Editable}} disabled{{end}}{{if .Required}} required{{end}}>
+      {{else}}
+      <input id="acct_{{.Key}}" name="field_{{.Key}}" type="{{if .FieldType}}{{.FieldType}}{{else}}text{{end}}" value="{{.Value}}"{{if not .Editable}} disabled{{end}}{{if .Required}} required{{end}}>
+      {{end}}
+    </div>
+    {{end}}
+    <button class="btn" type="submit">Save profile</button>
+  </form>
+</section>
+{{end}}
+
+<section class="section">
+  <h2>Passkeys</h2>
+  {{if .Passkeys}}
+    {{range .Passkeys}}
+    <div class="row">
+      <span>{{.Name}}</span>
+      <form method="post" action="{{$.ActionURL}}">
+        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+        <input type="hidden" name="action" value="delete_passkey">
+        <input type="hidden" name="passkey_id" value="{{.ID}}">
+        <button class="btn btn-secondary" type="submit">Remove</button>
+      </form>
+    </div>
+    {{end}}
+  {{else}}
+    <p class="sub">No passkeys registered yet.</p>
+  {{end}}
+</section>
+
+<section class="section">
+  <h2>Sessions</h2>
+  {{if .Links.LogoutURL}}
+  <form method="post" action="{{.Links.LogoutURL}}?all=1">
+    <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+    <button class="btn btn-secondary" type="submit">Sign out all devices</button>
+  </form>
+  {{end}}
+</section>
+</main>
+` + pageShellEnd,
+}
+
+const emailShellStart = `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;padding:24px;background:#f8fafc;color:#0f172a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.5;">
+<div style="max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:28px;">
+{{if .LogoURL}}<div style="margin-bottom:16px;"><img src="{{.LogoURL}}" alt="{{.BrandName}}" style="height:28px;width:auto;"></div>{{end}}
+<div style="font-size:15px;font-weight:600;margin-bottom:12px;">{{.BrandName}}</div>`
+
+const emailShellEnd = `{{if .SupportURL}}<p style="margin-top:24px;font-size:12px;color:#64748b;">Need help? <a href="{{.SupportURL}}" style="color:{{.AccentColor}};">Contact support</a>.</p>{{end}}
+</div></body></html>`
+
+var defaultEmailSubjectTemplates = map[string]string{
+	"invite":              `You're invited to {{.BrandName}}`,
+	"verify":              `Verify your email for {{.BrandName}}`,
+	"reset":               `Reset your {{.BrandName}} password`,
+	"magic_link":          `Your sign-in link for {{.BrandName}}`,
+	"email_change_verify": `Confirm your new email address for {{.BrandName}}`,
+	"security_alert":      `Security notice for your {{.BrandName}} account`,
+}
+
+var defaultEmailHTMLTemplates = map[string]string{
+	"invite": emailShellStart + `
+<p>You have been invited to create an account on <strong>{{.BrandName}}</strong>.</p>
+<p style="margin:24px 0;"><a href="{{.ActionURL}}" style="display:inline-block;padding:10px 18px;background:{{.AccentColor}};color:#ffffff;text-decoration:none;border-radius:8px;font-weight:500;">Accept invitation</a></p>
+{{if .ExpiresIn}}<p style="font-size:13px;color:#475569;">This invitation expires in {{.ExpiresIn}}.</p>{{end}}
+` + emailShellEnd,
+
+	"verify": emailShellStart + `
+<p>Confirm your email address to complete setting up your account on <strong>{{.BrandName}}</strong>.</p>
+<p style="margin:24px 0;"><a href="{{.ActionURL}}" style="display:inline-block;padding:10px 18px;background:{{.AccentColor}};color:#ffffff;text-decoration:none;border-radius:8px;font-weight:500;">Verify email address</a></p>
+{{if .ExpiresIn}}<p style="font-size:13px;color:#475569;">This link expires in {{.ExpiresIn}}.</p>{{end}}
+` + emailShellEnd,
+
+	"reset": emailShellStart + `
+<p>We received a request to reset the password for your <strong>{{.BrandName}}</strong> account.</p>
+<p style="margin:24px 0;"><a href="{{.ActionURL}}" style="display:inline-block;padding:10px 18px;background:{{.AccentColor}};color:#ffffff;text-decoration:none;border-radius:8px;font-weight:500;">Reset password</a></p>
+{{if .ExpiresIn}}<p style="font-size:13px;color:#475569;">This link expires in {{.ExpiresIn}}. If you did not request this, you can safely ignore this email.</p>{{end}}
+` + emailShellEnd,
+
+	"magic_link": emailShellStart + `
+<p>Use the one-time link below to sign in to <strong>{{.BrandName}}</strong>.</p>
+<p style="margin:24px 0;"><a href="{{.ActionURL}}" style="display:inline-block;padding:10px 18px;background:{{.AccentColor}};color:#ffffff;text-decoration:none;border-radius:8px;font-weight:500;">Sign in</a></p>
+{{if .ExpiresIn}}<p style="font-size:13px;color:#475569;">This link expires in {{.ExpiresIn}} and can only be used once.</p>{{end}}
+` + emailShellEnd,
+
+	"email_change_verify": emailShellStart + `
+<p>Confirm this email address to finish updating your <strong>{{.BrandName}}</strong> account.</p>
+<p style="margin:24px 0;"><a href="{{.ActionURL}}" style="display:inline-block;padding:10px 18px;background:{{.AccentColor}};color:#ffffff;text-decoration:none;border-radius:8px;font-weight:500;">Confirm email change</a></p>
+{{if .ExpiresIn}}<p style="font-size:13px;color:#475569;">This link expires in {{.ExpiresIn}}.</p>{{end}}
+` + emailShellEnd,
+
+	"security_alert": emailShellStart + `
+<p>A security-sensitive change occurred on your <strong>{{.BrandName}}</strong> account{{if .Username}} ({{.Username}}){{end}}.</p>
+<ul style="font-size:14px;color:#334155;">
+  {{if .OccurredAt}}<li>Time: {{.OccurredAt}}</li>{{end}}
+  {{if .IPAddress}}<li>IP address: {{.IPAddress}}</li>{{end}}
+  {{if .UserAgent}}<li>Device: {{.UserAgent}}</li>{{end}}
+</ul>
+<p style="font-size:13px;color:#475569;">If this was not you, sign out of all devices and change your password immediately.</p>
+` + emailShellEnd,
+}
+
+var defaultEmailTextTemplates = map[string]string{
+	"invite": `You have been invited to join {{.BrandName}}.
+
+Accept your invitation:
+{{.ActionURL}}
+{{if .ExpiresIn}}
+This invitation expires in {{.ExpiresIn}}.
+{{end}}`,
+
+	"verify": `Confirm your email address for {{.BrandName}}:
+{{.ActionURL}}
+{{if .ExpiresIn}}
+This link expires in {{.ExpiresIn}}.
+{{end}}`,
+
+	"reset": `A password reset was requested for your {{.BrandName}} account.
+
+Reset your password:
+{{.ActionURL}}
+{{if .ExpiresIn}}
+This link expires in {{.ExpiresIn}}. If you did not request this, ignore this email.
+{{end}}`,
+
+	"magic_link": `Sign in to {{.BrandName}} using this one-time link:
+{{.ActionURL}}
+{{if .ExpiresIn}}
+This link expires in {{.ExpiresIn}} and can only be used once.
+{{end}}`,
+
+	"email_change_verify": `Confirm your new email address for {{.BrandName}}:
+{{.ActionURL}}
+{{if .ExpiresIn}}
+This link expires in {{.ExpiresIn}}.
+{{end}}`,
+
+	"security_alert": `Security notice for your {{.BrandName}} account{{if .Username}} ({{.Username}}){{end}}.
+{{if .OccurredAt}}Time: {{.OccurredAt}}
+{{end}}{{if .IPAddress}}IP address: {{.IPAddress}}
+{{end}}{{if .UserAgent}}Device: {{.UserAgent}}
+{{end}}
+If this was not you, sign out of all devices and change your password immediately.`,
+}

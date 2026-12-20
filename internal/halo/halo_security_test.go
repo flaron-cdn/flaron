@@ -3,6 +3,7 @@ package halo
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
@@ -76,7 +77,22 @@ func TestSecurity_HaloNextURLAndClickjackingHeaders(t *testing.T) {
 	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Errorf("expected X-Content-Type-Options: nosniff, got %q", rec.Header().Get("X-Content-Type-Options"))
 	}
-	if csp := rec.Header().Get("Content-Security-Policy"); csp == "" {
-		t.Errorf("expected non-empty CSP on Halo login page")
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "script-src 'nonce-") {
+		t.Errorf("expected script-src nonce in CSP, got %q", csp)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "onclick=") {
+		t.Errorf("login HTML must not contain inline onclick= handlers")
+	}
+	if !strings.Contains(body, `action="/.edge/login"`) {
+		t.Errorf("login HTML must post to /.edge/login")
+	}
+	// Extract nonce from CSP and confirm script tag matches
+	idx := strings.Index(csp, "'nonce-")
+	end := strings.Index(csp[idx+7:], "'")
+	nonce := csp[idx+7 : idx+7+end]
+	if nonce == "" || !strings.Contains(body, `<script nonce="`+nonce+`">`) {
+		t.Errorf("CSP nonce %q does not match <script nonce=...> in HTML", nonce)
 	}
 }

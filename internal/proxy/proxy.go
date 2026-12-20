@@ -671,9 +671,9 @@ func isAuthoritativeForwardHeader(name string) bool {
 	lower := strings.ToLower(name)
 	return strings.HasPrefix(lower, "x-flaron-") ||
 		strings.HasPrefix(lower, "x-geo-") ||
+		(strings.HasPrefix(lower, "x-halo-") && lower != "x-halo-csrf") ||
 		lower == "x-edge-location" ||
 		lower == "x-real-ip" ||
-		lower == "x-halo-user" ||
 		lower == "x-trace-id"
 }
 
@@ -897,8 +897,8 @@ func ScrubUntrustedIngressHeaders(r *http.Request) {
 			strings.HasPrefix(lower, "x-tls-fingerprint-") ||
 			strings.HasPrefix(lower, "x-geo-") ||
 			strings.HasPrefix(lower, "x-forwarded-") ||
+			(strings.HasPrefix(lower, "x-halo-") && lower != "x-halo-csrf") ||
 			lower == "x-edge-location" ||
-			lower == "x-halo-user" ||
 			lower == "x-real-ip" ||
 			lower == "forwarded" ||
 			lower == "x-original-url" ||
@@ -947,7 +947,7 @@ func ScrubIngressHeaders(next http.Handler) http.Handler {
 func scrubIncomingHeaders(r *http.Request) {
 	for k := range r.Header {
 		lower := strings.ToLower(k)
-		if strings.HasPrefix(lower, "x-away-") || strings.HasPrefix(lower, "x-tls-fingerprint-") {
+		if strings.HasPrefix(lower, "x-away-") || strings.HasPrefix(lower, "x-tls-fingerprint-") || lower == "x-halo-csrf" {
 			delete(r.Header, k)
 		}
 	}

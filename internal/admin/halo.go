@@ -2,12 +2,24 @@ package admin
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/mail"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"github.com/flaron-cdn/flaron/internal/halo"
+	haloemail "github.com/flaron-cdn/flaron/internal/halo/email"
+	"github.com/oklog/ulid/v2"
 	"golang.org/x/crypto/bcrypt"
 	"google.golang.org/protobuf/proto"
 )
@@ -16,21 +28,86 @@ const (
 	haloMinPasswordLen  = 12
 	haloBcryptCost      = 12
 	haloSigningKeyBytes = 32
+	maxHaloPathRules    = 64
+	maxHaloThemeAssets  = 16
+	maxHaloAssetBytes   = 512 << 10
 )
 
+var (
+	haloRealmIDRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	haloProvIDRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	haloJWTHeaderRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]{1,63}$`)
+)
+
+func validateHaloJWTHeaderName(hdr string) error {
+	if hdr == "" {
+		return nil
+	}
+	if !haloJWTHeaderRe.MatchString(hdr) {
+		return errors.New("jwt_header_name must be a valid HTTP header name (2-64 ASCII letters, digits, or hyphens)")
+	}
+	lower := strings.ToLower(hdr)
+	if !strings.HasPrefix(lower, "x-") {
+		return errors.New("jwt_header_name must start with X-")
+	}
+	switch {
+	case strings.HasPrefix(lower, "x-forwarded-"),
+		strings.HasPrefix(lower, "x-flaron-"),
+		strings.HasPrefix(lower, "x-geo-"),
+		strings.HasPrefix(lower, "x-away-"),
+		strings.HasPrefix(lower, "x-tls-fingerprint-"):
+		return fmt.Errorf("jwt_header_name %q uses a reserved prefix", hdr)
+	}
+	switch lower {
+	case "x-real-ip", "x-edge-location", "x-original-url", "x-rewrite-url",
+		"x-host", "x-http-method-override", "x-trace-id",
+		"x-halo-csrf", "x-halo-user", "x-halo-user-id", "x-halo-email",
+		"x-halo-roles", "x-halo-groups", "x-halo-realm":
+		return fmt.Errorf("jwt_header_name %q is reserved", hdr)
+	}
+	return nil
+}
+
+// --- Per-Domain Halo Config DTOs (backwards-compatible + AAA additive fields) ---
+
+type HaloPathRuleDTO struct {
+	PathPrefix    string   `json:"path_prefix"`
+	Methods       []string `json:"methods,omitempty"`
+	RequiredRoles []string `json:"required_roles,omitempty"`
+	RequireMFA    bool     `json:"require_mfa,omitempty"`
+}
+
 type HaloConfigResponse struct {
-	Enabled             bool     `json:"enabled"`
-	Users               []string `json:"users"`
-	ExcludePathPrefixes []string `json:"exclude_path_prefixes"`
-	CookieName          string   `json:"cookie_name,omitempty"`
-	SessionTTLDays      int32    `json:"session_ttl_days,omitempty"`
+	Enabled             bool              `json:"enabled"`
+	Users               []string          `json:"users"`
+	ExcludePathPrefixes []string          `json:"exclude_path_prefixes"`
+	CookieName          string            `json:"cookie_name,omitempty"`
+	SessionTTLDays      int32             `json:"session_ttl_days,omitempty"`
+	RealmID             string            `json:"realm_id,omitempty"`
+	Mode                string            `json:"mode,omitempty"`
+	ExposeRootRoutes    bool              `json:"expose_root_routes,omitempty"`
+	LoginPath           string            `json:"login_path,omitempty"`
+	LogoutPath          string            `json:"logout_path,omitempty"`
+	RegisterPath        string            `json:"register_path,omitempty"`
+	AccountPath         string            `json:"account_path,omitempty"`
+	ProtectedRules      []HaloPathRuleDTO `json:"protected_rules,omitempty"`
+	AllowOnionHTTP      bool              `json:"allow_onion_http,omitempty"`
 }
 
 type HaloConfigUpdateRequest struct {
-	Enabled             *bool    `json:"enabled,omitempty"`
-	ExcludePathPrefixes []string `json:"exclude_path_prefixes,omitempty"`
-	CookieName          string   `json:"cookie_name,omitempty"`
-	SessionTTLDays      *int32   `json:"session_ttl_days,omitempty"`
+	Enabled             *bool             `json:"enabled,omitempty"`
+	ExcludePathPrefixes []string          `json:"exclude_path_prefixes,omitempty"`
+	CookieName          string            `json:"cookie_name,omitempty"`
+	SessionTTLDays      *int32            `json:"session_ttl_days,omitempty"`
+	RealmID             *string           `json:"realm_id,omitempty"`
+	Mode                *string           `json:"mode,omitempty"`
+	ExposeRootRoutes    *bool             `json:"expose_root_routes,omitempty"`
+	LoginPath           *string           `json:"login_path,omitempty"`
+	LogoutPath          *string           `json:"logout_path,omitempty"`
+	RegisterPath        *string           `json:"register_path,omitempty"`
+	AccountPath         *string           `json:"account_path,omitempty"`
+	ProtectedRules      []HaloPathRuleDTO `json:"protected_rules,omitempty"`
+	AllowOnionHTTP      *bool             `json:"allow_onion_http,omitempty"`
 }
 
 type HaloUserRequest struct {
@@ -48,6 +125,14 @@ func haloConfigToResponse(hc *pb.HaloConfig) HaloConfigResponse {
 		ExcludePathPrefixes: hc.GetExcludePathPrefixes(),
 		CookieName:          hc.GetCookieName(),
 		SessionTTLDays:      hc.GetSessionTtlDays(),
+		RealmID:             hc.GetRealmId(),
+		Mode:                hc.GetMode(),
+		ExposeRootRoutes:    hc.GetExposeRootRoutes(),
+		LoginPath:           hc.GetLoginPath(),
+		LogoutPath:          hc.GetLogoutPath(),
+		RegisterPath:        hc.GetRegisterPath(),
+		AccountPath:         hc.GetAccountPath(),
+		AllowOnionHTTP:      hc.GetAllowOnionHttp(),
 	}
 	if resp.ExcludePathPrefixes == nil {
 		resp.ExcludePathPrefixes = []string{}
@@ -57,6 +142,21 @@ func haloConfigToResponse(hc *pb.HaloConfig) HaloConfigResponse {
 		users = append(users, u.Username)
 	}
 	resp.Users = users
+	if len(hc.GetProtectedRules()) > 0 {
+		rules := make([]HaloPathRuleDTO, 0, len(hc.GetProtectedRules()))
+		for _, r := range hc.GetProtectedRules() {
+			if r == nil {
+				continue
+			}
+			rules = append(rules, HaloPathRuleDTO{
+				PathPrefix:    r.PathPrefix,
+				Methods:       nonNilStrings(r.Methods),
+				RequiredRoles: nonNilStrings(r.RequiredRoles),
+				RequireMFA:    r.RequireMfa,
+			})
+		}
+		resp.ProtectedRules = rules
+	}
 	return resp
 }
 
@@ -117,9 +217,79 @@ func (h *Handler) handleUpdateHaloConfig(w http.ResponseWriter, r *http.Request)
 		updated.Halo = &pb.HaloConfig{}
 	}
 
+	if req.RealmID != nil {
+		rid := strings.TrimSpace(*req.RealmID)
+		if rid != "" {
+			if _, exists := h.store.GetHaloRealm(rid); !exists {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("unknown halo realm_id %q", rid))
+				return
+			}
+		}
+		updated.Halo.RealmId = rid
+	}
+
+	if req.Mode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*req.Mode))
+		if mode != "" && mode != "gate" && mode != "passthrough" {
+			writeError(w, http.StatusBadRequest, "mode must be 'gate' or 'passthrough'")
+			return
+		}
+		updated.Halo.Mode = mode
+	}
+
+	if req.ExposeRootRoutes != nil {
+		updated.Halo.ExposeRootRoutes = *req.ExposeRootRoutes
+	}
+	for _, pair := range []struct {
+		ptr *string
+		dst *string
+	}{
+		{req.LoginPath, &updated.Halo.LoginPath},
+		{req.LogoutPath, &updated.Halo.LogoutPath},
+		{req.RegisterPath, &updated.Halo.RegisterPath},
+		{req.AccountPath, &updated.Halo.AccountPath},
+	} {
+		if pair.ptr != nil {
+			p := strings.TrimSpace(*pair.ptr)
+			if p != "" {
+				if err := validateExcludePaths([]string{p}); err != nil {
+					writeError(w, http.StatusBadRequest, err.Error())
+					return
+				}
+			}
+			*pair.dst = p
+		}
+	}
+
+	if req.ProtectedRules != nil {
+		if len(req.ProtectedRules) > maxHaloPathRules {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("protected_rules cannot exceed %d entries", maxHaloPathRules))
+			return
+		}
+		pbRules := make([]*pb.HaloPathRule, 0, len(req.ProtectedRules))
+		for _, rule := range req.ProtectedRules {
+			pfx := strings.TrimSpace(rule.PathPrefix)
+			if err := validateExcludePaths([]string{pfx}); err != nil {
+				writeError(w, http.StatusBadRequest, "protected_rules: "+err.Error())
+				return
+			}
+			pbRules = append(pbRules, &pb.HaloPathRule{
+				PathPrefix:    pfx,
+				Methods:       trimStrings(rule.Methods),
+				RequiredRoles: trimStrings(rule.RequiredRoles),
+				RequireMfa:    rule.RequireMFA,
+			})
+		}
+		updated.Halo.ProtectedRules = pbRules
+	}
+
+	if req.AllowOnionHTTP != nil {
+		updated.Halo.AllowOnionHttp = *req.AllowOnionHTTP
+	}
+
 	if req.Enabled != nil {
-		if *req.Enabled && len(updated.Halo.Users) == 0 {
-			writeError(w, http.StatusBadRequest, "cannot enable halo without at least one user")
+		if *req.Enabled && updated.Halo.RealmId == "" && len(updated.Halo.Users) == 0 {
+			writeError(w, http.StatusBadRequest, "cannot enable halo without a connected realm or at least one user")
 			return
 		}
 		updated.Halo.Enabled = *req.Enabled
@@ -348,4 +518,1719 @@ func validateExcludePaths(paths []string) error {
 		}
 	}
 	return nil
+}
+
+// --- Halo AAA Realms, Signing Keys, Users, Tokens, Email Providers & Audit ---
+
+type HaloSigningKeyDTO struct {
+	Kid           string `json:"kid"`
+	Algorithm     string `json:"algorithm"`
+	PublicJWKJSON string `json:"public_jwk_json,omitempty"`
+	CreatedAtUnix int64  `json:"created_at_unix,omitempty"`
+	RetireAtUnix  int64  `json:"retire_at_unix,omitempty"`
+	Primary       bool   `json:"primary"`
+}
+
+type HaloProfileFieldPolicyDTO struct {
+	FieldName    string `json:"field_name"`
+	Requirement  string `json:"requirement"`
+	UserEditable bool   `json:"user_editable"`
+	IncludeInJWT bool   `json:"include_in_jwt"`
+}
+
+type HaloCustomFieldDefDTO struct {
+	Key          string   `json:"key"`
+	Label        string   `json:"label"`
+	FieldType    string   `json:"field_type"`
+	Options      []string `json:"options,omitempty"`
+	Requirement  string   `json:"requirement"`
+	UserEditable bool     `json:"user_editable"`
+	IncludeInJWT bool     `json:"include_in_jwt"`
+}
+
+type HaloAuthPolicyDTO struct {
+	RegistrationMode       string                      `json:"registration_mode,omitempty"`
+	EmailMode              string                      `json:"email_mode,omitempty"`
+	AllowedLoginMethods    []string                    `json:"allowed_login_methods,omitempty"`
+	MFAPolicy              string                      `json:"mfa_policy,omitempty"`
+	CheckBreachedPasswords bool                        `json:"check_breached_passwords,omitempty"`
+	RequireFormGate        bool                        `json:"require_form_gate,omitempty"`
+	PoWDifficulty          int32                       `json:"pow_difficulty,omitempty"`
+	ResetTokenTTLMinutes   int32                       `json:"reset_token_ttl_minutes,omitempty"`
+	InviteTokenTTLHours    int32                       `json:"invite_token_ttl_hours,omitempty"`
+	MagicTokenTTLMinutes   int32                       `json:"magic_token_ttl_minutes,omitempty"`
+	VerifyTokenTTLHours    int32                       `json:"verify_token_ttl_hours,omitempty"`
+	FieldPolicies          []HaloProfileFieldPolicyDTO `json:"field_policies,omitempty"`
+	CustomFields           []HaloCustomFieldDefDTO     `json:"custom_fields,omitempty"`
+}
+
+type HaloThemeDTO struct {
+	BrandName      string                     `json:"brand_name,omitempty"`
+	LogoURL        string                     `json:"logo_url,omitempty"`
+	AccentColor    string                     `json:"accent_color,omitempty"`
+	ColorMode      string                     `json:"color_mode,omitempty"`
+	CustomCSS      string                     `json:"custom_css,omitempty"`
+	PageTemplates  map[string]string          `json:"page_templates,omitempty"`
+	EmailTemplates map[string]string          `json:"email_templates,omitempty"`
+	EmailSubjects  map[string]string          `json:"email_subjects,omitempty"`
+	Assets         map[string]ShieldAssetMeta `json:"assets,omitempty"`
+	SupportURL     string                     `json:"support_url,omitempty"`
+	PrivacyURL     string                     `json:"privacy_url,omitempty"`
+	TermsURL       string                     `json:"terms_url,omitempty"`
+}
+
+type HaloThemeUpdateDTO struct {
+	BrandName      string                        `json:"brand_name,omitempty"`
+	LogoURL        string                        `json:"logo_url,omitempty"`
+	AccentColor    string                        `json:"accent_color,omitempty"`
+	ColorMode      string                        `json:"color_mode,omitempty"`
+	CustomCSS      string                        `json:"custom_css,omitempty"`
+	PageTemplates  map[string]string             `json:"page_templates,omitempty"`
+	EmailTemplates map[string]string             `json:"email_templates,omitempty"`
+	EmailSubjects  map[string]string             `json:"email_subjects,omitempty"`
+	Assets         map[string]ShieldAssetPayload `json:"assets,omitempty"`
+	SupportURL     string                        `json:"support_url,omitempty"`
+	PrivacyURL     string                        `json:"privacy_url,omitempty"`
+	TermsURL       string                        `json:"terms_url,omitempty"`
+}
+
+type HaloRealmDTO struct {
+	ID              string              `json:"id"`
+	DisplayName     string              `json:"display_name,omitempty"`
+	RPID            string              `json:"rp_id,omitempty"`
+	RPName          string              `json:"rp_name,omitempty"`
+	CookieDomain    string              `json:"cookie_domain,omitempty"`
+	CookieName      string              `json:"cookie_name,omitempty"`
+	SessionTTLDays  int32               `json:"session_ttl_days,omitempty"`
+	JWTAlgorithm    string              `json:"jwt_algorithm,omitempty"`
+	JWTTTLSeconds   int32               `json:"jwt_ttl_seconds,omitempty"`
+	JWTHeaderName   string              `json:"jwt_header_name,omitempty"`
+	JWTIssuer       string              `json:"jwt_issuer,omitempty"`
+	JWTAudience     string              `json:"jwt_audience,omitempty"`
+	SigningKeys     []HaloSigningKeyDTO `json:"signing_keys,omitempty"`
+	EmailProviderID string              `json:"email_provider_id,omitempty"`
+	AuthPolicy      *HaloAuthPolicyDTO  `json:"auth_policy,omitempty"`
+	Theme           *HaloThemeDTO       `json:"theme,omitempty"`
+	BoundDomains    []string            `json:"bound_domains"`
+	CreatedAtUnix   int64               `json:"created_at_unix,omitempty"`
+	UpdatedAtUnix   int64               `json:"updated_at_unix,omitempty"`
+}
+
+type HaloRealmRequest struct {
+	ID              string              `json:"id,omitempty"`
+	DisplayName     string              `json:"display_name,omitempty"`
+	RPID            string              `json:"rp_id,omitempty"`
+	RPName          string              `json:"rp_name,omitempty"`
+	CookieDomain    string              `json:"cookie_domain,omitempty"`
+	CookieName      string              `json:"cookie_name,omitempty"`
+	SessionTTLDays  int32               `json:"session_ttl_days,omitempty"`
+	JWTAlgorithm    string              `json:"jwt_algorithm,omitempty"`
+	JWTTTLSeconds   int32               `json:"jwt_ttl_seconds,omitempty"`
+	JWTHeaderName   string              `json:"jwt_header_name,omitempty"`
+	JWTIssuer       string              `json:"jwt_issuer,omitempty"`
+	JWTAudience     string              `json:"jwt_audience,omitempty"`
+	EmailProviderID string              `json:"email_provider_id,omitempty"`
+	AuthPolicy      *HaloAuthPolicyDTO  `json:"auth_policy,omitempty"`
+	Theme           *HaloThemeUpdateDTO `json:"theme,omitempty"`
+}
+
+type HaloKeyRotateRequest struct {
+	Algorithm  string `json:"algorithm,omitempty"`
+	GraceHours int    `json:"grace_hours,omitempty"`
+}
+
+type HaloTemplatePreviewRequest struct {
+	Kind     string              `json:"kind"`     // "page" | "email"
+	Template string              `json:"template"` // "login", "invite", etc.
+	Theme    *HaloThemeUpdateDTO `json:"theme,omitempty"`
+}
+
+type HaloAddressDTO struct {
+	Formatted     string `json:"formatted,omitempty"`
+	StreetAddress string `json:"street_address,omitempty"`
+	Locality      string `json:"locality,omitempty"`
+	Region        string `json:"region,omitempty"`
+	PostalCode    string `json:"postal_code,omitempty"`
+	Country       string `json:"country,omitempty"`
+}
+
+type HaloPasskeySummaryDTO struct {
+	ID             string   `json:"id"`
+	Name           string   `json:"name,omitempty"`
+	SignCount      uint32   `json:"sign_count"`
+	BackupEligible bool     `json:"backup_eligible,omitempty"`
+	BackupState    bool     `json:"backup_state,omitempty"`
+	Transports     []string `json:"transports,omitempty"`
+	CreatedAtUnix  int64    `json:"created_at_unix,omitempty"`
+	LastUsedAtUnix int64    `json:"last_used_at_unix,omitempty"`
+}
+
+type HaloUserRecordDTO struct {
+	ID                  string                  `json:"id"`
+	RealmID             string                  `json:"realm_id"`
+	Username            string                  `json:"username,omitempty"`
+	Email               string                  `json:"email,omitempty"`
+	EmailVerified       bool                    `json:"email_verified"`
+	PendingEmail        string                  `json:"pending_email,omitempty"`
+	DisplayName         string                  `json:"display_name,omitempty"`
+	GivenName           string                  `json:"given_name,omitempty"`
+	FamilyName          string                  `json:"family_name,omitempty"`
+	PhoneNumber         string                  `json:"phone_number,omitempty"`
+	Address             *HaloAddressDTO         `json:"address,omitempty"`
+	Locale              string                  `json:"locale,omitempty"`
+	Timezone            string                  `json:"timezone,omitempty"`
+	CustomFields        map[string]string       `json:"custom_fields,omitempty"`
+	HasPassword         bool                    `json:"has_password"`
+	PasswordDisabled    bool                    `json:"password_disabled"`
+	EnabledLoginMethods []string                `json:"enabled_login_methods,omitempty"`
+	Disabled            bool                    `json:"disabled"`
+	Roles               []string                `json:"roles"`
+	Groups              []string                `json:"groups"`
+	SessionEpoch        uint64                  `json:"session_epoch"`
+	TOTPEnabled         bool                    `json:"totp_enabled"`
+	PasskeyCount        int                     `json:"passkey_count"`
+	Passkeys            []HaloPasskeySummaryDTO `json:"passkeys,omitempty"`
+	CreatedAtUnix       int64                   `json:"created_at_unix,omitempty"`
+	UpdatedAtUnix       int64                   `json:"updated_at_unix,omitempty"`
+	LastLoginAtUnix     int64                   `json:"last_login_at_unix,omitempty"`
+}
+
+type HaloRealmUserCreateRequest struct {
+	Invite              bool              `json:"invite,omitempty"`
+	InviteBaseURL       string            `json:"invite_base_url,omitempty"`
+	InviteTTLHours      int               `json:"invite_ttl_hours,omitempty"`
+	Username            string            `json:"username,omitempty"`
+	Email               string            `json:"email,omitempty"`
+	EmailVerified       bool              `json:"email_verified,omitempty"`
+	Password            string            `json:"password,omitempty"`
+	PasswordDisabled    bool              `json:"password_disabled,omitempty"`
+	DisplayName         string            `json:"display_name,omitempty"`
+	GivenName           string            `json:"given_name,omitempty"`
+	FamilyName          string            `json:"family_name,omitempty"`
+	PhoneNumber         string            `json:"phone_number,omitempty"`
+	Address             *HaloAddressDTO   `json:"address,omitempty"`
+	Locale              string            `json:"locale,omitempty"`
+	Timezone            string            `json:"timezone,omitempty"`
+	CustomFields        map[string]string `json:"custom_fields,omitempty"`
+	EnabledLoginMethods []string          `json:"enabled_login_methods,omitempty"`
+	Disabled            bool              `json:"disabled,omitempty"`
+	Roles               []string          `json:"roles,omitempty"`
+	Groups              []string          `json:"groups,omitempty"`
+}
+
+type HaloRealmUserUpdateRequest struct {
+	Username            *string           `json:"username,omitempty"`
+	Email               *string           `json:"email,omitempty"`
+	EmailVerified       *bool             `json:"email_verified,omitempty"`
+	Password            *string           `json:"password,omitempty"`
+	PasswordDisabled    *bool             `json:"password_disabled,omitempty"`
+	DisplayName         *string           `json:"display_name,omitempty"`
+	GivenName           *string           `json:"given_name,omitempty"`
+	FamilyName          *string           `json:"family_name,omitempty"`
+	PhoneNumber         *string           `json:"phone_number,omitempty"`
+	Address             *HaloAddressDTO   `json:"address,omitempty"`
+	Locale              *string           `json:"locale,omitempty"`
+	Timezone            *string           `json:"timezone,omitempty"`
+	CustomFields        map[string]string `json:"custom_fields,omitempty"`
+	EnabledLoginMethods []string          `json:"enabled_login_methods,omitempty"`
+	Disabled            *bool             `json:"disabled,omitempty"`
+	Roles               []string          `json:"roles,omitempty"`
+	Groups              []string          `json:"groups,omitempty"`
+}
+
+type HaloTokenRecordDTO struct {
+	RealmID       string   `json:"realm_id"`
+	TokenHash     string   `json:"token_hash"`
+	Purpose       string   `json:"purpose"`
+	UserID        string   `json:"user_id,omitempty"`
+	Email         string   `json:"email,omitempty"`
+	Roles         []string `json:"roles,omitempty"`
+	Groups        []string `json:"groups,omitempty"`
+	ExpiresAtUnix int64    `json:"expires_at_unix"`
+	CreatedAtUnix int64    `json:"created_at_unix"`
+}
+
+type HaloEmailProviderDTO struct {
+	ID                 string            `json:"id"`
+	Name               string            `json:"name"`
+	ProviderType       string            `json:"provider_type"`
+	FromAddress        string            `json:"from_address"`
+	FromName           string            `json:"from_name,omitempty"`
+	ReplyTo            string            `json:"reply_to,omitempty"`
+	HasAPIKey          bool              `json:"has_api_key"`
+	AWSAccessKeyID     string            `json:"aws_access_key_id,omitempty"`
+	HasAWSSecret       bool              `json:"has_aws_secret"`
+	AWSRegion          string            `json:"aws_region,omitempty"`
+	MailgunDomain      string            `json:"mailgun_domain,omitempty"`
+	MailgunBaseURL     string            `json:"mailgun_base_url,omitempty"`
+	CustomURL          string            `json:"custom_url,omitempty"`
+	CustomHeaders      map[string]string `json:"custom_headers,omitempty"`
+	CustomBodyTemplate string            `json:"custom_body_template,omitempty"`
+	CreatedAtUnix      int64             `json:"created_at_unix,omitempty"`
+	UpdatedAtUnix      int64             `json:"updated_at_unix,omitempty"`
+}
+
+type HaloEmailProviderRequest struct {
+	ID                 string            `json:"id,omitempty"`
+	Name               string            `json:"name"`
+	ProviderType       string            `json:"provider_type"`
+	FromAddress        string            `json:"from_address"`
+	FromName           string            `json:"from_name,omitempty"`
+	ReplyTo            string            `json:"reply_to,omitempty"`
+	APIKey             string            `json:"api_key,omitempty"`
+	AWSAccessKeyID     string            `json:"aws_access_key_id,omitempty"`
+	AWSSecretAccessKey string            `json:"aws_secret_access_key,omitempty"`
+	AWSRegion          string            `json:"aws_region,omitempty"`
+	MailgunDomain      string            `json:"mailgun_domain,omitempty"`
+	MailgunBaseURL     string            `json:"mailgun_base_url,omitempty"`
+	CustomURL          string            `json:"custom_url,omitempty"`
+	CustomHeaders      map[string]string `json:"custom_headers,omitempty"`
+	CustomBodyTemplate string            `json:"custom_body_template,omitempty"`
+}
+
+type HaloEmailTestRequest struct {
+	To string `json:"to"`
+}
+
+func (h *Handler) boundDomainsForRealm(realmID string) []string {
+	var out []string
+	for _, d := range h.store.ListDomains() {
+		if d != nil && d.Halo != nil && d.Halo.RealmId == realmID {
+			out = append(out, d.Domain)
+		}
+	}
+	sort.Strings(out)
+	if out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func (h *Handler) haloRealmToDTO(r *pb.HaloRealm) HaloRealmDTO {
+	dto := HaloRealmDTO{
+		ID:              r.Id,
+		DisplayName:     r.DisplayName,
+		RPID:            r.RpId,
+		RPName:          r.RpName,
+		CookieDomain:    r.CookieDomain,
+		CookieName:      r.CookieName,
+		SessionTTLDays:  r.SessionTtlDays,
+		JWTAlgorithm:    r.JwtAlgorithm,
+		JWTTTLSeconds:   r.JwtTtlSeconds,
+		JWTHeaderName:   r.JwtHeaderName,
+		JWTIssuer:       r.JwtIssuer,
+		JWTAudience:     r.JwtAudience,
+		EmailProviderID: r.EmailProviderId,
+		BoundDomains:    h.boundDomainsForRealm(r.Id),
+		CreatedAtUnix:   r.CreatedAtUnix,
+		UpdatedAtUnix:   r.UpdatedAtUnix,
+	}
+	for _, k := range r.SigningKeys {
+		if k == nil {
+			continue
+		}
+		dto.SigningKeys = append(dto.SigningKeys, HaloSigningKeyDTO{
+			Kid:           k.Kid,
+			Algorithm:     k.Algorithm,
+			PublicJWKJSON: k.PublicJwkJson,
+			CreatedAtUnix: k.CreatedAtUnix,
+			RetireAtUnix:  k.RetireAtUnix,
+			Primary:       k.Primary,
+		})
+	}
+	if p := r.AuthPolicy; p != nil {
+		ap := &HaloAuthPolicyDTO{
+			RegistrationMode:       p.RegistrationMode,
+			EmailMode:              p.EmailMode,
+			AllowedLoginMethods:    nonNilStrings(p.AllowedLoginMethods),
+			MFAPolicy:              p.MfaPolicy,
+			CheckBreachedPasswords: p.CheckBreachedPasswords,
+			RequireFormGate:        p.RequireFormGate,
+			PoWDifficulty:          p.PowDifficulty,
+			ResetTokenTTLMinutes:   p.ResetTokenTtlMinutes,
+			InviteTokenTTLHours:    p.InviteTokenTtlHours,
+			MagicTokenTTLMinutes:   p.MagicTokenTtlMinutes,
+			VerifyTokenTTLHours:    p.VerifyTokenTtlHours,
+		}
+		for _, fp := range p.FieldPolicies {
+			if fp == nil {
+				continue
+			}
+			ap.FieldPolicies = append(ap.FieldPolicies, HaloProfileFieldPolicyDTO{
+				FieldName:    fp.FieldName,
+				Requirement:  fp.Requirement,
+				UserEditable: fp.UserEditable,
+				IncludeInJWT: fp.IncludeInJwt,
+			})
+		}
+		for _, cf := range p.CustomFields {
+			if cf == nil {
+				continue
+			}
+			ap.CustomFields = append(ap.CustomFields, HaloCustomFieldDefDTO{
+				Key:          cf.Key,
+				Label:        cf.Label,
+				FieldType:    cf.FieldType,
+				Options:      nonNilStrings(cf.Options),
+				Requirement:  cf.Requirement,
+				UserEditable: cf.UserEditable,
+				IncludeInJWT: cf.IncludeInJwt,
+			})
+		}
+		dto.AuthPolicy = ap
+	}
+	if t := r.Theme; t != nil {
+		td := &HaloThemeDTO{
+			BrandName:      t.BrandName,
+			LogoURL:        t.LogoUrl,
+			AccentColor:    t.AccentColor,
+			ColorMode:      t.ColorMode,
+			CustomCSS:      t.CustomCss,
+			PageTemplates:  cloneStringMap(t.PageTemplates),
+			EmailTemplates: cloneStringMap(t.EmailTemplates),
+			EmailSubjects:  cloneStringMap(t.EmailSubjects),
+			SupportURL:     t.SupportUrl,
+			PrivacyURL:     t.PrivacyUrl,
+			TermsURL:       t.TermsUrl,
+		}
+		if len(t.Assets) > 0 {
+			td.Assets = make(map[string]ShieldAssetMeta, len(t.Assets))
+			for name, a := range t.Assets {
+				td.Assets[name] = ShieldAssetMeta{ContentType: a.GetContentType(), Size: len(a.GetData())}
+			}
+		}
+		dto.Theme = td
+	}
+	return dto
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func buildHaloAuthPolicyProto(in *HaloAuthPolicyDTO) (*pb.HaloAuthPolicy, error) {
+	if in == nil {
+		return nil, nil
+	}
+	regMode := strings.ToLower(strings.TrimSpace(in.RegistrationMode))
+	switch regMode {
+	case "", "closed", "invite_only", "open":
+	default:
+		return nil, fmt.Errorf("invalid registration_mode %q", in.RegistrationMode)
+	}
+	emailMode := strings.ToLower(strings.TrimSpace(in.EmailMode))
+	switch emailMode {
+	case "", "required_verified", "required_unverified", "optional", "none":
+	default:
+		return nil, fmt.Errorf("invalid email_mode %q", in.EmailMode)
+	}
+	mfaPol := strings.ToLower(strings.TrimSpace(in.MFAPolicy))
+	switch mfaPol {
+	case "", "off", "optional", "required":
+	default:
+		return nil, fmt.Errorf("invalid mfa_policy %q", in.MFAPolicy)
+	}
+	var methods []string
+	for _, m := range in.AllowedLoginMethods {
+		v := strings.ToLower(strings.TrimSpace(m))
+		switch v {
+		case "password", "passkey", "magic_link", "totp":
+			methods = append(methods, v)
+		case "":
+		default:
+			return nil, fmt.Errorf("invalid login method %q", m)
+		}
+	}
+	if in.PoWDifficulty < 0 || in.PoWDifficulty > 32 {
+		return nil, errors.New("pow_difficulty must be between 0 and 32")
+	}
+
+	out := &pb.HaloAuthPolicy{
+		RegistrationMode:       regMode,
+		EmailMode:              emailMode,
+		AllowedLoginMethods:    methods,
+		MfaPolicy:              mfaPol,
+		CheckBreachedPasswords: in.CheckBreachedPasswords,
+		RequireFormGate:        in.RequireFormGate,
+		PowDifficulty:          in.PoWDifficulty,
+		ResetTokenTtlMinutes:   in.ResetTokenTTLMinutes,
+		InviteTokenTtlHours:    in.InviteTokenTTLHours,
+		MagicTokenTtlMinutes:   in.MagicTokenTTLMinutes,
+		VerifyTokenTtlHours:    in.VerifyTokenTTLHours,
+	}
+	for _, fp := range in.FieldPolicies {
+		req := strings.ToLower(strings.TrimSpace(fp.Requirement))
+		switch req {
+		case "", "hidden", "optional", "required":
+		default:
+			return nil, fmt.Errorf("invalid field policy requirement %q for %q", fp.Requirement, fp.FieldName)
+		}
+		out.FieldPolicies = append(out.FieldPolicies, &pb.HaloProfileFieldPolicy{
+			FieldName:    strings.TrimSpace(fp.FieldName),
+			Requirement:  req,
+			UserEditable: fp.UserEditable,
+			IncludeInJwt: fp.IncludeInJWT,
+		})
+	}
+	for _, cf := range in.CustomFields {
+		key := strings.TrimSpace(cf.Key)
+		if key == "" {
+			return nil, errors.New("custom field key is required")
+		}
+		if halo.IsReservedJWTClaimKey(key) {
+			return nil, fmt.Errorf("custom field key %q is reserved", key)
+		}
+		ft := strings.ToLower(strings.TrimSpace(cf.FieldType))
+		switch ft {
+		case "", "text", "email", "tel", "url", "select", "boolean":
+		default:
+			return nil, fmt.Errorf("invalid custom field type %q for %q", cf.FieldType, cf.Key)
+		}
+		out.CustomFields = append(out.CustomFields, &pb.HaloCustomFieldDef{
+			Key:          key,
+			Label:        strings.TrimSpace(cf.Label),
+			FieldType:    ft,
+			Options:      trimStrings(cf.Options),
+			Requirement:  strings.ToLower(strings.TrimSpace(cf.Requirement)),
+			UserEditable: cf.UserEditable,
+			IncludeInJwt: cf.IncludeInJWT,
+		})
+	}
+	return out, nil
+}
+
+func buildHaloThemeProto(in *HaloThemeUpdateDTO, existingAssets map[string]*pb.ShieldAsset) (*pb.HaloThemeConfig, error) {
+	if in == nil {
+		if len(existingAssets) > 0 {
+			return &pb.HaloThemeConfig{Assets: cloneAssetsMap(existingAssets)}, nil
+		}
+		return nil, nil
+	}
+	var assets map[string]*pb.ShieldAsset
+	if in.Assets != nil {
+		if len(in.Assets) > maxHaloThemeAssets {
+			return nil, fmt.Errorf("too many halo theme assets (max %d)", maxHaloThemeAssets)
+		}
+		assets = make(map[string]*pb.ShieldAsset, len(in.Assets))
+		for name, a := range in.Assets {
+			if err := validateShieldAssetName(name); err != nil {
+				return nil, err
+			}
+			ct, err := validateShieldAssetContentType(a.ContentType)
+			if err != nil {
+				return nil, fmt.Errorf("asset %q: %w", name, err)
+			}
+			raw, err := base64.StdEncoding.DecodeString(a.Data)
+			if err != nil {
+				return nil, fmt.Errorf("asset %q: invalid base64 data", name)
+			}
+			if len(raw) == 0 || len(raw) > maxHaloAssetBytes {
+				return nil, fmt.Errorf("asset %q: size must be between 1 and %d bytes", name, maxHaloAssetBytes)
+			}
+			assets[name] = &pb.ShieldAsset{ContentType: ct, Data: raw}
+		}
+	} else if len(existingAssets) > 0 {
+		assets = cloneAssetsMap(existingAssets)
+	}
+
+	theme := &pb.HaloThemeConfig{
+		BrandName:      strings.TrimSpace(in.BrandName),
+		LogoUrl:        strings.TrimSpace(in.LogoURL),
+		AccentColor:    strings.TrimSpace(in.AccentColor),
+		ColorMode:      strings.ToLower(strings.TrimSpace(in.ColorMode)),
+		CustomCss:      in.CustomCSS,
+		PageTemplates:  cloneStringMap(in.PageTemplates),
+		EmailTemplates: cloneStringMap(in.EmailTemplates),
+		EmailSubjects:  cloneStringMap(in.EmailSubjects),
+		Assets:         assets,
+		SupportUrl:     strings.TrimSpace(in.SupportURL),
+		PrivacyUrl:     strings.TrimSpace(in.PrivacyURL),
+		TermsUrl:       strings.TrimSpace(in.TermsURL),
+	}
+	if err := halo.ValidateThemeTemplates(theme); err != nil {
+		return nil, err
+	}
+	return theme, nil
+}
+
+func (h *Handler) handleListHaloRealms(w http.ResponseWriter, _ *http.Request) {
+	realms := h.store.ListHaloRealms()
+	out := make([]HaloRealmDTO, 0, len(realms))
+	for _, r := range realms {
+		out = append(out, h.haloRealmToDTO(r))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleGetHaloRealm(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	realm, ok := h.store.GetHaloRealm(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, h.haloRealmToDTO(realm))
+}
+
+func (h *Handler) handleCreateHaloRealm(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	var req HaloRealmRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	id := strings.ToLower(strings.TrimSpace(req.ID))
+	if id == "" {
+		var b [6]byte
+		_, _ = rand.Read(b[:])
+		id = "realm_" + hex.EncodeToString(b[:])
+	} else if !haloRealmIDRe.MatchString(id) {
+		writeError(w, http.StatusBadRequest, "id must match ^[a-z0-9][a-z0-9._-]{0,63}$")
+		return
+	}
+	if _, exists := h.store.GetHaloRealm(id); exists {
+		writeError(w, http.StatusConflict, "halo realm already exists")
+		return
+	}
+
+	provID := strings.TrimSpace(req.EmailProviderID)
+	if provID != "" {
+		if _, exists := h.store.GetHaloEmailProvider(provID); !exists {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("unknown email_provider_id %q", provID))
+			return
+		}
+	}
+
+	alg := strings.TrimSpace(req.JWTAlgorithm)
+	if alg == "" {
+		alg = halo.JWTAlgES256
+	}
+	if alg != halo.JWTAlgES256 && alg != halo.JWTAlgEdDSA {
+		writeError(w, http.StatusBadRequest, "jwt_algorithm must be 'ES256' or 'EdDSA'")
+		return
+	}
+
+	jwtHeaderName := strings.TrimSpace(req.JWTHeaderName)
+	if err := validateHaloJWTHeaderName(jwtHeaderName); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	authPolicy, err := buildHaloAuthPolicyProto(req.AuthPolicy)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	theme, err := buildHaloThemeProto(req.Theme, nil)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	cookieKey := make([]byte, haloSigningKeyBytes)
+	if _, err := rand.Read(cookieKey); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to generate cookie signing key")
+		return
+	}
+	signingKey, err := halo.GenerateSigningKey(alg)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	now := time.Now().Unix()
+	realm := &pb.HaloRealm{
+		Id:               id,
+		DisplayName:      strings.TrimSpace(req.DisplayName),
+		RpId:             strings.TrimSpace(req.RPID),
+		RpName:           strings.TrimSpace(req.RPName),
+		CookieDomain:     strings.TrimSpace(req.CookieDomain),
+		CookieName:       strings.TrimSpace(req.CookieName),
+		CookieSigningKey: cookieKey,
+		SessionTtlDays:   req.SessionTTLDays,
+		JwtAlgorithm:     alg,
+		JwtTtlSeconds:    req.JWTTTLSeconds,
+		JwtHeaderName:    jwtHeaderName,
+		JwtIssuer:        strings.TrimSpace(req.JWTIssuer),
+		JwtAudience:      strings.TrimSpace(req.JWTAudience),
+		SigningKeys:      []*pb.HaloSigningKey{signingKey},
+		EmailProviderId:  provID,
+		AuthPolicy:       authPolicy,
+		Theme:            theme,
+		CreatedAtUnix:    now,
+		UpdatedAtUnix:    now,
+	}
+	if realm.DisplayName == "" {
+		realm.DisplayName = id
+	}
+
+	if err := h.propose(pb.EntryType_HALO_REALM_UPSERT, realm); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, h.haloRealmToDTO(realm))
+}
+
+func (h *Handler) handleUpdateHaloRealm(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	existing, ok := h.store.GetHaloRealm(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+
+	var req HaloRealmRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	provID := strings.TrimSpace(req.EmailProviderID)
+	if provID != "" {
+		if _, exists := h.store.GetHaloEmailProvider(provID); !exists {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("unknown email_provider_id %q", provID))
+			return
+		}
+	}
+
+	alg := strings.TrimSpace(req.JWTAlgorithm)
+	if alg == "" {
+		alg = existing.JwtAlgorithm
+	}
+	if alg == "" {
+		alg = halo.JWTAlgES256
+	}
+	if alg != halo.JWTAlgES256 && alg != halo.JWTAlgEdDSA {
+		writeError(w, http.StatusBadRequest, "jwt_algorithm must be 'ES256' or 'EdDSA'")
+		return
+	}
+
+	jwtHeaderName := strings.TrimSpace(req.JWTHeaderName)
+	if err := validateHaloJWTHeaderName(jwtHeaderName); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	authPolicy, err := buildHaloAuthPolicyProto(req.AuthPolicy)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var existingAssets map[string]*pb.ShieldAsset
+	if existing.Theme != nil {
+		existingAssets = existing.Theme.Assets
+	}
+	theme, err := buildHaloThemeProto(req.Theme, existingAssets)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	updated := proto.Clone(existing).(*pb.HaloRealm)
+	if dn := strings.TrimSpace(req.DisplayName); dn != "" {
+		updated.DisplayName = dn
+	}
+	updated.RpId = strings.TrimSpace(req.RPID)
+	updated.RpName = strings.TrimSpace(req.RPName)
+	updated.CookieDomain = strings.TrimSpace(req.CookieDomain)
+	updated.CookieName = strings.TrimSpace(req.CookieName)
+	updated.SessionTtlDays = req.SessionTTLDays
+	updated.JwtAlgorithm = alg
+	updated.JwtTtlSeconds = req.JWTTTLSeconds
+	updated.JwtHeaderName = jwtHeaderName
+	updated.JwtIssuer = strings.TrimSpace(req.JWTIssuer)
+	updated.JwtAudience = strings.TrimSpace(req.JWTAudience)
+	updated.EmailProviderId = provID
+	if req.AuthPolicy != nil {
+		updated.AuthPolicy = authPolicy
+	}
+	if req.Theme != nil {
+		updated.Theme = theme
+	}
+	updated.UpdatedAtUnix = time.Now().Unix()
+
+	if err := h.propose(pb.EntryType_HALO_REALM_UPSERT, updated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, h.haloRealmToDTO(updated))
+}
+
+func (h *Handler) handleDeleteHaloRealm(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if _, ok := h.store.GetHaloRealm(id); !ok {
+		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+	if bound := h.boundDomainsForRealm(id); len(bound) > 0 && r.URL.Query().Get("force") != "1" {
+		writeError(w, http.StatusConflict, fmt.Sprintf("realm %q is still bound to domains: %s", id, strings.Join(bound, ", ")))
+		return
+	}
+	if err := h.propose(pb.EntryType_HALO_REALM_DELETE, &pb.HaloRealm{Id: id}); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "id": id})
+}
+
+func (h *Handler) handleRotateHaloRealmKey(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	realm, ok := h.store.GetHaloRealm(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+
+	var req HaloKeyRotateRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	graceHours := req.GraceHours
+	if graceHours <= 0 {
+		graceHours = 48
+	}
+	if graceHours > 24*30 {
+		writeError(w, http.StatusBadRequest, "grace_hours cannot exceed 720")
+		return
+	}
+
+	rotated, newKey, err := halo.RotateSigningKey(realm, req.Algorithm, time.Duration(graceHours)*time.Hour)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := h.propose(pb.EntryType_HALO_REALM_UPSERT, rotated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	dto := h.haloRealmToDTO(rotated)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"kid":          newKey.Kid,
+		"algorithm":    newKey.Algorithm,
+		"signing_keys": dto.SigningKeys,
+	})
+}
+
+func (h *Handler) handleGetHaloRealmJWKS(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	realm, ok := h.store.GetHaloRealm(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+	halo.ServeJWKS(w, r, realm, time.Now())
+}
+
+func (h *Handler) handlePreviewHaloTemplates(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	realm, ok := h.store.GetHaloRealm(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+
+	var req HaloTemplatePreviewRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	theme := realm.Theme
+	if req.Theme != nil {
+		var existingAssets map[string]*pb.ShieldAsset
+		if realm.Theme != nil {
+			existingAssets = realm.Theme.Assets
+		}
+		var err error
+		theme, err = buildHaloThemeProto(req.Theme, existingAssets)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	renderer := halo.NewRenderer()
+	brand := realm.DisplayName
+	if theme != nil && theme.BrandName != "" {
+		brand = theme.BrandName
+	}
+	if brand == "" {
+		brand = "Example"
+	}
+
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	tmplName := strings.ToLower(strings.TrimSpace(req.Template))
+	if kind == "" {
+		kind = "page"
+	}
+	if tmplName == "" {
+		if kind == "email" {
+			tmplName = "verify"
+		} else {
+			tmplName = "login"
+		}
+	}
+
+	switch kind {
+	case "page":
+		htmlOut, err := renderer.RenderPage(tmplName, theme, halo.PageData{
+			BrandName: brand,
+			Domain:    "app.example.com",
+			CSPNonce:  "previewnonce",
+			CSRFToken: "previewcsrf",
+			ActionURL: "/.edge/" + tmplName,
+			Username:  "alice",
+			Email:     "alice@example.com",
+			Links: halo.PageLinks{
+				LoginURL:    "/.edge/login",
+				RegisterURL: "/.edge/register",
+				ForgotURL:   "/.edge/forgot",
+				MagicURL:    "/.edge/magic",
+				LogoutURL:   "/.edge/logout",
+				AccountURL:  "/.edge/account",
+			},
+			AllowedMethods: halo.PageAllowedMethods{Password: true, Passkey: true, MagicLink: true, TOTP: true},
+		})
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"html": string(htmlOut)})
+	case "email":
+		subject, htmlOut, textOut, err := renderer.RenderEmail(tmplName, theme, halo.EmailData{
+			BrandName:  brand,
+			Domain:     "app.example.com",
+			ActionURL:  "https://app.example.com/.edge/verify?token=preview",
+			Username:   "alice",
+			Email:      "alice@example.com",
+			ExpiresIn:  "30 minutes",
+			IPAddress:  "198.51.100.10",
+			UserAgent:  "ExampleBrowser/1.0",
+			OccurredAt: time.Now().UTC().Format(time.RFC3339),
+		})
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{
+			"subject": subject,
+			"html":    htmlOut,
+			"text":    textOut,
+		})
+	default:
+		writeError(w, http.StatusBadRequest, "kind must be 'page' or 'email'")
+	}
+}
+
+func haloUserRecordToDTO(u *pb.HaloUserRecord) HaloUserRecordDTO {
+	dto := HaloUserRecordDTO{
+		ID:                  u.Id,
+		RealmID:             u.RealmId,
+		Username:            u.Username,
+		Email:               u.Email,
+		EmailVerified:       u.EmailVerified,
+		PendingEmail:        u.PendingEmail,
+		DisplayName:         u.DisplayName,
+		GivenName:           u.GivenName,
+		FamilyName:          u.FamilyName,
+		PhoneNumber:         u.PhoneNumber,
+		Locale:              u.Locale,
+		Timezone:            u.Timezone,
+		CustomFields:        cloneStringMap(u.CustomFields),
+		HasPassword:         len(u.PasswordHash) > 0,
+		PasswordDisabled:    u.PasswordDisabled,
+		EnabledLoginMethods: nonNilStrings(u.EnabledLoginMethods),
+		Disabled:            u.Disabled,
+		Roles:               nonNilStrings(u.Roles),
+		Groups:              nonNilStrings(u.Groups),
+		SessionEpoch:        u.SessionEpoch,
+		TOTPEnabled:         u.Totp != nil && u.Totp.Enabled,
+		PasskeyCount:        len(u.Passkeys),
+		CreatedAtUnix:       u.CreatedAtUnix,
+		UpdatedAtUnix:       u.UpdatedAtUnix,
+		LastLoginAtUnix:     u.LastLoginAtUnix,
+	}
+	if u.Address != nil {
+		dto.Address = &HaloAddressDTO{
+			Formatted:     u.Address.Formatted,
+			StreetAddress: u.Address.StreetAddress,
+			Locality:      u.Address.Locality,
+			Region:        u.Address.Region,
+			PostalCode:    u.Address.PostalCode,
+			Country:       u.Address.Country,
+		}
+	}
+	for _, pk := range u.Passkeys {
+		if pk == nil {
+			continue
+		}
+		dto.Passkeys = append(dto.Passkeys, HaloPasskeySummaryDTO{
+			ID:             pk.Id,
+			Name:           pk.Name,
+			SignCount:      pk.SignCount,
+			BackupEligible: pk.BackupEligible,
+			BackupState:    pk.BackupState,
+			Transports:     nonNilStrings(pk.Transports),
+			CreatedAtUnix:  pk.CreatedAtUnix,
+			LastUsedAtUnix: pk.LastUsedAtUnix,
+		})
+	}
+	return dto
+}
+
+func (h *Handler) handleListHaloRealmUsers(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, ok := h.store.GetHaloRealm(id); !ok {
+		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+	users := h.store.ListHaloUserRecords(id)
+	out := make([]HaloUserRecordDTO, 0, len(users))
+	for _, u := range users {
+		out = append(out, haloUserRecordToDTO(u))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleCreateHaloRealmUser(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	realmID := r.PathValue("id")
+	realm, ok := h.store.GetHaloRealm(realmID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+
+	var req HaloRealmUserCreateRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	if req.Invite {
+		h.handleCreateHaloInvite(w, r, realm, &req)
+		return
+	}
+
+	uname := strings.TrimSpace(req.Username)
+	emailAddr := strings.TrimSpace(req.Email)
+	if uname == "" && emailAddr == "" {
+		writeError(w, http.StatusBadRequest, "username or email is required")
+		return
+	}
+	if uname != "" {
+		if _, dup := h.store.GetHaloUserRecordByUsername(realmID, uname); dup {
+			writeError(w, http.StatusConflict, "username already exists in realm")
+			return
+		}
+	}
+	if emailAddr != "" {
+		if _, err := mail.ParseAddress(emailAddr); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid email address")
+			return
+		}
+		if _, dup := h.store.GetHaloUserRecordByEmail(realmID, emailAddr); dup {
+			writeError(w, http.StatusConflict, "email already exists in realm")
+			return
+		}
+	}
+
+	var pwHash []byte
+	if req.Password != "" {
+		if len(req.Password) < haloMinPasswordLen {
+			writeError(w, http.StatusBadRequest, "password must be at least 12 characters")
+			return
+		}
+		var err error
+		pwHash, err = bcrypt.GenerateFromPassword([]byte(req.Password), haloBcryptCost)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to hash password")
+			return
+		}
+	}
+
+	now := time.Now().Unix()
+	user := &pb.HaloUserRecord{
+		Id:                  ulid.Make().String(),
+		RealmId:             realmID,
+		Username:            uname,
+		Email:               emailAddr,
+		EmailVerified:       req.EmailVerified,
+		DisplayName:         strings.TrimSpace(req.DisplayName),
+		GivenName:           strings.TrimSpace(req.GivenName),
+		FamilyName:          strings.TrimSpace(req.FamilyName),
+		PhoneNumber:         strings.TrimSpace(req.PhoneNumber),
+		Locale:              strings.TrimSpace(req.Locale),
+		Timezone:            strings.TrimSpace(req.Timezone),
+		CustomFields:        cloneStringMap(req.CustomFields),
+		PasswordHash:        pwHash,
+		PasswordDisabled:    req.PasswordDisabled,
+		EnabledLoginMethods: trimStrings(req.EnabledLoginMethods),
+		Disabled:            req.Disabled,
+		Roles:               trimStrings(req.Roles),
+		Groups:              trimStrings(req.Groups),
+		SessionEpoch:        1,
+		CreatedAtUnix:       now,
+		UpdatedAtUnix:       now,
+	}
+	if req.Address != nil {
+		user.Address = &pb.HaloAddress{
+			Formatted:     req.Address.Formatted,
+			StreetAddress: req.Address.StreetAddress,
+			Locality:      req.Address.Locality,
+			Region:        req.Address.Region,
+			PostalCode:    req.Address.PostalCode,
+			Country:       req.Address.Country,
+		}
+	}
+
+	if err := h.propose(pb.EntryType_HALO_USER_UPSERT, user); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, haloUserRecordToDTO(user))
+}
+
+func (h *Handler) handleCreateHaloInvite(w http.ResponseWriter, r *http.Request, realm *pb.HaloRealm, req *HaloRealmUserCreateRequest) {
+	emailAddr := strings.TrimSpace(req.Email)
+	if emailAddr == "" {
+		writeError(w, http.StatusBadRequest, "email is required for invite")
+		return
+	}
+	if _, err := mail.ParseAddress(emailAddr); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid email address")
+		return
+	}
+	if _, dup := h.store.GetHaloUserRecordByEmail(realm.Id, emailAddr); dup {
+		writeError(w, http.StatusConflict, "user with this email already exists in realm")
+		return
+	}
+
+	var rawTok [32]byte
+	if _, err := rand.Read(rawTok[:]); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to generate invite token")
+		return
+	}
+	plainToken := base64.RawURLEncoding.EncodeToString(rawTok[:])
+	sum := sha256.Sum256([]byte(plainToken))
+	tokHash := hex.EncodeToString(sum[:])
+
+	ttlHours := req.InviteTTLHours
+	if ttlHours <= 0 && realm.AuthPolicy != nil && realm.AuthPolicy.InviteTokenTtlHours > 0 {
+		ttlHours = int(realm.AuthPolicy.InviteTokenTtlHours)
+	}
+	if ttlHours <= 0 {
+		ttlHours = 72
+	}
+	now := time.Now()
+	exp := now.Add(time.Duration(ttlHours) * time.Hour)
+
+	tok := &pb.HaloTokenRecord{
+		RealmId:       realm.Id,
+		TokenHash:     tokHash,
+		Purpose:       "invite",
+		Email:         emailAddr,
+		Roles:         trimStrings(req.Roles),
+		Groups:        trimStrings(req.Groups),
+		ExpiresAtUnix: exp.Unix(),
+		CreatedAtUnix: now.Unix(),
+	}
+	if err := h.propose(pb.EntryType_HALO_TOKEN_UPSERT, tok); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	baseURL := strings.TrimRight(strings.TrimSpace(req.InviteBaseURL), "/")
+	if baseURL == "" {
+		if bound := h.boundDomainsForRealm(realm.Id); len(bound) > 0 {
+			baseURL = "https://" + bound[0]
+		} else {
+			baseURL = "https://example.com"
+		}
+	}
+	inviteURL := baseURL + halo.EndpointRegister + "?invite=" + plainToken
+
+	resp := map[string]any{
+		"invited":         true,
+		"realm_id":        realm.Id,
+		"email":           emailAddr,
+		"token_hash":      tokHash,
+		"expires_at_unix": exp.Unix(),
+		"invite_url":      inviteURL,
+		"email_sent":      false,
+	}
+
+	if realm.EmailProviderId != "" {
+		if prov, ok := h.store.GetHaloEmailProvider(realm.EmailProviderId); ok {
+			sender, err := haloemail.NewSender(haloEmailProviderToConfig(prov), h.haloEmailSenderOpts...)
+			if err == nil {
+				subject, htmlBody, textBody, rErr := halo.NewRenderer().RenderEmail("invite", realm.Theme, halo.EmailData{
+					BrandName: realm.DisplayName,
+					Domain:    strings.TrimPrefix(strings.TrimPrefix(baseURL, "https://"), "http://"),
+					ActionURL: inviteURL,
+					Email:     emailAddr,
+					ExpiresIn: fmt.Sprintf("%d hours", ttlHours),
+				})
+				if rErr == nil {
+					if sendRes, sErr := sender.Send(r.Context(), haloemail.Message{
+						To:       emailAddr,
+						Subject:  subject,
+						HTMLBody: htmlBody,
+						TextBody: textBody,
+					}); sErr == nil {
+						resp["email_sent"] = true
+						resp["provider_message_id"] = sendRes.ProviderMessageID
+					} else {
+						resp["email_error"] = sErr.Error()
+					}
+				}
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+func (h *Handler) handleUpdateHaloRealmUser(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	realmID := r.PathValue("id")
+	userID := r.PathValue("userId")
+	existing, ok := h.store.GetHaloUserRecord(realmID, userID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo user not found")
+		return
+	}
+
+	var req HaloRealmUserUpdateRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	updated := proto.Clone(existing).(*pb.HaloUserRecord)
+	if req.Username != nil {
+		uname := strings.TrimSpace(*req.Username)
+		if uname != "" && !strings.EqualFold(uname, existing.Username) {
+			if dup, exists := h.store.GetHaloUserRecordByUsername(realmID, uname); exists && dup.Id != userID {
+				writeError(w, http.StatusConflict, "username already exists in realm")
+				return
+			}
+		}
+		updated.Username = uname
+	}
+	if req.Email != nil {
+		em := strings.TrimSpace(*req.Email)
+		if em != "" {
+			if _, err := mail.ParseAddress(em); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid email address")
+				return
+			}
+			if dup, exists := h.store.GetHaloUserRecordByEmail(realmID, em); exists && dup.Id != userID {
+				writeError(w, http.StatusConflict, "email already exists in realm")
+				return
+			}
+		}
+		updated.Email = em
+	}
+	if req.EmailVerified != nil {
+		updated.EmailVerified = *req.EmailVerified
+	}
+	if req.Password != nil && *req.Password != "" {
+		if len(*req.Password) < haloMinPasswordLen {
+			writeError(w, http.StatusBadRequest, "password must be at least 12 characters")
+			return
+		}
+		hash, err := bcrypt.GenerateFromPassword([]byte(*req.Password), haloBcryptCost)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to hash password")
+			return
+		}
+		updated.PasswordHash = hash
+		updated.SessionEpoch++
+	}
+	if req.PasswordDisabled != nil {
+		updated.PasswordDisabled = *req.PasswordDisabled
+	}
+	if req.DisplayName != nil {
+		updated.DisplayName = strings.TrimSpace(*req.DisplayName)
+	}
+	if req.GivenName != nil {
+		updated.GivenName = strings.TrimSpace(*req.GivenName)
+	}
+	if req.FamilyName != nil {
+		updated.FamilyName = strings.TrimSpace(*req.FamilyName)
+	}
+	if req.PhoneNumber != nil {
+		updated.PhoneNumber = strings.TrimSpace(*req.PhoneNumber)
+	}
+	if req.Address != nil {
+		updated.Address = &pb.HaloAddress{
+			Formatted:     req.Address.Formatted,
+			StreetAddress: req.Address.StreetAddress,
+			Locality:      req.Address.Locality,
+			Region:        req.Address.Region,
+			PostalCode:    req.Address.PostalCode,
+			Country:       req.Address.Country,
+		}
+	}
+	if req.Locale != nil {
+		updated.Locale = strings.TrimSpace(*req.Locale)
+	}
+	if req.Timezone != nil {
+		updated.Timezone = strings.TrimSpace(*req.Timezone)
+	}
+	if req.CustomFields != nil {
+		updated.CustomFields = cloneStringMap(req.CustomFields)
+	}
+	if req.EnabledLoginMethods != nil {
+		updated.EnabledLoginMethods = trimStrings(req.EnabledLoginMethods)
+	}
+	if req.Disabled != nil {
+		updated.Disabled = *req.Disabled
+		if updated.Disabled {
+			updated.SessionEpoch++
+		}
+	}
+	if req.Roles != nil {
+		updated.Roles = trimStrings(req.Roles)
+	}
+	if req.Groups != nil {
+		updated.Groups = trimStrings(req.Groups)
+	}
+	updated.UpdatedAtUnix = time.Now().Unix()
+
+	if err := h.propose(pb.EntryType_HALO_USER_UPSERT, updated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, haloUserRecordToDTO(updated))
+}
+
+func (h *Handler) handleDeleteHaloRealmUser(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	realmID := r.PathValue("id")
+	userID := r.PathValue("userId")
+	if _, ok := h.store.GetHaloUserRecord(realmID, userID); !ok {
+		writeError(w, http.StatusNotFound, "halo user not found")
+		return
+	}
+	if err := h.propose(pb.EntryType_HALO_USER_DELETE, &pb.HaloUserRecord{RealmId: realmID, Id: userID}); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "id": userID})
+}
+
+func (h *Handler) handleRevokeHaloRealmUserSessions(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	realmID := r.PathValue("id")
+	userID := r.PathValue("userId")
+	existing, ok := h.store.GetHaloUserRecord(realmID, userID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo user not found")
+		return
+	}
+	updated := proto.Clone(existing).(*pb.HaloUserRecord)
+	updated.SessionEpoch++
+	updated.UpdatedAtUnix = time.Now().Unix()
+	if err := h.propose(pb.EntryType_HALO_USER_UPSERT, updated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "revoked",
+		"session_epoch": updated.SessionEpoch,
+	})
+}
+
+func (h *Handler) handleResetHaloRealmUserMFA(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	realmID := r.PathValue("id")
+	userID := r.PathValue("userId")
+	existing, ok := h.store.GetHaloUserRecord(realmID, userID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo user not found")
+		return
+	}
+	updated := proto.Clone(existing).(*pb.HaloUserRecord)
+	updated.Totp = nil
+	if r.URL.Query().Get("passkeys") == "1" {
+		updated.Passkeys = nil
+	}
+	updated.SessionEpoch++
+	updated.UpdatedAtUnix = time.Now().Unix()
+	if err := h.propose(pb.EntryType_HALO_USER_UPSERT, updated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "mfa_reset",
+		"session_epoch": updated.SessionEpoch,
+	})
+}
+
+func (h *Handler) handleListHaloRealmTokens(w http.ResponseWriter, r *http.Request) {
+	realmID := r.PathValue("id")
+	if _, ok := h.store.GetHaloRealm(realmID); !ok {
+		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+	tokens := h.store.ListHaloTokens(realmID)
+	out := make([]HaloTokenRecordDTO, 0, len(tokens))
+	for _, tok := range tokens {
+		out = append(out, HaloTokenRecordDTO{
+			RealmID:       tok.RealmId,
+			TokenHash:     tok.TokenHash,
+			Purpose:       tok.Purpose,
+			UserID:        tok.UserId,
+			Email:         tok.Email,
+			Roles:         nonNilStrings(tok.Roles),
+			Groups:        nonNilStrings(tok.Groups),
+			ExpiresAtUnix: tok.ExpiresAtUnix,
+			CreatedAtUnix: tok.CreatedAtUnix,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleDeleteHaloRealmToken(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	realmID := r.PathValue("id")
+	tokHash := r.PathValue("tokenHash")
+	if _, ok := h.store.GetHaloToken(realmID, tokHash); !ok {
+		writeError(w, http.StatusNotFound, "halo token not found")
+		return
+	}
+	if err := h.propose(pb.EntryType_HALO_TOKEN_DELETE, &pb.HaloTokenRecord{RealmId: realmID, TokenHash: tokHash}); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "token_hash": tokHash})
+}
+
+func haloEmailProviderToDTO(p *pb.HaloEmailProvider) HaloEmailProviderDTO {
+	return HaloEmailProviderDTO{
+		ID:                 p.Id,
+		Name:               p.Name,
+		ProviderType:       p.ProviderType,
+		FromAddress:        p.FromAddress,
+		FromName:           p.FromName,
+		ReplyTo:            p.ReplyTo,
+		HasAPIKey:          p.ApiKey != "",
+		AWSAccessKeyID:     p.AwsAccessKeyId,
+		HasAWSSecret:       p.AwsSecretAccessKey != "",
+		AWSRegion:          p.AwsRegion,
+		MailgunDomain:      p.MailgunDomain,
+		MailgunBaseURL:     p.MailgunBaseUrl,
+		CustomURL:          p.CustomUrl,
+		CustomHeaders:      cloneStringMap(p.CustomHeaders),
+		CustomBodyTemplate: p.CustomBodyTemplate,
+		CreatedAtUnix:      p.CreatedAtUnix,
+		UpdatedAtUnix:      p.UpdatedAtUnix,
+	}
+}
+
+func haloEmailProviderToConfig(p *pb.HaloEmailProvider) haloemail.ProviderConfig {
+	return haloemail.ProviderConfig{
+		ID:                 p.Id,
+		Name:               p.Name,
+		Type:               p.ProviderType,
+		FromAddress:        p.FromAddress,
+		FromName:           p.FromName,
+		ReplyTo:            p.ReplyTo,
+		APIKey:             p.ApiKey,
+		AWSAccessKeyID:     p.AwsAccessKeyId,
+		AWSSecretAccessKey: p.AwsSecretAccessKey,
+		AWSRegion:          p.AwsRegion,
+		MailgunDomain:      p.MailgunDomain,
+		MailgunBaseURL:     p.MailgunBaseUrl,
+		CustomURL:          p.CustomUrl,
+		CustomHeaders:      cloneStringMap(p.CustomHeaders),
+		CustomBodyTemplate: p.CustomBodyTemplate,
+	}
+}
+
+func (h *Handler) handleListHaloEmailProviders(w http.ResponseWriter, _ *http.Request) {
+	provs := h.store.ListHaloEmailProviders()
+	out := make([]HaloEmailProviderDTO, 0, len(provs))
+	for _, p := range provs {
+		out = append(out, haloEmailProviderToDTO(p))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleGetHaloEmailProvider(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	p, ok := h.store.GetHaloEmailProvider(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo email provider not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, haloEmailProviderToDTO(p))
+}
+
+func (h *Handler) handleCreateHaloEmailProvider(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	var req HaloEmailProviderRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	id := strings.ToLower(strings.TrimSpace(req.ID))
+	if id == "" {
+		var b [6]byte
+		_, _ = rand.Read(b[:])
+		id = "mail_" + hex.EncodeToString(b[:])
+	} else if !haloProvIDRe.MatchString(id) {
+		writeError(w, http.StatusBadRequest, "id must match ^[a-z0-9][a-z0-9._-]{0,63}$")
+		return
+	}
+	if _, exists := h.store.GetHaloEmailProvider(id); exists {
+		writeError(w, http.StatusConflict, "halo email provider already exists")
+		return
+	}
+
+	now := time.Now().Unix()
+	prov := &pb.HaloEmailProvider{
+		Id:                 id,
+		Name:               strings.TrimSpace(req.Name),
+		ProviderType:       strings.ToLower(strings.TrimSpace(req.ProviderType)),
+		FromAddress:        strings.TrimSpace(req.FromAddress),
+		FromName:           strings.TrimSpace(req.FromName),
+		ReplyTo:            strings.TrimSpace(req.ReplyTo),
+		ApiKey:             req.APIKey,
+		AwsAccessKeyId:     strings.TrimSpace(req.AWSAccessKeyID),
+		AwsSecretAccessKey: req.AWSSecretAccessKey,
+		AwsRegion:          strings.ToLower(strings.TrimSpace(req.AWSRegion)),
+		MailgunDomain:      strings.TrimSpace(req.MailgunDomain),
+		MailgunBaseUrl:     strings.TrimSpace(req.MailgunBaseURL),
+		CustomUrl:          strings.TrimSpace(req.CustomURL),
+		CustomHeaders:      cloneStringMap(req.CustomHeaders),
+		CustomBodyTemplate: req.CustomBodyTemplate,
+		CreatedAtUnix:      now,
+		UpdatedAtUnix:      now,
+	}
+	if prov.Name == "" {
+		prov.Name = id
+	}
+	if err := haloemail.ValidateProviderConfig(haloEmailProviderToConfig(prov)); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := h.propose(pb.EntryType_HALO_EMAIL_PROVIDER_UPSERT, prov); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, haloEmailProviderToDTO(prov))
+}
+
+func (h *Handler) handleUpdateHaloEmailProvider(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	existing, ok := h.store.GetHaloEmailProvider(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo email provider not found")
+		return
+	}
+
+	var req HaloEmailProviderRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	// Blank secrets on update preserve existing stored secrets.
+	apiKey := req.APIKey
+	if apiKey == "" {
+		apiKey = existing.ApiKey
+	}
+	awsSecret := req.AWSSecretAccessKey
+	if awsSecret == "" {
+		awsSecret = existing.AwsSecretAccessKey
+	}
+
+	prov := &pb.HaloEmailProvider{
+		Id:                 id,
+		Name:               strings.TrimSpace(req.Name),
+		ProviderType:       strings.ToLower(strings.TrimSpace(req.ProviderType)),
+		FromAddress:        strings.TrimSpace(req.FromAddress),
+		FromName:           strings.TrimSpace(req.FromName),
+		ReplyTo:            strings.TrimSpace(req.ReplyTo),
+		ApiKey:             apiKey,
+		AwsAccessKeyId:     strings.TrimSpace(req.AWSAccessKeyID),
+		AwsSecretAccessKey: awsSecret,
+		AwsRegion:          strings.ToLower(strings.TrimSpace(req.AWSRegion)),
+		MailgunDomain:      strings.TrimSpace(req.MailgunDomain),
+		MailgunBaseUrl:     strings.TrimSpace(req.MailgunBaseURL),
+		CustomUrl:          strings.TrimSpace(req.CustomURL),
+		CustomHeaders:      cloneStringMap(req.CustomHeaders),
+		CustomBodyTemplate: req.CustomBodyTemplate,
+		CreatedAtUnix:      existing.CreatedAtUnix,
+		UpdatedAtUnix:      time.Now().Unix(),
+	}
+	if prov.Name == "" {
+		prov.Name = existing.Name
+	}
+	if prov.ProviderType == "" {
+		prov.ProviderType = existing.ProviderType
+	}
+	if err := haloemail.ValidateProviderConfig(haloEmailProviderToConfig(prov)); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := h.propose(pb.EntryType_HALO_EMAIL_PROVIDER_UPSERT, prov); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, haloEmailProviderToDTO(prov))
+}
+
+func (h *Handler) handleDeleteHaloEmailProvider(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if _, ok := h.store.GetHaloEmailProvider(id); !ok {
+		writeError(w, http.StatusNotFound, "halo email provider not found")
+		return
+	}
+	for _, realm := range h.store.ListHaloRealms() {
+		if realm.EmailProviderId == id {
+			writeError(w, http.StatusConflict, fmt.Sprintf("email provider %q is in use by realm %q", id, realm.Id))
+			return
+		}
+	}
+	if err := h.propose(pb.EntryType_HALO_EMAIL_PROVIDER_DELETE, &pb.HaloEmailProvider{Id: id}); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "id": id})
+}
+
+func (h *Handler) handleTestHaloEmailProvider(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	prov, ok := h.store.GetHaloEmailProvider(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo email provider not found")
+		return
+	}
+
+	var req HaloEmailTestRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	to := strings.TrimSpace(req.To)
+	if to == "" {
+		writeError(w, http.StatusBadRequest, "recipient 'to' email is required")
+		return
+	}
+	if _, err := mail.ParseAddress(to); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid recipient email")
+		return
+	}
+
+	sender, err := haloemail.NewSender(haloEmailProviderToConfig(prov), h.haloEmailSenderOpts...)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := sender.Send(r.Context(), haloemail.Message{
+		To:       to,
+		Subject:  "Flaron Halo Email Provider Test",
+		HTMLBody: "<p>This is a test email from Flaron Halo Identity &amp; Access.</p>",
+		TextBody: "This is a test email from Flaron Halo Identity & Access.",
+	})
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                  true,
+		"provider_message_id": res.ProviderMessageID,
+		"provider_type":       res.ProviderType,
+		"status_code":         res.StatusCode,
+	})
+}
+
+func (h *Handler) handleListHaloAudit(w http.ResponseWriter, r *http.Request) {
+	if h.auditStore == nil {
+		writeJSON(w, http.StatusOK, AuditQueryResult{Entries: []AuditEntry{}, Limit: 50})
+		return
+	}
+	q := r.URL.Query()
+	limit := 50
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	offset := 0
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			offset = n
+		}
+	}
+	actionFilter := "halo."
+	if ev := strings.TrimSpace(q.Get("event")); ev != "" {
+		if strings.HasPrefix(ev, "halo.") {
+			actionFilter = ev
+		} else {
+			actionFilter = "halo." + ev
+		}
+	}
+	resourceFilter := strings.TrimSpace(q.Get("realm_id"))
+	res := h.auditStore.Query(AuditFilter{
+		Action:   actionFilter,
+		Resource: resourceFilter,
+		Limit:    limit,
+		Offset:   offset,
+	})
+	writeJSON(w, http.StatusOK, res)
 }

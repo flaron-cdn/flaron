@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
@@ -115,6 +116,21 @@ type SovereigntyChangeFunc func()
 // added, updated, deleted, or restored from a snapshot.
 type OnionServiceChangeFunc func()
 
+// HaloRealmChangeFunc is called by the FSM whenever Halo AAA realms change or restore.
+type HaloRealmChangeFunc func()
+
+// HaloUserChangeFunc is called by the FSM whenever Halo AAA user records change or restore.
+type HaloUserChangeFunc func()
+
+// HaloTokenChangeFunc is called by the FSM whenever Halo AAA token records change or restore.
+type HaloTokenChangeFunc func()
+
+// HaloEmailProviderChangeFunc is called by the FSM whenever Halo AAA email providers change or restore.
+type HaloEmailProviderChangeFunc func()
+
+// ShieldPPIssuerChangeFunc is called by the FSM whenever the Shield Privacy Pass issuer changes or restores.
+type ShieldPPIssuerChangeFunc func()
+
 type fsmCallbacks struct {
 	onAuroraChange              AuroraChangeFunc
 	onAuroraMapChange           AuroraMapChangeFunc
@@ -142,6 +158,11 @@ type fsmCallbacks struct {
 	onDNSZoneChange             DNSZoneChangeFunc
 	onSovereigntyChange         SovereigntyChangeFunc
 	onOnionServiceChange        OnionServiceChangeFunc
+	onHaloRealmChange           HaloRealmChangeFunc
+	onHaloUserChange            HaloUserChangeFunc
+	onHaloTokenChange           HaloTokenChangeFunc
+	onHaloEmailProviderChange   HaloEmailProviderChangeFunc
+	onShieldPPIssuerChange      ShieldPPIssuerChangeFunc
 }
 
 // FSM implements raft.FSM backed by a config.Store.
@@ -353,6 +374,41 @@ func (f *FSM) SetOnionServiceChangeFunc(fn OnionServiceChangeFunc) {
 	f.cbMu.Unlock()
 }
 
+// SetHaloRealmChangeFunc sets a callback invoked whenever Halo AAA realms change or restore.
+func (f *FSM) SetHaloRealmChangeFunc(fn HaloRealmChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onHaloRealmChange = fn
+	f.cbMu.Unlock()
+}
+
+// SetHaloUserChangeFunc sets a callback invoked whenever Halo AAA user records change or restore.
+func (f *FSM) SetHaloUserChangeFunc(fn HaloUserChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onHaloUserChange = fn
+	f.cbMu.Unlock()
+}
+
+// SetHaloTokenChangeFunc sets a callback invoked whenever Halo AAA token records change or restore.
+func (f *FSM) SetHaloTokenChangeFunc(fn HaloTokenChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onHaloTokenChange = fn
+	f.cbMu.Unlock()
+}
+
+// SetHaloEmailProviderChangeFunc sets a callback invoked whenever Halo AAA email providers change or restore.
+func (f *FSM) SetHaloEmailProviderChangeFunc(fn HaloEmailProviderChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onHaloEmailProviderChange = fn
+	f.cbMu.Unlock()
+}
+
+// SetShieldPPIssuerChangeFunc sets a callback invoked whenever the Shield Privacy Pass issuer changes or restores.
+func (f *FSM) SetShieldPPIssuerChangeFunc(fn ShieldPPIssuerChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onShieldPPIssuerChange = fn
+	f.cbMu.Unlock()
+}
+
 func (f *FSM) Store() *config.Store {
 	return f.store
 }
@@ -466,6 +522,24 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 		err = f.applyOnionServiceUpsert(entry.Payload)
 	case pb.EntryType_ONION_SERVICE_DELETE:
 		err = f.applyOnionServiceDelete(entry.Payload)
+	case pb.EntryType_HALO_REALM_UPSERT:
+		err = f.applyHaloRealmUpsert(entry.Payload)
+	case pb.EntryType_HALO_REALM_DELETE:
+		err = f.applyHaloRealmDelete(entry.Payload)
+	case pb.EntryType_HALO_USER_UPSERT:
+		err = f.applyHaloUserUpsert(entry.Payload)
+	case pb.EntryType_HALO_USER_DELETE:
+		err = f.applyHaloUserDelete(entry.Payload)
+	case pb.EntryType_HALO_TOKEN_UPSERT:
+		err = f.applyHaloTokenUpsert(entry.Payload)
+	case pb.EntryType_HALO_TOKEN_DELETE:
+		err = f.applyHaloTokenDelete(entry.Payload)
+	case pb.EntryType_HALO_EMAIL_PROVIDER_UPSERT:
+		err = f.applyHaloEmailProviderUpsert(entry.Payload)
+	case pb.EntryType_HALO_EMAIL_PROVIDER_DELETE:
+		err = f.applyHaloEmailProviderDelete(entry.Payload)
+	case pb.EntryType_SHIELD_PP_ISSUER_UPSERT:
+		err = f.applyShieldPPIssuerUpsert(entry.Payload)
 	default:
 		// Rolling upgrade safety: an old binary must skip entry types introduced
 		// in a newer binary rather than wedge the FSM.
@@ -612,6 +686,21 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	}
 	if cbs.onOnionServiceChange != nil {
 		cbs.onOnionServiceChange()
+	}
+	if cbs.onHaloRealmChange != nil {
+		cbs.onHaloRealmChange()
+	}
+	if cbs.onHaloUserChange != nil {
+		cbs.onHaloUserChange()
+	}
+	if cbs.onHaloTokenChange != nil {
+		cbs.onHaloTokenChange()
+	}
+	if cbs.onHaloEmailProviderChange != nil {
+		cbs.onHaloEmailProviderChange()
+	}
+	if cbs.onShieldPPIssuerChange != nil {
+		cbs.onShieldPPIssuerChange()
 	}
 	f.logger.Info("restored snapshot", "raft_index", snap.RaftIndex, "domains", len(snap.Domains), "quasar_buckets", len(f.store.ListBuckets()))
 	return nil
@@ -1850,6 +1939,21 @@ func (f *FSM) applyOnionServiceUpsert(payload []byte) error {
 	if cbs.onOnionServiceChange != nil {
 		cbs.onOnionServiceChange()
 	}
+	if cbs.onHaloRealmChange != nil {
+		cbs.onHaloRealmChange()
+	}
+	if cbs.onHaloUserChange != nil {
+		cbs.onHaloUserChange()
+	}
+	if cbs.onHaloTokenChange != nil {
+		cbs.onHaloTokenChange()
+	}
+	if cbs.onHaloEmailProviderChange != nil {
+		cbs.onHaloEmailProviderChange()
+	}
+	if cbs.onShieldPPIssuerChange != nil {
+		cbs.onShieldPPIssuerChange()
+	}
 	if cbs.onSovereigntyChange != nil {
 		cbs.onSovereigntyChange()
 	}
@@ -1870,10 +1974,212 @@ func (f *FSM) applyOnionServiceDelete(payload []byte) error {
 	if cbs.onOnionServiceChange != nil {
 		cbs.onOnionServiceChange()
 	}
+	if cbs.onHaloRealmChange != nil {
+		cbs.onHaloRealmChange()
+	}
+	if cbs.onHaloUserChange != nil {
+		cbs.onHaloUserChange()
+	}
+	if cbs.onHaloTokenChange != nil {
+		cbs.onHaloTokenChange()
+	}
+	if cbs.onHaloEmailProviderChange != nil {
+		cbs.onHaloEmailProviderChange()
+	}
+	if cbs.onShieldPPIssuerChange != nil {
+		cbs.onShieldPPIssuerChange()
+	}
 	if cbs.onSovereigntyChange != nil {
 		cbs.onSovereigntyChange()
 	}
 	f.logger.Info("onion service deleted", "id", svc.Id)
+	return nil
+}
+
+func (f *FSM) applyHaloRealmUpsert(payload []byte) error {
+	cbs := f.callbacks()
+	var realm pb.HaloRealm
+	if err := proto.Unmarshal(payload, &realm); err != nil {
+		return fmt.Errorf("unmarshal halo realm: %w", err)
+	}
+	if realm.Id == "" {
+		return fmt.Errorf("halo realm missing id")
+	}
+	now := time.Now().Unix()
+	if existing, ok := f.store.GetHaloRealm(realm.Id); ok && existing.CreatedAtUnix > 0 && realm.CreatedAtUnix == 0 {
+		realm.CreatedAtUnix = existing.CreatedAtUnix
+	}
+	if realm.CreatedAtUnix == 0 {
+		realm.CreatedAtUnix = now
+	}
+	if realm.UpdatedAtUnix == 0 {
+		realm.UpdatedAtUnix = now
+	}
+	f.store.SetHaloRealm(&realm)
+	if cbs.onHaloRealmChange != nil {
+		cbs.onHaloRealmChange()
+	}
+	f.logger.Info("halo realm updated", "id", realm.Id)
+	return nil
+}
+
+func (f *FSM) applyHaloRealmDelete(payload []byte) error {
+	cbs := f.callbacks()
+	var realm pb.HaloRealm
+	if err := proto.Unmarshal(payload, &realm); err != nil {
+		return fmt.Errorf("unmarshal halo realm delete: %w", err)
+	}
+	if realm.Id == "" {
+		return fmt.Errorf("halo realm delete missing id")
+	}
+	f.store.DeleteHaloRealm(realm.Id)
+	if cbs.onHaloRealmChange != nil {
+		cbs.onHaloRealmChange()
+	}
+	f.logger.Info("halo realm deleted", "id", realm.Id)
+	return nil
+}
+
+func (f *FSM) applyHaloUserUpsert(payload []byte) error {
+	cbs := f.callbacks()
+	var user pb.HaloUserRecord
+	if err := proto.Unmarshal(payload, &user); err != nil {
+		return fmt.Errorf("unmarshal halo user: %w", err)
+	}
+	if user.RealmId == "" || user.Id == "" {
+		return fmt.Errorf("halo user missing realm_id or id")
+	}
+	now := time.Now().Unix()
+	if existing, ok := f.store.GetHaloUserRecord(user.RealmId, user.Id); ok && existing.CreatedAtUnix > 0 && user.CreatedAtUnix == 0 {
+		user.CreatedAtUnix = existing.CreatedAtUnix
+	}
+	if user.CreatedAtUnix == 0 {
+		user.CreatedAtUnix = now
+	}
+	if user.UpdatedAtUnix == 0 {
+		user.UpdatedAtUnix = now
+	}
+	f.store.SetHaloUserRecord(&user)
+	if cbs.onHaloUserChange != nil {
+		cbs.onHaloUserChange()
+	}
+	f.logger.Debug("halo user updated", "realm_id", user.RealmId, "user_id", user.Id)
+	return nil
+}
+
+func (f *FSM) applyHaloUserDelete(payload []byte) error {
+	cbs := f.callbacks()
+	var user pb.HaloUserRecord
+	if err := proto.Unmarshal(payload, &user); err != nil {
+		return fmt.Errorf("unmarshal halo user delete: %w", err)
+	}
+	if user.RealmId == "" || user.Id == "" {
+		return fmt.Errorf("halo user delete missing realm_id or id")
+	}
+	f.store.DeleteHaloUserRecord(user.RealmId, user.Id)
+	if cbs.onHaloUserChange != nil {
+		cbs.onHaloUserChange()
+	}
+	f.logger.Debug("halo user deleted", "realm_id", user.RealmId, "user_id", user.Id)
+	return nil
+}
+
+func (f *FSM) applyHaloTokenUpsert(payload []byte) error {
+	cbs := f.callbacks()
+	var tok pb.HaloTokenRecord
+	if err := proto.Unmarshal(payload, &tok); err != nil {
+		return fmt.Errorf("unmarshal halo token: %w", err)
+	}
+	if tok.RealmId == "" || tok.TokenHash == "" {
+		return fmt.Errorf("halo token missing realm_id or token_hash")
+	}
+	if tok.CreatedAtUnix == 0 {
+		tok.CreatedAtUnix = time.Now().Unix()
+	}
+	f.store.SetHaloToken(&tok)
+	if cbs.onHaloTokenChange != nil {
+		cbs.onHaloTokenChange()
+	}
+	return nil
+}
+
+func (f *FSM) applyHaloTokenDelete(payload []byte) error {
+	cbs := f.callbacks()
+	var tok pb.HaloTokenRecord
+	if err := proto.Unmarshal(payload, &tok); err != nil {
+		return fmt.Errorf("unmarshal halo token delete: %w", err)
+	}
+	if tok.RealmId == "" || tok.TokenHash == "" {
+		return fmt.Errorf("halo token delete missing realm_id or token_hash")
+	}
+	f.store.DeleteHaloToken(tok.RealmId, tok.TokenHash)
+	if cbs.onHaloTokenChange != nil {
+		cbs.onHaloTokenChange()
+	}
+	return nil
+}
+
+func (f *FSM) applyHaloEmailProviderUpsert(payload []byte) error {
+	cbs := f.callbacks()
+	var prov pb.HaloEmailProvider
+	if err := proto.Unmarshal(payload, &prov); err != nil {
+		return fmt.Errorf("unmarshal halo email provider: %w", err)
+	}
+	if prov.Id == "" {
+		return fmt.Errorf("halo email provider missing id")
+	}
+	now := time.Now().Unix()
+	if existing, ok := f.store.GetHaloEmailProvider(prov.Id); ok && existing.CreatedAtUnix > 0 && prov.CreatedAtUnix == 0 {
+		prov.CreatedAtUnix = existing.CreatedAtUnix
+	}
+	if prov.CreatedAtUnix == 0 {
+		prov.CreatedAtUnix = now
+	}
+	if prov.UpdatedAtUnix == 0 {
+		prov.UpdatedAtUnix = now
+	}
+	f.store.SetHaloEmailProvider(&prov)
+	if cbs.onHaloEmailProviderChange != nil {
+		cbs.onHaloEmailProviderChange()
+	}
+	f.logger.Info("halo email provider updated", "id", prov.Id, "type", prov.ProviderType)
+	return nil
+}
+
+func (f *FSM) applyHaloEmailProviderDelete(payload []byte) error {
+	cbs := f.callbacks()
+	var prov pb.HaloEmailProvider
+	if err := proto.Unmarshal(payload, &prov); err != nil {
+		return fmt.Errorf("unmarshal halo email provider delete: %w", err)
+	}
+	if prov.Id == "" {
+		return fmt.Errorf("halo email provider delete missing id")
+	}
+	f.store.DeleteHaloEmailProvider(prov.Id)
+	if cbs.onHaloEmailProviderChange != nil {
+		cbs.onHaloEmailProviderChange()
+	}
+	f.logger.Info("halo email provider deleted", "id", prov.Id)
+	return nil
+}
+
+func (f *FSM) applyShieldPPIssuerUpsert(payload []byte) error {
+	cbs := f.callbacks()
+	var issuer pb.ShieldPrivacyPassIssuer
+	if err := proto.Unmarshal(payload, &issuer); err != nil {
+		return fmt.Errorf("unmarshal shield privacy pass issuer: %w", err)
+	}
+	if issuer.KeyId == "" {
+		return fmt.Errorf("shield privacy pass issuer missing key_id")
+	}
+	if issuer.CreatedAtUnix == 0 {
+		issuer.CreatedAtUnix = time.Now().Unix()
+	}
+	f.store.SetShieldPPIssuer(&issuer)
+	if cbs.onShieldPPIssuerChange != nil {
+		cbs.onShieldPPIssuerChange()
+	}
+	f.logger.Info("shield privacy pass issuer updated", "key_id", issuer.KeyId, "retiring_keys", len(issuer.RetiringKeys))
 	return nil
 }
 

@@ -81,10 +81,15 @@ func TestSecurity_WebSocketPolicyAndNon101Rejection(t *testing.T) {
 }
 
 func TestSecurity_ConnectionHeaderCannotStripAuthoritativeHeaders(t *testing.T) {
-	var gotShield, gotHalo, gotRealIP, gotXFF, gotEdge string
+	var gotShield, gotHalo, gotHaloJWT, gotHaloEmail, gotHaloRoles, gotHaloCSRF, gotRealIP, gotXFF, gotEdge string
+	var middlewareSawCSRF string
 	origin := newTestOrigin(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotShield = r.Header.Get("X-Flaron-Shield-Status")
 		gotHalo = r.Header.Get("X-Halo-User")
+		gotHaloJWT = r.Header.Get("X-Halo-JWT")
+		gotHaloEmail = r.Header.Get("X-Halo-Email")
+		gotHaloRoles = r.Header.Get("X-Halo-Roles")
+		gotHaloCSRF = r.Header.Get("X-Halo-CSRF")
 		gotRealIP = r.Header.Get("X-Real-Ip")
 		gotXFF = r.Header.Get("X-Forwarded-For")
 		gotEdge = r.Header.Get("X-Edge-Location")
@@ -103,21 +108,39 @@ func TestSecurity_ConnectionHeaderCannotStripAuthoritativeHeaders(t *testing.T) 
 
 	// Simulate ingress scrub -> authoritative middleware stamps -> proxy.
 	handler := ScrubIngressHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Client-forged headers must already be scrubbed before middleware runs.
-		if r.Header.Get("X-Halo-User") != "" || r.Header.Get("X-Real-Ip") != "" || r.Header.Get("X-Forwarded-For") != "" {
-			t.Errorf("untrusted ingress headers survived ScrubIngressHeaders: %v", r.Header)
+		// Client-forged headers (including every X-Halo-* identity variant) must already be scrubbed before middleware runs.
+		for _, hdr := range []string{
+			"X-Halo-User", "X-Halo-User-ID", "X-Halo-JWT", "X-Halo-Email",
+			"X-Halo-Roles", "X-Halo-Groups", "X-Halo-Realm",
+			"X-Real-Ip", "X-Forwarded-For",
+		} {
+			if r.Header.Get(hdr) != "" {
+				t.Errorf("untrusted ingress header %s survived ScrubIngressHeaders: %v", hdr, r.Header)
+			}
 		}
+		// X-Halo-CSRF must pass through ingress scrub so Halo AJAX endpoints can verify it,
+		// and must still be stripped before reaching the origin!
+		middlewareSawCSRF = r.Header.Get("X-Halo-CSRF")
 		// Simulate Flaron middlewares stamping authoritative headers.
 		r.Header.Set("X-Flaron-Shield-Status", "passed")
 		r.Header.Set("X-Halo-User", "alice")
+		r.Header.Set("X-Halo-JWT", "eyJhbGciOiJFUzI1NiJ9.auth.sig")
+		r.Header.Set("X-Halo-Email", "alice@example.com")
 		srv.HTTPSHandler().ServeHTTP(w, r)
 	}))
 
 	req := httptest.NewRequest(http.MethodGet, "https://app.example.com/data", nil)
 	req.Host = "app.example.com"
 	req.RemoteAddr = "198.51.100.77:54321"
-	req.Header.Set("Connection", "keep-alive, X-Flaron-Shield-Status, X-Halo-User, X-Real-Ip, X-Edge-Location")
+	req.Header.Set("Connection", "keep-alive, X-Flaron-Shield-Status, X-Halo-User, X-Halo-JWT, X-Halo-Email, X-Real-Ip, X-Edge-Location")
 	req.Header.Set("X-Halo-User", "forged-admin")
+	req.Header.Set("X-Halo-User-ID", "usr_forged")
+	req.Header.Set("X-Halo-JWT", "eyJmb3JnZWQiOnRydWV9.forged.sig")
+	req.Header.Set("X-Halo-Email", "forged@example.com")
+	req.Header.Set("X-Halo-Roles", "superadmin")
+	req.Header.Set("X-Halo-Groups", "wheel")
+	req.Header.Set("X-Halo-Realm", "default")
+	req.Header.Set("X-Halo-CSRF", "client-csrf-token")
 	req.Header.Set("X-Real-Ip", "1.1.1.1")
 	req.Header.Set("X-Forwarded-For", "2.2.2.2")
 	rec := httptest.NewRecorder()
@@ -126,11 +149,26 @@ func TestSecurity_ConnectionHeaderCannotStripAuthoritativeHeaders(t *testing.T) 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rec.Code)
 	}
+	if middlewareSawCSRF != "client-csrf-token" {
+		t.Errorf("middlewareSawCSRF = %q, want client-csrf-token", middlewareSawCSRF)
+	}
+	if gotHaloCSRF != "" {
+		t.Errorf("X-Halo-CSRF leaked to origin: %q", gotHaloCSRF)
+	}
 	if gotShield != "passed" {
 		t.Errorf("X-Flaron-Shield-Status = %q, want passed", gotShield)
 	}
 	if gotHalo != "alice" {
 		t.Errorf("X-Halo-User = %q, want alice", gotHalo)
+	}
+	if gotHaloJWT != "eyJhbGciOiJFUzI1NiJ9.auth.sig" {
+		t.Errorf("X-Halo-JWT = %q, want authoritative token", gotHaloJWT)
+	}
+	if gotHaloEmail != "alice@example.com" {
+		t.Errorf("X-Halo-Email = %q, want authoritative alice@example.com", gotHaloEmail)
+	}
+	if gotHaloRoles != "" {
+		t.Errorf("forged X-Halo-Roles leaked to origin: %q", gotHaloRoles)
 	}
 	if gotRealIP != "198.51.100.77" {
 		t.Errorf("X-Real-Ip = %q, want 198.51.100.77", gotRealIP)

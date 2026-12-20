@@ -9,19 +9,131 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	myhttp "github.com/flaron-cdn/flaron/internal/httputil"
 )
 
 const (
 	defaultCookieName = "__Host-halo"
-	payloadParts      = 4 // domain|username|hash_derivative|issued_at
-	signedParts       = 2 // payload|signature
+	onionSessionName  = "halo_session"
+	onionCSRFName     = "halo_csrf"
+	mfaCookieName     = "__Host-halo-mfa"
+	onionMFACookie    = "halo_mfa"
+	waCookieName      = "__Host-halo-wa"
+	onionWACookie     = "halo_wa"
+
+	payloadParts   = 4 // v1: domain|username|hash_derivative|issued_at
+	payloadV2Parts = 8 // v2: v2|realm_id|host|user_id|session_epoch|amr_csv|issued_at|hash_deriv
+	signedParts    = 2 // payload.signature
+
+	pendingCookieTTL = 5 * time.Minute
 )
+
+// SessionClaimsV2 holds the verified fields extracted from a Halo AAA v2 session cookie.
+type SessionClaimsV2 struct {
+	RealmID        string
+	Host           string
+	UserID         string
+	SessionEpoch   uint64
+	AMR            []string
+	IssuedAt       time.Time
+	HashDerivative string
+}
 
 func cookieName(name string) string {
 	if name == "" {
 		return defaultCookieName
 	}
 	return name
+}
+
+// isOnionHTTPRequest reports whether the request entered via Flaron's loopback
+// Tor v3 .onion listener where TLS is terminated by the Tor rendezvous circuit
+// rather than HTTPS, requiring __Host- relaxation and Secure: false.
+func isOnionHTTPRequest(r *http.Request, cfg *pb.HaloConfig) bool {
+	if r == nil || r.TLS != nil {
+		return false
+	}
+	if !strings.EqualFold(r.Header.Get("X-Flaron-Tor"), "onion") {
+		return false
+	}
+	return cfg == nil || cfg.AllowOnionHttp
+}
+
+// hostMatchesCookieDomain reports whether host falls within the configured
+// cookieDomain scope (exact match or strict subdomain, rejecting empty labels).
+func hostMatchesCookieDomain(host, cookieDomain string) bool {
+	cdRaw := strings.TrimSpace(cookieDomain)
+	if cdRaw == "" || strings.Contains(cdRaw, "..") {
+		return false
+	}
+	cd := myhttp.NormalizeHost(strings.TrimPrefix(cdRaw, "."))
+	h := myhttp.NormalizeHost(host)
+	if h == "" || cd == "" {
+		return false
+	}
+	return h == cd || strings.HasSuffix(h, "."+cd)
+}
+
+// resolveCookieParams computes the effective cookie name, domain attribute, and
+// Secure flag for session/csrf/mfa/webauthn cookies across HTTPS, subdomain SSO,
+// and Tor .onion HTTP requests.
+func resolveCookieParams(r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm, kind string) (name, domain string, secure bool) {
+	onion := isOnionHTTPRequest(r, cfg)
+
+	switch kind {
+	case "csrf":
+		if onion {
+			return onionCSRFName, "", false
+		}
+		return csrfCookieName, "", true
+	case "mfa":
+		if onion {
+			return onionMFACookie, "", false
+		}
+		return mfaCookieName, "", true
+	case "webauthn":
+		if onion {
+			return onionWACookie, "", false
+		}
+		return waCookieName, "", true
+	default: // "session"
+		base := ""
+		if realm != nil && realm.CookieName != "" {
+			base = realm.CookieName
+		} else if cfg != nil && cfg.CookieName != "" {
+			base = cfg.CookieName
+		}
+		if base == "" {
+			base = defaultCookieName
+		}
+
+		if onion {
+			if strings.HasPrefix(base, "__Host-") {
+				if base == defaultCookieName {
+					return onionSessionName, "", false
+				}
+				return strings.TrimPrefix(base, "__Host-"), "", false
+			}
+			return base, "", false
+		}
+
+		var cookieDomain string
+		if realm != nil && strings.TrimSpace(realm.CookieDomain) != "" {
+			cookieDomain = strings.TrimSpace(realm.CookieDomain)
+		}
+		// RFC 6265bis forbids the Domain attribute on __Host- cookies; strip prefix
+		// when explicit cross-subdomain SSO cookie_domain is configured.
+		if cookieDomain != "" && strings.HasPrefix(base, "__Host-") {
+			if base == defaultCookieName {
+				base = onionSessionName
+			} else {
+				base = strings.TrimPrefix(base, "__Host-")
+			}
+		}
+		return base, cookieDomain, true
+	}
 }
 
 // hashDerivative computes HMAC-SHA256(signingKey, passwordHash) so the raw
@@ -32,7 +144,7 @@ func hashDerivative(signingKey, passwordHash []byte) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// signCookie creates a signed cookie value: base64(payload)|base64(hmac).
+// signCookie creates a legacy v1 signed cookie value: base64(payload).base64(hmac).
 func signCookie(domain, username string, passwordHash, signingKey []byte, issuedAt time.Time) string {
 	derivative := hashDerivative(signingKey, passwordHash)
 	payload := fmt.Sprintf("%s|%s|%s|%d", domain, username, derivative, issuedAt.Unix())
@@ -41,40 +153,15 @@ func signCookie(domain, username string, passwordHash, signingKey []byte, issued
 		base64.RawURLEncoding.EncodeToString(sig)
 }
 
-// validateCookie verifies the cookie signature and extracts the payload fields.
-// Returns domain, username, hash_derivative, issued_at or an error.
+// validateCookie verifies a legacy v1 cookie signature and extracts its payload fields.
 func validateCookie(value string, signingKey []byte) (domain, username, derivative string, issuedAt time.Time, err error) {
-	if len(signingKey) < 16 {
-		err = fmt.Errorf("invalid signing key length")
+	payloadBytes, err := verifySignedPayload(value, signingKey)
+	if err != nil {
 		return
 	}
-	parts := strings.SplitN(value, ".", signedParts)
-	if len(parts) != signedParts {
-		err = fmt.Errorf("malformed cookie: expected %d parts", signedParts)
-		return
-	}
-
-	payloadBytes, decErr := base64.RawURLEncoding.DecodeString(parts[0])
-	if decErr != nil {
-		err = fmt.Errorf("decode payload: %w", decErr)
-		return
-	}
-
-	sigBytes, decErr := base64.RawURLEncoding.DecodeString(parts[1])
-	if decErr != nil {
-		err = fmt.Errorf("decode signature: %w", decErr)
-		return
-	}
-
-	expected := computeMAC(signingKey, payloadBytes)
-	if !hmac.Equal(sigBytes, expected) {
-		err = fmt.Errorf("invalid signature")
-		return
-	}
-
 	fields := strings.SplitN(string(payloadBytes), "|", payloadParts)
-	if len(fields) != payloadParts {
-		err = fmt.Errorf("malformed payload: expected %d fields", payloadParts)
+	if len(fields) != payloadParts || fields[0] == "v2" {
+		err = fmt.Errorf("malformed v1 payload: expected %d fields", payloadParts)
 		return
 	}
 
@@ -91,6 +178,145 @@ func validateCookie(value string, signingKey []byte) (domain, username, derivati
 	return
 }
 
+// SignCookieV2 creates a Halo AAA v2 signed session cookie:
+// base64url("v2|realm_id|host|user_id|session_epoch|amr_csv|issued_at|hash_deriv").base64url(hmac).
+func SignCookieV2(claims SessionClaimsV2, passwordHash, signingKey []byte) string {
+	deriv := claims.HashDerivative
+	if deriv == "" {
+		deriv = hashDerivative(signingKey, passwordHash)
+	}
+	amrCSV := strings.Join(sanitizeAMR(claims.AMR), ",")
+	payload := fmt.Sprintf("v2|%s|%s|%s|%d|%s|%d|%s",
+		claims.RealmID,
+		claims.Host,
+		claims.UserID,
+		claims.SessionEpoch,
+		amrCSV,
+		claims.IssuedAt.Unix(),
+		deriv,
+	)
+	sig := computeMAC(signingKey, []byte(payload))
+	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." +
+		base64.RawURLEncoding.EncodeToString(sig)
+}
+
+// ValidateCookieV2 verifies a Halo AAA v2 session cookie and returns its claims.
+func ValidateCookieV2(value string, signingKey []byte) (SessionClaimsV2, error) {
+	payloadBytes, err := verifySignedPayload(value, signingKey)
+	if err != nil {
+		return SessionClaimsV2{}, err
+	}
+	fields := strings.Split(string(payloadBytes), "|")
+	if len(fields) != payloadV2Parts || fields[0] != "v2" {
+		return SessionClaimsV2{}, fmt.Errorf("malformed v2 cookie payload")
+	}
+	epoch, err := strconv.ParseUint(fields[4], 10, 64)
+	if err != nil {
+		return SessionClaimsV2{}, fmt.Errorf("parse session_epoch: %w", err)
+	}
+	ts, err := strconv.ParseInt(fields[6], 10, 64)
+	if err != nil {
+		return SessionClaimsV2{}, fmt.Errorf("parse issued_at: %w", err)
+	}
+	var amr []string
+	if fields[5] != "" {
+		for _, part := range strings.Split(fields[5], ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				amr = append(amr, p)
+			}
+		}
+	}
+	return SessionClaimsV2{
+		RealmID:        fields[1],
+		Host:           fields[2],
+		UserID:         fields[3],
+		SessionEpoch:   epoch,
+		AMR:            amr,
+		IssuedAt:       time.Unix(ts, 0),
+		HashDerivative: fields[7],
+	}, nil
+}
+
+func sanitizeAMR(amr []string) []string {
+	var out []string
+	seen := make(map[string]struct{}, len(amr))
+	for _, m := range amr {
+		v := strings.ToLower(strings.TrimSpace(m))
+		if v == "" || strings.ContainsAny(v, "|,") {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+func verifySignedPayload(value string, signingKey []byte) ([]byte, error) {
+	if len(signingKey) < 16 {
+		return nil, fmt.Errorf("invalid signing key length")
+	}
+	parts := strings.SplitN(value, ".", signedParts)
+	if len(parts) != signedParts {
+		return nil, fmt.Errorf("malformed cookie: expected %d parts", signedParts)
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, fmt.Errorf("decode payload: %w", err)
+	}
+	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, fmt.Errorf("decode signature: %w", err)
+	}
+	expected := computeMAC(signingKey, payloadBytes)
+	if !hmac.Equal(sigBytes, expected) {
+		return nil, fmt.Errorf("invalid signature")
+	}
+	return payloadBytes, nil
+}
+
+// SignPendingCookie signs a short-lived opaque state payload (used for stateless
+// cross-edge MFA pending sessions and WebAuthn challenges).
+func SignPendingCookie(purpose string, data, signingKey []byte, issuedAt time.Time, ttl time.Duration) string {
+	if ttl <= 0 {
+		ttl = pendingCookieTTL
+	}
+	exp := issuedAt.Add(ttl).Unix()
+	payload := fmt.Sprintf("p1|%s|%d|%s", purpose, exp, base64.RawURLEncoding.EncodeToString(data))
+	sig := computeMAC(signingKey, []byte(payload))
+	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." +
+		base64.RawURLEncoding.EncodeToString(sig)
+}
+
+// ValidatePendingCookie verifies signature, purpose, and expiry of a pending state cookie.
+func ValidatePendingCookie(expectedPurpose, value string, signingKey []byte, now time.Time) ([]byte, error) {
+	payloadBytes, err := verifySignedPayload(value, signingKey)
+	if err != nil {
+		return nil, err
+	}
+	fields := strings.SplitN(string(payloadBytes), "|", 4)
+	if len(fields) != 4 || fields[0] != "p1" {
+		return nil, fmt.Errorf("malformed pending cookie")
+	}
+	if fields[1] != expectedPurpose {
+		return nil, fmt.Errorf("pending cookie purpose mismatch")
+	}
+	exp, err := strconv.ParseInt(fields[2], 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("parse pending cookie expiry: %w", err)
+	}
+	if now.Unix() > exp {
+		return nil, fmt.Errorf("pending cookie expired")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(fields[3])
+	if err != nil {
+		return nil, fmt.Errorf("decode pending cookie data: %w", err)
+	}
+	return raw, nil
+}
+
 func computeMAC(key, data []byte) []byte {
 	mac := hmac.New(sha256.New, key)
 	mac.Write(data)
@@ -105,6 +331,133 @@ func setHaloCookie(w http.ResponseWriter, name, value string, maxAge int) {
 		MaxAge:   maxAge,
 		HttpOnly: true,
 		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// SetSessionCookie writes the Halo session cookie honoring HTTPS __Host-, cross-subdomain
+// cookie_domain SSO, and automatic .onion HTTP relaxation.
+func SetSessionCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm, value string, maxAge int) {
+	name, domain, secure := resolveCookieParams(r, cfg, realm, "session")
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		Domain:   domain,
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// ClearSessionCookie expires the active Halo session cookie.
+func ClearSessionCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm) {
+	SetSessionCookie(w, r, cfg, realm, "", -1)
+}
+
+// SetCSRFCookie writes the double-submit CSRF cookie honoring .onion HTTP relaxation.
+func SetCSRFCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, value string, maxAge int) {
+	name, _, secure := resolveCookieParams(r, cfg, nil, "csrf")
+	sameSite := http.SameSiteStrictMode
+	if !secure {
+		sameSite = http.SameSiteLaxMode
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: sameSite,
+	})
+}
+
+// ReadCSRFCookie reads the active CSRF cookie for the request.
+func ReadCSRFCookie(r *http.Request, cfg *pb.HaloConfig) (string, error) {
+	name, _, _ := resolveCookieParams(r, cfg, nil, "csrf")
+	c, err := r.Cookie(name)
+	if err != nil {
+		return "", err
+	}
+	return c.Value, nil
+}
+
+// SetMFAPendingCookie writes a signed 5-minute MFA pending cookie.
+func SetMFAPendingCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, data, signingKey []byte, now time.Time) {
+	name, _, secure := resolveCookieParams(r, cfg, nil, "mfa")
+	val := SignPendingCookie("mfa", data, signingKey, now, pendingCookieTTL)
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    val,
+		Path:     "/",
+		MaxAge:   int(pendingCookieTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// ReadMFAPendingCookie reads and validates the signed MFA pending cookie.
+func ReadMFAPendingCookie(r *http.Request, cfg *pb.HaloConfig, signingKey []byte, now time.Time) ([]byte, error) {
+	name, _, _ := resolveCookieParams(r, cfg, nil, "mfa")
+	c, err := r.Cookie(name)
+	if err != nil {
+		return nil, err
+	}
+	return ValidatePendingCookie("mfa", c.Value, signingKey, now)
+}
+
+// ClearMFAPendingCookie expires the MFA pending cookie.
+func ClearMFAPendingCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig) {
+	name, _, secure := resolveCookieParams(r, cfg, nil, "mfa")
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// SetWebAuthnChallengeCookie writes a signed 5-minute WebAuthn challenge cookie.
+func SetWebAuthnChallengeCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, data, signingKey []byte, now time.Time) {
+	name, _, secure := resolveCookieParams(r, cfg, nil, "webauthn")
+	val := SignPendingCookie("webauthn", data, signingKey, now, pendingCookieTTL)
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    val,
+		Path:     "/",
+		MaxAge:   int(pendingCookieTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// ReadWebAuthnChallengeCookie reads and validates the signed WebAuthn challenge cookie.
+func ReadWebAuthnChallengeCookie(r *http.Request, cfg *pb.HaloConfig, signingKey []byte, now time.Time) ([]byte, error) {
+	name, _, _ := resolveCookieParams(r, cfg, nil, "webauthn")
+	c, err := r.Cookie(name)
+	if err != nil {
+		return nil, err
+	}
+	return ValidatePendingCookie("webauthn", c.Value, signingKey, now)
+}
+
+// ClearWebAuthnChallengeCookie expires the WebAuthn challenge cookie.
+func ClearWebAuthnChallengeCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig) {
+	name, _, secure := resolveCookieParams(r, cfg, nil, "webauthn")
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 	})
 }
