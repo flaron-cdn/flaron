@@ -428,7 +428,7 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 		// Overrides generic per-IP rate limiting so shared exit IPs and loopback
 		// .onion visitors are governed cleanly by the Tor cap instead of stacking.
 		skipGenericRL := false
-		if isTor && !class.ExemptRateLimit && cfg.TorRateLimitRPM > 0 && !(isTorExit && torPolicy == TorPolicyBlock) {
+		if isTor && !class.ExemptRateLimit && cfg.TorRateLimitRPM > 0 && (!isTorExit || torPolicy != TorPolicyBlock) {
 			skipGenericRL = true
 			torKey := clientIP
 			rlReason := "tor_exit_rpm"

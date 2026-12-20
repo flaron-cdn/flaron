@@ -464,7 +464,7 @@ func (h *Handler) resolveCNAMEChain(
 		}
 
 		// If target is itself a CNAME, continue chasing.
-		if !(tOwner == "@" && (qtype == dns.TypeNS || qtype == dns.TypeSOA)) {
+		if tOwner != "@" || (qtype != dns.TypeNS && qtype != dns.TypeSOA) {
 			if nextCNAMEs := h.store.GetDNSRecords(targetZoneClean, tOwner, pb.DNSRecordType_CNAME); len(nextCNAMEs) > 0 {
 				curOwnerFQDN = targetFQDN
 				curCNAME = nextCNAMEs[0]

@@ -92,7 +92,7 @@ func buildSVCBOrHTTPSRR(rrName string, ttl uint32, rrtype uint16, r *pb.DNSRecor
 			vTrim := strings.TrimSpace(svcb.Params[k])
 			if vTrim == "" {
 				fmt.Fprintf(&b, " %s", kTrim)
-			} else if strings.ContainsAny(vTrim, " \t\"") && !(strings.HasPrefix(vTrim, `"`) && strings.HasSuffix(vTrim, `"`)) {
+			} else if strings.ContainsAny(vTrim, " \t\"") && (!strings.HasPrefix(vTrim, `"`) || !strings.HasSuffix(vTrim, `"`)) {
 				fmt.Fprintf(&b, " %s=%q", kTrim, vTrim)
 			} else {
 				fmt.Fprintf(&b, " %s=%s", kTrim, vTrim)

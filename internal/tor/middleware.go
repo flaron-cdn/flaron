@@ -519,7 +519,7 @@ func isValidSubdomainPrefix(sub string) bool {
 	}
 	for i := 0; i < len(sub); i++ {
 		c := sub[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '.' {
 			return false
 		}
 	}
