@@ -32,7 +32,7 @@ const (
 	HeaderFlaronTor     = "X-Flaron-Tor"
 	HeaderOnionLocation = "Onion-Location"
 
-	onionHTTPShimPath   = "/.flaron/onion-http-shim.js"
+	onionHTTPShimPath   = "/.edge/onion-shim.js"
 	maxRewriteBodyBytes = 4 << 20 // 4 MiB safety cap for optional body rewriting
 )
 

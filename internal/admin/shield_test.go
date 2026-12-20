@@ -56,7 +56,7 @@ func TestShieldConfig_CRUD_AndPreservation(t *testing.T) {
 			"contact_url": "https://example.com/contact",
 			"login_url": "/login",
 			"login_label": "Sign in",
-			"logo_url": "/_edge/shield/assets/logo.svg",
+			"logo_url": "/.edge/assets/logo.svg",
 			"custom_css": ":root { --accent: #2563eb; }"
 		},
 		"auth": {

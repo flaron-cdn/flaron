@@ -51,8 +51,8 @@ func TestStore_ShieldAndCachePolicy_SnapshotRestore(t *testing.T) {
 				ContactUrl:       "mailto:admin@example.com",
 				LoginUrl:         "/login",
 				LoginLabel:       "Sign in",
-				LogoUrl:          "/_edge/shield/assets/brand.svg",
-				DoneLogoUrl:      "/_edge/shield/assets/brand-done.webp",
+				LogoUrl:          "/.edge/assets/brand.svg",
+				DoneLogoUrl:      "/.edge/assets/brand-done.webp",
 				CustomCss:        ":root { --accent: #2563eb; }",
 				Assets: map[string]*pb.ShieldAsset{
 					"brand.svg": {
@@ -116,7 +116,7 @@ func TestStore_ShieldAndCachePolicy_SnapshotRestore(t *testing.T) {
 			CacheUnauthJson:             true,
 			DefaultUnauthTtlSeconds:     45,
 			StaleWhileRevalidateSeconds: 90,
-			BypassPathPrefixes:          []string{"/_edge/", "/auth/"},
+			BypassPathPrefixes:          []string{"/.edge/", "/auth/"},
 			PathRules: []*pb.CachePathRule{
 				{PathPrefix: "/post/", TtlSeconds: 60},
 				{PathPrefix: "/api/user", Bypass: true},

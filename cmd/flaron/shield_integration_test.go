@@ -130,7 +130,7 @@ func TestEdgePipelineShieldCacheAndProxyIntegration(t *testing.T) {
 				RateLimitMessage: "Heavy unauthenticated load. Sign in for unlimited access.",
 				LoginUrl:         "/login",
 				LoginLabel:       "Sign In",
-				LogoUrl:          "/_edge/shield/assets/custom-logo.svg",
+				LogoUrl:          "/.edge/assets/custom-logo.svg",
 				Assets: map[string]*pb.ShieldAsset{
 					"custom-logo.svg": {
 						ContentType: "image/svg+xml",
@@ -267,7 +267,7 @@ func TestEdgePipelineShieldCacheAndProxyIntegration(t *testing.T) {
 		t.Fatalf("expected custom theme title in challenge HTML, got: %s", rec.Body.String())
 	}
 
-	// 2. Solve PoW via /_edge/shield/make-challenge -> /_edge/shield/verify -> get clearance cookie.
+	// 2. Solve PoW via /.edge/challenge -> /.edge/verify-challenge -> get clearance cookie.
 	reqMake := httptest.NewRequest("POST", "https://"+testDomain+shield.EndpointMakeChallenge, nil)
 	reqMake.Header.Set("User-Agent", "Mozilla/5.0 Chrome/125.0")
 	reqMake.RemoteAddr = "198.51.100.2:1234"
@@ -354,7 +354,7 @@ func TestEdgePipelineShieldCacheAndProxyIntegration(t *testing.T) {
 		t.Fatalf("expected themed 429 HTML with custom title and login link, got: %s", rec.Body.String())
 	}
 
-	// 6. Declarative POST /_edge/verify-session -> __Host-flaron-auth bypasses exhausted rate limit & PoW AND bypasses cache!
+	// 6. Declarative POST /.edge/verify-session -> __Host-flaron-auth bypasses exhausted rate limit & PoW AND bypasses cache!
 	reqSess := httptest.NewRequest("POST", "https://"+testDomain+shield.EndpointVerifySession, strings.NewReader(`{"token":"`+validToken+`"}`))
 	reqSess.Header.Set("Origin", "https://"+testDomain)
 	reqSess.RemoteAddr = "203.0.113.30:1234"

@@ -62,6 +62,15 @@ enum EntryType {
   SOVEREIGNTY_GROUP_DELETE = 50;
   ONION_SERVICE_UPSERT = 51;
   ONION_SERVICE_DELETE = 52;
+  HALO_REALM_UPSERT = 53;
+  HALO_REALM_DELETE = 54;
+  HALO_USER_UPSERT = 55;
+  HALO_USER_DELETE = 56;
+  HALO_TOKEN_UPSERT = 57;
+  HALO_TOKEN_DELETE = 58;
+  HALO_EMAIL_PROVIDER_UPSERT = 59;
+  HALO_EMAIL_PROVIDER_DELETE = 60;
+  SHIELD_PP_ISSUER_UPSERT = 61;
 }
 
 message RaftLogEntry {
@@ -198,6 +207,13 @@ message HaloUser {
   bytes password_hash = 2; // bcrypt
 }
 
+message HaloPathRule {
+  string path_prefix = 1;
+  repeated string methods = 2;
+  repeated string required_roles = 3;
+  bool require_mfa = 4;
+}
+
 message HaloConfig {
   bool enabled = 1;
   repeated HaloUser users = 2;
@@ -205,6 +221,189 @@ message HaloConfig {
   string cookie_name = 4;
   bytes cookie_signing_key = 5;
   int32 session_ttl_days = 6;
+  string realm_id = 7;
+  string mode = 8; // "gate" | "passthrough"
+  bool expose_root_routes = 9;
+  string login_path = 10;
+  string logout_path = 11;
+  string register_path = 12;
+  string account_path = 13;
+  repeated HaloPathRule protected_rules = 14;
+  bool allow_onion_http = 15;
+}
+
+// --- Halo AAA (Identity & Access Realms, Users, Tokens, Email Providers) ---
+
+message HaloEmailProvider {
+  string id = 1;
+  string name = 2;
+  string provider_type = 3; // "ses" | "mailgun" | "resend" | "custom"
+  string from_address = 4;
+  string from_name = 5;
+  string reply_to = 6;
+  string api_key = 7;
+  string aws_access_key_id = 8;
+  string aws_secret_access_key = 9;
+  string aws_region = 10;
+  string mailgun_domain = 11;
+  string mailgun_base_url = 12;
+  string custom_url = 13;
+  map<string, string> custom_headers = 14;
+  string custom_body_template = 15;
+  int64 created_at_unix = 16;
+  int64 updated_at_unix = 17;
+}
+
+message HaloSigningKey {
+  string kid = 1;
+  string algorithm = 2; // "ES256" | "EdDSA"
+  bytes private_key_der = 3;
+  string public_jwk_json = 4;
+  int64 created_at_unix = 5;
+  int64 retire_at_unix = 6;
+  bool primary = 7;
+}
+
+message HaloProfileFieldPolicy {
+  string field_name = 1;
+  string requirement = 2; // "hidden" | "optional" | "required"
+  bool user_editable = 3;
+  bool include_in_jwt = 4;
+}
+
+message HaloCustomFieldDef {
+  string key = 1;
+  string label = 2;
+  string field_type = 3; // "text" | "email" | "tel" | "url" | "select" | "boolean"
+  repeated string options = 4;
+  string requirement = 5;
+  bool user_editable = 6;
+  bool include_in_jwt = 7;
+}
+
+message HaloAuthPolicy {
+  string registration_mode = 1; // "closed" | "invite_only" | "open"
+  string email_mode = 2;        // "required_verified" | "required_unverified" | "optional" | "none"
+  repeated string allowed_login_methods = 3; // "password", "passkey", "magic_link", "totp"
+  string mfa_policy = 4;        // "off" | "optional" | "required"
+  bool check_breached_passwords = 5;
+  bool require_form_gate = 6;
+  int32 pow_difficulty = 7;
+  int32 reset_token_ttl_minutes = 8;
+  int32 invite_token_ttl_hours = 9;
+  int32 magic_token_ttl_minutes = 10;
+  int32 verify_token_ttl_hours = 11;
+  repeated HaloProfileFieldPolicy field_policies = 12;
+  repeated HaloCustomFieldDef custom_fields = 13;
+}
+
+message HaloThemeConfig {
+  string brand_name = 1;
+  string logo_url = 2;
+  string accent_color = 3;
+  string color_mode = 4; // "dark" | "light" | "auto"
+  string custom_css = 5;
+  map<string, string> page_templates = 6;
+  map<string, string> email_templates = 7;
+  map<string, string> email_subjects = 8;
+  map<string, ShieldAsset> assets = 9;
+  string support_url = 10;
+  string privacy_url = 11;
+  string terms_url = 12;
+}
+
+message HaloRealm {
+  string id = 1;
+  string display_name = 2;
+  string rp_id = 3;
+  string rp_name = 4;
+  string cookie_domain = 5;
+  string cookie_name = 6;
+  bytes cookie_signing_key = 7;
+  int32 session_ttl_days = 8;
+  string jwt_algorithm = 9;
+  int32 jwt_ttl_seconds = 10;
+  string jwt_header_name = 11;
+  string jwt_issuer = 12;
+  string jwt_audience = 13;
+  repeated HaloSigningKey signing_keys = 14;
+  string email_provider_id = 15;
+  HaloAuthPolicy auth_policy = 16;
+  HaloThemeConfig theme = 17;
+  int64 created_at_unix = 18;
+  int64 updated_at_unix = 19;
+}
+
+message HaloAddress {
+  string formatted = 1;
+  string street_address = 2;
+  string locality = 3;
+  string region = 4;
+  string postal_code = 5;
+  string country = 6;
+}
+
+message HaloTOTPConfig {
+  bytes secret = 1;
+  bool enabled = 2;
+  int64 last_used_step = 3;
+  repeated bytes recovery_code_hashes = 4;
+}
+
+message HaloPasskeyCredential {
+  string id = 1;
+  string name = 2;
+  bytes raw_id = 3;
+  bytes public_key = 4;
+  string attestation_type = 5;
+  bytes aaguid = 6;
+  uint32 sign_count = 7;
+  bool backup_eligible = 8;
+  bool backup_state = 9;
+  repeated string transports = 10;
+  int64 created_at_unix = 11;
+  int64 last_used_at_unix = 12;
+}
+
+message HaloUserRecord {
+  string id = 1;
+  string realm_id = 2;
+  string username = 3;
+  string email = 4;
+  bool email_verified = 5;
+  string pending_email = 6;
+  string display_name = 7;
+  string given_name = 8;
+  string family_name = 9;
+  string phone_number = 10;
+  HaloAddress address = 11;
+  string locale = 12;
+  string timezone = 13;
+  map<string, string> custom_fields = 14;
+  bytes password_hash = 15;
+  bool password_disabled = 16;
+  repeated string enabled_login_methods = 17;
+  bool disabled = 18;
+  repeated string roles = 19;
+  repeated string groups = 20;
+  uint64 session_epoch = 21;
+  HaloTOTPConfig totp = 22;
+  repeated HaloPasskeyCredential passkeys = 23;
+  int64 created_at_unix = 24;
+  int64 updated_at_unix = 25;
+  int64 last_login_at_unix = 26;
+}
+
+message HaloTokenRecord {
+  string realm_id = 1;
+  string token_hash = 2;
+  string purpose = 3; // "reset" | "verify" | "invite" | "magic_link" | "email_change" | "mfa_challenge"
+  string user_id = 4;
+  string email = 5;
+  repeated string roles = 6;
+  repeated string groups = 7;
+  int64 expires_at_unix = 8;
+  int64 created_at_unix = 9;
 }
 
 // --- Shield (general-purpose bot protection, declarative auth verification, rate limiting, PoW) ---
@@ -247,6 +446,58 @@ message ShieldConfig {
   bool tor_rfp_tolerance = 26;    // Tolerate Tor Browser ResistFingerprinting (RFP) headless signals
   int32 tor_pow_difficulty = 27;  // Optional PoW difficulty override for Tor exit visitors (0 = default)
   int32 tor_rate_limit_rpm = 28;  // Optional per-minute rate limit for Tor exit visitors (0 = default)
+
+  // Shield v2: delivery modes, Privacy Pass (RFC 9576/9578/9474), behavioural signals, and Form-Gate widget
+  string challenge_mode = 29; // "interstitial" | "passive" | "off" (empty = "interstitial")
+  ShieldPrivacyPassConfig privacy_pass = 30;
+  ShieldBehaviouralConfig behavioural = 31;
+  ShieldFormGateConfig form_gate = 32;
+}
+
+message ShieldPrivacyPassConfig {
+  bool enabled = 1;
+  bool self_issuer_enabled = 2;
+  int32 batch_size = 3;
+  repeated string external_issuer_urls = 4;
+}
+
+message ShieldBehaviouralConfig {
+  bool enabled = 1;
+  bool honeypot_enabled = 2;
+  bool timing_enabled = 3;
+  int32 min_form_dwell_ms = 4;
+  int32 entropy_threshold = 5;
+  bool tor_safe_mode = 6;
+}
+
+message ShieldFormGateConfig {
+  bool enabled = 1;
+  string default_mode = 2; // "invisible" | "managed" | "interactive"
+  string site_key = 3;
+  string secret_key = 4;
+  repeated string protected_post_paths = 5;
+  int32 token_ttl_seconds = 6;
+}
+
+message ShieldPPKey {
+  string key_id = 1;
+  bytes rsa_private_key_der = 2;
+  bytes rsa_public_key_der = 3;
+  bytes token_key_id = 4;
+  int64 created_at_unix = 5;
+  int64 retire_at_unix = 6;
+  bool primary = 7;
+}
+
+message ShieldPrivacyPassIssuer {
+  string key_id = 1;
+  bytes rsa_private_key_der = 2;
+  bytes rsa_public_key_der = 3;
+  bytes token_key_id = 4;
+  int64 created_at_unix = 5;
+  int64 retire_at_unix = 6;
+  bool primary = 7;
+  repeated ShieldPPKey retiring_keys = 8;
 }
 
 message ShieldThemeConfig {
@@ -1179,4 +1430,9 @@ message Snapshot {
   map<string, DNSToken> dns_tokens = 29;
   map<string, SovereigntyPolicyGroup> sovereignty_groups = 30;
   map<string, OnionServiceConfig> onion_services = 31;
+  map<string, HaloRealm> halo_realms = 32;
+  map<string, HaloUserRecord> halo_users = 33;
+  map<string, HaloTokenRecord> halo_tokens = 34;
+  map<string, HaloEmailProvider> halo_email_providers = 35;
+  ShieldPrivacyPassIssuer shield_pp_issuer = 36;
 }

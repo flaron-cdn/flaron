@@ -105,7 +105,7 @@ func TestHeadlessActions_DropAndBumpPoW_AndCookieBinding(t *testing.T) {
 	}))))
 
 	// 1. Make challenge with ASN AS64500.
-	mkReq := httptest.NewRequest(http.MethodPost, "https://example.com/_edge/shield/make-challenge", nil)
+	mkReq := httptest.NewRequest(http.MethodPost, "https://example.com/.edge/challenge", nil)
 	mkReq.Host = "example.com"
 	mkReq.RemoteAddr = "198.51.100.10:1234"
 	mkReq.Header.Set("User-Agent", "Mozilla/5.0 Chrome/128.0.0.0 Safari/537.36")
@@ -133,7 +133,7 @@ func TestHeadlessActions_DropAndBumpPoW_AndCookieBinding(t *testing.T) {
 			SolveMs:       120,
 		},
 	})
-	vReq := httptest.NewRequest(http.MethodPost, "https://example.com/_edge/shield/verify", bytes.NewReader(verifyBody))
+	vReq := httptest.NewRequest(http.MethodPost, "https://example.com/.edge/verify-challenge", bytes.NewReader(verifyBody))
 	vReq.Host = "example.com"
 	vReq.RemoteAddr = "198.51.100.10:1234"
 	vReq.Header.Set("User-Agent", "Mozilla/5.0 Chrome/128.0.0.0 Safari/537.36")
@@ -168,7 +168,7 @@ func TestHeadlessActions_DropAndBumpPoW_AndCookieBinding(t *testing.T) {
 		ChallengeToken: p2.ChallengeToken,
 		Signals:        &ClientPoWSignals{Webdriver: true, WebGLRenderer: "llvmpipe", SolveMs: 80},
 	})
-	vReq2 := httptest.NewRequest(http.MethodPost, "https://example.com/_edge/shield/verify", bytes.NewReader(vBody2))
+	vReq2 := httptest.NewRequest(http.MethodPost, "https://example.com/.edge/verify-challenge", bytes.NewReader(vBody2))
 	vReq2.Host = "example.com"
 	vReq2.RemoteAddr = "198.51.100.10:1234"
 	vReq2.Header.Set("User-Agent", "Mozilla/5.0 Chrome/128.0.0.0 Safari/537.36")
@@ -193,7 +193,7 @@ func TestHeadlessActions_DropAndBumpPoW_AndCookieBinding(t *testing.T) {
 		ChallengeToken: retryResp.RetryChallenge.ChallengeToken,
 		Signals:        &ClientPoWSignals{Webdriver: true, WebGLRenderer: "llvmpipe", SolveMs: 220},
 	})
-	vReq3 := httptest.NewRequest(http.MethodPost, "https://example.com/_edge/shield/verify", bytes.NewReader(vBody3))
+	vReq3 := httptest.NewRequest(http.MethodPost, "https://example.com/.edge/verify-challenge", bytes.NewReader(vBody3))
 	vReq3.Host = "example.com"
 	vReq3.RemoteAddr = "198.51.100.10:1234"
 	vReq3.Header.Set("User-Agent", "Mozilla/5.0 Chrome/128.0.0.0 Safari/537.36")

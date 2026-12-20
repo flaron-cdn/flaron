@@ -1130,8 +1130,8 @@ proxy_domains:
           contact_url: "mailto:admin@example.com"
           login_url: "/login"
           login_label: "Sign in"
-          logo_url: "/_edge/shield/assets/logo.svg"
-          done_logo_url: "/_edge/shield/assets/done.webp"
+          logo_url: "/.edge/assets/logo.svg"
+          done_logo_url: "/.edge/assets/done.webp"
           custom_css: ".card { border-color: #09f; }"
           assets:
             logo.svg:
@@ -1195,7 +1195,7 @@ proxy_domains:
         cache_unauth_json: true
         default_unauth_ttl_seconds: 30
         stale_while_revalidate_seconds: 60
-        bypass_path_prefixes: ["/_edge/", "/auth/"]
+        bypass_path_prefixes: ["/.edge/", "/auth/"]
         path_rules:
           - path_prefix: /api/feed
             ttl_seconds: 15
@@ -1251,7 +1251,7 @@ proxy_domains:
 	if sh == nil || !sh.Enabled || sh.Mode != "enforce" {
 		t.Fatalf("shield = %+v, want enabled enforce", sh)
 	}
-	if sh.Theme == nil || sh.Theme.LogoUrl != "/_edge/shield/assets/logo.svg" || sh.Theme.LoginUrl != "/login" {
+	if sh.Theme == nil || sh.Theme.LogoUrl != "/.edge/assets/logo.svg" || sh.Theme.LoginUrl != "/login" {
 		t.Fatalf("shield.theme = %+v", sh.Theme)
 	}
 	logoAsset := sh.Theme.Assets["logo.svg"]

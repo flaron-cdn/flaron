@@ -184,7 +184,7 @@ func TestSignalSinkReplaces403HeuristicAndBoundsTopK(t *testing.T) {
 		})
 		w.WriteHeader(http.StatusOK)
 	}))
-	reqShield := httptest.NewRequest(http.MethodPost, "https://example.com/_edge/shield/verify", nil)
+	reqShield := httptest.NewRequest(http.MethodPost, "https://example.com/.edge/verify-challenge", nil)
 	reqShield.Host = "example.com"
 	reqShield.RemoteAddr = "203.0.113.5:443"
 	shieldHandler.ServeHTTP(httptest.NewRecorder(), reqShield)

@@ -52,13 +52,13 @@ func TestServeAssetStrictDomainScoping(t *testing.T) {
 		wantCT string
 		hasCSP bool
 	}{
-		{"/_edge/shield/assets/theme.css", "text/css", false},
-		{"/_edge/shield/assets/logo.svg", "image/svg+xml", true},
-		{"/_edge/shield/assets/done.webp", "image/webp", false},
-		{"/_edge/shield/assets/font.woff2", "font/woff2", false},
+		{"/.edge/assets/theme.css", "text/css", false},
+		{"/.edge/assets/logo.svg", "image/svg+xml", true},
+		{"/.edge/assets/done.webp", "image/webp", false},
+		{"/.edge/assets/font.woff2", "font/woff2", false},
 		{"logo.svg", "image/svg+xml", true},
 	} {
-		req := httptest.NewRequest(http.MethodGet, "/_edge/shield/assets/asset", nil)
+		req := httptest.NewRequest(http.MethodGet, "/.edge/assets/asset", nil)
 		rec := httptest.NewRecorder()
 		tm.ServeAsset(rec, req, domainATheme, tc.path)
 		if rec.Code != http.StatusOK {
@@ -80,10 +80,10 @@ func TestServeAssetStrictDomainScoping(t *testing.T) {
 
 	// Disallowed uploaded asset MIME types (HTML/JS/text) MUST be rejected with 404.
 	for _, disallowed := range []string{
-		"/_edge/shield/assets/evil.html",
-		"/_edge/shield/assets/evil.js",
-		"/_edge/shield/assets/sniffed",
-		"/_edge/shield/assets/inferred",
+		"/.edge/assets/evil.html",
+		"/.edge/assets/evil.js",
+		"/.edge/assets/sniffed",
+		"/.edge/assets/inferred",
 	} {
 		req := httptest.NewRequest(http.MethodGet, disallowed, nil)
 		rec := httptest.NewRecorder()
@@ -95,7 +95,7 @@ func TestServeAssetStrictDomainScoping(t *testing.T) {
 
 	// Domain B and nil-theme domains MUST get 404 when requesting Domain A's assets.
 	for _, otherTheme := range []*ThemeConfig{nil, domainBTheme} {
-		for _, path := range []string{"/_edge/shield/assets/theme.css", "/_edge/shield/assets/logo.svg", "/_edge/shield/assets/done.webp"} {
+		for _, path := range []string{"/.edge/assets/theme.css", "/.edge/assets/logo.svg", "/.edge/assets/done.webp"} {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
 			rec := httptest.NewRecorder()
 			tm.ServeAsset(rec, req, otherTheme, path)
@@ -107,7 +107,7 @@ func TestServeAssetStrictDomainScoping(t *testing.T) {
 
 	// Built-in neutral load.mjs is served regardless of theme.
 	for _, th := range []*ThemeConfig{nil, domainATheme, domainBTheme} {
-		req := httptest.NewRequest(http.MethodGet, "/_edge/shield/assets/load.mjs", nil)
+		req := httptest.NewRequest(http.MethodGet, "/.edge/assets/load.mjs", nil)
 		rec := httptest.NewRecorder()
 		tm.ServeAsset(rec, req, th, req.URL.Path)
 		if rec.Code != http.StatusOK {
@@ -120,13 +120,13 @@ func TestServeAssetStrictDomainScoping(t *testing.T) {
 
 	// Path traversal, test files, and empty names must return 404.
 	for _, bad := range []string{
-		"/_edge/shield/assets/load_test.mjs",
-		"/_edge/shield/assets/../templates/challenge.html",
-		"/_edge/shield/assets/sub/../logo.svg",
-		"/_edge/shield/assets/logo.svg\x00",
-		"/_edge/shield/assets/",
+		"/.edge/assets/load_test.mjs",
+		"/.edge/assets/../templates/challenge.html",
+		"/.edge/assets/sub/../logo.svg",
+		"/.edge/assets/logo.svg\x00",
+		"/.edge/assets/",
 	} {
-		req := httptest.NewRequest(http.MethodGet, "/_edge/shield/assets/bad", nil)
+		req := httptest.NewRequest(http.MethodGet, "/.edge/assets/bad", nil)
 		rec := httptest.NewRecorder()
 		tm.ServeAsset(rec, req, domainATheme, bad)
 		if rec.Code != http.StatusNotFound {
@@ -136,7 +136,7 @@ func TestServeAssetStrictDomainScoping(t *testing.T) {
 
 	// Non-GET/HEAD returns 405.
 	{
-		req := httptest.NewRequest(http.MethodPost, "/_edge/shield/assets/load.mjs", nil)
+		req := httptest.NewRequest(http.MethodPost, "/.edge/assets/load.mjs", nil)
 		rec := httptest.NewRecorder()
 		tm.ServeAsset(rec, req, domainATheme, req.URL.Path)
 		if rec.Code != http.StatusMethodNotAllowed {
@@ -167,13 +167,13 @@ func TestRenderChallengeNeutralAndCustomized(t *testing.T) {
 			`id="pow-hint"`,
 			`<noscript>`,
 			`trace-neutral-1`,
-			`src="/_edge/shield/assets/load.mjs"`,
+			`src="/.edge/assets/load.mjs"`,
 		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("neutral challenge.html missing %q", want)
 			}
 		}
-		if strings.Contains(body, `/_edge/shield/assets/theme.css`) {
+		if strings.Contains(body, `/.edge/assets/theme.css`) {
 			t.Errorf("neutral challenge.html should not link theme.css when not uploaded")
 		}
 		cfg := extractClientConfigFromHTML(t, body)
@@ -189,8 +189,8 @@ func TestRenderChallengeNeutralAndCustomized(t *testing.T) {
 			Subtitle:         "Hold tight while we verify your connection",
 			ChallengeMessage: "Running cryptographic check...",
 			ContactURL:       "mailto:ops@example.com",
-			LogoURL:          "/_edge/shield/assets/logo.svg",
-			DoneLogoURL:      "/_edge/shield/assets/done.webp",
+			LogoURL:          "/.edge/assets/logo.svg",
+			DoneLogoURL:      "/.edge/assets/done.webp",
 			CustomCSS:        ":root{--accent:#12b886}</style><script>alert(1)</script>",
 			Assets: map[string]AssetData{
 				"theme.css": {ContentType: "text/css", Data: []byte("body{}")},
@@ -216,9 +216,9 @@ func TestRenderChallengeNeutralAndCustomized(t *testing.T) {
 			`<title>Acme Gate</title>`,
 			`Hold tight while we verify your connection`,
 			`Running cryptographic check...`,
-			`href="/_edge/shield/assets/theme.css"`,
-			`src="/_edge/shield/assets/logo.svg"`,
-			`src="/_edge/shield/assets/done.webp"`,
+			`href="/.edge/assets/theme.css"`,
+			`src="/.edge/assets/logo.svg"`,
+			`src="/.edge/assets/done.webp"`,
 			`class="has-done-logo"`,
 			`mailto:ops@example.com`,
 		} {
@@ -312,7 +312,7 @@ func TestRenderCustomHTMLOverrides(t *testing.T) {
 	theme := &ThemeConfig{
 		Title:               "Custom Gate",
 		LoginURL:            "/signin",
-		CustomChallengeHTML: `<!DOCTYPE html><html><body><h1>{{ .Title }}</h1><p>{{ .TraceID }}</p><script type="module" src="/_edge/shield/assets/load.mjs"></script></body></html>`,
+		CustomChallengeHTML: `<!DOCTYPE html><html><body><h1>{{ .Title }}</h1><p>{{ .TraceID }}</p><script type="module" src="/.edge/assets/load.mjs"></script></body></html>`,
 		Custom429HTML:       `<!DOCTYPE html><html><body><h1>429 {{ .Title }}</h1><a href="{{ .LoginURL }}">Login</a></body></html>`,
 	}
 

@@ -48,38 +48,47 @@ type Store struct {
 	dnsTokens           map[string]*pb.DNSToken
 	sovereigntyGroups   map[string]*pb.SovereigntyPolicyGroup
 	onionServices       map[string]*pb.OnionServiceConfig
+	haloRealms          map[string]*pb.HaloRealm
+	haloUsers           map[string]*pb.HaloUserRecord  // keyed by "realm_id/user_id"
+	haloTokens          map[string]*pb.HaloTokenRecord // keyed by "realm_id/token_hash"
+	haloEmailProviders  map[string]*pb.HaloEmailProvider
+	shieldPPIssuer      *pb.ShieldPrivacyPassIssuer
 	raftIndex           uint64
 }
 
 func NewStore() *Store {
 	return &Store{
-		domains:           make(map[string]*pb.DomainConfig),
-		origins:           make(map[string]*pb.OriginServer),
-		dnsZones:          make(map[string]*pb.ZoneConfig),
-		dnsRecords:        make(map[string][]*pb.DNSRecord),
-		dnsZoneOwners:     make(map[string]map[string]struct{}),
-		dnsZoneENTs:       make(map[string]map[string]struct{}),
-		edgeNodes:         make(map[string]*pb.EdgeNode),
-		certMeta:          make(map[string]*pb.CertMetadata),
-		renewalLocks:      make(map[string]*pb.CertRenewalLock),
-		users:             make(map[string]*pb.User),
-		apiKeys:           make(map[string]*pb.APIKey),
-		nameserverGroups:  make(map[string]*pb.NameserverGroup),
-		auroraRuleSets:    make(map[string]*pb.AuroraRuleSet),
-		auroraMaps:        make(map[string]*pb.AuroraMapEntry),
-		flares:            make(map[string]*pb.FlareConfig),
-		domainSecrets:     make(map[string]map[string][]byte),
-		nebulaDeployments: make(map[string]*pb.NebulaDeployment),
-		nebulaRetention:   make(map[string]*pb.NebulaSiteRetention),
-		quasarBuckets:     make(map[string]*pb.BucketConfig),
-		allowedPeers:      make(map[string]*pb.AllowedPeer),
-		mitigations:       make(map[string]*pb.MitigationRule),
-		trustedOriginCAs:  make(map[string]*pb.TrustedOriginCA),
-		cometProfiles:     make(map[string]*pb.CometProfile),
-		dnsPools:          make(map[string]*pb.DNSPool),
-		dnsTokens:         make(map[string]*pb.DNSToken),
-		sovereigntyGroups: make(map[string]*pb.SovereigntyPolicyGroup),
-		onionServices:     make(map[string]*pb.OnionServiceConfig),
+		domains:            make(map[string]*pb.DomainConfig),
+		origins:            make(map[string]*pb.OriginServer),
+		dnsZones:           make(map[string]*pb.ZoneConfig),
+		dnsRecords:         make(map[string][]*pb.DNSRecord),
+		dnsZoneOwners:      make(map[string]map[string]struct{}),
+		dnsZoneENTs:        make(map[string]map[string]struct{}),
+		edgeNodes:          make(map[string]*pb.EdgeNode),
+		certMeta:           make(map[string]*pb.CertMetadata),
+		renewalLocks:       make(map[string]*pb.CertRenewalLock),
+		users:              make(map[string]*pb.User),
+		apiKeys:            make(map[string]*pb.APIKey),
+		nameserverGroups:   make(map[string]*pb.NameserverGroup),
+		auroraRuleSets:     make(map[string]*pb.AuroraRuleSet),
+		auroraMaps:         make(map[string]*pb.AuroraMapEntry),
+		flares:             make(map[string]*pb.FlareConfig),
+		domainSecrets:      make(map[string]map[string][]byte),
+		nebulaDeployments:  make(map[string]*pb.NebulaDeployment),
+		nebulaRetention:    make(map[string]*pb.NebulaSiteRetention),
+		quasarBuckets:      make(map[string]*pb.BucketConfig),
+		allowedPeers:       make(map[string]*pb.AllowedPeer),
+		mitigations:        make(map[string]*pb.MitigationRule),
+		trustedOriginCAs:   make(map[string]*pb.TrustedOriginCA),
+		cometProfiles:      make(map[string]*pb.CometProfile),
+		dnsPools:           make(map[string]*pb.DNSPool),
+		dnsTokens:          make(map[string]*pb.DNSToken),
+		sovereigntyGroups:  make(map[string]*pb.SovereigntyPolicyGroup),
+		onionServices:      make(map[string]*pb.OnionServiceConfig),
+		haloRealms:         make(map[string]*pb.HaloRealm),
+		haloUsers:          make(map[string]*pb.HaloUserRecord),
+		haloTokens:         make(map[string]*pb.HaloTokenRecord),
+		haloEmailProviders: make(map[string]*pb.HaloEmailProvider),
 	}
 }
 
@@ -1158,6 +1167,10 @@ func (s *Store) Snapshot() *pb.Snapshot {
 		DnsTokens:           make(map[string]*pb.DNSToken, len(s.dnsTokens)),
 		SovereigntyGroups:   make(map[string]*pb.SovereigntyPolicyGroup, len(s.sovereigntyGroups)),
 		OnionServices:       make(map[string]*pb.OnionServiceConfig, len(s.onionServices)),
+		HaloRealms:          make(map[string]*pb.HaloRealm, len(s.haloRealms)),
+		HaloUsers:           make(map[string]*pb.HaloUserRecord, len(s.haloUsers)),
+		HaloTokens:          make(map[string]*pb.HaloTokenRecord, len(s.haloTokens)),
+		HaloEmailProviders:  make(map[string]*pb.HaloEmailProvider, len(s.haloEmailProviders)),
 		GlobalSettings:      s.global,
 		RaftIndex:           s.raftIndex,
 		SchemaVersion:       1,
@@ -1234,6 +1247,21 @@ func (s *Store) Snapshot() *pb.Snapshot {
 	}
 	for k, v := range s.onionServices {
 		snap.OnionServices[k] = v
+	}
+	for k, v := range s.haloRealms {
+		snap.HaloRealms[k] = proto.Clone(v).(*pb.HaloRealm)
+	}
+	for k, v := range s.haloUsers {
+		snap.HaloUsers[k] = proto.Clone(v).(*pb.HaloUserRecord)
+	}
+	for k, v := range s.haloTokens {
+		snap.HaloTokens[k] = proto.Clone(v).(*pb.HaloTokenRecord)
+	}
+	for k, v := range s.haloEmailProviders {
+		snap.HaloEmailProviders[k] = proto.Clone(v).(*pb.HaloEmailProvider)
+	}
+	if s.shieldPPIssuer != nil {
+		snap.ShieldPpIssuer = proto.Clone(s.shieldPPIssuer).(*pb.ShieldPrivacyPassIssuer)
 	}
 	if len(s.domainSecrets) > 0 {
 		snap.DomainSecrets = make(map[string]*pb.DomainSecretMap, len(s.domainSecrets))
@@ -1501,6 +1529,86 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 			continue
 		}
 		s.onionServices[cp.Id] = cp
+	}
+
+	s.haloRealms = make(map[string]*pb.HaloRealm, len(snap.HaloRealms))
+	for k, v := range snap.HaloRealms {
+		if v == nil {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.HaloRealm)
+		if cp.Id == "" {
+			cp.Id = k
+		}
+		if cp.Id == "" {
+			continue
+		}
+		s.haloRealms[cp.Id] = cp
+	}
+
+	s.haloUsers = make(map[string]*pb.HaloUserRecord, len(snap.HaloUsers))
+	for k, v := range snap.HaloUsers {
+		if v == nil {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.HaloUserRecord)
+		if cp.RealmId == "" || cp.Id == "" {
+			if rID, uID, ok := strings.Cut(k, "/"); ok {
+				if cp.RealmId == "" {
+					cp.RealmId = rID
+				}
+				if cp.Id == "" {
+					cp.Id = uID
+				}
+			}
+		}
+		if cp.RealmId == "" || cp.Id == "" {
+			continue
+		}
+		s.haloUsers[haloUserKey(cp.RealmId, cp.Id)] = cp
+	}
+
+	s.haloTokens = make(map[string]*pb.HaloTokenRecord, len(snap.HaloTokens))
+	for k, v := range snap.HaloTokens {
+		if v == nil {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.HaloTokenRecord)
+		if cp.RealmId == "" || cp.TokenHash == "" {
+			if rID, th, ok := strings.Cut(k, "/"); ok {
+				if cp.RealmId == "" {
+					cp.RealmId = rID
+				}
+				if cp.TokenHash == "" {
+					cp.TokenHash = th
+				}
+			}
+		}
+		if cp.RealmId == "" || cp.TokenHash == "" {
+			continue
+		}
+		s.haloTokens[haloTokenKey(cp.RealmId, cp.TokenHash)] = cp
+	}
+
+	s.haloEmailProviders = make(map[string]*pb.HaloEmailProvider, len(snap.HaloEmailProviders))
+	for k, v := range snap.HaloEmailProviders {
+		if v == nil {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.HaloEmailProvider)
+		if cp.Id == "" {
+			cp.Id = k
+		}
+		if cp.Id == "" {
+			continue
+		}
+		s.haloEmailProviders[cp.Id] = cp
+	}
+
+	if snap.ShieldPpIssuer != nil {
+		s.shieldPPIssuer = proto.Clone(snap.ShieldPpIssuer).(*pb.ShieldPrivacyPassIssuer)
+	} else {
+		s.shieldPPIssuer = nil
 	}
 
 	s.global = snap.GlobalSettings
@@ -2093,4 +2201,308 @@ func (s *Store) DeleteOnionService(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.onionServices, id)
+}
+
+func haloUserKey(realmID, userID string) string {
+	return realmID + "/" + userID
+}
+
+func haloTokenKey(realmID, tokenHash string) string {
+	return realmID + "/" + tokenHash
+}
+
+// --- HaloRealm CRUD ---
+
+// GetHaloRealm returns a cloned HaloRealm by ID.
+func (s *Store) GetHaloRealm(id string) (*pb.HaloRealm, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.haloRealms[id]
+	if !ok || r == nil {
+		return nil, false
+	}
+	return proto.Clone(r).(*pb.HaloRealm), true
+}
+
+// ListHaloRealms returns all HaloRealms sorted by ID.
+func (s *Store) ListHaloRealms() []*pb.HaloRealm {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.HaloRealm, 0, len(s.haloRealms))
+	for _, r := range s.haloRealms {
+		if r != nil {
+			result = append(result, proto.Clone(r).(*pb.HaloRealm))
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Id < result[j].Id
+	})
+	return result
+}
+
+// SetHaloRealm stores or updates a HaloRealm.
+func (s *Store) SetHaloRealm(realm *pb.HaloRealm) {
+	if realm == nil || realm.Id == "" {
+		return
+	}
+	cp := proto.Clone(realm).(*pb.HaloRealm)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.haloRealms[cp.Id] = cp
+}
+
+// DeleteHaloRealm removes a HaloRealm by ID.
+func (s *Store) DeleteHaloRealm(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.haloRealms, id)
+}
+
+// --- HaloUserRecord CRUD ---
+
+// GetHaloUserRecord returns a cloned HaloUserRecord by (realmID, userID).
+func (s *Store) GetHaloUserRecord(realmID, userID string) (*pb.HaloUserRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	u, ok := s.haloUsers[haloUserKey(realmID, userID)]
+	if !ok || u == nil {
+		return nil, false
+	}
+	return proto.Clone(u).(*pb.HaloUserRecord), true
+}
+
+// GetHaloUserRecordByUsername returns a cloned HaloUserRecord matching username (case-insensitive) within realmID.
+func (s *Store) GetHaloUserRecordByUsername(realmID, username string) (*pb.HaloUserRecord, bool) {
+	norm := strings.ToLower(strings.TrimSpace(username))
+	if realmID == "" || norm == "" {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, u := range s.haloUsers {
+		if u != nil && u.RealmId == realmID && strings.ToLower(strings.TrimSpace(u.Username)) == norm {
+			return proto.Clone(u).(*pb.HaloUserRecord), true
+		}
+	}
+	return nil, false
+}
+
+// GetHaloUserRecordByEmail returns a cloned HaloUserRecord matching email (case-insensitive) within realmID.
+func (s *Store) GetHaloUserRecordByEmail(realmID, email string) (*pb.HaloUserRecord, bool) {
+	norm := strings.ToLower(strings.TrimSpace(email))
+	if realmID == "" || norm == "" {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, u := range s.haloUsers {
+		if u != nil && u.RealmId == realmID && strings.ToLower(strings.TrimSpace(u.Email)) == norm {
+			return proto.Clone(u).(*pb.HaloUserRecord), true
+		}
+	}
+	return nil, false
+}
+
+// GetHaloUserRecordByPasskeyID returns a cloned HaloUserRecord within realmID owning passkey credID.
+func (s *Store) GetHaloUserRecordByPasskeyID(realmID, credID string) (*pb.HaloUserRecord, bool) {
+	if realmID == "" || credID == "" {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, u := range s.haloUsers {
+		if u == nil || u.RealmId != realmID {
+			continue
+		}
+		for _, pk := range u.Passkeys {
+			if pk != nil && pk.Id == credID {
+				return proto.Clone(u).(*pb.HaloUserRecord), true
+			}
+		}
+	}
+	return nil, false
+}
+
+// ListHaloUserRecords returns cloned HaloUserRecords for realmID (or all realms if realmID is empty),
+// sorted by realm_id then user id.
+func (s *Store) ListHaloUserRecords(realmID string) []*pb.HaloUserRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.HaloUserRecord, 0, len(s.haloUsers))
+	for _, u := range s.haloUsers {
+		if u == nil {
+			continue
+		}
+		if realmID != "" && u.RealmId != realmID {
+			continue
+		}
+		result = append(result, proto.Clone(u).(*pb.HaloUserRecord))
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].RealmId != result[j].RealmId {
+			return result[i].RealmId < result[j].RealmId
+		}
+		return result[i].Id < result[j].Id
+	})
+	return result
+}
+
+// SetHaloUserRecord stores or updates a HaloUserRecord keyed by realm_id/id.
+func (s *Store) SetHaloUserRecord(u *pb.HaloUserRecord) {
+	if u == nil || u.RealmId == "" || u.Id == "" {
+		return
+	}
+	cp := proto.Clone(u).(*pb.HaloUserRecord)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.haloUsers[haloUserKey(cp.RealmId, cp.Id)] = cp
+}
+
+// DeleteHaloUserRecord removes a HaloUserRecord by (realmID, userID).
+func (s *Store) DeleteHaloUserRecord(realmID, userID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.haloUsers, haloUserKey(realmID, userID))
+}
+
+// --- HaloTokenRecord CRUD ---
+
+// GetHaloToken returns a cloned HaloTokenRecord by (realmID, tokenHash).
+func (s *Store) GetHaloToken(realmID, tokenHash string) (*pb.HaloTokenRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	tok, ok := s.haloTokens[haloTokenKey(realmID, tokenHash)]
+	if !ok || tok == nil {
+		return nil, false
+	}
+	return proto.Clone(tok).(*pb.HaloTokenRecord), true
+}
+
+// ListHaloTokens returns cloned HaloTokenRecords for realmID (or all realms if realmID is empty),
+// sorted by realm_id, created_at_unix, then token_hash.
+func (s *Store) ListHaloTokens(realmID string) []*pb.HaloTokenRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.HaloTokenRecord, 0, len(s.haloTokens))
+	for _, tok := range s.haloTokens {
+		if tok == nil {
+			continue
+		}
+		if realmID != "" && tok.RealmId != realmID {
+			continue
+		}
+		result = append(result, proto.Clone(tok).(*pb.HaloTokenRecord))
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].RealmId != result[j].RealmId {
+			return result[i].RealmId < result[j].RealmId
+		}
+		if result[i].CreatedAtUnix != result[j].CreatedAtUnix {
+			return result[i].CreatedAtUnix < result[j].CreatedAtUnix
+		}
+		return result[i].TokenHash < result[j].TokenHash
+	})
+	return result
+}
+
+// SetHaloToken stores or updates a HaloTokenRecord keyed by realm_id/token_hash.
+func (s *Store) SetHaloToken(tok *pb.HaloTokenRecord) {
+	if tok == nil || tok.RealmId == "" || tok.TokenHash == "" {
+		return
+	}
+	cp := proto.Clone(tok).(*pb.HaloTokenRecord)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.haloTokens[haloTokenKey(cp.RealmId, cp.TokenHash)] = cp
+}
+
+// DeleteHaloToken removes a HaloTokenRecord by (realmID, tokenHash).
+func (s *Store) DeleteHaloToken(realmID, tokenHash string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.haloTokens, haloTokenKey(realmID, tokenHash))
+}
+
+// DeleteExpiredHaloTokens removes all HaloTokenRecords with ExpiresAtUnix > 0 and <= nowUnix.
+func (s *Store) DeleteExpiredHaloTokens(nowUnix int64) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	removed := 0
+	for k, tok := range s.haloTokens {
+		if tok == nil || (tok.ExpiresAtUnix > 0 && tok.ExpiresAtUnix <= nowUnix) {
+			delete(s.haloTokens, k)
+			removed++
+		}
+	}
+	return removed
+}
+
+// --- HaloEmailProvider CRUD ---
+
+// GetHaloEmailProvider returns a cloned HaloEmailProvider by ID.
+func (s *Store) GetHaloEmailProvider(id string) (*pb.HaloEmailProvider, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.haloEmailProviders[id]
+	if !ok || p == nil {
+		return nil, false
+	}
+	return proto.Clone(p).(*pb.HaloEmailProvider), true
+}
+
+// ListHaloEmailProviders returns all HaloEmailProviders sorted by ID.
+func (s *Store) ListHaloEmailProviders() []*pb.HaloEmailProvider {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.HaloEmailProvider, 0, len(s.haloEmailProviders))
+	for _, p := range s.haloEmailProviders {
+		if p != nil {
+			result = append(result, proto.Clone(p).(*pb.HaloEmailProvider))
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Id < result[j].Id
+	})
+	return result
+}
+
+// SetHaloEmailProvider stores or updates a HaloEmailProvider.
+func (s *Store) SetHaloEmailProvider(p *pb.HaloEmailProvider) {
+	if p == nil || p.Id == "" {
+		return
+	}
+	cp := proto.Clone(p).(*pb.HaloEmailProvider)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.haloEmailProviders[cp.Id] = cp
+}
+
+// DeleteHaloEmailProvider removes a HaloEmailProvider by ID.
+func (s *Store) DeleteHaloEmailProvider(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.haloEmailProviders, id)
+}
+
+// --- ShieldPrivacyPassIssuer CRUD ---
+
+// GetShieldPPIssuer returns a cloned ShieldPrivacyPassIssuer, or nil if unset.
+func (s *Store) GetShieldPPIssuer() *pb.ShieldPrivacyPassIssuer {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.shieldPPIssuer == nil {
+		return nil
+	}
+	return proto.Clone(s.shieldPPIssuer).(*pb.ShieldPrivacyPassIssuer)
+}
+
+// SetShieldPPIssuer stores or clears the cluster ShieldPrivacyPassIssuer.
+func (s *Store) SetShieldPPIssuer(issuer *pb.ShieldPrivacyPassIssuer) {
+	var cp *pb.ShieldPrivacyPassIssuer
+	if issuer != nil {
+		cp = proto.Clone(issuer).(*pb.ShieldPrivacyPassIssuer)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.shieldPPIssuer = cp
 }

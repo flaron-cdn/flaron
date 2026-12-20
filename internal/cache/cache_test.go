@@ -625,6 +625,7 @@ func TestZeroBodyCaptureOnBypass(t *testing.T) {
 	tests := []struct {
 		name   string
 		path   string
+		cookie string
 		origin http.Handler
 	}{
 		{
@@ -706,9 +707,27 @@ func TestZeroBodyCaptureOnBypass(t *testing.T) {
 			origin: makeOrigin(200, "application/json", "public, max-age=300", largeBody),
 		},
 		{
-			name:   "default excluded /_edge/ path",
-			path:   "/_edge/verify-session",
+			name:   "default excluded /.edge/ path",
+			path:   "/.edge/login",
 			origin: makeOrigin(200, "application/json", "public, max-age=300", largeBody),
+		},
+		{
+			name:   "Halo default __Host-halo cookie bypass",
+			path:   "/dashboard",
+			cookie: "__Host-halo=v2session",
+			origin: makeOrigin(200, "text/html", "public, max-age=300", largeBody),
+		},
+		{
+			name:   "Halo onion/SSO halo_session cookie bypass",
+			path:   "/dashboard",
+			cookie: "halo_session=v2session",
+			origin: makeOrigin(200, "text/html", "public, max-age=300", largeBody),
+		},
+		{
+			name:   "Halo flaron_halo cookie bypass",
+			path:   "/dashboard",
+			cookie: "flaron_halo=v2session",
+			origin: makeOrigin(200, "text/html", "public, max-age=300", largeBody),
 		},
 		{
 			name:   "traversal //auth/login bypass",
@@ -767,7 +786,11 @@ func TestZeroBodyCaptureOnBypass(t *testing.T) {
 			}, pipeline.WithLogger(quietLogger())).Handler(tc.origin)
 
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.com"+tc.path, nil))
+			req := httptest.NewRequest(http.MethodGet, "http://example.com"+tc.path, nil)
+			if tc.cookie != "" {
+				req.Header.Set("Cookie", tc.cookie)
+			}
+			handler.ServeHTTP(rec, req)
 
 			if got := rec.Header().Get("X-Cache-Status"); got != statusBYPASS {
 				t.Fatalf("want X-Cache-Status BYPASS, got %q", got)

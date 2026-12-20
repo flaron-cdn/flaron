@@ -228,9 +228,9 @@ test("runChallengeFlow reads window.__FLARON_SHIELD_CONFIG__ and bypasses PoW on
     let reloaded = false;
 
     globalThis.__FLARON_SHIELD_CONFIG__ = {
-        verifyEndpoint: "/_edge/verify-session",
-        makeChallengeEndpoint: "/_edge/shield/make-challenge",
-        verifyChallengeEndpoint: "/_edge/shield/verify",
+        verifyEndpoint: "/.edge/verify-session",
+        makeChallengeEndpoint: "/.edge/challenge",
+        verifyChallengeEndpoint: "/.edge/verify-challenge",
         localStorageExtractors: [
             { ruleName: "spa-auth", key: "session", jsonPath: "auth.token|i", minLength: 16 },
         ],
@@ -242,7 +242,7 @@ test("runChallengeFlow reads window.__FLARON_SHIELD_CONFIG__ and bypasses PoW on
         });
         const fetchImpl = async (url, init) => {
             calls.push({ url, init });
-            if (url === "/_edge/verify-session") {
+            if (url === "/.edge/verify-session") {
                 const body = JSON.parse(init.body);
                 assert.equal(body.token, "valid_session_token_1234567890");
                 assert.equal(body.rule, "spa-auth");
@@ -279,9 +279,9 @@ test("runChallengeFlow falls back to PoW when configured localStorage session fa
     const challengeToken = "signed.challenge.token";
 
     const config = {
-        verifyEndpoint: "/_edge/verify-session",
-        makeChallengeEndpoint: "/_edge/shield/make-challenge",
-        verifyChallengeEndpoint: "/_edge/shield/verify",
+        verifyEndpoint: "/.edge/verify-session",
+        makeChallengeEndpoint: "/.edge/challenge",
+        verifyChallengeEndpoint: "/.edge/verify-challenge",
         localStorageExtractors: [
             { ruleName: "spa-jwt", key: "profiles", jsonPath: "items[id=$.current].jwt", minLength: 16 },
         ],
@@ -295,10 +295,10 @@ test("runChallengeFlow falls back to PoW when configured localStorage session fa
 
     const fetchImpl = async (url, init) => {
         calls.push({ url, init });
-        if (url === "/_edge/verify-session") {
+        if (url === "/.edge/verify-session") {
             return { ok: false, status: 401 };
         }
-        if (url === "/_edge/shield/make-challenge") {
+        if (url === "/.edge/challenge") {
             return {
                 ok: true,
                 status: 200,
@@ -309,7 +309,7 @@ test("runChallengeFlow falls back to PoW when configured localStorage session fa
                 }),
             };
         }
-        if (url === "/_edge/shield/verify") {
+        if (url === "/.edge/verify-challenge") {
             const body = JSON.parse(init.body);
             assert.equal(body.challenge_token, challengeToken);
             assert.ok(body.token.startsWith(challengeHex));
@@ -335,7 +335,7 @@ test("runChallengeFlow falls back to PoW when configured localStorage session fa
     assert.equal(reloaded, true);
     assert.deepEqual(
         calls.map((c) => c.url),
-        ["/_edge/verify-session", "/_edge/shield/make-challenge", "/_edge/shield/verify"]
+        ["/.edge/verify-session", "/.edge/challenge", "/.edge/verify-challenge"]
     );
     assert.equal(doc.elements["pow-progress"].hidden, false);
     assert.equal(doc.elements["pow-bar"].style.width, "100%");
@@ -346,7 +346,7 @@ test("runRateLimitUpgrade auto-upgrades 429 page using generic config extractors
     const doc = makeFakeDocument("ratelimit");
     let reloaded = false;
     const config = {
-        verifyEndpoint: "/_edge/verify-session",
+        verifyEndpoint: "/.edge/verify-session",
         loginUrl: "/auth/signin",
         localStorageExtractors: [
             { ruleName: "spa-rule", key: "state", jsonPath: "profiles[id=$.selected].jwt", minLength: 16 },
@@ -359,7 +359,7 @@ test("runRateLimitUpgrade auto-upgrades 429 page using generic config extractors
         }),
     });
     const fetchImpl = async (url, init) => {
-        assert.equal(url, "/_edge/verify-session");
+        assert.equal(url, "/.edge/verify-session");
         const body = JSON.parse(init.body);
         assert.equal(body.token, "valid_spa_jwt_1234567890123456");
         return { ok: true, status: 200 };
@@ -391,7 +391,7 @@ test("runRateLimitUpgrade leaves 429 page intact when logged out or unconfigured
     };
 
     const res = await runRateLimitUpgrade({
-        config: { verifyEndpoint: "/_edge/verify-session", loginUrl: "/login", localStorageExtractors: [] },
+        config: { verifyEndpoint: "/.edge/verify-session", loginUrl: "/login", localStorageExtractors: [] },
         doc,
         storage,
         fetchImpl,
@@ -452,14 +452,14 @@ test("collectHeadlessSignals extracts browser signals and submits them with PoW 
     let reloaded = false;
 
     const fetchImpl = async (url, init) => {
-        if (url === "/_edge/shield/make-challenge") {
+        if (url === "/.edge/challenge") {
             return {
                 ok: true,
                 status: 200,
                 json: async () => ({ challenge: c1, difficulty: 8, challenge_token: "tok-1" }),
             };
         }
-        if (url === "/_edge/shield/verify") {
+        if (url === "/.edge/verify-challenge") {
             verifyAttempts++;
             const body = JSON.parse(init.body);
             assert.ok(body.signals && typeof body.signals.webdriver === "boolean");
@@ -484,9 +484,9 @@ test("collectHeadlessSignals extracts browser signals and submits them with PoW 
         doc,
         storage: makeFakeStorage(),
         config: {
-            verifyEndpoint: "/_edge/verify-session",
-            makeChallengeEndpoint: "/_edge/shield/make-challenge",
-            verifyChallengeEndpoint: "/_edge/shield/verify",
+            verifyEndpoint: "/.edge/verify-session",
+            makeChallengeEndpoint: "/.edge/challenge",
+            verifyChallengeEndpoint: "/.edge/verify-challenge",
         },
         fetchImpl,
         WorkerCtor: undefined,

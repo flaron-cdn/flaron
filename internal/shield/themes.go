@@ -30,7 +30,7 @@ const (
 //go:embed templates/challenge.html templates/429.html
 var shieldTemplateFS embed.FS
 
-//go:embed assets/load.mjs
+//go:embed assets/load.mjs assets/gate.js assets/passive.js
 var shieldAssetFS embed.FS
 
 // pageTemplateData holds normalized template fields for both default and custom HTML templates.
@@ -78,6 +78,12 @@ func NewThemeManager() (*ThemeManager, error) {
 	loadJS, err := fs.ReadFile(shieldAssetFS, "assets/load.mjs")
 	if err != nil {
 		return nil, fmt.Errorf("shield: read embedded load.mjs: %w", err)
+	}
+	if _, err := fs.ReadFile(shieldAssetFS, "assets/gate.js"); err != nil {
+		return nil, fmt.Errorf("shield: read embedded gate.js: %w", err)
+	}
+	if _, err := fs.ReadFile(shieldAssetFS, "assets/passive.js"); err != nil {
+		return nil, fmt.Errorf("shield: read embedded passive.js: %w", err)
 	}
 	return &ThemeManager{
 		challengeTmpl: chTmpl,
@@ -170,6 +176,37 @@ func (tm *ThemeManager) RenderRateLimit(w http.ResponseWriter, theme *ThemeConfi
 	w.WriteHeader(http.StatusTooManyRequests)
 	_, err = w.Write(buf.Bytes())
 	return err
+}
+
+// ServeBuiltInScript serves embedded Shield v2 JS scripts ("gate.js" or "passive.js").
+func ServeBuiltInScript(w http.ResponseWriter, r *http.Request, scriptName string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var filePath string
+	switch scriptName {
+	case "gate.js":
+		filePath = "assets/gate.js"
+	case "passive.js":
+		filePath = "assets/passive.js"
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	data, err := fs.ReadFile(shieldAssetFS, filePath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
 }
 
 // ServeAsset serves built-in neutral load.mjs or per-domain uploaded assets from theme.Assets.

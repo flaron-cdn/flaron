@@ -166,6 +166,7 @@ func ConfigFromProto(domain string, sc *pb.ShieldConfig) *DomainShieldConfig {
 		UnderAttack:           sc.UnderAttack,
 		UnderAttackPoWBonus:   uint8(max(0, sc.UnderAttackPowBonus)),
 		UnderAttackRPSFactor:  sc.UnderAttackRpsFactor,
+		ChallengeMode:         strings.ToLower(strings.TrimSpace(sc.ChallengeMode)),
 		TorExitPolicy:         strings.ToLower(strings.TrimSpace(sc.TorExitPolicy)),
 		TorRFPTolerance:       sc.TorRfpTolerance,
 		TorRateLimitRPM:       int(sc.TorRateLimitRpm),
@@ -349,6 +350,45 @@ func ConfigFromProto(domain string, sc *pb.ShieldConfig) *DomainShieldConfig {
 			HeadlessThreshold:    int(sc.Pow.HeadlessThreshold),
 			HeadlessAction:       strings.ToLower(strings.TrimSpace(sc.Pow.HeadlessAction)),
 			HeadlessPoWBonus:     uint8(max(0, sc.Pow.HeadlessPowBonus)),
+		}
+	}
+
+	if sc.PrivacyPass != nil {
+		extURLs := append([]string(nil), sc.PrivacyPass.ExternalIssuerUrls...)
+		cfg.PrivacyPass = PrivacyPassConfig{
+			Enabled:              sc.PrivacyPass.Enabled,
+			SelfIssuer:           sc.PrivacyPass.SelfIssuerEnabled,
+			BatchSize:            int(sc.PrivacyPass.BatchSize),
+			AllowExternalIssuers: len(extURLs) > 0,
+			TrustedIssuerURLs:    extURLs,
+		}
+	}
+
+	if sc.Behavioural != nil {
+		cfg.Behavioural = BehaviouralConfig{
+			Enabled:         sc.Behavioural.Enabled,
+			HoneypotEnabled: sc.Behavioural.HoneypotEnabled,
+			TimingEnabled:   sc.Behavioural.TimingEnabled,
+			MinFormDwellMs:  int64(sc.Behavioural.MinFormDwellMs),
+			TorSafeMode:     sc.Behavioural.TorSafeMode,
+		}
+		if sc.Behavioural.EntropyThreshold > 0 {
+			cfg.Behavioural.BumpThreshold = int(sc.Behavioural.EntropyThreshold)
+		}
+	}
+
+	if sc.FormGate != nil {
+		ttl := time.Duration(sc.FormGate.TokenTtlSeconds) * time.Second
+		if ttl <= 0 {
+			ttl = formGateDefaultTTL
+		}
+		cfg.FormGate = FormGateConfig{
+			Enabled:            sc.FormGate.Enabled,
+			Mode:               strings.ToLower(strings.TrimSpace(sc.FormGate.DefaultMode)),
+			SiteKey:            sc.FormGate.SiteKey,
+			SiteSecret:         sc.FormGate.SecretKey,
+			ProtectedPOSTPaths: append([]string(nil), sc.FormGate.ProtectedPostPaths...),
+			TokenTTL:           ttl,
 		}
 	}
 

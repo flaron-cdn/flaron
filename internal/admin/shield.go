@@ -1,7 +1,10 @@
 package admin
 
 import (
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +15,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/shield"
@@ -174,35 +178,66 @@ type ShieldPoWDTO struct {
 	HeadlessPoWBonus     int32  `json:"headless_pow_bonus,omitempty"`
 }
 
+type ShieldPrivacyPassDTO struct {
+	Enabled            bool     `json:"enabled"`
+	SelfIssuerEnabled  bool     `json:"self_issuer_enabled"`
+	BatchSize          int32    `json:"batch_size,omitempty"`
+	ExternalIssuerURLs []string `json:"external_issuer_urls,omitempty"`
+}
+
+type ShieldBehaviouralDTO struct {
+	Enabled          bool  `json:"enabled"`
+	HoneypotEnabled  bool  `json:"honeypot_enabled"`
+	TimingEnabled    bool  `json:"timing_enabled"`
+	MinFormDwellMS   int32 `json:"min_form_dwell_ms,omitempty"`
+	EntropyThreshold int32 `json:"entropy_threshold,omitempty"`
+	TorSafeMode      bool  `json:"tor_safe_mode"`
+}
+
+type ShieldFormGateDTO struct {
+	Enabled            bool     `json:"enabled"`
+	DefaultMode        string   `json:"default_mode,omitempty"`
+	SiteKey            string   `json:"site_key,omitempty"`
+	SecretKey          string   `json:"secret_key,omitempty"`
+	HasSecretKey       bool     `json:"has_secret_key,omitempty"`
+	ProtectedPOSTPaths []string `json:"protected_post_paths,omitempty"`
+	TokenTTLSeconds    int32    `json:"token_ttl_seconds,omitempty"`
+}
+
 type ShieldConfigResponse struct {
-	Enabled               bool                `json:"enabled"`
-	Mode                  string              `json:"mode"`
-	Theme                 *ShieldThemeDTO     `json:"theme,omitempty"`
-	DropAIScrapers        bool                `json:"drop_ai_scrapers"`
-	ExtraDropUserAgents   []string            `json:"extra_drop_user_agents"`
-	AllowPathPrefixes     []string            `json:"allow_path_prefixes"`
-	AllowUserAgents       []string            `json:"allow_user_agents"`
-	ExemptAPIFromPoW      bool                `json:"exempt_api_from_pow"`
-	ExemptStaticAssets    bool                `json:"exempt_static_assets"`
-	ExemptWellKnown       bool                `json:"exempt_well_known"`
-	ExemptMachineMetadata bool                `json:"exempt_machine_metadata"`
-	ExemptNonGETFromPoW   bool                `json:"exempt_non_get_from_pow"`
-	ExemptAcceptHeaders   []string            `json:"exempt_accept_headers"`
-	UnderAttack           bool                `json:"under_attack"`
-	UnderAttackPoWBonus   int32               `json:"under_attack_pow_bonus,omitempty"`
-	UnderAttackRPSFactor  float64             `json:"under_attack_rps_factor,omitempty"`
-	TorExitPolicy         string              `json:"tor_exit_policy,omitempty"`
-	TorRFPTolerance       bool                `json:"tor_rfp_tolerance,omitempty"`
-	TorPoWDifficulty      int32               `json:"tor_pow_difficulty,omitempty"`
-	TorRateLimitRPM       int32               `json:"tor_rate_limit_rpm,omitempty"`
-	Auth                  *ShieldAuthDTO      `json:"auth,omitempty"`
-	RateLimit             *ShieldRateLimitDTO `json:"rate_limit,omitempty"`
-	PoW                   *ShieldPoWDTO       `json:"pow,omitempty"`
+	Enabled               bool                  `json:"enabled"`
+	Mode                  string                `json:"mode"`
+	ChallengeMode         string                `json:"challenge_mode,omitempty"`
+	Theme                 *ShieldThemeDTO       `json:"theme,omitempty"`
+	DropAIScrapers        bool                  `json:"drop_ai_scrapers"`
+	ExtraDropUserAgents   []string              `json:"extra_drop_user_agents"`
+	AllowPathPrefixes     []string              `json:"allow_path_prefixes"`
+	AllowUserAgents       []string              `json:"allow_user_agents"`
+	ExemptAPIFromPoW      bool                  `json:"exempt_api_from_pow"`
+	ExemptStaticAssets    bool                  `json:"exempt_static_assets"`
+	ExemptWellKnown       bool                  `json:"exempt_well_known"`
+	ExemptMachineMetadata bool                  `json:"exempt_machine_metadata"`
+	ExemptNonGETFromPoW   bool                  `json:"exempt_non_get_from_pow"`
+	ExemptAcceptHeaders   []string              `json:"exempt_accept_headers"`
+	UnderAttack           bool                  `json:"under_attack"`
+	UnderAttackPoWBonus   int32                 `json:"under_attack_pow_bonus,omitempty"`
+	UnderAttackRPSFactor  float64               `json:"under_attack_rps_factor,omitempty"`
+	TorExitPolicy         string                `json:"tor_exit_policy,omitempty"`
+	TorRFPTolerance       bool                  `json:"tor_rfp_tolerance,omitempty"`
+	TorPoWDifficulty      int32                 `json:"tor_pow_difficulty,omitempty"`
+	TorRateLimitRPM       int32                 `json:"tor_rate_limit_rpm,omitempty"`
+	Auth                  *ShieldAuthDTO        `json:"auth,omitempty"`
+	RateLimit             *ShieldRateLimitDTO   `json:"rate_limit,omitempty"`
+	PoW                   *ShieldPoWDTO         `json:"pow,omitempty"`
+	PrivacyPass           *ShieldPrivacyPassDTO `json:"privacy_pass,omitempty"`
+	Behavioural           *ShieldBehaviouralDTO `json:"behavioural,omitempty"`
+	FormGate              *ShieldFormGateDTO    `json:"form_gate,omitempty"`
 }
 
 type ShieldConfigUpdateRequest struct {
 	Enabled               bool                  `json:"enabled"`
 	Mode                  string                `json:"mode"`
+	ChallengeMode         string                `json:"challenge_mode,omitempty"`
 	Theme                 *ShieldThemeUpdateDTO `json:"theme,omitempty"`
 	DropAIScrapers        bool                  `json:"drop_ai_scrapers"`
 	ExtraDropUserAgents   []string              `json:"extra_drop_user_agents"`
@@ -224,6 +259,9 @@ type ShieldConfigUpdateRequest struct {
 	Auth                  *ShieldAuthDTO        `json:"auth,omitempty"`
 	RateLimit             *ShieldRateLimitDTO   `json:"rate_limit,omitempty"`
 	PoW                   *ShieldPoWDTO         `json:"pow,omitempty"`
+	PrivacyPass           *ShieldPrivacyPassDTO `json:"privacy_pass,omitempty"`
+	Behavioural           *ShieldBehaviouralDTO `json:"behavioural,omitempty"`
+	FormGate              *ShieldFormGateDTO    `json:"form_gate,omitempty"`
 }
 
 type ShieldUnderAttackRequest struct {
@@ -243,6 +281,7 @@ func shieldConfigToResponse(sc *pb.ShieldConfig) ShieldConfigResponse {
 	resp := ShieldConfigResponse{
 		Enabled:               sc.GetEnabled(),
 		Mode:                  mode,
+		ChallengeMode:         sc.GetChallengeMode(),
 		DropAIScrapers:        sc.GetDropAiScrapers(),
 		ExtraDropUserAgents:   nonNilStrings(sc.GetExtraDropUserAgents()),
 		AllowPathPrefixes:     nonNilStrings(sc.GetAllowPathPrefixes()),
@@ -368,6 +407,37 @@ func shieldConfigToResponse(sc *pb.ShieldConfig) ShieldConfigResponse {
 		}
 	}
 
+	if pp := sc.GetPrivacyPass(); pp != nil {
+		resp.PrivacyPass = &ShieldPrivacyPassDTO{
+			Enabled:            pp.GetEnabled(),
+			SelfIssuerEnabled:  pp.GetSelfIssuerEnabled(),
+			BatchSize:          pp.GetBatchSize(),
+			ExternalIssuerURLs: nonNilStrings(pp.GetExternalIssuerUrls()),
+		}
+	}
+
+	if bh := sc.GetBehavioural(); bh != nil {
+		resp.Behavioural = &ShieldBehaviouralDTO{
+			Enabled:          bh.GetEnabled(),
+			HoneypotEnabled:  bh.GetHoneypotEnabled(),
+			TimingEnabled:    bh.GetTimingEnabled(),
+			MinFormDwellMS:   bh.GetMinFormDwellMs(),
+			EntropyThreshold: bh.GetEntropyThreshold(),
+			TorSafeMode:      bh.GetTorSafeMode(),
+		}
+	}
+
+	if fg := sc.GetFormGate(); fg != nil {
+		resp.FormGate = &ShieldFormGateDTO{
+			Enabled:            fg.GetEnabled(),
+			DefaultMode:        fg.GetDefaultMode(),
+			SiteKey:            fg.GetSiteKey(),
+			HasSecretKey:       fg.GetSecretKey() != "",
+			ProtectedPOSTPaths: nonNilStrings(fg.GetProtectedPostPaths()),
+			TokenTTLSeconds:    fg.GetTokenTtlSeconds(),
+		}
+	}
+
 	return resp
 }
 
@@ -402,9 +472,17 @@ func shieldConfigFromRequest(req *ShieldConfigUpdateRequest, existing *pb.Shield
 		return nil, errors.New("tor_rate_limit_rpm must be >= 0")
 	}
 
+	challengeMode := strings.ToLower(strings.TrimSpace(req.ChallengeMode))
+	switch challengeMode {
+	case "", "interstitial", "passive", "off":
+	default:
+		return nil, fmt.Errorf("invalid challenge_mode %q: must be interstitial, passive, or off", req.ChallengeMode)
+	}
+
 	pbCfg := &pb.ShieldConfig{
 		Enabled:               req.Enabled,
 		Mode:                  mode,
+		ChallengeMode:         challengeMode,
 		DropAiScrapers:        req.DropAIScrapers,
 		ExtraDropUserAgents:   trimStrings(req.ExtraDropUserAgents),
 		AllowPathPrefixes:     trimStrings(req.AllowPathPrefixes),
@@ -459,6 +537,30 @@ func shieldConfigFromRequest(req *ShieldConfigUpdateRequest, existing *pb.Shield
 			return nil, err
 		}
 		pbCfg.Pow = powPB
+	}
+
+	if req.PrivacyPass != nil {
+		ppPB, err := buildShieldPrivacyPassProto(req.PrivacyPass)
+		if err != nil {
+			return nil, err
+		}
+		pbCfg.PrivacyPass = ppPB
+	}
+
+	if req.Behavioural != nil {
+		bhPB, err := buildShieldBehaviouralProto(req.Behavioural)
+		if err != nil {
+			return nil, err
+		}
+		pbCfg.Behavioural = bhPB
+	}
+
+	if req.FormGate != nil {
+		fgPB, err := buildShieldFormGateProto(req.FormGate, existing.GetFormGate())
+		if err != nil {
+			return nil, err
+		}
+		pbCfg.FormGate = fgPB
 	}
 
 	return pbCfg, nil
@@ -911,6 +1013,252 @@ func (h *Handler) handleDeleteShieldConfig(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
+func generateShieldGateKey(prefix string, n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return prefix + hex.EncodeToString(b)
+}
+
+func buildShieldPrivacyPassProto(in *ShieldPrivacyPassDTO) (*pb.ShieldPrivacyPassConfig, error) {
+	if in.BatchSize < 0 || in.BatchSize > 20 {
+		return nil, errors.New("privacy_pass batch_size must be between 0 and 20")
+	}
+	var urls []string
+	for _, raw := range in.ExternalIssuerURLs {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			continue
+		}
+		parsed, err := url.Parse(u)
+		if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" {
+			return nil, fmt.Errorf("invalid external_issuer_url %q: must be https://", raw)
+		}
+		urls = append(urls, u)
+	}
+	return &pb.ShieldPrivacyPassConfig{
+		Enabled:            in.Enabled,
+		SelfIssuerEnabled:  in.SelfIssuerEnabled,
+		BatchSize:          in.BatchSize,
+		ExternalIssuerUrls: urls,
+	}, nil
+}
+
+func buildShieldBehaviouralProto(in *ShieldBehaviouralDTO) (*pb.ShieldBehaviouralConfig, error) {
+	if in.MinFormDwellMS < 0 || in.MinFormDwellMS > 60000 {
+		return nil, errors.New("behavioural min_form_dwell_ms must be between 0 and 60000")
+	}
+	if in.EntropyThreshold < 0 || in.EntropyThreshold > 100 {
+		return nil, errors.New("behavioural entropy_threshold must be between 0 and 100")
+	}
+	return &pb.ShieldBehaviouralConfig{
+		Enabled:          in.Enabled,
+		HoneypotEnabled:  in.HoneypotEnabled,
+		TimingEnabled:    in.TimingEnabled,
+		MinFormDwellMs:   in.MinFormDwellMS,
+		EntropyThreshold: in.EntropyThreshold,
+		TorSafeMode:      in.TorSafeMode,
+	}, nil
+}
+
+func buildShieldFormGateProto(in *ShieldFormGateDTO, existing *pb.ShieldFormGateConfig) (*pb.ShieldFormGateConfig, error) {
+	mode := strings.ToLower(strings.TrimSpace(in.DefaultMode))
+	switch mode {
+	case "", "invisible", "managed", "interactive":
+	default:
+		return nil, fmt.Errorf("invalid form_gate default_mode %q: must be invisible, managed, or interactive", in.DefaultMode)
+	}
+	if in.TokenTTLSeconds < 0 || in.TokenTTLSeconds > 3600 {
+		return nil, errors.New("form_gate token_ttl_seconds must be between 0 and 3600")
+	}
+	if err := validatePathPrefixList("protected_post_paths", in.ProtectedPOSTPaths); err != nil {
+		return nil, err
+	}
+
+	siteKey := strings.TrimSpace(in.SiteKey)
+	if siteKey == "" && existing != nil {
+		siteKey = existing.GetSiteKey()
+	}
+	secretKey := strings.TrimSpace(in.SecretKey)
+	if secretKey == "" && existing != nil {
+		secretKey = existing.GetSecretKey()
+	}
+	if in.Enabled {
+		if siteKey == "" {
+			siteKey = generateShieldGateKey("fg_site_", 12)
+		}
+		if secretKey == "" {
+			secretKey = generateShieldGateKey("fg_sec_", 24)
+		}
+	}
+
+	return &pb.ShieldFormGateConfig{
+		Enabled:            in.Enabled,
+		DefaultMode:        mode,
+		SiteKey:            siteKey,
+		SecretKey:          secretKey,
+		ProtectedPostPaths: trimStrings(in.ProtectedPOSTPaths),
+		TokenTtlSeconds:    in.TokenTTLSeconds,
+	}, nil
+}
+
+func (h *Handler) handleRotateShieldGateSecret(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	domain := r.PathValue("domain")
+	if domain == "" {
+		writeError(w, http.StatusBadRequest, "domain required")
+		return
+	}
+	d, ok := h.store.GetDomain(domain)
+	if !ok {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+
+	updated := proto.Clone(d).(*pb.DomainConfig)
+	if updated.Shield == nil {
+		updated.Shield = &pb.ShieldConfig{Mode: "enforce"}
+	}
+	if updated.Shield.FormGate == nil {
+		updated.Shield.FormGate = &pb.ShieldFormGateConfig{}
+	}
+	if updated.Shield.FormGate.SiteKey == "" {
+		updated.Shield.FormGate.SiteKey = generateShieldGateKey("fg_site_", 12)
+	}
+	newSecret := generateShieldGateKey("fg_sec_", 24)
+	updated.Shield.FormGate.SecretKey = newSecret
+
+	if err := h.propose(pb.EntryType_CONFIG_UPDATE, updated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"site_key":   updated.Shield.FormGate.SiteKey,
+		"secret_key": newSecret,
+	})
+}
+
+type ShieldPPKeySummaryDTO struct {
+	KeyID         string `json:"key_id"`
+	TokenKeyIDB64 string `json:"token_key_id_b64,omitempty"`
+	TokenKeyB64   string `json:"token_key_b64,omitempty"`
+	CreatedAtUnix int64  `json:"created_at_unix,omitempty"`
+	RetireAtUnix  int64  `json:"retire_at_unix,omitempty"`
+	Primary       bool   `json:"primary"`
+}
+
+type ShieldPrivacyPassIssuerSummaryDTO struct {
+	Configured    bool                    `json:"configured"`
+	KeyID         string                  `json:"key_id,omitempty"`
+	TokenKeyIDB64 string                  `json:"token_key_id_b64,omitempty"`
+	TokenKeyB64   string                  `json:"token_key_b64,omitempty"`
+	CreatedAtUnix int64                   `json:"created_at_unix,omitempty"`
+	RetireAtUnix  int64                   `json:"retire_at_unix,omitempty"`
+	Primary       bool                    `json:"primary,omitempty"`
+	RetiringKeys  []ShieldPPKeySummaryDTO `json:"retiring_keys,omitempty"`
+}
+
+func shieldPPIssuerToDTO(iss *pb.ShieldPrivacyPassIssuer) ShieldPrivacyPassIssuerSummaryDTO {
+	if iss == nil || iss.KeyId == "" {
+		return ShieldPrivacyPassIssuerSummaryDTO{Configured: false}
+	}
+	dto := ShieldPrivacyPassIssuerSummaryDTO{
+		Configured:    true,
+		KeyID:         iss.KeyId,
+		TokenKeyIDB64: base64.RawURLEncoding.EncodeToString(iss.TokenKeyId),
+		TokenKeyB64:   base64.RawURLEncoding.EncodeToString(iss.RsaPublicKeyDer),
+		CreatedAtUnix: iss.CreatedAtUnix,
+		RetireAtUnix:  iss.RetireAtUnix,
+		Primary:       iss.Primary,
+	}
+	for _, rk := range iss.RetiringKeys {
+		if rk == nil {
+			continue
+		}
+		dto.RetiringKeys = append(dto.RetiringKeys, ShieldPPKeySummaryDTO{
+			KeyID:         rk.KeyId,
+			TokenKeyIDB64: base64.RawURLEncoding.EncodeToString(rk.TokenKeyId),
+			TokenKeyB64:   base64.RawURLEncoding.EncodeToString(rk.RsaPublicKeyDer),
+			CreatedAtUnix: rk.CreatedAtUnix,
+			RetireAtUnix:  rk.RetireAtUnix,
+			Primary:       rk.Primary,
+		})
+	}
+	return dto
+}
+
+func (h *Handler) handleGetShieldPrivacyPassIssuer(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, shieldPPIssuerToDTO(h.store.GetShieldPPIssuer()))
+}
+
+func (h *Handler) handleRotateShieldPrivacyPassIssuer(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLeader(w, r) {
+		return
+	}
+	var req struct {
+		GraceHours int `json:"grace_hours,omitempty"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, MaxAPIBodySize)
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	graceHours := req.GraceHours
+	if graceHours <= 0 {
+		graceHours = 48
+	}
+	if graceHours > 24*30 {
+		writeError(w, http.StatusBadRequest, "grace_hours cannot exceed 720")
+		return
+	}
+
+	now := time.Now().UTC()
+	kp, err := shield.GeneratePrivacyPassKeyPair(now)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("generate privacy pass key: %v", err))
+		return
+	}
+	privDER, err := x509.MarshalPKCS8PrivateKey(kp.PrivateKey)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("marshal privacy pass key: %v", err))
+		return
+	}
+	keyID := "pp_" + base64.RawURLEncoding.EncodeToString(kp.TokenKeyID[:12])
+
+	retireAt := now.Add(time.Duration(graceHours) * time.Hour).Unix()
+	var retiring []*pb.ShieldPPKey
+	if existing := h.store.GetShieldPPIssuer(); existing != nil && existing.KeyId != "" {
+		retiring = append(retiring, &pb.ShieldPPKey{
+			KeyId:            existing.KeyId,
+			RsaPrivateKeyDer: existing.RsaPrivateKeyDer,
+			RsaPublicKeyDer:  existing.RsaPublicKeyDer,
+			TokenKeyId:       existing.TokenKeyId,
+			CreatedAtUnix:    existing.CreatedAtUnix,
+			RetireAtUnix:     retireAt,
+			Primary:          false,
+		})
+		for _, old := range existing.RetiringKeys {
+			if old != nil && (old.RetireAtUnix == 0 || old.RetireAtUnix > now.Unix()) {
+				retiring = append(retiring, old)
+			}
+		}
+	}
+
+	nextIssuer := &pb.ShieldPrivacyPassIssuer{
+		KeyId:            keyID,
+		RsaPrivateKeyDer: privDER,
+		RsaPublicKeyDer:  kp.TokenKeyDER,
+		TokenKeyId:       kp.TokenKeyID[:],
+		CreatedAtUnix:    now.Unix(),
+		Primary:          true,
+		RetiringKeys:     retiring,
+	}
+	if err := h.propose(pb.EntryType_SHIELD_PP_ISSUER_UPSERT, nextIssuer); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, shieldPPIssuerToDTO(nextIssuer))
+}
+
 func (h *Handler) handleUploadShieldAsset(w http.ResponseWriter, r *http.Request) {
 	if !h.requireLeader(w, r) {
 		return
@@ -1021,7 +1369,7 @@ func (h *Handler) handleUploadShieldAsset(w http.ResponseWriter, r *http.Request
 		"name":         name,
 		"content_type": ct,
 		"size":         len(data),
-		"url":          "/_edge/shield/assets/" + name,
+		"url":          shield.EndpointAssetsPrefix + name,
 	})
 }
 
@@ -1150,9 +1498,9 @@ func (h *Handler) handlePreviewShield(w http.ResponseWriter, r *http.Request) {
 	themeCfg := shieldThemeToRuntime(pbTheme)
 	rec := httptest.NewRecorder()
 	previewClientCfg := shield.ClientShieldConfig{
-		VerifyEndpoint:          "/_edge/verify-session",
-		MakeChallengeEndpoint:   "/_edge/shield/make-challenge",
-		VerifyChallengeEndpoint: "/_edge/shield/verify",
+		VerifyEndpoint:          shield.EndpointVerifySession,
+		MakeChallengeEndpoint:   shield.EndpointMakeChallenge,
+		VerifyChallengeEndpoint: shield.EndpointVerifyChallenge,
 		LoginURL:                pbTheme.GetLoginUrl(),
 	}
 	var renderErr error
@@ -1168,7 +1516,7 @@ func (h *Handler) handlePreviewShield(w http.ResponseWriter, r *http.Request) {
 
 	// Rewrite domain-scoped asset paths so uploaded assets load inside the Admin UI preview iframe.
 	assetPrefix := "/api/v1/domains/" + url.PathEscape(domain) + "/shield/assets/"
-	html := strings.ReplaceAll(rec.Body.String(), "/_edge/shield/assets/", assetPrefix)
+	html := strings.ReplaceAll(rec.Body.String(), shield.EndpointAssetsPrefix, assetPrefix)
 	writeJSON(w, http.StatusOK, map[string]string{"html": html})
 }
 

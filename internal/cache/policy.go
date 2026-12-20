@@ -15,7 +15,7 @@ import (
 // Domain-specific exclusions (such as federation or application-specific paths)
 // are configured per domain via Policy.BypassPathPrefixes.
 var DefaultBypassPathPrefixes = []string{
-	"/_edge/",
+	"/.edge/",
 	"/auth/",
 	"/login",
 	"/oauth/",
@@ -51,6 +51,9 @@ var authCookieNames = map[string]bool{
 	"__host-session":                   true,
 	"__host-flaron-auth":               true,
 	"__host-flaron-halo":               true,
+	"__host-halo":                      true,
+	"halo_session":                     true,
+	"flaron_halo":                      true,
 }
 
 // authCookieSubstrings catch common framework/app session and auth cookie names

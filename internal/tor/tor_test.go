@@ -1001,7 +1001,7 @@ func TestMiddleware_OnionHTTPShim_HTMLInjection_AndCSPClearnetPreservation(t *te
 
 		case "/already-injected":
 			w.Header().Set("Content-Type", "text/html")
-			_, _ = io.WriteString(w, `<html><head><script src="/.flaron/onion-http-shim.js"></script></head><body></body></html>`)
+			_, _ = io.WriteString(w, `<html><head><script src="/.edge/onion-shim.js"></script></head><body></body></html>`)
 
 		case "/fragment":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -1100,6 +1100,16 @@ func TestMiddleware_OnionHTTPShim_HTMLInjection_AndCSPClearnetPreservation(t *te
 		t.Fatalf("unknown .onion GET shim status = %d, want 404", recShim404.Code)
 	}
 
+	// Legacy /.flaron/onion-http-shim.js alias must NOT be served by the shim handler.
+	if onionHTTPShimPath != "/.edge/onion-shim.js" {
+		t.Fatalf("onionHTTPShimPath = %q, want /.edge/onion-shim.js", onionHTTPShimPath)
+	}
+	recLegacy := httptest.NewRecorder()
+	hEU.ServeHTTP(recLegacy, httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+"/.flaron/onion-http-shim.js", nil))
+	if strings.Contains(recLegacy.Body.String(), "__FLARON_ONION_SHIM__") {
+		t.Fatalf("legacy /.flaron/onion-http-shim.js must not serve onion shim")
+	}
+
 	// 2. Plain HTML: strips Accept-Encoding & If-None-Match on Accept: text/html,
 	//    injects shim after <HEAD lang="en">, preserves SRI importmap, removes ETag,
 	//    updates Content-Length, and CSP keeps BOTH .onion and clearnet sources (deduplicated).
@@ -1115,7 +1125,7 @@ func TestMiddleware_OnionHTTPShim_HTMLInjection_AndCSPClearnetPreservation(t *te
 	if etag := recApp.Header().Get("ETag"); etag != "" {
 		t.Fatalf("expected ETag deleted after HTML shim injection, got %q", etag)
 	}
-	wantAppBody := `<!doctype html><html><HEAD lang="en"><script src="/.flaron/onion-http-shim.js"></script><script type="importmap" integrity="sha384-abc">{"imports":{}}</script><title>App</title></HEAD><body><img src="https://photos.cdn.example.com/p.jpg"></body></html>`
+	wantAppBody := `<!doctype html><html><HEAD lang="en"><script src="/.edge/onion-shim.js"></script><script type="importmap" integrity="sha384-abc">{"imports":{}}</script><title>App</title></HEAD><body><img src="https://photos.cdn.example.com/p.jpg"></body></html>`
 	if recApp.Body.String() != wantAppBody {
 		t.Fatalf("plain HTML shim injection mismatch:\ngot:  %s\nwant: %s", recApp.Body.String(), wantAppBody)
 	}
@@ -1142,7 +1152,7 @@ func TestMiddleware_OnionHTTPShim_HTMLInjection_AndCSPClearnetPreservation(t *te
 	if recGZ.Header().Get("Content-Encoding") != "" || recGZ.Header().Get("ETag") != "" {
 		t.Fatalf("gzip HTML should strip Content-Encoding & ETag, got ce=%q etag=%q", recGZ.Header().Get("Content-Encoding"), recGZ.Header().Get("ETag"))
 	}
-	wantGZBody := `<!doctype html><html><head><script src="/.flaron/onion-http-shim.js"></script><meta charset="utf-8"></head><body>ok</body></html>`
+	wantGZBody := `<!doctype html><html><head><script src="/.edge/onion-shim.js"></script><meta charset="utf-8"></head><body>ok</body></html>`
 	if recGZ.Body.String() != wantGZBody {
 		t.Fatalf("gzip HTML injection mismatch:\ngot:  %s\nwant: %s", recGZ.Body.String(), wantGZBody)
 	}
@@ -1153,7 +1163,7 @@ func TestMiddleware_OnionHTTPShim_HTMLInjection_AndCSPClearnetPreservation(t *te
 	// 4. Nonce propagation from script-src (and rejection of invalid nonce chars).
 	recNonce := httptest.NewRecorder()
 	hEU.ServeHTTP(recNonce, httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+"/nonce-html", nil))
-	wantNonceBody := `<html><head><script src="/.flaron/onion-http-shim.js" nonce="AbCd1234+/=_-"></script><title>N</title></head><body></body></html>`
+	wantNonceBody := `<html><head><script src="/.edge/onion-shim.js" nonce="AbCd1234+/=_-"></script><title>N</title></head><body></body></html>`
 	if recNonce.Body.String() != wantNonceBody {
 		t.Fatalf("nonce HTML mismatch:\ngot:  %s\nwant: %s", recNonce.Body.String(), wantNonceBody)
 	}
@@ -1163,7 +1173,7 @@ func TestMiddleware_OnionHTTPShim_HTMLInjection_AndCSPClearnetPreservation(t *te
 
 	recBadNonce := httptest.NewRecorder()
 	hEU.ServeHTTP(recBadNonce, httptest.NewRequest(http.MethodGet, "http://photos."+onionAddr+"/bad-nonce-html", nil))
-	wantBadNonceBody := `<html><head><script src="/.flaron/onion-http-shim.js"></script></head><body></body></html>`
+	wantBadNonceBody := `<html><head><script src="/.edge/onion-shim.js"></script></head><body></body></html>`
 	if recBadNonce.Body.String() != wantBadNonceBody {
 		t.Fatalf("invalid nonce should be ignored:\ngot:  %s\nwant: %s", recBadNonce.Body.String(), wantBadNonceBody)
 	}

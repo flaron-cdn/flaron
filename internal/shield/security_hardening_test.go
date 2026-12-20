@@ -68,8 +68,8 @@ func TestSecurity_WildcardDomainRateLimitAndMitigationMatch(t *testing.T) {
 		t.Fatalf("expected 1 canonical wildcard domain limiter, got %d", numDomains)
 	}
 
-	// 2. Wildcard mitigation rule matches subdomains AND blocks static/.css & /_edge/* requests!
-	for _, path := range []string{"/page", "/style.css", "/_edge/shield/make-challenge"} {
+	// 2. Wildcard mitigation rule matches subdomains AND blocks static/.css & /.edge/* requests!
+	for _, path := range []string{"/page", "/style.css", "/.edge/challenge"} {
 		req := httptest.NewRequest(http.MethodPost, "https://foo.example.com"+path, nil)
 		req.Host = "foo.example.com"
 		req.RemoteAddr = "203.0.113.5:5555"
@@ -160,7 +160,7 @@ func TestSecurity_HeadlessMissingSignalsAndDualChallengeRaceAndUnderAttack(t *te
 
 	// 1. Pre-fetch TWO base-difficulty challenges before submitting either.
 	makeChallenge := func() ChallengePayload {
-		req := httptest.NewRequest(http.MethodPost, "https://example.com/_edge/shield/make-challenge", nil)
+		req := httptest.NewRequest(http.MethodPost, "https://example.com/.edge/challenge", nil)
 		req.Host = "example.com"
 		req.RemoteAddr = "198.51.100.20:1111"
 		req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/128.0.0.0 Safari/537.36")
@@ -184,7 +184,7 @@ func TestSecurity_HeadlessMissingSignalsAndDualChallengeRaceAndUnderAttack(t *te
 			ChallengeToken: c.ChallengeToken,
 			Signals:        sig,
 		})
-		req := httptest.NewRequest(http.MethodPost, "https://example.com/_edge/shield/verify", bytes.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, "https://example.com/.edge/verify-challenge", bytes.NewReader(body))
 		req.Host = "example.com"
 		req.RemoteAddr = "198.51.100.20:1111"
 		req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/128.0.0.0 Safari/537.36")
@@ -229,12 +229,12 @@ func TestSecurity_EdgeEndpointThrottleAndSingleIPAdaptiveAntiAmplification(t *te
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	// Hammer /_edge/shield/make-challenge from a single IP:
+	// Hammer /.edge/challenge from a single IP:
 	// 1. Per-IP edge throttle kicks in after burst (30 -> 429).
 	// 2. Adaptive difficulty stays at base (12) because load is deduplicated per client subnet!
 	throttled := false
 	for i := 0; i < 40; i++ {
-		req := httptest.NewRequest(http.MethodPost, "https://example.com/_edge/shield/make-challenge", nil)
+		req := httptest.NewRequest(http.MethodPost, "https://example.com/.edge/challenge", nil)
 		req.Host = "example.com"
 		req.RemoteAddr = "198.51.100.77:9999"
 		rec := httptest.NewRecorder()
@@ -250,7 +250,7 @@ func TestSecurity_EdgeEndpointThrottleAndSingleIPAdaptiveAntiAmplification(t *te
 		}
 	}
 	if !throttled {
-		t.Fatal("expected /_edge/shield/make-challenge to be rate-limited per IP")
+		t.Fatal("expected /.edge/challenge to be rate-limited per IP")
 	}
 }
 

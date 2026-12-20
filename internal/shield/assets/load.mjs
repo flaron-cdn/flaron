@@ -319,7 +319,7 @@ export async function tryVerifySession(opts = {}) {
                 })()
                 : null;
     const fetchImpl = opts.fetchImpl || (typeof fetch === "function" ? fetch : null);
-    const verifyURL = opts.verifyURL || cfg.verifyEndpoint || "/_edge/verify-session";
+    const verifyURL = opts.verifyURL || cfg.verifyEndpoint || "/.edge/verify-session";
     const extractors = opts.extractors !== undefined ? opts.extractors : cfg.localStorageExtractors;
 
     if (!fetchImpl) {
@@ -877,17 +877,17 @@ export async function runChallengeFlow(opts = {}) {
         opts.verifySessionURL ||
         cfg.verifyEndpoint ||
         (mainEl && mainEl.dataset && mainEl.dataset.verifySession) ||
-        "/_edge/verify-session";
+        "/.edge/verify-session";
     const makeChallengeURL =
         opts.makeChallengeURL ||
         cfg.makeChallengeEndpoint ||
         (mainEl && mainEl.dataset && mainEl.dataset.makeChallenge) ||
-        "/_edge/shield/make-challenge";
+        "/.edge/challenge";
     const verifyChallengeURL =
         opts.verifyChallengeURL ||
         cfg.verifyChallengeEndpoint ||
         (mainEl && mainEl.dataset && mainEl.dataset.verifyChallenge) ||
-        "/_edge/shield/verify";
+        "/.edge/verify-challenge";
 
     const setStatus = (text) => {
         if (statusEl) statusEl.textContent = text;
@@ -1012,7 +1012,7 @@ export async function runRateLimitUpgrade(opts = {}) {
         opts.verifySessionURL ||
         cfg.verifyEndpoint ||
         (mainEl && mainEl.dataset && mainEl.dataset.verifySession) ||
-        "/_edge/verify-session";
+        "/.edge/verify-session";
 
     // Sync login link if dynamically configured via window.__FLARON_SHIELD_CONFIG__.loginUrl
     const loginBtn = doc ? doc.getElementById("login-btn") : null;

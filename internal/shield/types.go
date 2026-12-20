@@ -3,15 +3,37 @@ package shield
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
 )
 
 // Well-known built-in edge endpoints served natively by Shield (zero sidecar).
 const (
-	EndpointVerifySession   = "/_edge/verify-session"
-	EndpointMakeChallenge   = "/_edge/shield/make-challenge"
-	EndpointVerifyChallenge = "/_edge/shield/verify"
-	EndpointAssetsPrefix    = "/_edge/shield/assets/"
+	EndpointVerifySession   = "/.edge/verify-session"
+	EndpointMakeChallenge   = "/.edge/challenge"
+	EndpointVerifyChallenge = "/.edge/verify-challenge"
+	EndpointAssetsPrefix    = "/.edge/assets/"
+	EndpointGateJS          = "/.edge/gate.js"
+	EndpointPassiveJS       = "/.edge/passive.js"
+	EndpointGateChallenge   = "/.edge/gate-challenge"
+	EndpointGateVerify      = "/.edge/gate-verify"
+	EndpointSiteVerify      = "/.edge/siteverify"
+	EndpointPPIssue         = "/.edge/pp-issue"
+	EndpointPPDirectory     = "/.well-known/private-token-issuer-directory"
+)
+
+// Shield challenge delivery modes.
+const (
+	ChallengeModeInterstitial = "interstitial"
+	ChallengeModePassive      = "passive"
+	ChallengeModeOff          = "off"
+)
+
+// Form-Gate widget modes.
+const (
+	FormGateInvisible   = "invisible"
+	FormGateManaged     = "managed"
+	FormGateInteractive = "interactive"
 )
 
 // Shield operation modes.
@@ -233,12 +255,49 @@ type DomainPoWConfig struct {
 	HeadlessPoWBonus     uint8  // difficulty bump on bump_pow (default 4)
 }
 
+// PrivacyPassConfig configures RFC 9576 / RFC 9578 / RFC 9474 Blind RSA (Type 0x0002)
+// Privacy Pass token issuance and origin redemption.
+type PrivacyPassConfig struct {
+	Enabled              bool
+	SelfIssuer           bool
+	BatchSize            int
+	AllowExternalIssuers bool
+	TrustedIssuerURLs    []string // optional external HTTPS issuer directory URLs
+	IssuerName           string   // optional override; defaults to domain host
+	TokenTTL             time.Duration
+}
+
+// BehaviouralConfig configures ephemeral, privacy-preserving behavioural and form checks.
+type BehaviouralConfig struct {
+	Enabled              bool
+	TimingEnabled        bool
+	MinFormDwellMs       int64 // default 1200ms when timing enabled
+	HoneypotEnabled      bool
+	RequireInteraction   bool // when true, penalizes absent interaction unless keyboard/autofill/Tor-RFP
+	TorSafeMode          bool
+	BumpThreshold        int // default 45
+	InteractiveThreshold int // default 65
+	BlockThreshold       int // default 85
+}
+
+// FormGateConfig configures edge POST form gating and the embeddable /.edge/gate.js widget.
+type FormGateConfig struct {
+	Enabled            bool
+	Mode               string // "invisible" | "managed" (default) | "interactive"
+	SiteKey            string
+	SiteSecret         string // used by /.edge/siteverify
+	ProtectedPOSTPaths []string
+	TokenTTL           time.Duration // default 5m
+	Difficulty         uint8         // optional override; defaults to domain PoW difficulty (or 16 if 0)
+}
+
 // DomainShieldConfig is the runtime configuration for a single domain's Shield
 // protection, converted from pb.ShieldConfig and stored lock-free via atomic.Pointer.
 type DomainShieldConfig struct {
 	Domain                string
 	Enabled               bool
 	Mode                  string // "enforce" (default) | "monitor"
+	ChallengeMode         string // "" | "interstitial" (default) | "passive" | "off"
 	UnderAttack           bool
 	UnderAttackPoWBonus   uint8   // extra PoW bits in under_attack mode (default 4)
 	UnderAttackRPSFactor  float64 // RPS multiplier in under_attack mode (default 0.25)
@@ -256,6 +315,9 @@ type DomainShieldConfig struct {
 	Auth                  AuthConfig
 	RateLimit             RateLimitConfig
 	PoW                   DomainPoWConfig
+	PrivacyPass           PrivacyPassConfig
+	Behavioural           BehaviouralConfig
+	FormGate              FormGateConfig
 	TorExitPolicy         string // "" | "allow" | "challenge" | "rate_limit" | "block"
 	TorRFPTolerance       bool
 	TorPoWDifficulty      uint8 // 0 = inherit domain PoW difficulty
@@ -279,6 +341,22 @@ func (c *DomainShieldConfig) EffectiveMode() string {
 		return ModeMonitor
 	}
 	return ModeEnforce
+}
+
+// EffectiveChallengeMode returns the normalized challenge delivery mode:
+// "passive", "off", or "interstitial" (default).
+func (c *DomainShieldConfig) EffectiveChallengeMode() string {
+	if c == nil {
+		return ChallengeModeInterstitial
+	}
+	switch strings.ToLower(strings.TrimSpace(c.ChallengeMode)) {
+	case ChallengeModePassive:
+		return ChallengeModePassive
+	case ChallengeModeOff:
+		return ChallengeModeOff
+	default:
+		return ChallengeModeInterstitial
+	}
 }
 
 // ClientConfig builds the browser-side ClientShieldConfig for this domain.

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/flaron-cdn/flaron/internal/analytics"
+	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	myhttp "github.com/flaron-cdn/flaron/internal/httputil"
 	"github.com/flaron-cdn/flaron/internal/pipeline"
 )
@@ -23,6 +24,8 @@ const (
 	defaultUnderAttackAdd = 4
 	edgeEndpointRPS       = 10.0
 	edgeEndpointBurst     = 30
+	ppIssueQuotaRPS       = 5.0 / 60.0 // 5 tokens/min per client/domain
+	ppIssueQuotaBurst     = 2
 )
 
 type classCtxKeyType struct{}
@@ -44,6 +47,9 @@ type reqSecurityState struct {
 	clearanceChecked bool
 	clearanceValid   bool
 	clearanceClaims  ClearanceClaims
+	privacyPassValid bool
+	passiveInjected  bool
+	formGatePassed   bool
 }
 
 // Upstream Shield provenance headers stamped authoritatively on forwarded requests.
@@ -89,6 +95,8 @@ type Config struct {
 	Mitigations         *MitigationStore
 	PoW                 ChallengeEngine
 	Themes              ThemeProvider
+	PrivacyPass         *PrivacyPassManager
+	IsVerifiedClient    func(*http.Request) bool
 	ClusterSecret       []byte
 	Logger              *slog.Logger
 	NowFunc             func() time.Time
@@ -98,26 +106,32 @@ type Config struct {
 }
 
 // Shield coordinates bot/scraper drops, dynamic mitigations, verified auth bypass,
-// node/cluster-coordinated unauth rate limiting, built-in /_edge/* endpoints,
-// headless-aware JS PoW challenges, and under-attack mode.
+// node/cluster-coordinated unauth rate limiting, built-in /.edge/* endpoints,
+// Privacy Pass (RFC 9578), behavioural & Form-Gate checks, passive/interstitial PoW,
+// and under-attack mode.
 type Shield struct {
-	store          *Store
-	verifier       *OriginVerifier
-	limiter        *RateLimiter
-	mitigations    atomic.Pointer[MitigationStore]
-	metaProvider   atomic.Pointer[RequestMetaProvider]
-	replayTracker  *ClearanceReplayTracker
-	suspicion      *ClientSuspicionTracker
-	edgeLimiter    *ipBucketMap
-	torRLMu        sync.Mutex
-	torRLBuckets   map[string]*torRPMBucket
-	pow            ChallengeEngine
-	themes         ThemeProvider
-	signer         *CookieSigner
-	logger         *slog.Logger
-	now            func() time.Time
-	onDecision     DecisionObserver
-	adaptiveLoadPM int
+	store            *Store
+	verifier         *OriginVerifier
+	limiter          *RateLimiter
+	mitigations      atomic.Pointer[MitigationStore]
+	metaProvider     atomic.Pointer[RequestMetaProvider]
+	isVerifiedClient atomic.Pointer[func(*http.Request) bool]
+	replayTracker    *ClearanceReplayTracker
+	suspicion        *ClientSuspicionTracker
+	edgeLimiter      *ipBucketMap
+	ppIssueLimiter   *ipBucketMap
+	torRLMu          sync.Mutex
+	torRLBuckets     map[string]*torRPMBucket
+	pow              ChallengeEngine
+	themes           ThemeProvider
+	privacyPass      *PrivacyPassManager
+	honeypot         *HoneypotSigner
+	formGate         *FormGateManager
+	signer           *CookieSigner
+	logger           *slog.Logger
+	now              func() time.Time
+	onDecision       DecisionObserver
+	adaptiveLoadPM   int
 }
 
 // New creates a Shield instance and links Store change notifications to the RateLimiter.
@@ -159,6 +173,11 @@ func New(cfg Config) *Shield {
 		adaptiveLoad = defaultAdaptiveLoad
 	}
 
+	ppMgr := cfg.PrivacyPass
+	if ppMgr == nil {
+		ppMgr = NewPrivacyPassManager(nowFn)
+	}
+
 	s := &Shield{
 		store:          store,
 		verifier:       cfg.Verifier,
@@ -166,14 +185,22 @@ func New(cfg Config) *Shield {
 		replayTracker:  NewClearanceReplayTracker(0, 0),
 		suspicion:      newClientSuspicionTracker(0),
 		edgeLimiter:    newIPBucketMap(edgeEndpointRPS, edgeEndpointBurst, nowFn()),
+		ppIssueLimiter: newIPBucketMap(ppIssueQuotaRPS, ppIssueQuotaBurst, nowFn()),
 		torRLBuckets:   make(map[string]*torRPMBucket),
 		pow:            powEngine,
 		themes:         cfg.Themes,
+		privacyPass:    ppMgr,
+		honeypot:       NewHoneypotSigner(cfg.ClusterSecret),
+		formGate:       NewFormGateManager(cfg.ClusterSecret, nowFn),
 		signer:         NewCookieSigner(cfg.ClusterSecret),
 		logger:         logger,
 		now:            nowFn,
 		onDecision:     cfg.OnDecision,
 		adaptiveLoadPM: adaptiveLoad,
+	}
+	if cfg.IsVerifiedClient != nil {
+		fn := cfg.IsVerifiedClient
+		s.isVerifiedClient.Store(&fn)
 	}
 	if cfg.Mitigations != nil {
 		s.mitigations.Store(cfg.Mitigations)
@@ -189,6 +216,34 @@ func New(cfg Config) *Shield {
 
 // Store returns the Shield domain configuration store.
 func (s *Shield) Store() *Store { return s.store }
+
+// PrivacyPass returns the Shield Privacy Pass (RFC 9578) manager.
+func (s *Shield) PrivacyPass() *PrivacyPassManager { return s.privacyPass }
+
+// SetPrivacyPassKeys atomically updates active and retiring RSA-2048 Privacy Pass issuer keys.
+func (s *Shield) SetPrivacyPassKeys(active, retiring *PrivacyPassKeyPair) {
+	if s.privacyPass != nil {
+		s.privacyPass.SetIssuerKeys(active, retiring)
+	}
+}
+
+// SyncPrivacyPassIssuerProto loads Privacy Pass issuer keys from Raft-replicated proto state.
+func (s *Shield) SyncPrivacyPassIssuerProto(iss *pb.ShieldPrivacyPassIssuer) error {
+	if s.privacyPass == nil {
+		return nil
+	}
+	return s.privacyPass.SyncIssuerProto(iss)
+}
+
+// SetVerifiedClientChecker registers an optional external verifier (e.g. Halo session checker)
+// used to gate self-hosted Privacy Pass token issuance at POST /.edge/pp-issue.
+func (s *Shield) SetVerifiedClientChecker(fn func(*http.Request) bool) {
+	if fn == nil {
+		s.isVerifiedClient.Store(nil)
+		return
+	}
+	s.isVerifiedClient.Store(&fn)
+}
 
 // Mitigations returns the active MitigationStore.
 func (s *Shield) Mitigations() *MitigationStore { return s.mitigations.Load() }
@@ -251,11 +306,11 @@ func (s *Shield) resolveRequestMeta(r *http.Request) RequestMeta {
 
 // IngressMiddleware is the pre-cache Shield pipeline stage:
 //  1. Scrub spoofable ingress headers (X-Flaron-Auth, X-Away-*, X-TLS-Fingerprint-*)
-//  2. Handle built-in /_edge/* endpoints (verify-session, make-challenge, verify, assets)
+//  2. Handle built-in /.edge/* endpoints (verify-session, challenge, verify-challenge, assets, gate, passive, pp-issue)
 //  3. Classify request & drop known AI scrapers / denied UAs / dynamic mitigations / under-attack drops
 //  4. Verify logged-in auth (signed cookie fast-path or origin-verified rule) -> context
-//  5. Enforce global + tiered + per-entity (node or cluster-coordinated) unauth rate limits (friendly 429)
-//  6. Enforce PoW before cache when ChallengeBeforeCache or dynamic challenge mitigation is active
+//  5. Enforce edge POST form gating, Privacy Pass redemption, and unauth rate limits (friendly 429)
+//  6. Enforce PoW (interstitial or passive background script injection) when active
 func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scrubIngressHeaders(r)
@@ -303,7 +358,7 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 		}
 
 		// Evaluate active dynamic mitigations FIRST so MitigationDrop cannot be
-		// bypassed via /_edge/* endpoints, static asset extensions, or Accept headers.
+		// bypassed via /.edge/* endpoints, static asset extensions, or Accept headers.
 		secState := &reqSecurityState{
 			meta:    meta,
 			uaClass: uaClass,
@@ -484,19 +539,60 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 		secState.clearanceValid = validClearance
 		secState.clearanceClaims = claims
 
-		// Optional pre-cache PoW enforcement (or dynamic challenge mitigation).
-		preCachePoW := (cfg.PoW.Enabled && cfg.PoW.ChallengeBeforeCache) || (cfg.PoW.Enabled && secState.forcePoW)
+		// Privacy Pass (RFC 9578) token redemption on origin requests.
+		if cfg.PrivacyPass.Enabled && s.privacyPass != nil && HasPrivateTokenHeader(r) {
+			for _, authHdr := range r.Header.Values("Authorization") {
+				if _, ppErr := s.privacyPass.VerifyAuthorizationHeader(r.Context(), authHdr, host, cfg.PrivacyPass); ppErr == nil {
+					secState.privacyPassValid = true
+					s.recordDecisionWithAnalytics(r, host, "privacypass_pass", "verified", "")
+					break
+				}
+			}
+		}
+
+		// Edge-enforced POST form gating for configured protected_post_paths.
+		if handled, fgPassed := s.checkProtectedFormPOST(w, r, host, clientIP, reqPath, cfg); handled {
+			return
+		} else if fgPassed {
+			secState.formGatePassed = true
+		}
+
+		challengeMode := cfg.EffectiveChallengeMode()
+		verifiedHuman := validClearance || secState.privacyPassValid || secState.formGatePassed
+
+		// Passive background PoW mode: inject /.edge/passive.js into HTML responses
+		// without an interstitial, escalating to interstitial only under attack or
+		// when a dynamic mitigation forces a challenge.
+		if cfg.PoW.Enabled && challengeMode == ChallengeModePassive && !cfg.UnderAttack && !secState.forcePoW && !class.ExemptPoW {
+			if !verifiedHuman && cfg.EffectiveMode() == ModeEnforce {
+				secState.passiveInjected = true
+				stampShieldHeaders(r, "passive", nil)
+				s.recordDecisionWithAnalytics(r, host, "pow_passive", "inject_script", "")
+				inj := newPassiveScriptInjector(w)
+				next.ServeHTTP(inj, r)
+				inj.finish()
+				return
+			}
+		}
+
+		// Optional pre-cache PoW enforcement (or dynamic challenge mitigation / passive escalation).
+		interstitialActive := challengeMode == ChallengeModeInterstitial ||
+			(challengeMode == ChallengeModePassive && (cfg.UnderAttack || secState.forcePoW)) ||
+			secState.forcePoW
+		preCachePoW := cfg.PoW.Enabled && interstitialActive && (cfg.PoW.ChallengeBeforeCache || secState.forcePoW || (challengeMode == ChallengeModePassive && cfg.UnderAttack))
 		if preCachePoW && !class.ExemptPoW {
-			if !validClearance {
+			if !verifiedHuman {
 				ruleID := ""
 				reason := "pre_cache"
 				if secState.forcePoW && secState.hasMit {
 					ruleID = secState.mitigation.ID
 					reason = "mitigation:" + secState.mitigation.ID
+				} else if challengeMode == ChallengeModePassive && cfg.UnderAttack {
+					reason = "passive_escalated_under_attack"
 				}
 				s.recordDecisionWithAnalytics(r, host, "pow_challenge", reason, ruleID)
 				if cfg.EffectiveMode() == ModeEnforce {
-					s.serveChallenge(w, r, cfg)
+					s.serveChallenge(w, r, host, cfg)
 					return
 				}
 				s.logger.Info("shield monitor: would challenge request (pre-cache)",
@@ -506,11 +602,15 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 
 		// Stamp authoritative upstream Shield provenance headers before forwarding.
 		switch {
+		case secState.privacyPassValid:
+			stampShieldHeaders(r, "privacypass=pass", nil)
+		case secState.formGatePassed:
+			stampShieldHeaders(r, "formgate=pass", nil)
 		case validClearance:
 			stampShieldHeaders(r, "pow=pass", &claims)
 		case class.ExemptPoW:
 			stampShieldHeaders(r, exemptStatusLabel(class.ExemptReason), nil)
-		case !cfg.PoW.Enabled:
+		case !cfg.PoW.Enabled || challengeMode == ChallengeModeOff:
 			stampShieldHeaders(r, "none", nil)
 		case cfg.EffectiveMode() == ModeMonitor:
 			stampShieldHeaders(r, "monitor", nil)
@@ -550,11 +650,19 @@ func (s *Shield) ChallengeMiddleware(next http.Handler) http.Handler {
 		clientIP := extractClientIP(r)
 		meta := s.resolveRequestMeta(r)
 		var (
-			validClearance bool
-			claims         ClearanceClaims
+			validClearance   bool
+			claims           ClearanceClaims
+			privacyPassValid bool
+			passiveInjected  bool
+			formGatePassed   bool
+			forcePoW         bool
 		)
 		if secState, ok := r.Context().Value(reqSecurityCtxKey).(*reqSecurityState); ok && secState != nil {
 			meta = secState.meta
+			privacyPassValid = secState.privacyPassValid
+			passiveInjected = secState.passiveInjected
+			formGatePassed = secState.formGatePassed
+			forcePoW = secState.forcePoW
 			if secState.clearanceChecked {
 				validClearance = secState.clearanceValid
 				claims = secState.clearanceClaims
@@ -566,6 +674,35 @@ func (s *Shield) ChallengeMiddleware(next http.Handler) http.Handler {
 			}
 		} else {
 			claims, validClearance = s.verifyClearance(r, host, clientIP, meta.ASN, cfg)
+			if cfg.PrivacyPass.Enabled && s.privacyPass != nil && HasPrivateTokenHeader(r) {
+				for _, authHdr := range r.Header.Values("Authorization") {
+					if _, ppErr := s.privacyPass.VerifyAuthorizationHeader(r.Context(), authHdr, host, cfg.PrivacyPass); ppErr == nil {
+						privacyPassValid = true
+						break
+					}
+				}
+			}
+		}
+
+		if privacyPassValid {
+			stampShieldHeaders(r, "privacypass=pass", nil)
+			next.ServeHTTP(w, r)
+			return
+		}
+		if formGatePassed {
+			stampShieldHeaders(r, "formgate=pass", nil)
+			next.ServeHTTP(w, r)
+			return
+		}
+		if passiveInjected {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		challengeMode := cfg.EffectiveChallengeMode()
+		if challengeMode == ChallengeModeOff && !forcePoW {
+			next.ServeHTTP(w, r)
+			return
 		}
 
 		if class.ExemptPoW {
@@ -585,9 +722,23 @@ func (s *Shield) ChallengeMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		if challengeMode == ChallengeModePassive && !cfg.UnderAttack && !forcePoW {
+			if cfg.EffectiveMode() == ModeEnforce {
+				stampShieldHeaders(r, "passive", nil)
+				s.recordDecisionWithAnalytics(r, host, "pow_passive", "inject_script", "")
+				inj := newPassiveScriptInjector(w)
+				next.ServeHTTP(inj, r)
+				inj.finish()
+				return
+			}
+			stampShieldHeaders(r, "monitor", nil)
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		s.recordDecisionWithAnalytics(r, host, "pow_challenge", "post_cache", "")
 		if cfg.EffectiveMode() == ModeEnforce {
-			s.serveChallenge(w, r, cfg)
+			s.serveChallenge(w, r, host, cfg)
 			return
 		}
 		stampShieldHeaders(r, "monitor", nil)
@@ -598,6 +749,16 @@ func (s *Shield) ChallengeMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Shield) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request, host, cfgDomain, clientIP, reqPath string, meta RequestMeta, cfg *DomainShieldConfig) bool {
+	// RFC 9578 Privacy Pass Issuer Directory is only intercepted when self-issuer is enabled.
+	if reqPath == EndpointPPDirectory {
+		if cfg == nil || !cfg.PrivacyPass.Enabled || !cfg.PrivacyPass.SelfIssuer || s.privacyPass == nil {
+			return false
+		}
+		markShieldGenerator(r)
+		s.privacyPass.ServeDirectory(w, r)
+		return true
+	}
+
 	if !isShieldEdgePath(reqPath) {
 		return false
 	}
@@ -625,6 +786,47 @@ func (s *Shield) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request, host
 		s.handleVerifyChallenge(w, r, host, cfgDomain, clientIP, meta, cfg)
 		return true
 
+	case reqPath == EndpointGateJS:
+		markShieldGenerator(r)
+		ServeBuiltInScript(w, r, "gate.js")
+		return true
+
+	case reqPath == EndpointPassiveJS:
+		markShieldGenerator(r)
+		ServeBuiltInScript(w, r, "passive.js")
+		return true
+
+	case reqPath == EndpointGateChallenge:
+		markShieldGenerator(r)
+		s.handleGateChallenge(w, r, host, cfgDomain, clientIP, meta, cfg)
+		return true
+
+	case reqPath == EndpointGateVerify:
+		markShieldGenerator(r)
+		s.handleGateVerify(w, r, host, cfgDomain, clientIP, meta, cfg)
+		return true
+
+	case reqPath == EndpointSiteVerify:
+		markShieldGenerator(r)
+		s.handleSiteVerify(w, r, host, cfg)
+		return true
+
+	case reqPath == EndpointPPIssue:
+		markShieldGenerator(r)
+		if cfg == nil || !cfg.PrivacyPass.Enabled || !cfg.PrivacyPass.SelfIssuer || s.privacyPass == nil {
+			http.NotFound(w, r)
+			return true
+		}
+		if s.ppIssueLimiter != nil && !s.ppIssueLimiter.allow(cfgDomain+"|"+clientIP, s.now()) {
+			w.Header().Set("Retry-After", "12")
+			w.Header().Set("Cache-Control", "no-store")
+			writeShieldJSON(w, http.StatusTooManyRequests, map[string]string{"error": "pp_issue_rate_limited"})
+			return true
+		}
+		verified := s.isClientVerifiedForPrivacyPass(w, r, host, clientIP, meta.ASN, cfg)
+		s.privacyPass.ServeIssue(w, r, verified)
+		return true
+
 	case strings.HasPrefix(reqPath, EndpointAssetsPrefix):
 		markShieldGenerator(r)
 		assetName := strings.TrimPrefix(reqPath, EndpointAssetsPrefix)
@@ -635,7 +837,7 @@ func (s *Shield) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request, host
 		s.themes.ServeAsset(w, r, cfg.Theme, assetName)
 		return true
 
-	case reqPath == "/_edge/shield" || strings.HasPrefix(reqPath, "/_edge/shield/"):
+	case reqPath == "/.edge/assets":
 		markShieldGenerator(r)
 		http.NotFound(w, r)
 		return true
@@ -643,10 +845,36 @@ func (s *Shield) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request, host
 	return false
 }
 
+func (s *Shield) isClientVerifiedForPrivacyPass(w http.ResponseWriter, r *http.Request, host, clientIP, asn string, cfg *DomainShieldConfig) bool {
+	if IsAuthenticated(r.Context()) {
+		return true
+	}
+	if s.AuthenticateRequest(w, r, host, clientIP, cfg).Authenticated {
+		return true
+	}
+	if _, ok := s.verifyClearance(r, host, clientIP, asn, cfg); ok {
+		return true
+	}
+	if ptr := s.isVerifiedClient.Load(); ptr != nil && *ptr != nil && (*ptr)(r) {
+		return true
+	}
+	return false
+}
+
 func isShieldEdgePath(reqPath string) bool {
-	return reqPath == EndpointVerifySession ||
-		reqPath == "/_edge/shield" ||
-		strings.HasPrefix(reqPath, "/_edge/shield/")
+	switch reqPath {
+	case EndpointVerifySession,
+		EndpointMakeChallenge,
+		EndpointVerifyChallenge,
+		EndpointGateJS,
+		EndpointPassiveJS,
+		EndpointGateChallenge,
+		EndpointGateVerify,
+		EndpointSiteVerify,
+		EndpointPPIssue:
+		return true
+	}
+	return reqPath == "/.edge/assets" || strings.HasPrefix(reqPath, EndpointAssetsPrefix)
 }
 
 func (s *Shield) effectivePoWDifficulty(r *http.Request, host, cfgDomain, clientIP string, meta RequestMeta, cfg *DomainShieldConfig) uint8 {
@@ -697,6 +925,28 @@ func (s *Shield) effectivePoWDifficulty(r *http.Request, host, cfgDomain, client
 		diff = uint8(sum)
 	}
 	return diff
+}
+
+func (s *Shield) verifySolutionForClient(host, bindKey, uaFamily, token, challengeToken string, defaultDiff uint8) (bool, uint8, time.Time, error) {
+	if s.pow == nil {
+		return false, 0, time.Time{}, ErrInvalidChallengeToken
+	}
+	if detailVerifier, hasDetails := s.pow.(interface {
+		VerifySolutionDetails(domain, clientIP, uaFamily, token, challengeToken string) (bool, uint8, time.Time, error)
+	}); hasDetails {
+		return detailVerifier.VerifySolutionDetails(host, bindKey, uaFamily, token, challengeToken)
+	}
+	if metaVerifier, hasMeta := s.pow.(interface {
+		VerifySolutionWithMeta(domain, clientIP, uaFamily, token, challengeToken string) (bool, uint8, error)
+	}); hasMeta {
+		ok, diff, err := metaVerifier.VerifySolutionWithMeta(host, bindKey, uaFamily, token, challengeToken)
+		return ok, diff, time.Time{}, err
+	}
+	ok, err := s.pow.VerifySolution(host, bindKey, uaFamily, token, challengeToken)
+	if defaultDiff == 0 {
+		defaultDiff = defaultPoWDifficulty
+	}
+	return ok, defaultDiff, time.Time{}, err
 }
 
 func (s *Shield) makeChallengeForClient(host, cfgDomain, clientIP, bindKey, uaFamily string, diff uint8) (ChallengePayload, error) {
@@ -764,27 +1014,7 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 	bindKey := CookieBindingKey(bindMode, clientIP, meta.ASN)
 	uaFamily := ExtractUAFamily(r.UserAgent())
 
-	var (
-		ok         bool
-		solvedDiff uint8
-		issuedAt   time.Time
-		err        error
-	)
-	if detailVerifier, hasDetails := s.pow.(interface {
-		VerifySolutionDetails(domain, clientIP, uaFamily, token, challengeToken string) (bool, uint8, time.Time, error)
-	}); hasDetails {
-		ok, solvedDiff, issuedAt, err = detailVerifier.VerifySolutionDetails(host, bindKey, uaFamily, req.Token, req.ChallengeToken)
-	} else if metaVerifier, hasMeta := s.pow.(interface {
-		VerifySolutionWithMeta(domain, clientIP, uaFamily, token, challengeToken string) (bool, uint8, error)
-	}); hasMeta {
-		ok, solvedDiff, err = metaVerifier.VerifySolutionWithMeta(host, bindKey, uaFamily, req.Token, req.ChallengeToken)
-	} else {
-		ok, err = s.pow.VerifySolution(host, bindKey, uaFamily, req.Token, req.ChallengeToken)
-		solvedDiff = cfg.PoW.Difficulty
-		if solvedDiff == 0 {
-			solvedDiff = defaultPoWDifficulty
-		}
-	}
+	ok, solvedDiff, issuedAt, err := s.verifySolutionForClient(host, bindKey, uaFamily, req.Token, req.ChallengeToken, cfg.PoW.Difficulty)
 	if err != nil || !ok {
 		s.recordDecision(host, "pow_verify", "rejected")
 		analytics.RecordShield(r, analytics.ShieldSignal{
@@ -999,8 +1229,13 @@ func suspicionKey(host, clientIP string) string {
 	return host + "|" + IPPrefix(clientIP)
 }
 
-func (s *Shield) serveChallenge(w http.ResponseWriter, r *http.Request, cfg *DomainShieldConfig) {
+func (s *Shield) serveChallenge(w http.ResponseWriter, r *http.Request, host string, cfg *DomainShieldConfig) {
 	markShieldGenerator(r)
+	if cfg != nil && cfg.PrivacyPass.Enabled && s.privacyPass != nil {
+		if wwwAuth := s.privacyPass.WWWAuthenticateHeader(host, cfg.PrivacyPass); wwwAuth != "" {
+			w.Header().Set("WWW-Authenticate", wwwAuth)
+		}
+	}
 	statusCode := cfg.PoW.ChallengeHTTPCode
 	if statusCode == 0 {
 		statusCode = defaultChallengeHTTPCode

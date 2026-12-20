@@ -657,12 +657,12 @@ func TestShieldFullPipelineEndToEnd(t *testing.T) {
 		t.Fatalf("expected scrubbed headers on unshielded domain, got %d", rec.Code)
 	}
 
-	// 1b. /_edge/shield/* and /_edge/verify-session MUST return 404 on non-shielded domains (never reach origin).
+	// 1b. Flat /.edge/* Shield endpoints MUST return 404 on non-shielded domains (never reach origin).
 	for _, p := range []string{
-		"/_edge/shield/assets/brand.svg",
-		"/_edge/shield/make-challenge",
-		"/_edge/shield/unknown",
-		"/_edge/verify-session",
+		"/.edge/assets/brand.svg",
+		"/.edge/challenge",
+		"/.edge/gate.js",
+		"/.edge/verify-session",
 	} {
 		reqUnshieldedEdge := httptest.NewRequest("GET", "https://unshielded.example.com"+p, nil)
 		recEdge := httptest.NewRecorder()
@@ -683,13 +683,13 @@ func TestShieldFullPipelineEndToEnd(t *testing.T) {
 	}
 
 	// 3. Domain-scoped asset endpoint serves uploaded asset and 404s unknown asset.
-	reqAsset := httptest.NewRequest("GET", "https://app.example.com/_edge/shield/assets/brand.svg", nil)
+	reqAsset := httptest.NewRequest("GET", "https://app.example.com/.edge/assets/brand.svg", nil)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, reqAsset)
 	if rec.Code != http.StatusOK || rec.Body.String() != "<svg>ok</svg>" {
 		t.Fatalf("expected 200 uploaded asset, got %d %q", rec.Code, rec.Body.String())
 	}
-	reqMissAsset := httptest.NewRequest("GET", "https://app.example.com/_edge/shield/assets/other.svg", nil)
+	reqMissAsset := httptest.NewRequest("GET", "https://app.example.com/.edge/assets/other.svg", nil)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, reqMissAsset)
 	if rec.Code != http.StatusNotFound {
@@ -718,8 +718,8 @@ func TestShieldFullPipelineEndToEnd(t *testing.T) {
 		t.Fatalf("expected 418 challenge on cache miss, got %d", rec.Code)
 	}
 
-	// 6. Solve PoW via /_edge/shield/make-challenge -> /_edge/shield/verify -> get clearance cookie.
-	reqMake := httptest.NewRequest("POST", "https://app.example.com/_edge/shield/make-challenge", nil)
+	// 6. Solve PoW via /.edge/challenge -> /.edge/verify-challenge -> get clearance cookie.
+	reqMake := httptest.NewRequest("POST", "https://app.example.com/.edge/challenge", nil)
 	reqMake.Header.Set("User-Agent", "Mozilla/5.0 Chrome/125.0")
 	reqMake.RemoteAddr = "198.51.100.22:1234"
 	recMake := httptest.NewRecorder()
@@ -737,7 +737,7 @@ func TestShieldFullPipelineEndToEnd(t *testing.T) {
 		"token":           solution,
 		"challenge_token": payload.ChallengeToken,
 	})
-	reqVerify := httptest.NewRequest("POST", "https://app.example.com/_edge/shield/verify", bytes.NewReader(verifyBody))
+	reqVerify := httptest.NewRequest("POST", "https://app.example.com/.edge/verify-challenge", bytes.NewReader(verifyBody))
 	reqVerify.Header.Set("User-Agent", "Mozilla/5.0 Chrome/125.0")
 	reqVerify.RemoteAddr = "198.51.100.22:1234"
 	recVerify := httptest.NewRecorder()
@@ -778,7 +778,7 @@ func TestShieldFullPipelineEndToEnd(t *testing.T) {
 	}
 
 	// 8. Verify-session endpoint: cross-origin rejected, invalid token -> 401, valid token -> 200 + auth cookie!
-	reqXOrigin := httptest.NewRequest("POST", "https://app.example.com/_edge/verify-session", strings.NewReader(`{"token":"`+validToken+`"}`))
+	reqXOrigin := httptest.NewRequest("POST", "https://app.example.com/.edge/verify-session", strings.NewReader(`{"token":"`+validToken+`"}`))
 	reqXOrigin.Header.Set("Origin", "https://evil.example")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, reqXOrigin)
@@ -786,7 +786,7 @@ func TestShieldFullPipelineEndToEnd(t *testing.T) {
 		t.Fatalf("expected 403 for cross-origin verify-session, got %d", rec.Code)
 	}
 
-	reqBadTok := httptest.NewRequest("POST", "https://app.example.com/_edge/verify-session", strings.NewReader(`{"token":"invalid_token_0123456789"}`))
+	reqBadTok := httptest.NewRequest("POST", "https://app.example.com/.edge/verify-session", strings.NewReader(`{"token":"invalid_token_0123456789"}`))
 	reqBadTok.Header.Set("Origin", "https://app.example.com")
 	reqBadTok.RemoteAddr = "203.0.113.60:1234"
 	rec = httptest.NewRecorder()
@@ -795,7 +795,7 @@ func TestShieldFullPipelineEndToEnd(t *testing.T) {
 		t.Fatalf("expected 401 for invalid session token, got %d", rec.Code)
 	}
 
-	reqGoodTok := httptest.NewRequest("POST", "https://app.example.com/_edge/verify-session", strings.NewReader(`{"token":"`+validToken+`"}`))
+	reqGoodTok := httptest.NewRequest("POST", "https://app.example.com/.edge/verify-session", strings.NewReader(`{"token":"`+validToken+`"}`))
 	reqGoodTok.Header.Set("Origin", "https://app.example.com")
 	reqGoodTok.RemoteAddr = "203.0.113.61:1234"
 	rec = httptest.NewRecorder()
@@ -826,8 +826,8 @@ func TestShieldFullPipelineEndToEnd(t *testing.T) {
 		}
 	}
 
-	// 10. DELETE /_edge/verify-session clears the auth cookie.
-	reqLogout := httptest.NewRequest("DELETE", "https://app.example.com/_edge/verify-session", nil)
+	// 10. DELETE /.edge/verify-session clears the auth cookie.
+	reqLogout := httptest.NewRequest("DELETE", "https://app.example.com/.edge/verify-session", nil)
 	reqLogout.Header.Set("Origin", "https://app.example.com")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, reqLogout)
@@ -899,7 +899,7 @@ func TestShieldConcurrentStoreUpdateAndRequests(t *testing.T) {
 			for j := 0; j < 20; j++ {
 				targetURL := "https://race.example.com/page"
 				if j%5 == 0 {
-					targetURL = "https://race.example.com/_edge/shield/assets/icon.svg"
+					targetURL = "https://race.example.com/.edge/assets/icon.svg"
 				}
 				req := httptest.NewRequest("GET", targetURL, nil)
 				req.Header.Set("Accept", "text/html")

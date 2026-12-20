@@ -95,7 +95,7 @@ func (s *Shield) AuthenticateRequest(w http.ResponseWriter, r *http.Request, hos
 	return AuthState{}
 }
 
-// handleVerifySession implements the built-in /_edge/verify-session endpoint (zero sidecar).
+// handleVerifySession implements the built-in /.edge/verify-session endpoint (zero sidecar).
 //   - POST: accepts {"token":"...","rule":"optional"} from same-origin SPA clients, verifies
 //     the token against matching AuthVerifierRules on the origin, and sets the signed auth cookie.
 //   - DELETE: clears the signed auth cookie.

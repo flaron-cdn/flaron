@@ -367,7 +367,7 @@
         }
     </style>
     {{- if .HasThemeCSSAsset }}
-    <link rel="stylesheet" href="/_edge/shield/assets/theme.css"/>
+    <link rel="stylesheet" href="/.edge/assets/theme.css"/>
     {{- end }}
     {{- if .CustomCSS }}
     <style>{{ .CustomCSS }}</style>
@@ -445,6 +445,6 @@
     </footer>
 </main>
 <script>window.__FLARON_SHIELD_CONFIG__={{ .ClientConfigJSON }};</script>
-<script type="module" src="/_edge/shield/assets/load.mjs"></script>
+<script type="module" src="/.edge/assets/load.mjs"></script>
 </body>
 </html>
