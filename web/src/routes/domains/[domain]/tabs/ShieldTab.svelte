@@ -9,6 +9,10 @@
 		RotateCcw,
 		Upload,
 		Eye,
+		EyeOff,
+		Copy,
+		Check,
+		KeyRound,
 		RefreshCw,
 		ExternalLink,
 		SlidersHorizontal,
@@ -32,7 +36,9 @@
 		AuthVerifierRule,
 		RateLimitTier,
 		ShieldAssetMeta,
+		ShieldChallengeMode,
 		ShieldConfig,
+		ShieldFormGateMode,
 		ShieldThemeConfig,
 		TorExitPolicy
 	} from '$lib/types';
@@ -55,12 +61,16 @@
 	let secAuthOpen = $state(false);
 	let secThemeOpen = $state(false);
 	let secTorOpen = $state(false);
+	let secPrivacyPassOpen = $state(false);
+	let secBehaviouralOpen = $state(false);
+	let secFormGateOpen = $state(false);
 	let showHtmlOverrides = $state(false);
 	let showUaTuning = $state(false);
 
 	// Top-level
 	let enabled = $state(false);
 	let mode = $state<'enforce' | 'monitor'>('enforce');
+	let challengeMode = $state<ShieldChallengeMode>('interstitial');
 	let underAttack = $state(false);
 	let underAttackPowBonus = $state(4);
 	let underAttackRpsFactor = $state(0.25);
@@ -106,6 +116,34 @@
 	let torRfpTolerance = $state(false);
 	let torPowDifficulty = $state(0);
 	let torRateLimitRpm = $state(0);
+
+	// Privacy Pass (RFC 9576)
+	let ppEnabled = $state(false);
+	let ppSelfIssuerEnabled = $state(true);
+	let ppBatchSize = $state(4);
+	let ppExternalIssuersText = $state('');
+
+	// Behavioural & Form Signals
+	let behEnabled = $state(false);
+	let behHoneypotEnabled = $state(true);
+	let behTimingEnabled = $state(true);
+	let behMinDwellMs = $state(800);
+	let behEntropyThreshold = $state(50);
+	let behTorSafeMode = $state(true);
+
+	// Form-Gate Widget (POST Protection)
+	let fgEnabled = $state(false);
+	let fgDefaultMode = $state<ShieldFormGateMode>('managed');
+	let fgSiteKey = $state('');
+	let fgSecretKey = $state('');
+	let fgHasSecretKey = $state(false);
+	let fgProtectedPathsText = $state('');
+	let fgTokenTtlSeconds = $state(300);
+	let fgShowSecret = $state(false);
+	let rotatingGateSecret = $state(false);
+
+	// Clipboard copy feedback
+	let copiedKey = $state('');
 
 	// Auth
 	interface EditableAuthRule extends AuthVerifierRule {
@@ -153,6 +191,33 @@
 	const MODE_OPTIONS: SelectOption[] = [
 		{ value: 'enforce', label: 'Enforce', description: 'Actively block, rate-limit, and challenge traffic' },
 		{ value: 'monitor', label: 'Monitor Only', description: 'Log decisions in Security Events without blocking' }
+	];
+
+	const CHALLENGE_MODE_OPTIONS: SelectOption[] = [
+		{
+			value: 'interstitial',
+			label: 'Interstitial Page (Default)',
+			badge: 'interstitial',
+			description: 'Full-page Browser Check before the site loads'
+		},
+		{
+			value: 'passive',
+			label: 'Passive Background PoW',
+			badge: 'passive',
+			description: 'Injects /.edge/passive.js silently on HTML; escalates only on high risk or Lockdown'
+		},
+		{
+			value: 'off',
+			label: 'Off (Rate Limits & Rules Only)',
+			badge: 'off',
+			description: 'Disables PoW while keeping bot filtering, rate limits, and Form Gate active'
+		}
+	];
+
+	const FORM_GATE_MODES: Array<{ value: 'invisible' | 'managed' | 'interactive'; label: string; desc: string }> = [
+		{ value: 'invisible', label: 'Invisible', desc: 'Silent background verification' },
+		{ value: 'managed', label: 'Managed', desc: 'Silent by default; checkbox if suspicious' },
+		{ value: 'interactive', label: 'Interactive', desc: 'Always renders visible check widget' }
 	];
 
 	const SCOPE_OPTIONS: SelectOption[] = [
@@ -332,6 +397,7 @@
 		return {
 			enabled,
 			mode,
+			challenge_mode: challengeMode || 'interstitial',
 			under_attack: underAttack,
 			under_attack_pow_bonus: Number(underAttackPowBonus) || 4,
 			under_attack_rps_factor: Number(underAttackRpsFactor) || 0.25,
@@ -384,6 +450,27 @@
 				headless_action: powHeadlessAction,
 				headless_pow_bonus: Number(powHeadlessPowBonus) || 4
 			},
+			privacy_pass: {
+				enabled: ppEnabled,
+				self_issuer_enabled: ppSelfIssuerEnabled,
+				batch_size: Math.min(20, Math.max(1, Number(ppBatchSize) || 4)),
+				external_issuer_urls: splitLinesOrCommas(ppExternalIssuersText)
+			},
+			behavioural: {
+				enabled: behEnabled,
+				honeypot_enabled: behHoneypotEnabled,
+				timing_enabled: behTimingEnabled,
+				min_form_dwell_ms: Math.max(0, Number(behMinDwellMs) || 0),
+				entropy_threshold: Math.min(100, Math.max(0, Number(behEntropyThreshold) || 0)),
+				tor_safe_mode: behTorSafeMode
+			},
+			form_gate: {
+				enabled: fgEnabled,
+				default_mode: fgDefaultMode || 'managed',
+				site_key: fgSiteKey.trim() || undefined,
+				protected_post_paths: splitLinesOrCommas(fgProtectedPathsText),
+				token_ttl_seconds: Math.max(30, Number(fgTokenTtlSeconds) || 300)
+			},
 			auth: {
 				enabled: authEnabled,
 				cookie_name: authCookieName.trim() || undefined,
@@ -421,6 +508,8 @@
 	function hydrate(cfg: ShieldConfig | null) {
 		enabled = Boolean(cfg?.enabled);
 		mode = cfg?.mode === 'monitor' ? 'monitor' : 'enforce';
+		const cm = cfg?.challenge_mode;
+		challengeMode = cm === 'passive' || cm === 'off' || cm === 'interstitial' ? cm : 'interstitial';
 		underAttack = Boolean(cfg?.under_attack);
 		underAttackPowBonus = cfg?.under_attack_pow_bonus ?? 4;
 		underAttackRpsFactor = cfg?.under_attack_rps_factor ?? 0.25;
@@ -509,6 +598,35 @@
 		secTorOpen = Boolean(
 			torExitPolicy !== '' || torRfpTolerance || torPowDifficulty > 0 || torRateLimitRpm > 0
 		);
+
+		const pp = cfg?.privacy_pass;
+		ppEnabled = Boolean(pp?.enabled);
+		ppSelfIssuerEnabled = pp?.self_issuer_enabled ?? true;
+		ppBatchSize = pp?.batch_size ?? 4;
+		ppExternalIssuersText = joinLines(pp?.external_issuer_urls);
+		secPrivacyPassOpen = ppEnabled;
+
+		const beh = cfg?.behavioural;
+		behEnabled = Boolean(beh?.enabled);
+		behHoneypotEnabled = beh?.honeypot_enabled ?? true;
+		behTimingEnabled = beh?.timing_enabled ?? true;
+		behMinDwellMs = beh?.min_form_dwell_ms ?? 800;
+		behEntropyThreshold = beh?.entropy_threshold ?? 50;
+		behTorSafeMode = beh?.tor_safe_mode ?? true;
+		secBehaviouralOpen = behEnabled;
+
+		const fg = cfg?.form_gate;
+		fgEnabled = Boolean(fg?.enabled);
+		const fm = fg?.default_mode;
+		fgDefaultMode =
+			fm === 'invisible' || fm === 'interactive' || fm === 'managed' ? fm : 'managed';
+		fgSiteKey = fg?.site_key ?? '';
+		fgSecretKey = fg?.secret_key ?? '';
+		fgHasSecretKey = Boolean(fg?.has_secret_key || fg?.secret_key);
+		fgProtectedPathsText = joinLines(fg?.protected_post_paths);
+		fgTokenTtlSeconds = fg?.token_ttl_seconds ?? 300;
+		fgShowSecret = false;
+		secFormGateOpen = fgEnabled;
 
 		initialSnap = JSON.stringify(buildConfigPayload());
 		onStatusChange?.(enabled, mode, underAttack);
@@ -608,6 +726,81 @@
 					? 'primary'
 					: 'neutral'
 	);
+
+	let privacyPassSummary = $derived.by(() => {
+		if (!ppEnabled) return 'Off';
+		const extCount = splitLinesOrCommas(ppExternalIssuersText).length;
+		const parts = ['ON'];
+		if (ppSelfIssuerEnabled) parts.push(`Self-issuer (${ppBatchSize} tokens)`);
+		if (extCount > 0) parts.push(`${extCount} external issuer${extCount === 1 ? '' : 's'}`);
+		return parts.join(' · ');
+	});
+
+	let behaviouralSummary = $derived.by(() => {
+		if (!behEnabled) return 'Off';
+		const parts = ['ON'];
+		if (behHoneypotEnabled) parts.push('Honeypot');
+		if (behTimingEnabled) parts.push(`Dwell ≥${behMinDwellMs}ms`);
+		if (behTorSafeMode) parts.push('A11y/Tor safe');
+		return parts.join(' · ');
+	});
+
+	let formGateSummary = $derived.by(() => {
+		if (!fgEnabled) return 'Off';
+		const pathCount = splitLinesOrCommas(fgProtectedPathsText).length;
+		const parts = ['ON', fgDefaultMode];
+		if (pathCount > 0) parts.push(`${pathCount} protected path${pathCount === 1 ? '' : 's'}`);
+		return parts.join(' · ');
+	});
+
+	let ppDirectoryUrl = $derived(`https://${domainName}/.well-known/private-token-issuer-directory`);
+
+	let formGateSnippet = $derived(
+		`<script src="https://${domainName}/.edge/gate.js" async defer><\/script>\n<div class="flaron-gate" data-sitekey="${fgSiteKey.trim() || 'AUTO_GENERATED_ON_SAVE'}" data-mode="${fgDefaultMode}"></div>`
+	);
+
+	async function copyText(key: string, value: string, label: string) {
+		try {
+			await navigator.clipboard.writeText(value);
+			copiedKey = key;
+			toastStore.success(`Copied ${label}.`);
+			setTimeout(() => {
+				if (copiedKey === key) copiedKey = '';
+			}, 1800);
+		} catch {
+			toastStore.error(`Failed to copy ${label}.`);
+		}
+	}
+
+	async function rotateGateSecret() {
+		const ok = await confirmStore.ask({
+			title: 'Rotate Form-Gate Secret Key',
+			message: `Generate a new Form-Gate secret key for ${domainName}? Existing backend /.edge/siteverify integrations using the old secret will fail until updated.`,
+			confirmLabel: 'Rotate Secret',
+			danger: true
+		});
+		if (!ok) return;
+		rotatingGateSecret = true;
+		try {
+			const res = await api.post<{ site_key?: string; secret_key?: string }>(
+				`/api/v1/domains/${enc(domainName)}/shield/rotate-gate-secret`
+			);
+			if (res?.site_key) fgSiteKey = res.site_key;
+			if (res?.secret_key) {
+				fgSecretKey = res.secret_key;
+				fgHasSecretKey = true;
+				fgShowSecret = true;
+			}
+			initialSnap = JSON.stringify(buildConfigPayload());
+			toastStore.success('Form-Gate secret rotated. Copy and store the new secret now.');
+		} catch (err) {
+			toastStore.error(
+				err instanceof ApiError ? err.message : 'Failed to rotate Form-Gate secret.'
+			);
+		} finally {
+			rotatingGateSecret = false;
+		}
+	}
 
 	function addTier() {
 		rlTiers = [
@@ -896,8 +1089,8 @@
 					{/if}
 				</div>
 
-				<!-- Master Switch + Mode -->
-				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+				<!-- Master Switch + Enforcement Mode + Challenge Mode -->
+				<div class="grid grid-cols-1 gap-4 lg:grid-cols-3">
 					<div class="rounded-xl border p-4" style="background: var(--bg-raised); border-color: var(--border);">
 						<ToggleSwitch
 							bind:checked={enabled}
@@ -914,6 +1107,20 @@
 							value={mode}
 							options={MODE_OPTIONS}
 							onchange={(v) => (mode = v === 'monitor' ? 'monitor' : 'enforce')}
+						/>
+					</div>
+					<div>
+						<label class="label" for="sh-challenge-mode">Challenge Mode</label>
+						<FilterableSelect
+							id="sh-challenge-mode"
+							disabled={!enabled}
+							value={challengeMode}
+							options={CHALLENGE_MODE_OPTIONS}
+							onchange={(v) =>
+								(challengeMode =
+									v === 'passive' || v === 'off' || v === 'interstitial'
+										? v
+										: 'interstitial')}
 						/>
 					</div>
 				</div>
@@ -1548,11 +1755,11 @@
 					</div>
 					<div>
 						<label class="label text-xs" for="th-logo">Active Logo URL</label>
-						<input id="th-logo" type="text" class="input font-mono" placeholder="/_edge/shield/assets/logo.svg" bind:value={themeLogoUrl} />
+						<input id="th-logo" type="text" class="input font-mono" placeholder="/.edge/assets/logo.svg" bind:value={themeLogoUrl} />
 					</div>
 					<div>
 						<label class="label text-xs" for="th-dlogo">Verified / Done Logo URL</label>
-						<input id="th-dlogo" type="text" class="input font-mono" placeholder="/_edge/shield/assets/done.webp" bind:value={themeDoneLogoUrl} />
+						<input id="th-dlogo" type="text" class="input font-mono" placeholder="/.edge/assets/done.webp" bind:value={themeDoneLogoUrl} />
 					</div>
 				</div>
 
@@ -1563,7 +1770,7 @@
 							Site Branding Assets (max 512 KiB each)
 						</h3>
 						<p class="text-xs" style="color: var(--text-muted);">
-							Served strictly on <code class="font-mono">{domainName}</code> at <code class="font-mono">/_edge/shield/assets/&lt;name&gt;</code>.
+							Served strictly on <code class="font-mono">{domainName}</code> at <code class="font-mono">/.edge/assets/&lt;name&gt;</code>.
 						</p>
 					</div>
 
@@ -1597,7 +1804,7 @@
 						<div class="divide-y rounded-lg border" style="background: var(--bg-surface); border-color: var(--border);">
 							{#each Object.entries(assets) as [name, meta]}
 								{@const isImg = meta.content_type.startsWith('image/')}
-								{@const assetUrl = `/_edge/shield/assets/${name}`}
+								{@const assetUrl = `/.edge/assets/${name}`}
 								<div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
 									<div class="flex items-center gap-2.5">
 										<span class="font-mono font-semibold" style="color: var(--text-primary);">{name}</span>
@@ -1757,7 +1964,7 @@
 
 		<!-- Accordion 6: Tor Browser & Onion Visitors -->
 		<CollapsibleSection
-			title="Tor Browser &amp; Onion Visitors"
+			title="6. Tor Browser &amp; Onion Visitors"
 			subtitle="Tailor Bot Shield treatment for Tor exit and .onion traffic, and prevent false-positive headless penalties from Tor Browser's ResistFingerprinting."
 			summary={torSummary}
 			summaryTone={torSummaryTone}
@@ -1844,6 +2051,398 @@
 						<span>Tor &amp; Onion Services</span>
 						<ExternalLink class="h-3.5 w-3.5" />
 					</a>
+				</div>
+			</div>
+		</CollapsibleSection>
+
+		<!-- Accordion 7: Privacy Pass (RFC 9576) -->
+		<CollapsibleSection
+			title="7. Privacy Pass (RFC 9576)"
+			subtitle="Accept unlinkable blind-signed tokens so verified browsers skip repeat challenges without tracking cookies."
+			summary={privacyPassSummary}
+			summaryTone={ppEnabled ? 'success' : 'neutral'}
+			disabled={!enabled}
+			bind:open={secPrivacyPassOpen}
+		>
+			<div class="space-y-4">
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+					<div class="rounded-xl border p-3.5" style="background: var(--bg-raised); border-color: var(--border);">
+						<ToggleSwitch
+							id="pp-enabled"
+							compact
+							tone="success"
+							disabled={!enabled}
+							bind:checked={ppEnabled}
+							label="Enable Privacy Pass"
+							description="Advertise PrivateToken challenges and redeem RFC 9576 Blind RSA tokens on this site."
+						/>
+					</div>
+					<div
+						class="rounded-xl border p-3.5 {!ppEnabled ? 'opacity-55' : ''}"
+						style="background: var(--bg-raised); border-color: var(--border);"
+					>
+						<ToggleSwitch
+							id="pp-self-issuer"
+							compact
+							disabled={!enabled || !ppEnabled}
+							bind:checked={ppSelfIssuerEnabled}
+							label="Self-Hosted Issuer"
+							description="Mint Privacy Pass tokens locally after visitors pass Shield or Halo authentication."
+						/>
+					</div>
+				</div>
+
+				<div class="space-y-4 {!ppEnabled ? 'opacity-55' : ''}">
+					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+						<div>
+							<label class="label text-xs" for="pp-batch">Token Batch Size (1–20)</label>
+							<input
+								id="pp-batch"
+								type="number"
+								min="1"
+								max="20"
+								disabled={!enabled || !ppEnabled || !ppSelfIssuerEnabled}
+								class="input font-mono"
+								bind:value={ppBatchSize}
+							/>
+							<p class="field-hint">
+								Number of single-use tokens issued per verified visit.
+							</p>
+						</div>
+
+						<div>
+							<span class="label text-xs">Issuer Directory Endpoint</span>
+							<div
+								class="flex items-center justify-between gap-2 rounded-lg border px-3 py-2"
+								style="background: var(--bg-inset); border-color: var(--border);"
+							>
+								<code class="truncate font-mono text-xs" style="color: var(--text-primary);">
+									{ppDirectoryUrl}
+								</code>
+								<button
+									type="button"
+									class="btn btn-sm btn-ghost shrink-0 !px-2"
+									aria-label="Copy Privacy Pass issuer directory URL"
+									onclick={() => copyText('pp-dir', ppDirectoryUrl, 'issuer directory URL')}
+								>
+									{#if copiedKey === 'pp-dir'}
+										<Check class="h-3.5 w-3.5" style="color: var(--success-text);" />
+									{:else}
+										<Copy class="h-3.5 w-3.5" />
+									{/if}
+								</button>
+							</div>
+							<p class="field-hint">RFC 9578 public key directory served automatically when Self-Hosted Issuer is active.</p>
+						</div>
+					</div>
+
+					<div>
+						<label class="label text-xs" for="pp-external-urls">
+							External Issuer Directory URLs (optional, one HTTPS URL per line)
+						</label>
+						<textarea
+							id="pp-external-urls"
+							rows="2"
+							class="textarea font-mono text-xs"
+							disabled={!enabled || !ppEnabled}
+							placeholder="https://issuer.example.com/.well-known/private-token-issuer-directory"
+							bind:value={ppExternalIssuersText}
+						></textarea>
+						<p class="field-hint">
+							Opt-in third-party RFC 9578 issuer directories trusted for token redemption.
+						</p>
+					</div>
+				</div>
+			</div>
+		</CollapsibleSection>
+
+		<!-- Accordion 8: Behavioural & Form Signals -->
+		<CollapsibleSection
+			title="8. Behavioural &amp; Form Signals"
+			subtitle="Detect automated form submissions using ephemeral timing and signed honeypot signals with zero raw keystroke or PII capture."
+			summary={behaviouralSummary}
+			summaryTone={behEnabled ? 'primary' : 'neutral'}
+			disabled={!enabled}
+			bind:open={secBehaviouralOpen}
+		>
+			<div class="space-y-4">
+				<div class="rounded-xl border p-3.5" style="background: var(--bg-raised); border-color: var(--border);">
+					<ToggleSwitch
+						id="beh-enabled"
+						compact
+						tone="success"
+						disabled={!enabled}
+						bind:checked={behEnabled}
+						label="Enable Behavioural Scoring"
+						description="Score form interactions ephemerally at verification time without persisting raw coordinates or keystrokes."
+					/>
+				</div>
+
+				<div class="space-y-4 {!behEnabled ? 'opacity-55' : ''}">
+					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+						<div class="rounded-xl border p-3.5" style="background: var(--bg-raised); border-color: var(--border);">
+							<ToggleSwitch
+								id="beh-honeypot"
+								compact
+								disabled={!enabled || !behEnabled}
+								bind:checked={behHoneypotEnabled}
+								label="Dynamic Signed Honeypot"
+								description="Rotates hidden decoy field names per challenge to catch credential-stuffing bots."
+							/>
+						</div>
+						<div class="rounded-xl border p-3.5" style="background: var(--bg-raised); border-color: var(--border);">
+							<ToggleSwitch
+								id="beh-timing"
+								compact
+								disabled={!enabled || !behEnabled}
+								bind:checked={behTimingEnabled}
+								label="Form Dwell Timing"
+								description="Flags superhuman instant submissions while exempting autofill and accessibility flows."
+							/>
+						</div>
+					</div>
+
+					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+						{#if behTimingEnabled}
+							<div>
+								<label class="label text-xs" for="beh-dwell">Minimum Form Dwell (ms)</label>
+								<input
+									id="beh-dwell"
+									type="number"
+									min="0"
+									max="60000"
+									step="100"
+									disabled={!enabled || !behEnabled}
+									class="input font-mono"
+									bind:value={behMinDwellMs}
+								/>
+								<p class="field-hint">Submissions faster than this threshold (non-autofill) raise risk score.</p>
+							</div>
+						{/if}
+
+						<div>
+							<label class="label text-xs" for="beh-entropy">Entropy Threshold (0–100)</label>
+							<input
+								id="beh-entropy"
+								type="number"
+								min="0"
+								max="100"
+								disabled={!enabled || !behEnabled}
+								class="input font-mono"
+								bind:value={behEntropyThreshold}
+							/>
+							<p class="field-hint">Score above which Shield escalates to interactive check or harder PoW.</p>
+						</div>
+					</div>
+
+					<div class="rounded-xl border p-3.5" style="background: var(--bg-raised); border-color: var(--border);">
+						<ToggleSwitch
+							id="beh-tor-safe"
+							compact
+							disabled={!enabled || !behEnabled}
+							bind:checked={behTorSafeMode}
+							label="Accessibility, Autofill &amp; Tor Safe Mode"
+							description="Never penalizes keyboard-only users, screen readers, password managers, or Tor Browser ResistFingerprinting."
+						/>
+					</div>
+				</div>
+			</div>
+		</CollapsibleSection>
+
+		<!-- Accordion 9: Form-Gate Widget (POST Protection) -->
+		<CollapsibleSection
+			title="9. Form-Gate Widget (POST Protection)"
+			subtitle="Protect login, signup, and contact forms with an embeddable Shadow-DOM widget and server-side /.edge/siteverify validation."
+			summary={formGateSummary}
+			summaryTone={fgEnabled ? 'success' : 'neutral'}
+			disabled={!enabled}
+			bind:open={secFormGateOpen}
+		>
+			<div class="space-y-4">
+				<div class="rounded-xl border p-3.5" style="background: var(--bg-raised); border-color: var(--border);">
+					<ToggleSwitch
+						id="fg-enabled"
+						compact
+						tone="success"
+						disabled={!enabled}
+						bind:checked={fgEnabled}
+						label="Enable Form-Gate Widget &amp; POST Protection"
+						description="Mint single-use signed tokens via /.edge/gate.js and optionally enforce them at the edge on POST paths."
+					/>
+				</div>
+
+				<div class="space-y-4 {!fgEnabled ? 'opacity-55' : ''}">
+					<!-- 3-button Widget Mode segmented control -->
+					<div>
+						<span class="label text-xs">Widget Mode</span>
+						<div class="grid grid-cols-1 gap-2 sm:grid-cols-3" role="radiogroup" aria-label="Form-Gate widget mode">
+							{#each FORM_GATE_MODES as opt (opt.value)}
+								{@const active = fgDefaultMode === opt.value}
+								<button
+									type="button"
+									role="radio"
+									aria-checked={active}
+									disabled={!enabled || !fgEnabled}
+									onclick={() => (fgDefaultMode = opt.value)}
+									class="rounded-xl border px-3 py-2.5 text-left transition-colors"
+									style={active
+										? 'background: var(--accent-muted); border-color: var(--accent-text); color: var(--text-primary);'
+										: 'background: var(--bg-raised); border-color: var(--border); color: var(--text-secondary);'}
+								>
+									<div class="text-xs font-semibold" style="color: var(--text-primary);">{opt.label}</div>
+									<div class="mt-0.5 text-[11px]" style="color: var(--text-muted);">{opt.desc}</div>
+								</button>
+							{/each}
+						</div>
+					</div>
+
+					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+						<div>
+							<label class="label text-xs" for="fg-paths">
+								Edge-Enforced Protected POST Paths (one prefix per line)
+							</label>
+							<textarea
+								id="fg-paths"
+								rows="3"
+								class="textarea font-mono text-xs"
+								disabled={!enabled || !fgEnabled}
+								placeholder="/contact&#10;/api/signup&#10;/comments"
+								bind:value={fgProtectedPathsText}
+							></textarea>
+							<p class="field-hint">
+								POST requests to these paths require a valid <code class="font-mono">_flaron_gate</code> field or <code class="font-mono">X-Edge-Gate-Token</code> header.
+							</p>
+						</div>
+
+						<div>
+							<DurationInput
+								id="fg-ttl"
+								label="Form-Gate Token TTL"
+								disabled={!enabled || !fgEnabled}
+								defaultUnit="s"
+								min={30}
+								hint="Maximum age of a minted single-use Form-Gate token before expiry."
+								bind:value={fgTokenTtlSeconds}
+							/>
+						</div>
+					</div>
+
+					<!-- Site Key & Masked Secret Key + Rotate -->
+					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+						<div>
+							<span class="label text-xs">Site Key (Public)</span>
+							<div
+								class="flex items-center justify-between gap-2 rounded-lg border px-3 py-2"
+								style="background: var(--bg-inset); border-color: var(--border);"
+							>
+								<code class="truncate font-mono text-xs" style="color: var(--text-primary);">
+									{fgSiteKey || 'Auto-generated on first save'}
+								</code>
+								{#if fgSiteKey}
+									<button
+										type="button"
+										class="btn btn-sm btn-ghost shrink-0 !px-2"
+										aria-label="Copy Form-Gate site key"
+										onclick={() => copyText('fg-site', fgSiteKey, 'site key')}
+									>
+										{#if copiedKey === 'fg-site'}
+											<Check class="h-3.5 w-3.5" style="color: var(--success-text);" />
+										{:else}
+											<Copy class="h-3.5 w-3.5" />
+										{/if}
+									</button>
+								{/if}
+							</div>
+						</div>
+
+						<div>
+							<span class="label text-xs">Secret Key (Server-Side Verification)</span>
+							<div
+								class="flex items-center justify-between gap-1.5 rounded-lg border px-3 py-2"
+								style="background: var(--bg-inset); border-color: var(--border);"
+							>
+								<code class="truncate font-mono text-xs" style="color: var(--text-primary);">
+									{#if fgSecretKey}
+										{fgShowSecret ? fgSecretKey : '••••••••••••••••••••••••'}
+									{:else if fgHasSecretKey}
+										Configured (rotate to generate &amp; reveal new secret)
+									{:else}
+										Auto-generated on first save
+									{/if}
+								</code>
+								<div class="flex shrink-0 items-center gap-1">
+									{#if fgSecretKey}
+										<button
+											type="button"
+											class="btn btn-sm btn-ghost !px-1.5"
+											aria-label={fgShowSecret ? 'Hide secret key' : 'Reveal secret key'}
+											onclick={() => (fgShowSecret = !fgShowSecret)}
+										>
+											{#if fgShowSecret}
+												<EyeOff class="h-3.5 w-3.5" />
+											{:else}
+												<Eye class="h-3.5 w-3.5" />
+											{/if}
+										</button>
+										<button
+											type="button"
+											class="btn btn-sm btn-ghost !px-1.5"
+											aria-label="Copy Form-Gate secret key"
+											onclick={() => copyText('fg-secret', fgSecretKey, 'secret key')}
+										>
+											{#if copiedKey === 'fg-secret'}
+												<Check class="h-3.5 w-3.5" style="color: var(--success-text);" />
+											{:else}
+												<Copy class="h-3.5 w-3.5" />
+											{/if}
+										</button>
+									{/if}
+									{#if fgHasSecretKey || fgSiteKey}
+										<button
+											type="button"
+											class="btn btn-sm btn-secondary !px-2"
+											disabled={!enabled || !fgEnabled || rotatingGateSecret}
+											onclick={rotateGateSecret}
+										>
+											<KeyRound class="h-3.5 w-3.5" />
+											<span>{rotatingGateSecret ? 'Rotating…' : 'Rotate'}</span>
+										</button>
+									{/if}
+								</div>
+							</div>
+						</div>
+					</div>
+
+					<!-- Embed Snippet & siteverify hint -->
+					<div class="space-y-2 rounded-xl border p-3.5" style="background: var(--bg-raised); border-color: var(--border);">
+						<div class="flex flex-wrap items-center justify-between gap-2">
+							<span class="text-xs font-semibold" style="color: var(--text-primary);">
+								Embed Widget Snippet
+							</span>
+							<button
+								type="button"
+								class="btn btn-sm btn-secondary"
+								onclick={() => copyText('fg-snippet', formGateSnippet, 'embed snippet')}
+							>
+								{#if copiedKey === 'fg-snippet'}
+									<Check class="h-3.5 w-3.5" style="color: var(--success-text);" />
+									<span>Copied</span>
+								{:else}
+									<Copy class="h-3.5 w-3.5" />
+									<span>Copy Snippet</span>
+								{/if}
+							</button>
+						</div>
+						<pre
+							class="overflow-x-auto rounded-lg border p-2.5 font-mono text-[11px]"
+							style="background: var(--bg-inset); border-color: var(--border); color: var(--text-primary);"
+						>{formGateSnippet}</pre>
+						<p class="text-[11px]" style="color: var(--text-muted);">
+							Verify submitted tokens from your origin backend with
+							<code class="font-mono">POST https://{domainName}/.edge/siteverify</code>
+							sending <code class="font-mono">secret</code> and <code class="font-mono">response</code>.
+						</p>
+					</div>
 				</div>
 			</div>
 		</CollapsibleSection>

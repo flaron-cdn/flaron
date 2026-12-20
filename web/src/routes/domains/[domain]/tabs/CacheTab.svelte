@@ -552,7 +552,7 @@
 						rows="3"
 						class="textarea font-mono"
 						disabled={!cacheEnabled}
-						placeholder="/auth/&#10;/login&#10;/_edge/"
+						placeholder="/auth/&#10;/login&#10;/.edge/"
 						bind:value={bypassPrefixesText}
 					></textarea>
 					<p class="field-hint">

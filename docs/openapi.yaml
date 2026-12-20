@@ -37,7 +37,9 @@ tags:
   - name: "Analytics & Reports"
     description: "Structured traffic reports, privacy-preserving HLL unique visitors, Edge Node Utilisation, and CSV/JSON export."
   - name: "Security & WAF"
-    description: "Global Coraza WAF rules, fleet security telemetry, and dynamic mitigations."
+    description: "Global Coraza WAF rules, Shield v2 Privacy Pass issuer, fleet security telemetry, and dynamic mitigations."
+  - name: "Halo Identity & Access"
+    description: "Multi-domain Halo AAA realms, passkeys/TOTP/magic-link users, HTTP email providers, ES256/EdDSA signing keys & JWKS, templates, and auth audit log."
   - name: "Flares (WASM)"
     description: "WebAssembly edge functions deployment, configuration, and lifecycle."
   - name: Nebula Static Sites
@@ -1994,6 +1996,75 @@ components:
         tor_rate_limit_rpm:
           type: integer
           minimum: 0
+        challenge_mode:
+          type: string
+          enum:
+            - ""
+            - interstitial
+            - passive
+            - "off"
+          description: "Browser challenge delivery mode (empty defaults to interstitial)."
+        privacy_pass:
+          type: object
+          properties:
+            enabled:
+              type: boolean
+            self_issuer_enabled:
+              type: boolean
+            batch_size:
+              type: integer
+              minimum: 1
+              maximum: 20
+            external_issuer_urls:
+              type: array
+              items:
+                type: string
+          additionalProperties: true
+        behavioural:
+          type: object
+          properties:
+            enabled:
+              type: boolean
+            honeypot_enabled:
+              type: boolean
+            timing_enabled:
+              type: boolean
+            min_form_dwell_ms:
+              type: integer
+            entropy_threshold:
+              type: integer
+              minimum: 0
+              maximum: 100
+            tor_safe_mode:
+              type: boolean
+          additionalProperties: true
+        form_gate:
+          type: object
+          properties:
+            enabled:
+              type: boolean
+            default_mode:
+              type: string
+              enum:
+                - ""
+                - invisible
+                - managed
+                - interactive
+            site_key:
+              type: string
+            secret_key:
+              type: string
+              writeOnly: true
+            has_secret_key:
+              type: boolean
+              readOnly: true
+            protected_post_paths:
+              type: array
+              items:
+                type: string
+            token_ttl_seconds:
+              type: integer
+          additionalProperties: true
         pow:
           type: object
           properties:
@@ -2049,10 +2120,49 @@ components:
           type: array
           items:
             type: string
+    HaloPathRule:
+      type: object
+      properties:
+        path_prefix:
+          type: string
+        methods:
+          type: array
+          items:
+            type: string
+        required_roles:
+          type: array
+          items:
+            type: string
+        require_mfa:
+          type: boolean
     HaloConfig:
       type: object
       properties:
         enabled:
+          type: boolean
+        realm_id:
+          type: string
+        mode:
+          type: string
+          enum:
+            - ""
+            - gate
+            - passthrough
+        expose_root_routes:
+          type: boolean
+        login_path:
+          type: string
+        logout_path:
+          type: string
+        register_path:
+          type: string
+        account_path:
+          type: string
+        protected_rules:
+          type: array
+          items:
+            "$ref": "#/components/schemas/HaloPathRule"
+        allow_onion_http:
           type: boolean
         users:
           type: array
@@ -2066,6 +2176,180 @@ components:
           type: string
         session_ttl_days:
           type: integer
+      additionalProperties: true
+    HaloRealm:
+      type: object
+      properties:
+        id:
+          type: string
+        display_name:
+          type: string
+        rp_id:
+          type: string
+        rp_name:
+          type: string
+        cookie_domain:
+          type: string
+        cookie_name:
+          type: string
+        session_ttl_days:
+          type: integer
+        jwt_algorithm:
+          type: string
+          enum:
+            - ES256
+            - EdDSA
+        jwt_ttl_seconds:
+          type: integer
+        jwt_header_name:
+          type: string
+        jwt_issuer:
+          type: string
+        jwt_audience:
+          type: string
+        email_provider_id:
+          type: string
+        auth_policy:
+          type: object
+          additionalProperties: true
+        theme:
+          type: object
+          additionalProperties: true
+        signing_keys:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        created_at_unix:
+          type: integer
+        updated_at_unix:
+          type: integer
+      additionalProperties: true
+    HaloUserRecord:
+      type: object
+      properties:
+        id:
+          type: string
+        realm_id:
+          type: string
+        username:
+          type: string
+        email:
+          type: string
+        email_verified:
+          type: boolean
+        display_name:
+          type: string
+        disabled:
+          type: boolean
+        roles:
+          type: array
+          items:
+            type: string
+        groups:
+          type: array
+          items:
+            type: string
+        session_epoch:
+          type: integer
+        totp_enabled:
+          type: boolean
+        passkey_count:
+          type: integer
+        created_at_unix:
+          type: integer
+        last_login_at_unix:
+          type: integer
+      additionalProperties: true
+    HaloTokenRecord:
+      type: object
+      properties:
+        realm_id:
+          type: string
+        token_hash:
+          type: string
+        purpose:
+          type: string
+          enum:
+            - reset
+            - verify
+            - invite
+            - magic_link
+            - email_change
+            - mfa_challenge
+        user_id:
+          type: string
+        email:
+          type: string
+        roles:
+          type: array
+          items:
+            type: string
+        groups:
+          type: array
+          items:
+            type: string
+        expires_at_unix:
+          type: integer
+        created_at_unix:
+          type: integer
+    HaloEmailProvider:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        provider_type:
+          type: string
+          enum:
+            - ses
+            - mailgun
+            - resend
+            - custom
+        from_address:
+          type: string
+        from_name:
+          type: string
+        reply_to:
+          type: string
+        has_api_key:
+          type: boolean
+          readOnly: true
+        has_aws_secret:
+          type: boolean
+          readOnly: true
+        aws_access_key_id:
+          type: string
+        aws_region:
+          type: string
+        mailgun_domain:
+          type: string
+        mailgun_base_url:
+          type: string
+        custom_url:
+          type: string
+        custom_headers:
+          type: object
+          additionalProperties:
+            type: string
+        custom_body_template:
+          type: string
+      additionalProperties: true
+    ShieldPrivacyPassIssuer:
+      type: object
+      properties:
+        configured:
+          type: boolean
+        active_key:
+          type: object
+          additionalProperties: true
+        retiring_keys:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+      additionalProperties: true
     FlareConfig:
       type: object
       properties:
@@ -11959,3 +12243,877 @@ paths:
                 "$ref": "#/components/schemas/ErrorResponse"
         "307":
           description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/domains/{domain}/shield/rotate-gate-secret":
+    post:
+      tags:
+        - "Sites & Domains"
+      operationId: post_domains_domain_shield_rotate_gate_secret
+      summary: Rotate Shield Form-Gate widget secret key for a domain
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          description: "Path parameter 'domain'"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  site_key:
+                    type: string
+                  secret_key:
+                    type: string
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/shield/privacypass":
+    get:
+      tags:
+        - "Security & WAF"
+      operationId: get_shield_privacypass
+      summary: Get cluster-wide Shield Privacy Pass (RFC 9576) issuer key status
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ShieldPrivacyPassIssuer"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/shield/privacypass/rotate":
+    post:
+      tags:
+        - "Security & WAF"
+      operationId: post_shield_privacypass_rotate
+      summary: Generate or rotate cluster-wide Shield Privacy Pass RSA-2048 issuer key
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ShieldPrivacyPassIssuer"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/halo/realms":
+    get:
+      tags:
+        - "Halo Identity & Access"
+      operationId: get_halo_realms
+      summary: List Halo AAA identity realms
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  "$ref": "#/components/schemas/HaloRealm"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    post:
+      tags:
+        - "Halo Identity & Access"
+      operationId: post_halo_realms
+      summary: Create a Halo AAA identity realm (auto-generates signing keys)
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/HaloRealm"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloRealm"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "409":
+          description: Realm ID already exists
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/halo/realms/{id}":
+    get:
+      tags:
+        - "Halo Identity & Access"
+      operationId: get_halo_realm
+      summary: Get a Halo AAA identity realm by ID
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloRealm"
+        "404":
+          description: Realm not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    put:
+      tags:
+        - "Halo Identity & Access"
+      operationId: put_halo_realm
+      summary: Update a Halo AAA identity realm
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/HaloRealm"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloRealm"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Realm not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+    delete:
+      tags:
+        - "Halo Identity & Access"
+      operationId: delete_halo_realm
+      summary: Delete a Halo AAA identity realm
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/StatusResponse"
+        "409":
+          description: Realm still bound to one or more domains
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/halo/realms/{id}/keys/rotate":
+    post:
+      tags:
+        - "Halo Identity & Access"
+      operationId: post_halo_realm_keys_rotate
+      summary: Rotate a Halo realm JWT signing key with grace period
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Rotated
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloRealm"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/halo/realms/{id}/jwks":
+    get:
+      tags:
+        - "Halo Identity & Access"
+      operationId: get_halo_realm_jwks
+      summary: Get public JWKS key set for a Halo realm
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: JWKS document
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  keys:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+        "404":
+          description: Realm not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/halo/realms/{id}/templates/preview":
+    post:
+      tags:
+        - "Halo Identity & Access"
+      operationId: post_halo_realm_templates_preview
+      summary: Render a safe sandboxed preview of a Halo page or email template
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Rendered preview payload
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  subject:
+                    type: string
+                  html:
+                    type: string
+                  text:
+                    type: string
+        "400":
+          description: Template validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/halo/realms/{id}/users":
+    get:
+      tags:
+        - "Halo Identity & Access"
+      operationId: get_halo_realm_users
+      summary: List users in a Halo realm
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  "$ref": "#/components/schemas/HaloUserRecord"
+    post:
+      tags:
+        - "Halo Identity & Access"
+      operationId: post_halo_realm_users
+      summary: Create a user directly or send an invitation token in a Halo realm
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "201":
+          description: Created or invited
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/halo/realms/{id}/users/{userId}":
+    put:
+      tags:
+        - "Halo Identity & Access"
+      operationId: put_halo_realm_user
+      summary: Update roles, groups, status, or profile for a Halo realm user
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: userId
+          in: path
+          required: true
+          description: "User ULID identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloUserRecord"
+        "404":
+          description: User not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+    delete:
+      tags:
+        - "Halo Identity & Access"
+      operationId: delete_halo_realm_user
+      summary: Delete a user from a Halo realm
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: userId
+          in: path
+          required: true
+          description: "User ULID identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/StatusResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/halo/realms/{id}/users/{userId}/revoke":
+    post:
+      tags:
+        - "Halo Identity & Access"
+      operationId: post_halo_realm_user_revoke
+      summary: Revoke all active sessions for a Halo user (bumps session_epoch)
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: userId
+          in: path
+          required: true
+          description: "User ULID identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Sessions revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  session_epoch:
+                    type: integer
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/halo/realms/{id}/users/{userId}/reset-mfa":
+    post:
+      tags:
+        - "Halo Identity & Access"
+      operationId: post_halo_realm_user_reset_mfa
+      summary: Reset TOTP and passkey MFA factors for a Halo user
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: userId
+          in: path
+          required: true
+          description: "User ULID identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: MFA reset
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloUserRecord"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/halo/realms/{id}/tokens":
+    get:
+      tags:
+        - "Halo Identity & Access"
+      operationId: get_halo_realm_tokens
+      summary: List active hashed invitation and verification tokens in a Halo realm
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  "$ref": "#/components/schemas/HaloTokenRecord"
+  "/api/v1/halo/realms/{id}/tokens/{tokenHash}":
+    delete:
+      tags:
+        - "Halo Identity & Access"
+      operationId: delete_halo_realm_token
+      summary: Revoke an outstanding Halo realm token by SHA-256 hash
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: tokenHash
+          in: path
+          required: true
+          description: "SHA-256 hex token hash"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Token revoked
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/StatusResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/halo/email-providers":
+    get:
+      tags:
+        - "Halo Identity & Access"
+      operationId: get_halo_email_providers
+      summary: List configured Halo HTTP transactional email providers (secrets masked)
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  "$ref": "#/components/schemas/HaloEmailProvider"
+    post:
+      tags:
+        - "Halo Identity & Access"
+      operationId: post_halo_email_providers
+      summary: Create a Halo HTTP transactional email provider (SES v2, Mailgun, Resend, or Custom)
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/HaloEmailProvider"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloEmailProvider"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/halo/email-providers/{id}":
+    get:
+      tags:
+        - "Halo Identity & Access"
+      operationId: get_halo_email_provider
+      summary: Get a Halo HTTP email provider by ID (secrets masked)
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Email provider identifier"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloEmailProvider"
+        "404":
+          description: Provider not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    put:
+      tags:
+        - "Halo Identity & Access"
+      operationId: put_halo_email_provider
+      summary: Update a Halo HTTP email provider (blank secrets preserve existing values)
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Email provider identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/HaloEmailProvider"
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloEmailProvider"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+    delete:
+      tags:
+        - "Halo Identity & Access"
+      operationId: delete_halo_email_provider
+      summary: Delete a Halo HTTP email provider
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Email provider identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/StatusResponse"
+        "409":
+          description: Provider still referenced by one or more realms
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/halo/email-providers/{id}/test":
+    post:
+      tags:
+        - "Halo Identity & Access"
+      operationId: post_halo_email_provider_test
+      summary: Send a live test email through a configured Halo HTTP email provider
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Email provider identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                to:
+                  type: string
+                  format: email
+              required:
+                - to
+      responses:
+        "200":
+          description: Delivered
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  provider_message_id:
+                    type: string
+                  provider_type:
+                    type: string
+                  status_code:
+                    type: integer
+        "400":
+          description: Validation or delivery error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/halo/audit":
+    get:
+      tags:
+        - "Halo Identity & Access"
+      operationId: get_halo_audit
+      summary: Query Halo AAA authentication and account security audit events
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: realm_id
+          in: query
+          required: false
+          description: "Filter by Halo realm ID"
+          schema:
+            type: string
+        - name: event
+          in: query
+          required: false
+          description: "Filter by Halo audit event type"
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: "Maximum events to return"
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Audit events
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true

@@ -1,0 +1,1150 @@
+<script lang="ts">
+	import { Plus, Pencil, Trash2, AlertTriangle, ExternalLink, Globe, KeyRound } from 'lucide-svelte';
+	import { api, ApiError, enc } from '$lib/api';
+	import { toastStore } from '$lib/toast.svelte';
+	import { confirmStore } from '$lib/confirm.svelte';
+	import {
+		Badge,
+		CollapsibleSection,
+		DataTable,
+		FilterableSelect,
+		SlideOver,
+		ToggleSwitch
+	} from '$lib/components';
+	import type { ColumnDef, SelectOption } from '$lib/components';
+	import {
+		BUILTIN_PROFILE_FIELDS,
+		defaultAuthPolicy,
+		type HaloCustomFieldType,
+		type HaloEmailMode,
+		type HaloEmailProviderDTO,
+		type HaloFieldRequirement,
+		type HaloJWTAlgorithm,
+		type HaloLoginMethod,
+		type HaloMFAPolicy,
+		type HaloProfileFieldPolicyDTO,
+		type HaloRealmDTO,
+		type HaloRealmRequest,
+		type HaloRegistrationMode
+	} from '../haloTypes';
+
+	interface Props {
+		realms: HaloRealmDTO[];
+		emailProviders: HaloEmailProviderDTO[];
+		boundDomainsByRealm: Record<string, string[]>;
+		loading: boolean;
+		createSignal: number;
+		onRefresh: () => Promise<void>;
+	}
+
+	let {
+		realms,
+		emailProviders,
+		boundDomainsByRealm,
+		loading,
+		createSignal,
+		onRefresh
+	}: Props = $props();
+
+	type RealmRow = HaloRealmDTO & Record<string, unknown>;
+
+	interface EditableCustomField {
+		_id: number;
+		key: string;
+		label: string;
+		field_type: HaloCustomFieldType;
+		optionsText: string;
+		requirement: HaloFieldRequirement;
+		user_editable: boolean;
+		include_in_jwt: boolean;
+	}
+
+	const EMAIL_MODE_OPTIONS: SelectOption[] = [
+		{
+			value: 'required_verified',
+			label: 'Required & Verified',
+			description: 'Users must provide and verify an email address before signing in'
+		},
+		{
+			value: 'required_unverified',
+			label: 'Required (No Verification)',
+			description: 'Email is required at signup without blocking on verification'
+		},
+		{
+			value: 'optional',
+			label: 'Optional',
+			description: 'Users may add an email for recovery or magic links'
+		},
+		{
+			value: 'none',
+			label: 'None (Username Only)',
+			description: 'No email collected — username + password or passkey only'
+		}
+	];
+
+	const CUSTOM_FIELD_TYPE_OPTIONS: SelectOption[] = [
+		{ value: 'text', label: 'Text' },
+		{ value: 'email', label: 'Email' },
+		{ value: 'tel', label: 'Phone' },
+		{ value: 'url', label: 'URL' },
+		{ value: 'select', label: 'Choice List' },
+		{ value: 'boolean', label: 'Yes / No' }
+	];
+
+	const REGISTRATION_MODES: Array<{ value: HaloRegistrationMode; label: string }> = [
+		{ value: 'closed', label: 'Closed' },
+		{ value: 'invite_only', label: 'Invite Only' },
+		{ value: 'open', label: 'Open' }
+	];
+
+	const MFA_POLICIES: Array<{ value: HaloMFAPolicy; label: string }> = [
+		{ value: 'off', label: 'Off' },
+		{ value: 'optional', label: 'Optional' },
+		{ value: 'required', label: 'Required' }
+	];
+
+	const REQUIREMENTS: Array<{ value: HaloFieldRequirement; label: string }> = [
+		{ value: 'hidden', label: 'Hidden' },
+		{ value: 'optional', label: 'Optional' },
+		{ value: 'required', label: 'Required' }
+	];
+
+	const LOGIN_METHOD_LABELS: Record<HaloLoginMethod, { label: string; desc: string }> = {
+		password: { label: 'Password', desc: 'Traditional username/email + password sign-in' },
+		passkey: { label: 'Passkey (WebAuthn)', desc: 'Passwordless biometrics or hardware security keys' },
+		magic_link: { label: 'Magic Link', desc: 'One-time sign-in link sent via email' },
+		totp: { label: 'Authenticator App (TOTP)', desc: '6-digit code second factor + recovery codes' }
+	};
+
+	let slideOpen = $state(false);
+	let editingRealm = $state<HaloRealmDTO | null>(null);
+	let saving = $state(false);
+	let busyId = $state<string | null>(null);
+	let formError = $state('');
+
+	// Essentials
+	let formId = $state('');
+	let formDisplayName = $state('');
+	let formCookieDomain = $state('');
+	let formRpId = $state('');
+	let formRpName = $state('');
+	let formMethodPassword = $state(true);
+	let formMethodPasskey = $state(true);
+	let formMethodMagicLink = $state(false);
+	let formMethodTotp = $state(true);
+	let formMfaPolicy = $state<HaloMFAPolicy>('optional');
+	let formRegistrationMode = $state<HaloRegistrationMode>('invite_only');
+	let formEmailMode = $state<HaloEmailMode>('required_verified');
+	let formEmailProviderId = $state('');
+
+	// Collapsed 1: Profile Fields & Custom Attributes
+	let fieldsSectionOpen = $state(false);
+	let formFieldPolicies = $state<HaloProfileFieldPolicyDTO[]>([]);
+	let nextCustomFieldId = 1;
+	let formCustomFields = $state<EditableCustomField[]>([]);
+
+	// Collapsed 2: Anti-Bot & Password Security
+	let securitySectionOpen = $state(false);
+	let formRequireFormGate = $state(true);
+	let formCheckBreached = $state(true);
+	let formPowDifficulty = $state(0);
+
+	// Collapsed 3: Sessions, Tokens & JWT
+	let sessionsSectionOpen = $state(false);
+	let formCookieName = $state('');
+	let formSessionTtlDays = $state(14);
+	let formJwtAlg = $state<HaloJWTAlgorithm>('ES256');
+	let formJwtTtlSeconds = $state(300);
+	let formJwtHeaderName = $state('X-Halo-JWT');
+	let formJwtIssuer = $state('');
+	let formJwtAudience = $state('');
+	let formResetTtlMin = $state(30);
+	let formInviteTtlHours = $state(72);
+	let formMagicTtlMin = $state(15);
+	let formVerifyTtlHours = $state(24);
+
+	let lastCreateSignal = 0;
+	$effect(() => {
+		if (createSignal > lastCreateSignal) {
+			lastCreateSignal = createSignal;
+			openCreate();
+		}
+	});
+
+	let emailProviderOptions = $derived<SelectOption[]>([
+		{ value: '', label: 'None (Email features disabled)', description: 'No outbound email provider attached' },
+		...emailProviders.map((p) => ({
+			value: p.id,
+			label: p.name,
+			description: `${p.provider_type.toUpperCase()} · ${p.from_address}`
+		}))
+	]);
+
+	let needsEmailWarning = $derived(
+		!formEmailProviderId && (formMethodMagicLink || formEmailMode === 'required_verified')
+	);
+
+	let rows = $derived(realms as RealmRow[]);
+
+	const columns: ColumnDef<RealmRow>[] = [
+		{
+			key: 'display_name',
+			label: 'Realm',
+			sortable: true,
+			sortValue: (r) => `${r.display_name || ''} ${r.id || ''}`.toLowerCase()
+		},
+		{
+			key: 'sso',
+			label: 'SSO Scope',
+			hideOnMobile: true
+		},
+		{
+			key: 'methods',
+			label: 'Sign-In Methods',
+			hideOnMobile: true
+		},
+		{
+			key: 'onboarding',
+			label: 'Signup & Email'
+		},
+		{
+			key: 'bound',
+			label: 'Sites',
+			align: 'center'
+		},
+		{
+			key: 'actions',
+			label: 'Actions',
+			align: 'right'
+		}
+	];
+
+	function buildInitialFieldPolicies(existing?: HaloProfileFieldPolicyDTO[]): HaloProfileFieldPolicyDTO[] {
+		const map = new Map((existing ?? []).map((p) => [p.field_name, p]));
+		return BUILTIN_PROFILE_FIELDS.map((f) => {
+			const prev = map.get(f.name);
+			return {
+				field_name: f.name,
+				requirement: prev?.requirement ?? (f.name === 'display_name' ? 'optional' : 'hidden'),
+				user_editable: prev?.user_editable ?? true,
+				include_in_jwt: prev?.include_in_jwt ?? f.name === 'display_name'
+			};
+		});
+	}
+
+	function openCreate() {
+		editingRealm = null;
+		formError = '';
+		const def = defaultAuthPolicy();
+		formId = '';
+		formDisplayName = '';
+		formCookieDomain = '';
+		formRpId = '';
+		formRpName = '';
+		formMethodPassword = true;
+		formMethodPasskey = true;
+		formMethodMagicLink = false;
+		formMethodTotp = true;
+		formMfaPolicy = def.mfa_policy;
+		formRegistrationMode = def.registration_mode;
+		formEmailMode = def.email_mode;
+		formEmailProviderId = emailProviders[0]?.id ?? '';
+		formFieldPolicies = buildInitialFieldPolicies(def.field_policies);
+		formCustomFields = [];
+		formRequireFormGate = def.require_form_gate;
+		formCheckBreached = def.check_breached_passwords;
+		formPowDifficulty = def.pow_difficulty;
+		formCookieName = '';
+		formSessionTtlDays = 14;
+		formJwtAlg = 'ES256';
+		formJwtTtlSeconds = 300;
+		formJwtHeaderName = 'X-Halo-JWT';
+		formJwtIssuer = '';
+		formJwtAudience = '';
+		formResetTtlMin = def.reset_token_ttl_minutes;
+		formInviteTtlHours = def.invite_token_ttl_hours;
+		formMagicTtlMin = def.magic_token_ttl_minutes;
+		formVerifyTtlHours = def.verify_token_ttl_hours;
+		fieldsSectionOpen = false;
+		securitySectionOpen = false;
+		sessionsSectionOpen = false;
+		slideOpen = true;
+	}
+
+	function openEdit(realm: HaloRealmDTO) {
+		editingRealm = realm;
+		formError = '';
+		const pol = realm.auth_policy ?? defaultAuthPolicy();
+		const methods = new Set(pol.allowed_login_methods ?? ['password']);
+		formId = realm.id;
+		formDisplayName = realm.display_name || '';
+		formCookieDomain = realm.cookie_domain || '';
+		formRpId = realm.rp_id || '';
+		formRpName = realm.rp_name || '';
+		formMethodPassword = methods.has('password');
+		formMethodPasskey = methods.has('passkey');
+		formMethodMagicLink = methods.has('magic_link');
+		formMethodTotp = methods.has('totp');
+		formMfaPolicy = (pol.mfa_policy as HaloMFAPolicy) || 'optional';
+		formRegistrationMode = (pol.registration_mode as HaloRegistrationMode) || 'invite_only';
+		formEmailMode = (pol.email_mode as HaloEmailMode) || 'required_verified';
+		formEmailProviderId = realm.email_provider_id || '';
+		formFieldPolicies = buildInitialFieldPolicies(pol.field_policies);
+		formCustomFields = (pol.custom_fields ?? []).map((cf) => ({
+			_id: nextCustomFieldId++,
+			key: cf.key,
+			label: cf.label,
+			field_type: (cf.field_type as HaloCustomFieldType) || 'text',
+			optionsText: (cf.options ?? []).join(', '),
+			requirement: (cf.requirement as HaloFieldRequirement) || 'optional',
+			user_editable: Boolean(cf.user_editable),
+			include_in_jwt: Boolean(cf.include_in_jwt)
+		}));
+		formRequireFormGate = Boolean(pol.require_form_gate);
+		formCheckBreached = Boolean(pol.check_breached_passwords);
+		formPowDifficulty = pol.pow_difficulty ?? 0;
+		formCookieName = realm.cookie_name || '';
+		formSessionTtlDays = realm.session_ttl_days || 14;
+		formJwtAlg = realm.jwt_algorithm === 'EdDSA' ? 'EdDSA' : 'ES256';
+		formJwtTtlSeconds = realm.jwt_ttl_seconds || 300;
+		formJwtHeaderName = realm.jwt_header_name || 'X-Halo-JWT';
+		formJwtIssuer = realm.jwt_issuer || '';
+		formJwtAudience = realm.jwt_audience || '';
+		formResetTtlMin = pol.reset_token_ttl_minutes || 30;
+		formInviteTtlHours = pol.invite_token_ttl_hours || 72;
+		formMagicTtlMin = pol.magic_token_ttl_minutes || 15;
+		formVerifyTtlHours = pol.verify_token_ttl_hours || 24;
+		fieldsSectionOpen = formCustomFields.length > 0;
+		securitySectionOpen = false;
+		sessionsSectionOpen = false;
+		slideOpen = true;
+	}
+
+	function addCustomField() {
+		formCustomFields = [
+			...formCustomFields,
+			{
+				_id: nextCustomFieldId++,
+				key: '',
+				label: '',
+				field_type: 'text',
+				optionsText: '',
+				requirement: 'optional',
+				user_editable: true,
+				include_in_jwt: false
+			}
+		];
+	}
+
+	function removeCustomField(id: number) {
+		formCustomFields = formCustomFields.filter((f) => f._id !== id);
+	}
+
+	function boundSitesFor(realm: HaloRealmDTO): string[] {
+		return boundDomainsByRealm[realm.id] ?? realm.bound_domains ?? [];
+	}
+
+	async function handleSave(e: SubmitEvent) {
+		e.preventDefault();
+		formError = '';
+
+		const cleanId = formId.trim().toLowerCase();
+		const cleanName = formDisplayName.trim();
+		if (!editingRealm) {
+			if (!cleanId || !/^[a-z0-9][a-z0-9._-]{0,62}$/.test(cleanId)) {
+				formError = 'Realm ID must be a lowercase slug (letters, digits, dots, underscores, or hyphens).';
+				return;
+			}
+		}
+		if (!cleanName) {
+			formError = 'Display Name is required.';
+			return;
+		}
+
+		const methods: HaloLoginMethod[] = [];
+		if (formMethodPassword) methods.push('password');
+		if (formMethodPasskey) methods.push('passkey');
+		if (formMethodMagicLink) methods.push('magic_link');
+		if (formMethodTotp) methods.push('totp');
+		if (!formMethodPassword && !formMethodPasskey && !formMethodMagicLink) {
+			formError = 'Enable at least one primary sign-in method (Password, Passkey, or Magic Link).';
+			return;
+		}
+
+		const customFields = [];
+		for (const cf of formCustomFields) {
+			const k = cf.key.trim();
+			const l = cf.label.trim();
+			if (!k && !l) continue;
+			if (!k || !l) {
+				formError = 'Every custom field needs both a key and a display label.';
+				return;
+			}
+			customFields.push({
+				key: k,
+				label: l,
+				field_type: cf.field_type,
+				options:
+					cf.field_type === 'select'
+						? cf.optionsText
+								.split(',')
+								.map((s) => s.trim())
+								.filter(Boolean)
+						: [],
+				requirement: cf.requirement,
+				user_editable: cf.user_editable,
+				include_in_jwt: cf.include_in_jwt
+			});
+		}
+
+		const payload: HaloRealmRequest = {
+			display_name: cleanName,
+			rp_id: formRpId.trim(),
+			rp_name: formRpName.trim() || cleanName,
+			cookie_domain: formCookieDomain.trim(),
+			cookie_name: formCookieName.trim(),
+			session_ttl_days: Math.max(1, Number(formSessionTtlDays) || 14),
+			jwt_algorithm: formJwtAlg,
+			jwt_ttl_seconds: Math.max(30, Number(formJwtTtlSeconds) || 300),
+			jwt_header_name: formJwtHeaderName.trim() || 'X-Halo-JWT',
+			jwt_issuer: formJwtIssuer.trim(),
+			jwt_audience: formJwtAudience.trim(),
+			email_provider_id: formEmailProviderId,
+			auth_policy: {
+				registration_mode: formRegistrationMode,
+				email_mode: formEmailMode,
+				allowed_login_methods: methods,
+				mfa_policy: formMfaPolicy,
+				check_breached_passwords: formCheckBreached,
+				require_form_gate: formRequireFormGate,
+				pow_difficulty: Math.min(32, Math.max(0, Number(formPowDifficulty) || 0)),
+				reset_token_ttl_minutes: Math.max(5, Number(formResetTtlMin) || 30),
+				invite_token_ttl_hours: Math.max(1, Number(formInviteTtlHours) || 72),
+				magic_token_ttl_minutes: Math.max(5, Number(formMagicTtlMin) || 15),
+				verify_token_ttl_hours: Math.max(1, Number(formVerifyTtlHours) || 24),
+				field_policies: formFieldPolicies,
+				custom_fields: customFields
+			}
+		};
+
+		if (!editingRealm) {
+			payload.id = cleanId;
+		} else if (editingRealm.theme) {
+			payload.theme = editingRealm.theme;
+		}
+
+		saving = true;
+		try {
+			if (editingRealm) {
+				await api.put(`/api/v1/halo/realms/${enc(editingRealm.id)}`, payload);
+				toastStore.success(`Updated realm "${cleanName}".`);
+			} else {
+				await api.post('/api/v1/halo/realms', payload);
+				toastStore.success(`Created realm "${cleanName}" with fresh signing keys.`);
+			}
+			slideOpen = false;
+			await onRefresh();
+		} catch (err) {
+			formError = err instanceof ApiError ? err.message : 'Failed to save realm';
+		} finally {
+			saving = false;
+		}
+	}
+
+	async function handleDelete(realm: HaloRealmDTO) {
+		const sites = boundSitesFor(realm);
+		const ok = await confirmStore.ask({
+			title: `Delete Realm "${realm.display_name}"?`,
+			message:
+				sites.length > 0
+					? `This realm is currently attached to ${sites.length} site(s): ${sites.join(', ')}. Deleting it will break sign-in on those sites until detached.`
+					: `Permanently removes realm "${realm.id}" and its signing keys. This cannot be undone.`,
+			confirmLabel: 'Delete Realm',
+			danger: true
+		});
+		if (!ok) return;
+
+		busyId = realm.id;
+		try {
+			await api.del(`/api/v1/halo/realms/${enc(realm.id)}`);
+			toastStore.success(`Deleted realm "${realm.display_name}".`);
+			await onRefresh();
+		} catch (err) {
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to delete realm');
+		} finally {
+			busyId = null;
+		}
+	}
+
+	function labelForRegistration(mode?: string): string {
+		if (mode === 'open') return 'Open Signup';
+		if (mode === 'closed') return 'Closed';
+		return 'Invite Only';
+	}
+
+	function labelForEmailMode(mode?: string): string {
+		if (mode === 'required_verified') return 'Email Verified';
+		if (mode === 'required_unverified') return 'Email Required';
+		if (mode === 'optional') return 'Email Optional';
+		if (mode === 'none') return 'No Email';
+		return 'Email Verified';
+	}
+
+	let fieldPolicySummary = $derived.by(() => {
+		const active = formFieldPolicies.filter((f) => f.requirement !== 'hidden').length;
+		return `${active} built-in · ${formCustomFields.length} custom`;
+	});
+
+	let securitySummary = $derived.by(() => {
+		const parts: string[] = [];
+		if (formRequireFormGate) parts.push('Form Gate');
+		if (formCheckBreached) parts.push('Breach Check');
+		if (formPowDifficulty > 0) parts.push(`PoW ${formPowDifficulty}`);
+		return parts.length > 0 ? parts.join(' · ') : 'Minimal';
+	});
+
+	let sessionsSummary = $derived(
+		`${formSessionTtlDays}d session · ${formJwtAlg} (${formJwtTtlSeconds}s)`
+	);
+</script>
+
+<DataTable
+	{rows}
+	{columns}
+	rowKey={(r) => r.id}
+	searchText={(r) => `${r.id} ${r.display_name} ${r.cookie_domain ?? ''} ${r.rp_id ?? ''}`}
+	searchPlaceholder="Search realms by name, ID, or cookie domain…"
+	defaultSort="display_name"
+	{loading}
+	emptyTitle="No identity realms yet"
+	emptyDescription="Create a realm to enable passkeys, MFA, SSO across subdomains, and signed identity headers for your sites."
+>
+	{#snippet emptyAction()}
+		<button type="button" class="btn btn-primary" onclick={openCreate}>
+			<Plus class="h-4 w-4" />
+			Create Realm
+		</button>
+	{/snippet}
+
+	{#snippet rowSnippet(row)}
+		{@const sites = boundSitesFor(row)}
+		{@const methods = row.auth_policy?.allowed_login_methods ?? ['password']}
+		<td class="px-4 py-3">
+			<div class="font-medium" style="color: var(--text-primary);">{row.display_name}</div>
+			<div class="font-mono text-xs" style="color: var(--text-muted);">{row.id}</div>
+		</td>
+		<td class="hidden px-4 py-3 md:table-cell">
+			<div class="font-mono text-xs" style="color: var(--text-primary);">
+				{row.cookie_domain || 'Host-only'}
+			</div>
+			{#if row.rp_id}
+				<div class="font-mono text-[11px]" style="color: var(--text-muted);">
+					RP: {row.rp_id}
+				</div>
+			{/if}
+		</td>
+		<td class="hidden px-4 py-3 md:table-cell">
+			<div class="flex flex-wrap gap-1">
+				{#each methods as m (m)}
+					<Badge variant="neutral">{m === 'magic_link' ? 'Magic Link' : m === 'totp' ? 'TOTP' : m === 'passkey' ? 'Passkey' : 'Password'}</Badge>
+				{/each}
+				{#if row.auth_policy?.mfa_policy === 'required'}
+					<Badge variant="primary">MFA Required</Badge>
+				{/if}
+			</div>
+		</td>
+		<td class="px-4 py-3">
+			<div class="flex flex-wrap gap-1">
+				<Badge variant={row.auth_policy?.registration_mode === 'open' ? 'success' : 'neutral'}>
+					{labelForRegistration(row.auth_policy?.registration_mode)}
+				</Badge>
+				<Badge variant="neutral">{labelForEmailMode(row.auth_policy?.email_mode)}</Badge>
+			</div>
+		</td>
+		<td class="px-4 py-3 text-center">
+			<Badge variant={sites.length > 0 ? 'primary' : 'neutral'}>{sites.length}</Badge>
+		</td>
+		<td class="px-4 py-3 text-right">
+			<div class="inline-flex items-center justify-end gap-1">
+				<button
+					type="button"
+					class="btn btn-xs btn-ghost"
+					title="Edit realm"
+					aria-label="Edit {row.display_name}"
+					onclick={() => openEdit(row)}
+				>
+					<Pencil class="h-3.5 w-3.5" />
+				</button>
+				<button
+					type="button"
+					class="btn btn-xs btn-danger-ghost"
+					disabled={busyId === row.id}
+					title="Delete realm"
+					aria-label="Delete {row.display_name}"
+					onclick={() => handleDelete(row)}
+				>
+					<Trash2 class="h-3.5 w-3.5" />
+				</button>
+			</div>
+		</td>
+	{/snippet}
+</DataTable>
+
+<SlideOver
+	open={slideOpen}
+	title={editingRealm ? `Edit Realm · ${editingRealm.display_name}` : 'Create Identity Realm'}
+	subtitle={editingRealm
+		? `Configure sign-in methods, profile fields, and session signing for "${editingRealm.id}".`
+		: 'A realm defines users, sign-in rules, and SSO cookies shared by one or more sites.'}
+	wide
+	onClose={() => (slideOpen = false)}
+>
+	<form id="halo-realm-form" class="space-y-5" onsubmit={handleSave}>
+		{#if formError}
+			<div
+				class="rounded-lg border px-3 py-2 text-xs"
+				style="background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);"
+				role="alert"
+			>
+				{formError}
+			</div>
+		{/if}
+
+		<!-- Essentials -->
+		<div class="space-y-4">
+			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+				<div>
+					<label class="label" for="realm-id">Realm ID</label>
+					<input
+						id="realm-id"
+						class="input font-mono"
+						placeholder="accounts"
+						required
+						disabled={Boolean(editingRealm)}
+						bind:value={formId}
+					/>
+					<p class="field-hint">
+						{editingRealm ? 'Immutable realm identifier.' : 'Short lowercase slug (e.g. accounts, staff).'}
+					</p>
+				</div>
+				<div>
+					<label class="label" for="realm-name">Display Name</label>
+					<input
+						id="realm-name"
+						class="input"
+						placeholder="Example Accounts"
+						required
+						bind:value={formDisplayName}
+					/>
+				</div>
+			</div>
+
+			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+				<div>
+					<label class="label" for="realm-cookie-domain">SSO Cookie Domain</label>
+					<input
+						id="realm-cookie-domain"
+						class="input font-mono"
+						placeholder=".example.com"
+						bind:value={formCookieDomain}
+					/>
+					<p class="field-hint">Leave blank for host-only cookies; set .example.com for subdomain SSO.</p>
+				</div>
+				<div>
+					<label class="label" for="realm-rp-id">WebAuthn RP ID</label>
+					<input
+						id="realm-rp-id"
+						class="input font-mono"
+						placeholder="example.com"
+						bind:value={formRpId}
+					/>
+					<p class="field-hint">Registrable domain shared by passkeys (e.g. example.com).</p>
+				</div>
+			</div>
+
+			<!-- Login Methods -->
+			<div class="space-y-2.5 rounded-xl border p-3.5" style="border-color: var(--border);">
+				<div class="text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
+					Allowed Sign-In Methods
+				</div>
+				<div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+					<ToggleSwitch
+						id="realm-m-pw"
+						compact
+						label={LOGIN_METHOD_LABELS.password.label}
+						description={LOGIN_METHOD_LABELS.password.desc}
+						bind:checked={formMethodPassword}
+					/>
+					<ToggleSwitch
+						id="realm-m-pk"
+						compact
+						label={LOGIN_METHOD_LABELS.passkey.label}
+						description={LOGIN_METHOD_LABELS.passkey.desc}
+						bind:checked={formMethodPasskey}
+					/>
+					<ToggleSwitch
+						id="realm-m-ml"
+						compact
+						label={LOGIN_METHOD_LABELS.magic_link.label}
+						description={LOGIN_METHOD_LABELS.magic_link.desc}
+						bind:checked={formMethodMagicLink}
+					/>
+					<ToggleSwitch
+						id="realm-m-totp"
+						compact
+						label={LOGIN_METHOD_LABELS.totp.label}
+						description={LOGIN_METHOD_LABELS.totp.desc}
+						bind:checked={formMethodTotp}
+					/>
+				</div>
+			</div>
+
+			<!-- MFA & Registration Segmented Controls -->
+			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+				<div>
+					<span class="label">MFA Policy</span>
+					<div
+						class="grid grid-cols-3 gap-1 rounded-lg border p-1"
+						style="background: var(--bg-surface); border-color: var(--border);"
+						role="group"
+						aria-label="MFA policy"
+					>
+						{#each MFA_POLICIES as opt (opt.value)}
+							<button
+								type="button"
+								class="rounded-md px-2 py-1.5 text-xs font-medium transition-colors"
+								style={formMfaPolicy === opt.value
+									? 'background: var(--accent); color: #fff;'
+									: 'color: var(--text-secondary);'}
+								aria-pressed={formMfaPolicy === opt.value}
+								onclick={() => (formMfaPolicy = opt.value)}
+							>
+								{opt.label}
+							</button>
+						{/each}
+					</div>
+				</div>
+
+				<div>
+					<span class="label">Registration Mode</span>
+					<div
+						class="grid grid-cols-3 gap-1 rounded-lg border p-1"
+						style="background: var(--bg-surface); border-color: var(--border);"
+						role="group"
+						aria-label="Registration mode"
+					>
+						{#each REGISTRATION_MODES as opt (opt.value)}
+							<button
+								type="button"
+								class="rounded-md px-2 py-1.5 text-xs font-medium transition-colors"
+								style={formRegistrationMode === opt.value
+									? 'background: var(--accent); color: #fff;'
+									: 'color: var(--text-secondary);'}
+								aria-pressed={formRegistrationMode === opt.value}
+								onclick={() => (formRegistrationMode = opt.value)}
+							>
+								{opt.label}
+							</button>
+						{/each}
+					</div>
+				</div>
+			</div>
+
+			<!-- Email Policy & Email Provider -->
+			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+				<div>
+					<label class="label" for="realm-email-mode">Email Policy</label>
+					<FilterableSelect
+						id="realm-email-mode"
+						value={formEmailMode}
+						options={EMAIL_MODE_OPTIONS}
+						onchange={(v) => (formEmailMode = (v as HaloEmailMode) || 'required_verified')}
+					/>
+				</div>
+				<div>
+					<label class="label" for="realm-email-provider">Email Provider</label>
+					<FilterableSelect
+						id="realm-email-provider"
+						value={formEmailProviderId}
+						options={emailProviderOptions}
+						onchange={(v) => (formEmailProviderId = v)}
+					/>
+				</div>
+			</div>
+
+			{#if needsEmailWarning}
+				<div
+					class="flex items-start gap-2 rounded-lg border px-3 py-2 text-xs"
+					style="background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);"
+					role="alert"
+				>
+					<AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+					<span>
+						Attach an Email Provider to send verification emails and magic links (configure one under the
+						<strong>Email Providers</strong> tab).
+					</span>
+				</div>
+			{/if}
+		</div>
+
+		<!-- Collapsed 1: Profile Fields & Custom Attributes -->
+		<CollapsibleSection
+			title="Profile Fields & Custom Attributes"
+			subtitle="Choose which user profile fields appear at signup, can be edited on /.edge/account, and are embedded in X-Halo-JWT."
+			summary={fieldPolicySummary}
+			bind:open={fieldsSectionOpen}
+		>
+			<div class="space-y-4">
+				<div class="overflow-x-auto rounded-lg border" style="border-color: var(--border);">
+					<table class="w-full border-collapse text-left text-xs">
+						<thead>
+							<tr
+								class="border-b uppercase tracking-wider"
+								style="background: var(--bg-raised); border-color: var(--border); color: var(--text-muted);"
+							>
+								<th class="px-3 py-2">Field</th>
+								<th class="px-3 py-2">Requirement</th>
+								<th class="px-3 py-2 text-center">Editable</th>
+								<th class="px-3 py-2 text-center">In JWT</th>
+							</tr>
+						</thead>
+						<tbody class="divide-y" style="border-color: var(--border);">
+							{#each formFieldPolicies as fp (fp.field_name)}
+								{@const meta = BUILTIN_PROFILE_FIELDS.find((b) => b.name === fp.field_name)}
+								<tr>
+									<td class="px-3 py-2">
+										<div class="font-medium" style="color: var(--text-primary);">
+											{meta?.label ?? fp.field_name}
+										</div>
+										<div class="font-mono text-[11px]" style="color: var(--text-muted);">
+											{fp.field_name}
+										</div>
+									</td>
+									<td class="px-3 py-2">
+										<div
+											class="inline-grid grid-cols-3 gap-0.5 rounded-md border p-0.5"
+											style="background: var(--bg-surface); border-color: var(--border);"
+										>
+											{#each REQUIREMENTS as req (req.value)}
+												<button
+													type="button"
+													class="rounded px-2 py-1 text-[11px] font-medium"
+													style={fp.requirement === req.value
+														? 'background: var(--accent); color: #fff;'
+														: 'color: var(--text-secondary);'}
+													onclick={() => (fp.requirement = req.value)}
+												>
+													{req.label}
+												</button>
+											{/each}
+										</div>
+									</td>
+									<td class="px-3 py-2 text-center">
+										<div class="inline-flex justify-center">
+											<ToggleSwitch
+												compact
+												label=""
+												ariaLabel="Allow users to edit {meta?.label ?? fp.field_name}"
+												disabled={fp.requirement === 'hidden'}
+												bind:checked={fp.user_editable}
+											/>
+										</div>
+									</td>
+									<td class="px-3 py-2 text-center">
+										<div class="inline-flex justify-center">
+											<ToggleSwitch
+												compact
+												label=""
+												ariaLabel="Include {meta?.label ?? fp.field_name} in JWT"
+												disabled={fp.requirement === 'hidden'}
+												bind:checked={fp.include_in_jwt}
+											/>
+										</div>
+									</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+
+				<!-- Custom Fields -->
+				<div class="space-y-2 border-t pt-3" style="border-color: var(--border);">
+					<div class="flex items-center justify-between gap-2">
+						<span class="text-xs font-semibold" style="color: var(--text-primary);">
+							Custom Attributes ({formCustomFields.length})
+						</span>
+						<button type="button" class="btn btn-xs btn-secondary" onclick={addCustomField}>
+							<Plus class="h-3.5 w-3.5" />
+							Add Field
+						</button>
+					</div>
+
+					{#if formCustomFields.length === 0}
+						<p class="text-xs" style="color: var(--text-muted);">
+							No custom attributes defined. Add extra fields like organization or handle as needed.
+						</p>
+					{:else}
+						<div class="space-y-3">
+							{#each formCustomFields as cf (cf._id)}
+								<div
+									class="space-y-2.5 rounded-lg border p-3"
+									style="background: var(--bg-surface); border-color: var(--border);"
+								>
+									<div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+										<input
+											aria-label="Custom field key"
+											class="input font-mono text-xs"
+											placeholder="key (e.g. handle)"
+											bind:value={cf.key}
+										/>
+										<input
+											aria-label="Custom field label"
+											class="input text-xs"
+											placeholder="Label (e.g. Handle)"
+											bind:value={cf.label}
+										/>
+										<FilterableSelect
+											size="sm"
+											value={cf.field_type}
+											options={CUSTOM_FIELD_TYPE_OPTIONS}
+											onchange={(v) => {
+												cf.field_type = (v as HaloCustomFieldType) || 'text';
+												if (cf.field_type !== 'select') cf.optionsText = '';
+											}}
+										/>
+									</div>
+									{#if cf.field_type === 'select'}
+										<input
+											aria-label="Choice list options"
+											class="input text-xs"
+											placeholder="Comma-separated choices (e.g. Personal, Team, Enterprise)"
+											bind:value={cf.optionsText}
+										/>
+									{/if}
+									<div class="flex flex-wrap items-center justify-between gap-2">
+										<div
+											class="inline-grid grid-cols-3 gap-0.5 rounded-md border p-0.5"
+											style="background: var(--bg-raised); border-color: var(--border);"
+										>
+											{#each REQUIREMENTS as req (req.value)}
+												<button
+													type="button"
+													class="rounded px-2 py-1 text-[11px] font-medium"
+													style={cf.requirement === req.value
+														? 'background: var(--accent); color: #fff;'
+														: 'color: var(--text-secondary);'}
+													onclick={() => (cf.requirement = req.value)}
+												>
+													{req.label}
+												</button>
+											{/each}
+										</div>
+										<div class="flex items-center gap-3">
+											<ToggleSwitch compact label="Editable" bind:checked={cf.user_editable} />
+											<ToggleSwitch compact label="In JWT" bind:checked={cf.include_in_jwt} />
+											<button
+												type="button"
+												class="btn btn-xs btn-danger-ghost"
+												aria-label="Remove custom field"
+												onclick={() => removeCustomField(cf._id)}
+											>
+												<Trash2 class="h-3.5 w-3.5" />
+											</button>
+										</div>
+									</div>
+								</div>
+							{/each}
+						</div>
+					{/if}
+				</div>
+			</div>
+		</CollapsibleSection>
+
+		<!-- Collapsed 2: Anti-Bot & Password Security -->
+		<CollapsibleSection
+			title="Anti-Bot & Password Security"
+			subtitle="Protect login, signup, and reset forms with Shield Form Gate and breached-password screening."
+			summary={securitySummary}
+			bind:open={securitySectionOpen}
+		>
+			<div class="space-y-3">
+				<ToggleSwitch
+					id="realm-form-gate"
+					label="Require Shield Form Gate"
+					description="Embeds invisible Proof-of-Work + dynamic honeypot on /.edge/login, /.edge/register, and /.edge/forgot."
+					bind:checked={formRequireFormGate}
+				/>
+				<ToggleSwitch
+					id="realm-breached"
+					label="Check Breached Passwords"
+					description="Rejects passwords found in known breach corpuses using k-anonymity (never sends plaintext)."
+					bind:checked={formCheckBreached}
+				/>
+				<div>
+					<label class="label" for="realm-pow">Auth Form PoW Difficulty (0 = inherit site)</label>
+					<input
+						id="realm-pow"
+						type="number"
+						min="0"
+						max="32"
+						class="input font-mono"
+						bind:value={formPowDifficulty}
+					/>
+				</div>
+			</div>
+		</CollapsibleSection>
+
+		<!-- Collapsed 3: Sessions, Tokens & JWT -->
+		<CollapsibleSection
+			title="Sessions, Tokens & JWT"
+			subtitle="Session cookie lifetime, signed identity header settings, and token expirations."
+			summary={sessionsSummary}
+			bind:open={sessionsSectionOpen}
+		>
+			<div class="space-y-4">
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+					<div>
+						<label class="label" for="realm-cookie-name">Cookie Name</label>
+						<input
+							id="realm-cookie-name"
+							class="input font-mono"
+							placeholder="__Host-flaron-halo"
+							bind:value={formCookieName}
+						/>
+					</div>
+					<div>
+						<label class="label" for="realm-session-ttl">Session Lifetime (days)</label>
+						<input
+							id="realm-session-ttl"
+							type="number"
+							min="1"
+							max="365"
+							class="input font-mono"
+							bind:value={formSessionTtlDays}
+						/>
+					</div>
+				</div>
+
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+					<div>
+						<span class="label">JWT Signing Algorithm</span>
+						<div
+							class="grid grid-cols-2 gap-1 rounded-lg border p-1"
+							style="background: var(--bg-surface); border-color: var(--border);"
+						>
+							{#each (['ES256', 'EdDSA'] as const) as alg (alg)}
+								<button
+									type="button"
+									class="rounded-md px-3 py-1.5 font-mono text-xs font-medium"
+									style={formJwtAlg === alg
+										? 'background: var(--accent); color: #fff;'
+										: 'color: var(--text-secondary);'}
+									onclick={() => (formJwtAlg = alg)}
+								>
+									{alg}
+								</button>
+							{/each}
+						</div>
+					</div>
+					<div>
+						<label class="label" for="realm-jwt-ttl">JWT Lifetime (seconds)</label>
+						<input
+							id="realm-jwt-ttl"
+							type="number"
+							min="30"
+							max="86400"
+							class="input font-mono"
+							bind:value={formJwtTtlSeconds}
+						/>
+					</div>
+				</div>
+
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+					<div>
+						<label class="label" for="realm-jwt-hdr">JWT Header Name</label>
+						<input
+							id="realm-jwt-hdr"
+							class="input font-mono text-xs"
+							placeholder="X-Halo-JWT"
+							bind:value={formJwtHeaderName}
+						/>
+					</div>
+					<div>
+						<label class="label" for="realm-jwt-iss">JWT Issuer</label>
+						<input
+							id="realm-jwt-iss"
+							class="input font-mono text-xs"
+							placeholder="https://example.com"
+							bind:value={formJwtIssuer}
+						/>
+					</div>
+					<div>
+						<label class="label" for="realm-jwt-aud">JWT Audience</label>
+						<input
+							id="realm-jwt-aud"
+							class="input font-mono text-xs"
+							placeholder="example-app"
+							bind:value={formJwtAudience}
+						/>
+					</div>
+				</div>
+
+				<div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+					<div>
+						<label class="label text-xs" for="realm-ttl-reset">Reset (min)</label>
+						<input id="realm-ttl-reset" type="number" min="5" class="input font-mono text-xs" bind:value={formResetTtlMin} />
+					</div>
+					<div>
+						<label class="label text-xs" for="realm-ttl-invite">Invite (hr)</label>
+						<input id="realm-ttl-invite" type="number" min="1" class="input font-mono text-xs" bind:value={formInviteTtlHours} />
+					</div>
+					<div>
+						<label class="label text-xs" for="realm-ttl-magic">Magic (min)</label>
+						<input id="realm-ttl-magic" type="number" min="5" class="input font-mono text-xs" bind:value={formMagicTtlMin} />
+					</div>
+					<div>
+						<label class="label text-xs" for="realm-ttl-verify">Verify (hr)</label>
+						<input id="realm-ttl-verify" type="number" min="1" class="input font-mono text-xs" bind:value={formVerifyTtlHours} />
+					</div>
+				</div>
+
+				{#if editingRealm}
+					{@const sites = boundSitesFor(editingRealm)}
+					<div class="border-t pt-3" style="border-color: var(--border);">
+						<div class="mb-2 flex items-center gap-1.5 text-xs font-semibold" style="color: var(--text-muted);">
+							<Globe class="h-3.5 w-3.5" />
+							<span>Bound Sites ({sites.length})</span>
+						</div>
+						{#if sites.length === 0}
+							<p class="text-xs" style="color: var(--text-muted);">
+								No sites attached yet. Connect a site under <strong>Sites &amp; Domains → Halo</strong>.
+							</p>
+						{:else}
+							<div class="flex flex-wrap gap-1.5">
+								{#each sites as site (site)}
+									<a
+										href="/domains/{enc(site)}?tab=halo"
+										class="btn btn-xs btn-secondary font-mono"
+									>
+										<span>{site}</span>
+										<ExternalLink class="h-3 w-3" />
+									</a>
+								{/each}
+							</div>
+						{/if}
+					</div>
+				{/if}
+			</div>
+		</CollapsibleSection>
+	</form>
+
+	{#snippet footer()}
+		<button type="button" class="btn btn-secondary" onclick={() => (slideOpen = false)}>
+			Cancel
+		</button>
+		<button type="submit" form="halo-realm-form" class="btn btn-primary" disabled={saving}>
+			<KeyRound class="h-4 w-4" />
+			{saving ? 'Saving…' : editingRealm ? 'Save Realm' : 'Create Realm'}
+		</button>
+	{/snippet}
+</SlideOver>

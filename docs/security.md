@@ -19,16 +19,20 @@ Every HTTPS `OriginServer` enforces strict X.509 certificate + SNI hostname veri
 - **Trusted Private Origin CAs (`/certs/origin-cas`):** Edge nodes passively record observed untrusted private CAs (such as internal Caddy or corporate PKI roots) in a bounded LRU. Admins can inspect the PEM/fingerprint and trust an issuer cluster-wide with one click—or pin specific `trusted_ca_ids[]` (`PINNED_ONLY` / `SYSTEM_ONLY` / `SYSTEM_AND_CLUSTER`) per origin so one backend's private CA cannot sign for unrelated origins.
 - **Unified Across All Dialers:** The same per-origin TLS policy and CA pool apply consistently across the HTTP/WebSocket reverse proxy, Shield origin auth verifier, Comet upstream fetcher, and active origin health checker.
 
-## 3. Edge Web Defense: Shield, WAF & Halo
+## 3. Edge Web Defense: Shield v2, WAF & Halo AAA
 
-- **Ingress Header Scrubbing:** Outermost middleware strips client-forged `X-Forwarded-*`, `X-Real-Ip`, `X-Geo-*`, `X-Flaron-*`, `X-Halo-User`, and hop-by-hop `Connection` header-stripping tricks before any downstream stage runs.
+- **Ingress Header Scrubbing:** Outermost middleware strips client-forged `X-Forwarded-*`, `X-Real-Ip`, `X-Geo-*`, `X-Flaron-*`, **all `X-Halo-*` headers** (`X-Halo-JWT`, `X-Halo-User`, `X-Halo-User-ID`, `X-Halo-Email`, `X-Halo-Roles`, `X-Halo-Groups`, `X-Halo-Realm`), and hop-by-hop `Connection` header-stripping tricks before any downstream stage runs.
+- **Flat `/.edge/` Consolidation:** All Shield, Halo, and Tor edge helper paths are consolidated under flat `/.edge/*` (plus RFC `/.well-known/jwks.json` and `/.well-known/private-token-issuer-directory`) with zero legacy aliases.
 - **Coraza v3 WAF (`/waf` & per-site WAF tab):** Embedded OWASP CRS engine compiled with `coraza.disabled_operators.inspectFile` (blocking host file reads). Custom SecLang rules are validated against a strict directive allowlist (forbidding `exec`, file operators, and `ctl:ruleEngine`). Supports cluster defaults, per-site paranoia levels (`1–4`), detection-only mode, rule exclusions, per-site body inspection caps, and per-site custom rules.
-- **Shield Bot Protection (`/security` & per-site Shield tab):**
-  - **Dynamic Mitigations:** Cluster-wide or per-domain rules matching `asn`, `ja4`, `subnet`, `ip`, `country`, or `ua_class` with `drop`, `ratelimit`, `challenge`, or `bump_pow` actions and optional auto-expiry.
-  - **JS Proof-of-Work & Headless Detection:** Adaptive SHA-256 PoW challenges (`418` by default) with cookie binding (`ip`, `subnet`, `asn`), JA4 + UA spoof detection, and headless browser scoring.
-  - **Declarative Logged-In Auth Bypass:** Verifies real user sessions against your origin with positive/negative caching so authenticated users never see challenges.
-  - **Cluster-Synced Rate Limiting & Under Attack Mode:** Cross-edge rate-limit deltas sync over mTLS `:4648` every 1.5s; 1-click Under Attack Mode raises PoW difficulty and tightens RPS globally on a site.
-- **Gateway Auth (Halo):** Per-domain bcrypt-hashed login wall with HttpOnly signed cookies and path exclusions for private internal tools.
+- **Shield v2 Bot Protection (`/security` & per-site Shield tab):**
+  - **Delivery Modes & Privacy Pass:** Supports `interstitial`, `passive` (`/.edge/passive.js`), and `off` challenge modes, plus pure-Go RFC 9576 / 9578 / 9474 Blind RSA Privacy Pass (CRT blinding + fault check, bounded single-use nonce replay cache, auth-gated `/.edge/pp-issue`, and SSRF-guarded external issuer fetches).
+  - **Behavioural & Form Gate:** Ephemeral quantized interaction summaries (zero raw keystrokes/coordinates), HMAC-signed rotating honeypots, dwell timing, a11y/autofill/Tor safe mode, and single-use Form-Gate tokens (`/.edge/gate.js` + `/.edge/siteverify`).
+  - **Dynamic Mitigations, Auth Bypass & Rate Limits:** Cluster-wide or per-domain rules (`asn`, `ja4`, `subnet`, `ip`, `country`, `ua_class`), declarative origin auth bypass, Tor exit policies, 1.5s mTLS-synced rate limits, and 1-click Under Attack Mode.
+- **Halo AAA Identity & Access (`/halo` & per-site Halo tab):**
+  - **Cryptographic Sessions & Tokens:** HMAC-SHA256 `v2` cookies (`__Host-` + `Secure` on HTTPS; automatic HTTP relaxation strictly scoped to loopback `.onion` when `allow_onion_http` is enabled), instant cluster-wide revocation via `session_epoch`, short-lived `ES256`/`EdDSA` JWTs (`X-Halo-JWT`) with zero-downtime key rotation, and single-use SHA-256 hashed reset/verify/invite/magic tokens.
+  - **Passkeys, TOTP & Account Guards:** Stateless signed WebAuthn challenge cookies, monotonic `sign_count` clone detection, RFC 6238 TOTP `last_used_step` replay blocking, constant-time salted recovery codes, re-auth gated email changes, lockout guards preventing removal of a user's last active factor, scanner-safe magic link confirmation, and non-enumerating forgot/magic flows.
+  - **CSP Nonces & SSRF-Safe Email Delivery:** Every Halo HTML response emits a fresh 16-byte CSP `script-src 'nonce-...'` with zero inline event handlers and sanitized custom CSS/templates; HTTP email providers (`ses`, `mailgun`, `resend`, `custom`) enforce CRLF header-injection blocking, non-following redirects, `64 KiB` response caps, and connect-time `net.Dialer.Control` SSRF/DNS-rebinding blocks.
+  - **Leader Mutations:** Follower edge nodes forward Halo state writes to the Raft leader over cluster mTLS `POST /internal/halo/mutate` (`RequireClusterPeerCN`).
 - **Hardened Response Headers:** Edge responses stamp HSTS, `X-Content-Type-Options: nosniff`, `X-Frame-Options`, and `Referrer-Policy` (overridable per site via `DomainConfig.security_headers`), and strip upstream `Server` and `X-Flaron-*` headers.
 
 ## 4. DNS & Sovereignty Protections

@@ -35,16 +35,37 @@ For dynamic HTML/JSON and small hot static assets (`/static/*`, JS, CSS, fonts),
 
 ---
 
-## 3. Bot Protection (Shield) & Gateway Auth (Halo)
+## 3. Bot Protection (Shield v2) & Identity / Access (Halo AAA)
 
-- **Shield (`/domains/[domain]?tab=shield` & `/security`):**
-  - **Modes:** `monitor` (log only) or `enforce`.
-  - **Bot & AI Scraper Rules:** 1-click AI scraper blocking, custom UA drops/allows, and safe exemptions for static assets, `/.well-known/`, and APIs.
-  - **JS Proof-of-Work & Headless Scoring:** Configurable SHA-256 difficulty (`418` challenge), cookie binding (`ip`, `subnet`, `asn`), and headless/spoof-mismatch escalation.
-  - **Declarative Logged-In Auth Bypass:** Inspects incoming cookies/Bearer tokens and verifies them against your origin (with positive/negative cache) so real signed-in users bypass PoW and rate limits transparently.
-  - **Cluster-Synced Rate Limits & Under Attack Mode:** Global + per-IP/subnet/ASN/JA4 tiered rate limits synced across PoPs every 1.5s, plus 1-click **Under Attack Mode** (`POST /api/v1/domains/{domain}/shield/under-attack`).
-  - **Custom Branding:** Per-domain challenge & 429 titles, logos, custom CSS, and HTML templates.
-- **Halo (`/domains/[domain]?tab=halo`):** Lightweight per-domain login gateway (bcrypt users, HttpOnly signed cookie, path exclusions) for protecting admin panels or staging apps.
+All edge-served helper, challenge, widget, and identity endpoints live under a single flat **`/.edge/`** namespace (plus standard `/.well-known/` discovery paths):
+
+| Path | Owner | Purpose |
+| :--- | :--- | :--- |
+| `/.edge/challenge`, `/.edge/verify-challenge`, `/.edge/verify-session`, `/.edge/assets/*` | Shield | PoW challenge API, clearance verification, and custom theme assets |
+| `/.edge/passive.js` | Shield | Background PoW solver injected when `challenge_mode: "passive"` |
+| `/.edge/gate.js`, `/.edge/gate-challenge`, `/.edge/gate-verify`, `/.edge/siteverify` | Shield | Embeddable Shadow-DOM Form-Gate widget and server-side token verification |
+| `/.edge/pp-issue`, `/.well-known/private-token-issuer-directory` | Shield | RFC 9576 / 9578 / 9474 Privacy Pass self-hosted Blind RSA issuer |
+| `/.edge/login`, `/.edge/logout`, `/.edge/register`, `/.edge/forgot`, `/.edge/reset`, `/.edge/verify`, `/.edge/magic`, `/.edge/mfa`, `/.edge/account` | Halo | Self-service sign-in, onboarding, MFA, recovery, and account management |
+| `/.edge/webauthn/{login,register}/{begin,finish}` | Halo | Stateless WebAuthn passkey ceremonies |
+| `/.edge/jwks.json`, `/.well-known/jwks.json`, `/.edge/halo-assets/*` | Halo | Public ES256/EdDSA JWKS discovery and realm theme assets |
+| `/.edge/onion-shim.js` | Tor | Optional `.onion` loopback HTTP shim |
+
+### Shield v2 (`/domains/[domain]?tab=shield` & `/security`)
+- **Enforcement & Delivery Modes:** Choose `enforce` or `monitor`, paired with **`challenge_mode`**:
+  - `interstitial` *(default)*: Full-page Browser Check (`418`) before the site loads.
+  - `passive`: Injects `/.edge/passive.js` cleanly into HTML responses so browsers solve PoW silently in the background (escalating to an interstitial only on high risk or Under Attack Mode).
+  - `off`: Disables PoW challenges while keeping bot rules, rate limits, and Form Gate active.
+- **Privacy Pass (RFC 9576 / 9578 / 9474, Type `0x0002`):** Pure-Go Blind RSA self-hosted Issuer (`/.well-known/private-token-issuer-directory` + `/.edge/pp-issue`, gated on valid Shield clearance or Halo session) and Origin redeemer (`Authorization: PrivateToken`), with single-use nonce replay protection and opt-in SSRF-guarded external issuer URLs.
+- **Behavioural & Form Signals:** Privacy-preserving interaction summary (quantized timing/event counts only—zero raw keystrokes or coordinates), HMAC-signed dynamic honeypots, and minimum form dwell checks. **Accessibility, Autofill & Tor Safe Mode (`tor_safe_mode`)** is ON by default so keyboard-only users, password managers, and Tor Browser RFP are never penalized.
+- **Embeddable Form-Gate Widget (`/.edge/gate.js`):** Zero-dependency Shadow-DOM widget supporting `invisible`, `managed`, and `interactive` modes, edge-enforced `protected_post_paths`, and `POST /.edge/siteverify` verification for origins.
+- **Bot Rules, Auth Bypass, Tor & Rate Limits:** 1-click AI scraper blocking, declarative logged-in origin auth bypass, Tor exit-node policy & RFP tolerance, cluster-synced rate limits (1.5s mTLS sync), and 1-click Under Attack Mode.
+
+### Halo AAA (`/halo` & `/domains/[domain]?tab=halo`)
+- **Multi-Domain Realms & Modes:** Connect one or more sites to a shared **Halo Realm** (with optional cross-subdomain SSO via `cookie_domain`) in either **`gate`** mode (require sign-in except excluded prefixes) or **`passthrough`** mode (public site enriched with signed identity headers, enforcing ordered `protected_rules` by path prefix, HTTP method, `required_roles`, and `require_mfa`). Legacy per-domain inline users remain supported.
+- **Modern Sign-In & MFA:** Password (bcrypt cost 12, min 12 chars, optional top-100K breached-password check), **Passkeys (WebAuthn)** (discoverable passwordless login where UV satisfies MFA in one step, plus sign-count clone detection), **TOTP** (RFC 6238 with pure-Go SVG QR codes, step replay protection, and 8 single-use salted recovery codes), and **Magic Links** (non-enumerating, scanner-safe confirmation, MFA step-up aware).
+- **HTTP-Only Transactional Email:** Built-in zero-SMTP senders for **AWS SES v2** (pure-Go SigV4), **Mailgun**, **Resend**, and **Custom HTTPS API** (strict SSRF-guarded JSON templates) powering invites, verification, password resets, email changes, magic links, and security alerts.
+- **Identity Headers & JWKS:** Stamps short-lived `ES256` or `EdDSA` **`X-Halo-JWT`** (verifiable via `/.well-known/jwks.json` with graceful key rotation) plus `X-Halo-User`, `X-Halo-User-ID`, `X-Halo-Email`, `X-Halo-Roles`, `X-Halo-Groups`, and `X-Halo-Realm`.
+- **Profile Policies, Templates & Tor `.onion`:** Configure per-field OIDC + custom attributes (`hidden` / `optional` / `required`, `user_editable`, `include_in_jwt`), customize page/email templates with live sandboxed preview, expose optional root route aliases (`/login`, `/logout`, `/register`, `/account`), and automatically relax session cookies on Tor `.onion` HTTP when `allow_onion_http` is enabled.
 
 ---
 

@@ -24,6 +24,7 @@
 		PanelLeftClose,
 		PanelLeftOpen,
 		Key,
+		KeyRound,
 		Search,
 		ChevronDown,
 		User,
@@ -102,7 +103,8 @@
 					icon: Network,
 					matchPrefixes: ['/nameservers', '/georouting', '/sovereignty']
 				},
-				{ label: 'TLS Certificates', href: '/certs', icon: Lock }
+				{ label: 'TLS Certificates', href: '/certs', icon: Lock },
+				{ label: 'Identity & Access', href: '/halo', icon: KeyRound, adminOnly: true }
 			]
 		},
 		{
@@ -194,6 +196,7 @@
 		const subPages: Array<{ label: string; href: string; adminOnly?: boolean }> = [
 			{ label: 'Global Firewall (WAF)', href: '/waf', adminOnly: true },
 			{ label: 'Tor & Onion Services', href: '/tor' },
+			{ label: 'Identity & Access (Halo)', href: '/halo', adminOnly: true },
 			{ label: 'DNS Failover Pools', href: '/dns/pools' },
 			{ label: 'Nameserver Groups', href: '/nameservers' },
 			{ label: 'Geo-Routing Policies', href: '/georouting', adminOnly: true },

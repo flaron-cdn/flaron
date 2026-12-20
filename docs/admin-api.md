@@ -2,7 +2,7 @@
 
 Flaron exposes a unified HTTP/JSON control-plane API for managing sites, backend origins, private origin CAs, authoritative DNS, 3-layer Edge Sovereignty, Comet media cache, Coraza WAF, Shield bot protection, Aurora edge rules, WASM Flares, Nebula static sites, Quasar object storage, Analytics reports, and cluster nodes.
 
-> **Complete Machine-Readable Specification:** All **182 `/api/v1/` operations** (plus `/login`, `/logout`, and `/sse/cluster`) and 64 request/response schemas are formally documented in [openapi.yaml](openapi.yaml) (OpenAPI 3.1.0). Route parity against `internal/admin/handler.go` is enforced automatically in CI by `TestOpenAPIParity` in [internal/admin/openapi_parity_test.go](../internal/admin/openapi_parity_test.go).
+> **Complete Machine-Readable Specification:** All **214 `/api/v1/` operations** (plus `/login`, `/logout`, and `/sse/cluster`) and 78 request/response schemas are formally documented in [openapi.yaml](openapi.yaml) (OpenAPI 3.1.0). Route parity against `internal/admin/handler.go` is enforced automatically in CI by `TestOpenAPIParity` in [internal/admin/openapi_parity_test.go](../internal/admin/openapi_parity_test.go).
 
 ---
 
@@ -336,7 +336,9 @@ curl -sS -L --post307 -X POST \
 | **TLS Certificates** | `/api/v1/certs*` (list, upload PEM, renew, bulk-renew, renewal locks, key residency summary) |
 | **Comet Media Cache** | `/api/v1/comet/profiles*`, `/api/v1/comet/stats`, `/api/v1/comet/purge` |
 | **Analytics & Reports** | `/api/v1/analytics`, `/api/v1/analytics/report`, `/api/v1/analytics/export` |
-| **Security & WAF** | `/api/v1/waf*`, `/api/v1/security/summary`, `/api/v1/security/events`, `/api/v1/security/mitigations*` |
+| **Security & WAF** | `/api/v1/waf*`, `/api/v1/shield/privacypass*`, `/api/v1/security/summary`, `/api/v1/security/events`, `/api/v1/security/mitigations*` |
+| **Halo Identity & Access** | `/api/v1/halo/realms*` (CRUD, `/keys/rotate`, `/jwks`, `/templates/preview`, `/users*`, `/revoke`, `/reset-mfa`, `/tokens*`), `/api/v1/halo/email-providers*` (CRUD, `/test`), `/api/v1/halo/audit` |
+| **Tor & Onion Services** | `/api/v1/tor/services*`, `/api/v1/tor/status` |
 | **Flares (WASM)** | `/api/v1/flares*` (deploy, update, enable, disable, delete) |
 | **Nebula Static Sites** | `/api/v1/nebula/*`, `/api/v1/sites/{domain}/*` (tarball deploy, status, hits, overlay config, purge, retention GC) |
 | **Quasar Object Storage** | `/api/v1/quasar/buckets*`, `/objects*`, `/api/v1/quasar/settings` (registered when Quasar is enabled) |
@@ -369,6 +371,9 @@ In addition to hosting `/api/v1/*`, each Flaron node exposes internal peer-to-pe
 | `POST` | `/internal/certs/{domain}/issue` | **ACME Sovereignty**: leader delegates ACME certificate issuance to a compliant in-region edge node so private keys are generated inside the allowed jurisdiction. |
 | `POST` | `/internal/acme/dns-challenge` | **ACME Sovereignty**: delegated edge node requests the Raft leader to publish/clean up the temporary `_acme-challenge` TXT record during DNS-01 issuance. |
 | `POST` | `/internal/spark/migrate` | Migrate Spark local KV entries for a domain between nodes. |
+| `POST` | `/internal/halo/mutate` | Forward Halo AAA Raft mutations (users, tokens, session epochs, passkey sign counts, TOTP steps) from follower edges to the Raft leader over cluster mTLS. |
+| `GET`, `PUT`, `DELETE` | `/internal/tor/keys/{id}` | Sovereignty-enforced encrypted v3 `.onion` private-key distribution between compliant cluster peers. |
+| `GET` | `/internal/tor/status` | Return local Tor ControlPort status and exit-list stats for fleet fan-out. |
 
 ### Certificate Distribution Endpoints
 

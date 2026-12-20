@@ -1,4 +1,4 @@
-// Complete TypeScript contracts matching Flaron Admin REST API & SSE (#120, #322, #379, #453, #480, #530, #588)
+// Complete TypeScript contracts matching Flaron Admin REST API & SSE (#120, #322, #379, #453, #480, #530, #588, #757)
 
 export type TriState = '' | 'enabled' | 'disabled';
 export type OriginTLSVerifyMode = '' | 'strict' | 'permissive_warn' | 'insecure';
@@ -360,9 +360,56 @@ export interface ShieldPoWConfig {
 	headless_pow_bonus?: number;
 }
 
+export type ShieldChallengeMode = 'interstitial' | 'passive' | 'off' | string;
+export type ShieldFormGateMode = 'invisible' | 'managed' | 'interactive' | string;
+
+export interface ShieldPrivacyPassConfig {
+	enabled: boolean;
+	self_issuer_enabled?: boolean;
+	batch_size?: number;
+	external_issuer_urls?: string[];
+}
+
+export interface ShieldBehaviouralConfig {
+	enabled: boolean;
+	honeypot_enabled?: boolean;
+	timing_enabled?: boolean;
+	min_form_dwell_ms?: number;
+	entropy_threshold?: number;
+	tor_safe_mode?: boolean;
+}
+
+export interface ShieldFormGateConfig {
+	enabled: boolean;
+	default_mode?: ShieldFormGateMode;
+	site_key?: string;
+	secret_key?: string;
+	has_secret_key?: boolean;
+	protected_post_paths?: string[];
+	token_ttl_seconds?: number;
+}
+
+export interface ShieldPPKeySummary {
+	key_id: string;
+	token_key_id?: string;
+	created_at_unix?: number;
+	retire_at_unix?: number;
+	primary?: boolean;
+}
+
+export interface ShieldPrivacyPassIssuerSummary {
+	key_id: string;
+	token_key_id?: string;
+	created_at_unix?: number;
+	retire_at_unix?: number;
+	primary?: boolean;
+	retiring_keys?: ShieldPPKeySummary[];
+}
+
 export interface ShieldConfig {
 	enabled: boolean;
 	mode: 'enforce' | 'monitor' | string;
+	challenge_mode?: ShieldChallengeMode;
 	theme?: ShieldThemeConfig;
 	drop_ai_scrapers?: boolean;
 	extra_drop_user_agents?: string[];
@@ -377,6 +424,9 @@ export interface ShieldConfig {
 	auth?: ShieldAuthConfig;
 	rate_limit?: ShieldRateLimitConfig;
 	pow?: ShieldPoWConfig;
+	privacy_pass?: ShieldPrivacyPassConfig;
+	behavioural?: ShieldBehaviouralConfig;
+	form_gate?: ShieldFormGateConfig;
 	under_attack?: boolean;
 	under_attack_pow_bonus?: number;
 	under_attack_rps_factor?: number;
@@ -507,12 +557,190 @@ export interface CachePurgeResponse {
 }
 
 // --- Halo & Secrets ---
+export interface HaloPathRule {
+	path_prefix: string;
+	methods?: string[];
+	required_roles?: string[];
+	require_mfa?: boolean;
+}
+
 export interface HaloConfig {
 	enabled: boolean;
 	users: string[];
 	exclude_path_prefixes?: string[];
 	cookie_name?: string;
 	session_ttl_days?: number;
+	realm_id?: string;
+	mode?: 'gate' | 'passthrough' | string;
+	expose_root_routes?: boolean;
+	login_path?: string;
+	logout_path?: string;
+	register_path?: string;
+	account_path?: string;
+	protected_rules?: HaloPathRule[];
+	allow_onion_http?: boolean;
+}
+
+export interface HaloProfileFieldPolicy {
+	field_name: string;
+	requirement: 'hidden' | 'optional' | 'required' | string;
+	user_editable?: boolean;
+	include_in_jwt?: boolean;
+}
+
+export interface HaloCustomFieldDef {
+	key: string;
+	label: string;
+	field_type: 'text' | 'email' | 'tel' | 'url' | 'select' | 'boolean' | string;
+	options?: string[];
+	requirement: 'hidden' | 'optional' | 'required' | string;
+	user_editable?: boolean;
+	include_in_jwt?: boolean;
+}
+
+export interface HaloAuthPolicy {
+	registration_mode: 'closed' | 'invite_only' | 'open' | string;
+	email_mode: 'required_verified' | 'required_unverified' | 'optional' | 'none' | string;
+	allowed_login_methods?: string[];
+	mfa_policy: 'off' | 'optional' | 'required' | string;
+	check_breached_passwords?: boolean;
+	require_form_gate?: boolean;
+	pow_difficulty?: number;
+	reset_token_ttl_minutes?: number;
+	invite_token_ttl_hours?: number;
+	magic_token_ttl_minutes?: number;
+	verify_token_ttl_hours?: number;
+	field_policies?: HaloProfileFieldPolicy[];
+	custom_fields?: HaloCustomFieldDef[];
+}
+
+export interface HaloThemeConfig {
+	brand_name?: string;
+	logo_url?: string;
+	accent_color?: string;
+	color_mode?: 'dark' | 'light' | 'auto' | string;
+	custom_css?: string;
+	page_templates?: Record<string, string>;
+	email_templates?: Record<string, string>;
+	email_subjects?: Record<string, string>;
+	assets?: Record<string, ShieldAssetMeta>;
+	support_url?: string;
+	privacy_url?: string;
+	terms_url?: string;
+}
+
+export interface HaloSigningKey {
+	kid: string;
+	algorithm: 'ES256' | 'EdDSA' | string;
+	public_jwk_json?: string;
+	created_at_unix?: number;
+	retire_at_unix?: number;
+	primary?: boolean;
+}
+
+export interface HaloRealm {
+	id: string;
+	display_name: string;
+	rp_id?: string;
+	rp_name?: string;
+	cookie_domain?: string;
+	cookie_name?: string;
+	session_ttl_days?: number;
+	jwt_algorithm?: 'ES256' | 'EdDSA' | string;
+	jwt_ttl_seconds?: number;
+	jwt_header_name?: string;
+	jwt_issuer?: string;
+	jwt_audience?: string;
+	signing_keys?: HaloSigningKey[];
+	email_provider_id?: string;
+	auth_policy?: HaloAuthPolicy;
+	theme?: HaloThemeConfig;
+	bound_domains?: string[];
+	created_at_unix?: number;
+	updated_at_unix?: number;
+}
+
+export interface HaloAddress {
+	formatted?: string;
+	street_address?: string;
+	locality?: string;
+	region?: string;
+	postal_code?: string;
+	country?: string;
+}
+
+export interface HaloPasskeySummary {
+	id: string;
+	name: string;
+	attestation_type?: string;
+	sign_count?: number;
+	backup_eligible?: boolean;
+	backup_state?: boolean;
+	transports?: string[];
+	created_at_unix?: number;
+	last_used_at_unix?: number;
+}
+
+export interface HaloUserRecord {
+	id: string;
+	realm_id: string;
+	username: string;
+	email?: string;
+	email_verified?: boolean;
+	pending_email?: string;
+	display_name?: string;
+	given_name?: string;
+	family_name?: string;
+	phone_number?: string;
+	address?: HaloAddress;
+	locale?: string;
+	timezone?: string;
+	custom_fields?: Record<string, string>;
+	password_disabled?: boolean;
+	has_password?: boolean;
+	enabled_login_methods?: string[];
+	disabled?: boolean;
+	roles?: string[];
+	groups?: string[];
+	session_epoch?: number;
+	totp_enabled?: boolean;
+	passkey_count?: number;
+	passkeys?: HaloPasskeySummary[];
+	created_at_unix?: number;
+	updated_at_unix?: number;
+	last_login_at_unix?: number;
+}
+
+export interface HaloTokenRecord {
+	realm_id: string;
+	token_hash?: string;
+	purpose: 'reset' | 'verify' | 'invite' | 'magic_link' | 'email_change' | 'mfa_challenge' | string;
+	user_id?: string;
+	email?: string;
+	roles?: string[];
+	groups?: string[];
+	expires_at_unix?: number;
+	created_at_unix?: number;
+}
+
+export interface HaloEmailProvider {
+	id: string;
+	name: string;
+	provider_type: 'ses' | 'mailgun' | 'resend' | 'custom' | string;
+	from_address: string;
+	from_name?: string;
+	reply_to?: string;
+	has_api_key?: boolean;
+	has_aws_secret?: boolean;
+	aws_access_key_id?: string;
+	aws_region?: string;
+	mailgun_domain?: string;
+	mailgun_base_url?: string;
+	custom_url?: string;
+	custom_headers?: Record<string, string>;
+	custom_body_template?: string;
+	created_at_unix?: number;
+	updated_at_unix?: number;
 }
 
 export interface SecretKey {

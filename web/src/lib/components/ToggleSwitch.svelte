@@ -7,6 +7,7 @@
 		id?: string;
 		tone?: 'accent' | 'success' | 'danger';
 		compact?: boolean;
+		ariaLabel?: string;
 		onchange?: (checked: boolean) => void;
 	}
 
@@ -18,6 +19,7 @@
 		id,
 		tone = 'accent',
 		compact = false,
+		ariaLabel = '',
 		onchange
 	}: Props = $props();
 
@@ -40,6 +42,7 @@
 		{id}
 		role="switch"
 		aria-checked={checked}
+		aria-label={ariaLabel || undefined}
 		{disabled}
 		onclick={toggle}
 		class="group flex min-w-0 flex-1 items-start gap-3 text-left {disabled
