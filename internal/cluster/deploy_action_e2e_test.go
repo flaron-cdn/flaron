@@ -111,7 +111,7 @@ func deployActionEntryPoint(t *testing.T) string {
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			t.Fatal("could not find nebula-deploy-action/dist/index.js walking up from CWD")
+			t.Skip("skipping: nebula-deploy-action/dist/index.js not found in sibling directory")
 		}
 		dir = parent
 	}
@@ -131,7 +131,7 @@ func deployFixtureDir(t *testing.T) string {
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			t.Fatal("could not find nebula-deploy-action/__tests__/fixtures/sites/tiny walking up from CWD")
+			t.Skip("skipping: nebula-deploy-action/__tests__/fixtures/sites/tiny not found in sibling directory")
 		}
 		dir = parent
 	}
@@ -208,6 +208,9 @@ func setupDeployServer(t *testing.T, tc *TestCluster) (*httptest.Server, string)
 func TestDeployAction_E2E(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping deploy action e2e in short mode")
+	}
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("skipping: node binary not found on PATH")
 	}
 
 	entryPoint := deployActionEntryPoint(t)
