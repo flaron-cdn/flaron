@@ -109,7 +109,7 @@ func (h *Handler) serveGet(w http.ResponseWriter, r *http.Request, hash string) 
 		http.Error(w, "open failed", http.StatusInternalServerError)
 		return
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("ETag", `"`+hash+`"`)

@@ -1171,7 +1171,7 @@ func (m *Manager) discoverOBBackendAddresses(ctx context.Context, nodeIDs []stri
 			if err != nil {
 				return
 			}
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 			if resp.StatusCode != http.StatusOK {
 				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 				return

@@ -34,7 +34,7 @@ func TestGeoWatcher_ReloadsOnWrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new watcher: %v", err)
 	}
-	defer w.Close()
+	defer func() { _ = w.Close() }()
 
 	if err := os.WriteFile(dbPath, []byte("updated-content"), 0644); err != nil {
 		t.Fatal(err)
@@ -68,7 +68,7 @@ func TestGeoWatcher_NoReloadOnUnrelatedFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new watcher: %v", err)
 	}
-	defer w.Close()
+	defer func() { _ = w.Close() }()
 
 	otherPath := filepath.Join(dir, "other.txt")
 	if err := os.WriteFile(otherPath, []byte("noise"), 0644); err != nil {

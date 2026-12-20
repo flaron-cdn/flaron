@@ -30,15 +30,6 @@ const (
 	tier4Buckets = 365
 )
 
-var tierMaxBuckets = [4]int{tier1Buckets, tier2Buckets, tier3Buckets, tier4Buckets}
-
-var tierDuration = [4]time.Duration{
-	time.Minute,
-	5 * time.Minute,
-	time.Hour,
-	24 * time.Hour,
-}
-
 type StatusGroup int
 
 const (
@@ -472,12 +463,13 @@ func (e *Engine) Record(ev RequestEvent) {
 					ds.CacheMisses++
 				}
 			}
-			if sg == Status4xx {
+			switch sg {
+			case Status4xx:
 				ds.Err4xx++
 				if ev.StatusCode != 418 {
 					ds.Err4xxNon418++
 				}
-			} else if sg == Status5xx {
+			case Status5xx:
 				ds.Err5xx++
 			}
 			switch strings.ToLower(strings.TrimSpace(ev.TorSource)) {

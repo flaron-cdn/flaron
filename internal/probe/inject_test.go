@@ -35,7 +35,7 @@ func htmlOrigin(body string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		io.WriteString(w, body)
+		_, _ = io.WriteString(w, body)
 	})
 }
 
@@ -43,7 +43,7 @@ func jsonOrigin() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		io.WriteString(w, `{"status":"ok"}`)
+		_, _ = io.WriteString(w, `{"status":"ok"}`)
 	})
 }
 
@@ -237,7 +237,7 @@ func TestInject_CSPHeader_Modified(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; connect-src 'self'")
 		w.WriteHeader(http.StatusOK)
-		io.WriteString(w, "<html><head></head><body>CSP page</body></html>")
+		_, _ = io.WriteString(w, "<html><head></head><body>CSP page</body></html>")
 	}))
 	defer origin.Close()
 
@@ -317,7 +317,7 @@ func TestInject_LargeResponse_SkipsInjection(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Length", "2000000")
 		w.WriteHeader(http.StatusOK)
-		io.WriteString(w, "<html><head></head><body>Large</body></html>")
+		_, _ = io.WriteString(w, "<html><head></head><body>Large</body></html>")
 	}))
 	defer origin.Close()
 
@@ -350,7 +350,7 @@ func proxyTo(origin *httptest.Server) http.Handler {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 
 		for k, vv := range resp.Header {
 			for _, v := range vv {
@@ -358,6 +358,6 @@ func proxyTo(origin *httptest.Server) http.Handler {
 			}
 		}
 		w.WriteHeader(resp.StatusCode)
-		io.Copy(w, resp.Body)
+		_, _ = io.Copy(w, resp.Body)
 	})
 }

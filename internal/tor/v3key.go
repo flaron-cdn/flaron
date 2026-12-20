@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha3"
 	"crypto/sha512"
 	"encoding/base32"
 	"encoding/base64"
@@ -21,8 +22,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-
-	"golang.org/x/crypto/sha3"
 )
 
 const (

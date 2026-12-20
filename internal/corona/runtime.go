@@ -22,7 +22,6 @@ const (
 
 // Runtime manages the wazero engine, compiled modules, and instance pools.
 type Runtime struct {
-	engine   wazero.RuntimeConfig
 	cache    wazero.CompilationCache
 	logger   *slog.Logger
 	cacheDir string

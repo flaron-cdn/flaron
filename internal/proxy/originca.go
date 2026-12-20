@@ -403,10 +403,9 @@ func (s *OriginCATrustStore) recordRejected(cert *x509.Certificate, originHost, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, trusted := s.trustedFPs[fp]; trusted && mode == OriginCAModePermissiveWarning {
-		// Already trusted as a CA; error is likely hostname mismatch or expiry rather than untrusted CA.
-		// Still record so operator sees why verification failed, unless we want to keep it visible.
-	}
+	// Even if fp is already a trusted CA in permissive warning mode (e.g., hostname
+	// mismatch or expiry rather than untrusted CA), still record the rejection so
+	// operators see why verification failed.
 
 	if existing, ok := s.rejected[fp]; ok {
 		existing.LastSeen = now

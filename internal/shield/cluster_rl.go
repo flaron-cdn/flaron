@@ -318,7 +318,8 @@ func (c *ClusterRateCoordinator) MergePeerDeltas(nodeID string, batch RateDeltaB
 		ps.curWindowID = batch.WindowID
 	}
 
-	if batch.WindowID == ps.curWindowID {
+	switch batch.WindowID {
+	case ps.curWindowID:
 		// Replace current window map with peer's authoritative snapshot for that window.
 		next := make(map[string]int64, len(batch.Counters))
 		for k, v := range batch.Counters {
@@ -327,7 +328,7 @@ func (c *ClusterRateCoordinator) MergePeerDeltas(nodeID string, batch RateDeltaB
 			}
 		}
 		ps.cur = next
-	} else if batch.WindowID == ps.curWindowID-1 {
+	case ps.curWindowID - 1:
 		for k, v := range batch.Counters {
 			if v > ps.prev[k] {
 				ps.prev[k] = v

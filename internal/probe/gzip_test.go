@@ -100,7 +100,7 @@ func TestInject_PreCompressedOriginNotCorrupted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gzip stream corrupted: %v", err)
 	}
-	defer gr.Close()
+	defer func() { _ = gr.Close() }()
 	decoded, err := io.ReadAll(gr)
 	if err != nil {
 		t.Fatalf("reading gzip stream failed: %v", err)

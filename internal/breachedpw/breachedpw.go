@@ -22,7 +22,7 @@ func load() {
 			breached = make(map[string]struct{})
 			return
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 
 		breached = make(map[string]struct{}, 100_000)
 		scanner := bufio.NewScanner(f)

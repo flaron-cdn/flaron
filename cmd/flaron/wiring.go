@@ -264,13 +264,6 @@ func (r *domainRoutingACMEIssuer) Issue(ctx context.Context, domain string, sans
 	return iss.Issue(ctx, domain, sans)
 }
 
-// wafGlobalFromProto converts the Raft-replicated pb.WAFConfig to waf.GlobalConfig.
-// When cfg is nil (never configured in Raft), global_enabled defaults to true
-// (Configured=false) so upgrades never silently disable per-domain WAF protection.
-func wafGlobalFromProto(cfg *pb.WAFConfig) waf.GlobalConfig {
-	return wafGlobalFromProtoWithStore(cfg, nil, true, 0)
-}
-
 // wafGlobalFromProtoWithStore builds the complete waf.GlobalConfig including
 // per-domain custom SecLang rules from store and env fallbacks when Raft WAF
 // config is unset.
@@ -1466,95 +1459,6 @@ func syncTrustedOriginCAs(node *cluster.Node, trustStore *proxy.OriginCATrustSto
 	node.FSM().SetTrustedOriginCAsChangeFunc(reload)
 }
 
-type shieldOriginTransportKey struct {
-	originHost         string
-	sni                string
-	insecureSkipVerify bool
-}
-
-type originCATrustRoundTripper struct {
-	trustStore         *proxy.OriginCATrustStore
-	insecureSkipVerify bool
-	timeout            time.Duration
-	transports         sync.Map // map[shieldOriginTransportKey]*http.Transport
-}
-
-func newShieldOriginHTTPClient(trustStore *proxy.OriginCATrustStore, insecureSkipVerify bool, timeout time.Duration) *http.Client {
-	if timeout <= 0 {
-		timeout = 3 * time.Second
-	}
-	rt := &originCATrustRoundTripper{
-		trustStore:         trustStore,
-		insecureSkipVerify: insecureSkipVerify,
-		timeout:            timeout,
-	}
-	if trustStore != nil {
-		trustStore.AddOnChange(rt.clear)
-	}
-	return &http.Client{
-		Transport: rt,
-		Timeout:   timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-}
-
-func (rt *originCATrustRoundTripper) clear() {
-	rt.transports.Range(func(k, v any) bool {
-		rt.transports.Delete(k)
-		if tr, ok := v.(*http.Transport); ok && tr != nil {
-			tr.CloseIdleConnections()
-		}
-		return true
-	})
-}
-
-func (rt *originCATrustRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	isHTTPS := req.URL != nil && strings.EqualFold(req.URL.Scheme, "https")
-	sni := ""
-	originHost := ""
-	if isHTTPS {
-		originHost = req.URL.Host
-		sni = req.Host
-		if h, _, err := net.SplitHostPort(sni); err == nil {
-			sni = h
-		}
-		sni = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(sni)), "*.")
-	}
-	key := shieldOriginTransportKey{
-		originHost:         originHost,
-		sni:                sni,
-		insecureSkipVerify: rt.insecureSkipVerify && isHTTPS,
-	}
-	if cached, ok := rt.transports.Load(key); ok {
-		return cached.(*http.Transport).RoundTrip(req)
-	}
-
-	tr := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   rt.timeout,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		MaxIdleConnsPerHost: 16,
-		IdleConnTimeout:     60 * time.Second,
-		ForceAttemptHTTP2:   true,
-	}
-	if isHTTPS {
-		if rt.trustStore != nil {
-			tr.TLSClientConfig = rt.trustStore.TLSConfig(originHost, sni, rt.insecureSkipVerify)
-		} else {
-			tr.TLSClientConfig = &tls.Config{
-				MinVersion:         tls.VersionTLS12,
-				ServerName:         sni,
-				InsecureSkipVerify: rt.insecureSkipVerify, //nolint:gosec // explicitly configured
-			}
-		}
-	}
-	actual, _ := rt.transports.LoadOrStore(key, tr)
-	return actual.(*http.Transport).RoundTrip(req)
-}
-
 type internalRejectedOriginCAsPayload struct {
 	Rejected []proxy.RejectedOriginCA `json:"rejected"`
 }
@@ -1728,7 +1632,7 @@ func (f *originCAFanoutAdapter) QueryRejectedOriginCAs(ctx context.Context) ([]a
 					mu.Unlock()
 					return
 				}
-				defer resp.Body.Close()
+				defer func() { _ = resp.Body.Close() }()
 				if resp.StatusCode != http.StatusOK {
 					mu.Lock()
 					peerErrors = append(peerErrors, admin.OriginCAPeerError{NodeID: peerID, Error: fmt.Sprintf("HTTP %d", resp.StatusCode)})
@@ -1946,7 +1850,7 @@ func (f *cometFanoutAdapter) QueryCometStats(ctx context.Context, targetNode str
 					mu.Unlock()
 					return
 				}
-				defer resp.Body.Close()
+				defer func() { _ = resp.Body.Close() }()
 				if resp.StatusCode != http.StatusOK {
 					mu.Lock()
 					peerErrors = append(peerErrors, admin.CometPeerError{NodeID: peerID, Error: fmt.Sprintf("HTTP %d", resp.StatusCode)})
@@ -2029,7 +1933,7 @@ func (f *cometFanoutAdapter) PurgeComet(ctx context.Context, profile, pathPrefix
 					mu.Unlock()
 					return
 				}
-				defer resp.Body.Close()
+				defer func() { _ = resp.Body.Close() }()
 				if resp.StatusCode != http.StatusOK {
 					mu.Lock()
 					edges[peerID] = fmt.Sprintf("error: HTTP %d", resp.StatusCode)
@@ -2168,7 +2072,7 @@ func (f *dnsRRLFanoutAdapter) QueryDNSRRLStats(ctx context.Context, targetNode s
 					mu.Unlock()
 					return
 				}
-				defer resp.Body.Close()
+				defer func() { _ = resp.Body.Close() }()
 				if resp.StatusCode != http.StatusOK {
 					mu.Lock()
 					peerErrors = append(peerErrors, admin.DNSRRLPeerError{NodeID: peerID, Error: fmt.Sprintf("HTTP %d", resp.StatusCode)})
@@ -2612,7 +2516,7 @@ func (a *torControllerAdapter) FleetStatus(ctx context.Context, node string) (ad
 					mu.Unlock()
 					return
 				}
-				defer resp.Body.Close()
+				defer func() { _ = resp.Body.Close() }()
 				if resp.StatusCode != http.StatusOK {
 					mu.Lock()
 					peerErrors = append(peerErrors, admin.TorPeerError{NodeID: peerID, Error: fmt.Sprintf("HTTP %d", resp.StatusCode)})

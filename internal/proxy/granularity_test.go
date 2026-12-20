@@ -117,7 +117,7 @@ func TestOriginCATrustStore_PinnedOnlySystemOnlyAndInsecure(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		return nil
 	}
 

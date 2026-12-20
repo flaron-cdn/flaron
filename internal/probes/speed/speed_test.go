@@ -169,7 +169,7 @@ func TestTCPProbe_LocalhostMeasuresLatency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer ln.Close()
+	t.Cleanup(func() { _ = ln.Close() })
 
 	go func() {
 		for {
@@ -177,7 +177,7 @@ func TestTCPProbe_LocalhostMeasuresLatency(t *testing.T) {
 			if err != nil {
 				return
 			}
-			conn.Close()
+			_ = conn.Close()
 		}
 	}()
 
@@ -224,7 +224,7 @@ func TestProbeCountry_MockTarget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer ln.Close()
+	t.Cleanup(func() { _ = ln.Close() })
 
 	go func() {
 		for {
@@ -232,7 +232,7 @@ func TestProbeCountry_MockTarget(t *testing.T) {
 			if err != nil {
 				return
 			}
-			conn.Close()
+			_ = conn.Close()
 		}
 	}()
 
@@ -461,7 +461,7 @@ func TestResultsHandler_ReturnsValidJSON(t *testing.T) {
 	runner.ResultsHandler().ServeHTTP(rec, req)
 
 	resp := rec.Result()
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("expected 200, got %d", resp.StatusCode)
@@ -493,7 +493,7 @@ func TestResultsHandler_EmptyResults(t *testing.T) {
 	runner.ResultsHandler().ServeHTTP(rec, req)
 
 	resp := rec.Result()
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("expected 200 even with no results, got %d", resp.StatusCode)

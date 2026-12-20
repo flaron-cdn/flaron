@@ -95,7 +95,7 @@ func (b *webDAVBackend) Put(ctx context.Context, key string, r io.Reader, size i
 	if err != nil {
 		return nil, fmt.Errorf("webdav put: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
 	default:
@@ -125,7 +125,7 @@ func (b *webDAVBackend) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return fmt.Errorf("webdav delete: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotFound {
 		return ErrObjectNotFound
 	}
@@ -149,7 +149,7 @@ func (b *webDAVBackend) Head(ctx context.Context, key string) (*ObjectInfo, erro
 	if err != nil {
 		return nil, fmt.Errorf("webdav head: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, ErrObjectNotFound
 	}
@@ -176,7 +176,7 @@ func (b *webDAVBackend) List(ctx context.Context, prefix, cursor string, limit i
 	if err != nil {
 		return nil, "", fmt.Errorf("webdav list: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusMultiStatus {
 		return nil, "", fmt.Errorf("webdav list: unexpected status %d", resp.StatusCode)
 	}

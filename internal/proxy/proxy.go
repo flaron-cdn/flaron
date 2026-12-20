@@ -1165,11 +1165,6 @@ func (s *Server) resolveDomainOrigin(r *http.Request, domain *DomainInfo) *url.U
 	return originURL(domain)
 }
 
-func upstreamSNI(r *http.Request, domain *DomainInfo) string {
-	sni, _ := resolveUpstreamSNI(r, domain)
-	return sni
-}
-
 // resolveUpstreamSNI picks the TLS ServerName for upstream origin dials and
 // reports whether the SNI was dynamically derived from a wildcard request host
 // (which routes transport caching through the bounded wildcard LRU).

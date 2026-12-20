@@ -216,7 +216,7 @@ func (h *Handler) handleDeployFlare(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing wasm file upload")
 		return
 	}
-	defer wasmFile.Close()
+	defer func() { _ = wasmFile.Close() }()
 
 	wasmBytes, err := io.ReadAll(io.LimitReader(wasmFile, maxWasmSize+1))
 	if err != nil {
@@ -293,7 +293,7 @@ func (h *Handler) handleUpdateFlare(w http.ResponseWriter, r *http.Request) {
 
 	wasmFile, _, err := r.FormFile("wasm")
 	if err == nil {
-		defer wasmFile.Close()
+		defer func() { _ = wasmFile.Close() }()
 		wasmBytes, err = io.ReadAll(io.LimitReader(wasmFile, maxWasmSize+1))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to read wasm binary")

@@ -50,7 +50,7 @@ func TestJoinHandler_RejectsCNMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for CN mismatch, got %d", resp.StatusCode)
@@ -122,7 +122,7 @@ func TestJoinHandler_AcceptsMatchingCN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 for matching CN, got %d", resp.StatusCode)
@@ -143,7 +143,7 @@ func TestJoinHandler_RejectsNoTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for no TLS, got %d", resp.StatusCode)

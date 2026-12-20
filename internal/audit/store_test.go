@@ -42,7 +42,7 @@ func TestStorePersistenceAndRingPruning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reopen: %v", err)
 	}
-	defer reopened.Close()
+	defer func() { _ = reopened.Close() }()
 
 	entries := reopened.Entries()
 	if len(entries) != 5 {

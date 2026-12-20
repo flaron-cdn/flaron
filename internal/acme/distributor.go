@@ -60,7 +60,7 @@ func (d *HTTPDistributor) PushCert(ctx context.Context, peerAddr string, domain 
 	if err != nil {
 		return fmt.Errorf("push cert to %s: %w", peerAddr, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return fmt.Errorf("push cert to %s: status %d", peerAddr, resp.StatusCode)
@@ -79,7 +79,7 @@ func (d *HTTPDistributor) PullCert(ctx context.Context, peerAddr string, domain 
 	if err != nil {
 		return nil, fmt.Errorf("pull cert from %s: %w", peerAddr, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, certstore.ErrNotFound

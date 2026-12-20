@@ -150,7 +150,7 @@ func TestCertHandler_FingerprintEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get fingerprint: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status: %d", resp.StatusCode)

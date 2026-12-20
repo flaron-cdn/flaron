@@ -172,7 +172,7 @@ func isValidBlobHash(h string) bool {
 	}
 	for i := 0; i < 64; i++ {
 		c := h[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
@@ -218,7 +218,7 @@ func (c *Coordinator) fetchAndStore(ctx context.Context, addr string, meta BlobM
 	if err != nil {
 		return fmt.Errorf("fetch blob from %s: %w", addr, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotFound {
 		return fmt.Errorf("blob not found on %s", addr)
 	}
@@ -263,7 +263,7 @@ func (c *Coordinator) HandleGetBlob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	_, _ = io.Copy(w, rc)
 }
@@ -316,7 +316,7 @@ func isValidHash(s string) bool {
 		return false
 	}
 	for _, c := range s {
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}

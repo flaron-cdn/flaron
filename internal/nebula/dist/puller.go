@@ -348,7 +348,7 @@ func (p *Puller) fetchOnce(ctx context.Context, hash, peer string) error {
 	if err != nil {
 		return fmt.Errorf("dial %s: %w", peer, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	switch resp.StatusCode {
 	case http.StatusOK:

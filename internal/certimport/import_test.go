@@ -203,9 +203,15 @@ func TestImport_InvalidPEM_ReportsError(t *testing.T) {
 
 	// Write invalid PEM.
 	domainDir := filepath.Join(srcDir, "bad.com")
-	os.MkdirAll(domainDir, 0o755)
-	os.WriteFile(filepath.Join(domainDir, "cert.pem"), []byte("not a cert"), 0o644)
-	os.WriteFile(filepath.Join(domainDir, "key.pem"), []byte("not a key"), 0o644)
+	if err := os.MkdirAll(domainDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(domainDir, "cert.pem"), []byte("not a cert"), 0o644); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(domainDir, "key.pem"), []byte("not a key"), 0o644); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
 
 	// Also write a valid cert to ensure it still imports.
 	cert1, key1 := generateTestCert(t, "good.com")
@@ -770,9 +776,13 @@ func TestImport_MissingKeyPEM_SkipsWithWarning(t *testing.T) {
 
 	// Write cert.pem without key.pem.
 	domainDir := filepath.Join(srcDir, "nokey.com")
-	os.MkdirAll(domainDir, 0o755)
+	if err := os.MkdirAll(domainDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
 	cert, _ := generateTestCert(t, "nokey.com")
-	os.WriteFile(filepath.Join(domainDir, "cert.pem"), cert, 0o644)
+	if err := os.WriteFile(filepath.Join(domainDir, "cert.pem"), cert, 0o644); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
 
 	raft := &mockRaftProposer{}
 	result, err := certimport.Import(certimport.Config{

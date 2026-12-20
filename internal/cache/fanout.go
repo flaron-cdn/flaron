@@ -254,7 +254,7 @@ func (f *ClusterFanout) SetNodeDrain(
 	if err != nil {
 		return NodeDrainStatus{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return NodeDrainStatus{}, fmt.Errorf("peer %s returned HTTP %d", peer.NodeID, resp.StatusCode)
@@ -366,7 +366,7 @@ func (f *ClusterFanout) fetchPeerDrain(ctx context.Context, peer ClusterPeer) (N
 	if err != nil {
 		return NodeDrainStatus{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return NodeDrainStatus{}, fmt.Errorf("peer %s returned HTTP %d", peer.NodeID, resp.StatusCode)

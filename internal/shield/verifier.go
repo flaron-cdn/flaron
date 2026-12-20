@@ -442,7 +442,7 @@ func (v *OriginVerifier) callOrigin(ctx context.Context, domain string, cred Ext
 	if err != nil {
 		return false, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	// Drain bounded body so keep-alive connections can be reused.
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, defaultMaxVerifyBodyBytes))

@@ -131,7 +131,7 @@ func TestComposition_StoreServeHandlerToPullerRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("recipient.Open: %v", err)
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 	if size != int64(len(body)) {
 		t.Errorf("recipient size = %d, want %d", size, len(body))
 	}
@@ -171,7 +171,7 @@ func TestComposition_HandlerHeadHit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HEAD: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("status = %d, want 200", resp.StatusCode)

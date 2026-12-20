@@ -466,10 +466,10 @@ func (e *PoWEngine) recordChallengeLoad(domain, clientKey string, now int64) {
 		e.domainLoad[domain] = w
 	}
 
-	switch {
-	case bucket == w.windowStart:
+	switch bucket {
+	case w.windowStart:
 		// Same window.
-	case bucket == w.windowStart+winSec:
+	case w.windowStart + winSec:
 		w.prevCount = w.currCount
 		w.currCount = 0
 		w.currClients = nil
@@ -513,10 +513,10 @@ func (e *PoWEngine) currentChallengeRate(domain string, now int64) float64 {
 	if !ok {
 		return 0
 	}
-	switch {
-	case bucket == w.windowStart:
+	switch bucket {
+	case w.windowStart:
 		return float64(w.currCount) + float64(w.prevCount)*prevWeight
-	case bucket == w.windowStart+winSec:
+	case w.windowStart + winSec:
 		return float64(w.currCount) * prevWeight
 	default:
 		return 0

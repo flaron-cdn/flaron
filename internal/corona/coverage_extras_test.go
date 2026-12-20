@@ -583,7 +583,7 @@ func TestWSHandler_ServeFlareUpgradeFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	// Expect a 4xx since coder/websocket rejects without upgrade headers.
 	if resp.StatusCode < 400 {
 		t.Errorf("status: got %d, want 4xx", resp.StatusCode)

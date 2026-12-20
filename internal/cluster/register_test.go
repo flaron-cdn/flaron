@@ -83,16 +83,6 @@ func (f *fakeRegisterNode) RegisterEdgeNode(e *pb.EdgeNode) error {
 	return nil
 }
 
-// withTLSCN wraps a handler so TLS peer certs can be injected for tests.
-func withTLSCN(h http.Handler, cn string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if cn != "" {
-			r.TLS = fakeTLSState(cn)
-		}
-		h.ServeHTTP(w, r)
-	})
-}
-
 func postRegister(t *testing.T, h http.Handler, cn string, body cluster.RegisterRequest) *httptest.ResponseRecorder {
 	t.Helper()
 	raw, err := json.Marshal(body)

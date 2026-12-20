@@ -211,10 +211,6 @@ var cacheableTypes = map[string]bool{
 	"application/wasm":         true,
 }
 
-func isCacheableType(ct string) bool {
-	return classifyContentType(ct) == kindStatic
-}
-
 type cacheDirective struct {
 	public     bool
 	noStore    bool

@@ -472,7 +472,7 @@ func TestEdgeHTTP2ALPNAndStreamingServerConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tls listen: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	go func() { _ = srv.Serve(ln) }()
 	defer srv.Close()
 
@@ -489,7 +489,7 @@ func TestEdgeHTTP2ALPNAndStreamingServerConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("http2 GET failed: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.ProtoMajor != 2 {
 		t.Fatalf("expected HTTP/2 negotiation, got %s", resp.Proto)
 	}

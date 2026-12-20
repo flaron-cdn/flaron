@@ -230,7 +230,7 @@ func TestPlatformLiveWiringAndHotReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("setupQuasar: %v", err)
 	}
-	defer qDB.Close()
+	defer func() { _ = qDB.Close() }()
 	if qCtrl == nil {
 		t.Fatal("expected non-nil quasar control service")
 	}

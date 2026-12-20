@@ -125,7 +125,7 @@ func (b *s3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 	if err != nil {
 		return nil, fmt.Errorf("s3 put: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
 	default:
@@ -155,7 +155,7 @@ func (b *s3Backend) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return fmt.Errorf("s3 delete: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotFound {
 		return ErrObjectNotFound
 	}
@@ -179,7 +179,7 @@ func (b *s3Backend) Head(ctx context.Context, key string) (*ObjectInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("s3 head: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, ErrObjectNotFound
 	}
@@ -213,7 +213,7 @@ func (b *s3Backend) List(ctx context.Context, prefix, cursor string, limit int) 
 	if err != nil {
 		return nil, "", fmt.Errorf("s3 list: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", fmt.Errorf("s3 list: unexpected status %d", resp.StatusCode)
 	}

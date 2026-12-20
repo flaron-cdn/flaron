@@ -131,7 +131,7 @@ func Open(path string, opts ...Option) (*Store, error) {
 	}
 
 	if err := s.restore(); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("spark: restore: %w", err)
 	}
 
@@ -145,7 +145,7 @@ func Open(path string, opts ...Option) (*Store, error) {
 func (s *Store) Close() {
 	close(s.stopCh)
 	s.wg.Wait()
-	s.db.Close()
+	_ = s.db.Close()
 }
 
 func (s *Store) Get(siteID, key string) ([]byte, bool) {

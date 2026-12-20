@@ -495,9 +495,10 @@ func TestAdvancedDNS_OnlineDNSSEC(t *testing.T) {
 				switch v := rr.(type) {
 				case *dns.DNSKEY:
 					dnskeys = append(dnskeys, v)
-					if v.Flags == 257 {
+					switch v.Flags {
+					case 257:
 						ksk = v
-					} else if v.Flags == 256 {
+					case 256:
 						zsk = v
 					}
 				case *dns.RRSIG:

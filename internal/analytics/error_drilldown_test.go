@@ -200,7 +200,7 @@ func TestErrorDrillDown_BboltBackwardsCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open bbolt: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	ts := time.Date(2026, 4, 16, 13, 0, 0, 0, time.UTC)
 

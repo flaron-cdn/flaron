@@ -316,7 +316,7 @@ func (h *Handler) doFetch(w http.ResponseWriter, ctx context.Context, fetchURL s
 		writeJSON(w, http.StatusBadGateway, errorResponse{Error: "upstream request failed"})
 		return
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	// Check Content-Length before reading body
 	if cl := resp.Header.Get("Content-Length"); cl != "" {

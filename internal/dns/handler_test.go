@@ -357,13 +357,12 @@ func TestHandler_GeoDNS_AustralianIP_Gets_SydneyFirst(t *testing.T) {
 		}},
 	})
 
+	// The DNS client sends from 127.0.0.1 — map 127.0.0.1 as Australian for this test.
 	geo := mydns.NewStaticGeo(map[string]*mydns.GeoResult{
-		"203.0.113.1": {CountryCode: "AU", Continent: "OC", CityName: "Sydney"},
+		"127.0.0.1": {CountryCode: "AU", Continent: "OC", CityName: "Sydney"},
 	})
-
 	handler := mydns.NewHandler(store, geo, testLogger)
 
-	// Create a UDP server and send query from "Australian" IP
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -372,24 +371,6 @@ func TestHandler_GeoDNS_AustralianIP_Gets_SydneyFirst(t *testing.T) {
 	srv := &dns.Server{PacketConn: pc, Net: "udp", Handler: handler}
 	go func() { _ = srv.ActivateAndServe() }()
 	defer func() { _ = srv.Shutdown() }()
-	time.Sleep(50 * time.Millisecond)
-
-	// The DNS client sends from 127.0.0.1 — we need the geo mock to handle that.
-	// Override geo to map 127.0.0.1 as Australian for this test.
-	geo2 := mydns.NewStaticGeo(map[string]*mydns.GeoResult{
-		"127.0.0.1": {CountryCode: "AU", Continent: "OC", CityName: "Sydney"},
-	})
-	handler2 := mydns.NewHandler(store, geo2, testLogger)
-	_ = srv.Shutdown()
-
-	pc2, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	srvAddr = pc2.LocalAddr().String()
-	srv2 := &dns.Server{PacketConn: pc2, Net: "udp", Handler: handler2}
-	go func() { _ = srv2.ActivateAndServe() }()
-	defer func() { _ = srv2.Shutdown() }()
 	time.Sleep(50 * time.Millisecond)
 
 	r := query(t, srvAddr, "example.org", dns.TypeA)

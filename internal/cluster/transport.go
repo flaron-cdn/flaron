@@ -33,7 +33,7 @@ func newTLSStreamLayer(bindAddr string, tlsCfg *tls.Config, filter *PeerFilter) 
 	if err != nil {
 		return nil, fmt.Errorf("tls listen %s: %w", bindAddr, err)
 	}
-	var ln net.Listener = rawLn
+	ln := rawLn
 	if filter != nil {
 		// Wrap raw TCP listener BEFORE tls.NewListener so unauthorized remote IPs
 		// are silently closed at Accept() with zero TLS handshake bytes sent.
@@ -111,7 +111,7 @@ func newPlainStreamLayer(bindAddr string, advertise net.Addr, filter *PeerFilter
 	if err != nil {
 		return nil, fmt.Errorf("tcp listen %s: %w", bindAddr, err)
 	}
-	var ln net.Listener = rawLn
+	ln := rawLn
 	if filter != nil {
 		ln = filter.WrapListener(rawLn, "raft")
 	}

@@ -190,7 +190,7 @@ func TestAnalytics_OperatorDoesNotSeeCountries(t *testing.T) {
 	if len(buckets) != 1 {
 		t.Fatalf("expected 1 bucket, got %d", len(buckets))
 	}
-	if buckets[0].Countries != nil && len(buckets[0].Countries) > 0 {
+	if len(buckets[0].Countries) > 0 {
 		t.Errorf("operator should not see country breakdown, got %v", buckets[0].Countries)
 	}
 }

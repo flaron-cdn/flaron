@@ -412,7 +412,7 @@ func (f *ClusterAnalyticsFanout) getJSON(ctx context.Context, peer AnalyticsPeer
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("peer %s returned HTTP %d", peer.NodeID, resp.StatusCode)

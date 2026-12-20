@@ -733,7 +733,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		return err
 	}
 	if geoWatcher != nil {
-		defer geoWatcher.Close()
+		defer func() { _ = geoWatcher.Close() }()
 	}
 
 	metricsReg := prometheus.NewRegistry()
@@ -748,15 +748,15 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	if err != nil {
 		return err
 	}
-	defer quasarDB.Close()
+	defer func() { _ = quasarDB.Close() }()
 
 	p, err := setupProxy(node, logger, cs, geoReader, nodeID, dataDir, secret, secretStore, snowflakeGen, metricsCollector, nebulaStore, quasarDispatcher, serveHTTPClient, clusterTLS)
 	if err != nil {
 		return err
 	}
-	defer p.analyticsDB.Close()
+	defer func() { _ = p.analyticsDB.Close() }()
 	if p.asnReader != nil {
-		defer p.asnReader.Close()
+		defer func() { _ = p.asnReader.Close() }()
 	}
 
 	node.FSM().SetDomainDeleteFunc(func(domain string) {
@@ -818,7 +818,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	if err != nil {
 		return fmt.Errorf("open audit store: %w", err)
 	}
-	defer auditStore.Close()
+	defer func() { _ = auditStore.Close() }()
 
 	var localPurgeFn func(string)
 	var localPurgeAllFn func()
@@ -2840,18 +2840,18 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	joinHandler := cluster.NewJoinHandler(node).
 		WithJoinToken(os.Getenv("FLARON_JOIN_TOKEN")).
 		WithLogger(logger.With("component", "join-handler"))
-	var joinChain http.Handler = cluster.JoinAuditMiddleware(
+	joinChain := cluster.JoinAuditMiddleware(
 		joinRateLimiter.Middleware(joinHandler),
 		joinAuditor,
 	)
-	var registerChain http.Handler = cluster.RequireClusterPeerCN(
+	registerChain := cluster.RequireClusterPeerCN(
 		joinRateLimiter.Middleware(
 			cluster.NewRegisterHandler(node).WithLogger(logger.With("component", "register-handler")),
 		),
 		knownNodes,
 	)
 
-	var certHandler http.Handler = cluster.RequireClusterPeerCN(
+	certHandler := cluster.RequireClusterPeerCN(
 		acme.NewCertHandler(cs, acme.WithCertSovereignty(extra.nodeID, &storeCertSovereigntyChecker{store: node.Store()})),
 		knownNodes,
 	)
@@ -2869,35 +2869,35 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		internalTorStatusHandler = cluster.RequireClusterPeerCN(http.HandlerFunc(extra.torMgr.ServeInternalStatus), knownNodes)
 		internalTorKeyHandler = cluster.RequireClusterPeerCN(http.HandlerFunc(extra.torMgr.ServeInternalKey), knownNodes)
 	}
-	var internalPurgeHandler http.Handler = cluster.RequireClusterPeerCN(
+	internalPurgeHandler := cluster.RequireClusterPeerCN(
 		cache.NewInternalPurgeHandler(extra.localPurge, extra.localPurgeAll),
 		knownNodes,
 	)
-	var internalDrainHandler http.Handler = cluster.RequireClusterPeerCN(
+	internalDrainHandler := cluster.RequireClusterPeerCN(
 		cache.NewInternalDrainHandler(extra.nodeID, extra.isDraining, drainFn),
 		knownNodes,
 	)
-	var internalAnalyticsHandler http.Handler = cluster.RequireClusterPeerCN(
+	internalAnalyticsHandler := cluster.RequireClusterPeerCN(
 		analytics.NewInternalAnalyticsHandler(analyticsEngine),
 		knownNodes,
 	)
-	var internalSecurityEventsHandler http.Handler = cluster.RequireClusterPeerCN(
+	internalSecurityEventsHandler := cluster.RequireClusterPeerCN(
 		analytics.NewInternalSecurityEventsHandler(analyticsEngine),
 		knownNodes,
 	)
-	var internalSecuritySummaryHandler http.Handler = cluster.RequireClusterPeerCN(
+	internalSecuritySummaryHandler := cluster.RequireClusterPeerCN(
 		analytics.NewInternalSecuritySummaryHandler(analyticsEngine),
 		knownNodes,
 	)
-	var internalRLDeltasHandler http.Handler = cluster.RequireClusterPeerCN(
+	internalRLDeltasHandler := cluster.RequireClusterPeerCN(
 		newInternalRLDeltasHandler(extra.clusterRL),
 		knownNodes,
 	)
-	var internalOriginCAsRejectedHandler http.Handler = cluster.RequireClusterPeerCN(
+	internalOriginCAsRejectedHandler := cluster.RequireClusterPeerCN(
 		newInternalOriginCAsRejectedHandler(extra.originCATrust),
 		knownNodes,
 	)
-	var internalOriginCAsClearHandler http.Handler = cluster.RequireClusterPeerCN(
+	internalOriginCAsClearHandler := cluster.RequireClusterPeerCN(
 		newInternalOriginCAsClearHandler(extra.originCATrust),
 		knownNodes,
 	)

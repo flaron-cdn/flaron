@@ -52,7 +52,7 @@ func TestHandler_ValidKeyAllowedHost(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, "hello from upstream")
+		_, _ = fmt.Fprint(w, "hello from upstream")
 	}))
 	defer upstream.Close()
 
@@ -126,7 +126,7 @@ func TestHandler_DisallowedHost(t *testing.T) {
 
 func TestHandler_AllowedHost_Exact_And_Subdomain(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "ok")
+		_, _ = fmt.Fprint(w, "ok")
 	}))
 	defer upstream.Close()
 
@@ -150,7 +150,7 @@ func TestHandler_ResponseTooLarge(t *testing.T) {
 		w.Header().Set("Content-Type", "text/plain")
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(largeBody)))
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, largeBody)
+		_, _ = fmt.Fprint(w, largeBody)
 	}))
 	defer upstream.Close()
 
@@ -174,7 +174,7 @@ func TestHandler_Timeout(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-time.After(5 * time.Second):
-			fmt.Fprint(w, "too late")
+			_, _ = fmt.Fprint(w, "too late")
 		case <-r.Context().Done():
 			return
 		}
@@ -303,7 +303,7 @@ func TestHandler_RedirectLimit(t *testing.T) {
 
 func TestHandler_WildcardAllowlist(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "ok")
+		_, _ = fmt.Fprint(w, "ok")
 	}))
 	defer upstream.Close()
 
@@ -361,7 +361,7 @@ func TestHandler_UpstreamStatusCode_Preserved(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		w.WriteHeader(http.StatusNotFound)
-		fmt.Fprint(w, "not found")
+		_, _ = fmt.Fprint(w, "not found")
 	}))
 	defer upstream.Close()
 
@@ -529,7 +529,7 @@ func TestHandler_ErrorDoesNotLeakIPs(t *testing.T) {
 func BenchmarkHandler_ValidFetch(b *testing.B) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, "ok")
+		_, _ = fmt.Fprint(w, "ok")
 	}))
 	defer upstream.Close()
 

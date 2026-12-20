@@ -10,7 +10,7 @@ func TestFromContextEmpty(t *testing.T) {
 	if got := FromContext(context.Background()); got != nil {
 		t.Errorf("FromContext on empty ctx = %v, want nil", got)
 	}
-	if got := FromContext(nil); got != nil {
+	if got := FromContext(nil); got != nil { //nolint:staticcheck // intentionally testing nil context
 		t.Errorf("FromContext(nil) = %v, want nil", got)
 	}
 }

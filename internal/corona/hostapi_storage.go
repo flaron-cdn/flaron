@@ -141,7 +141,7 @@ func registerStorageGet(b wazero.HostModuleBuilder, cfg HostAPIConfig) {
 				stack[0] = 0
 				return
 			}
-			defer rc.Close()
+			defer func() { _ = rc.Close() }()
 
 			maxRead := storageGetMaxBytes(ic)
 			if info != nil && info.Size > maxRead {

@@ -75,7 +75,14 @@ func New(cfg Config) (*Subsystem, error) {
 	se.SetICEUDPMux(mux)
 
 	if cfg.PublicIP != "" {
-		se.SetNAT1To1IPs([]string{cfg.PublicIP}, webrtc.ICECandidateTypeHost)
+		if err := se.SetICEAddressRewriteRules(webrtc.ICEAddressRewriteRule{
+			External:        []string{cfg.PublicIP},
+			AsCandidateType: webrtc.ICECandidateTypeHost,
+			Mode:            webrtc.ICEAddressRewriteReplace,
+		}); err != nil {
+			_ = udpListener.Close()
+			return nil, fmt.Errorf("set ice address rewrite rules: %w", err)
+		}
 	}
 
 	api := webrtc.NewAPI(webrtc.WithSettingEngine(se))

@@ -2,7 +2,6 @@ package beam
 
 import (
 	"context"
-	"crypto/tls"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -240,24 +239,5 @@ func TestFetch_SSRFBlocksPrivateIPs(t *testing.T) {
 				t.Errorf("expected SSRF error for %s, got: %v", u, err)
 			}
 		})
-	}
-}
-
-// newTLSTestClient creates a beam Client that trusts the test server's TLS cert.
-func newTLSTestClient(ts *httptest.Server) *Client {
-	return &Client{
-		httpClient: &http.Client{
-			Timeout: 5 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{
-					InsecureSkipVerify: true,
-				},
-			},
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		maxResponseBody: DefaultMaxResponseBody,
-		disableSSRF:     true,
 	}
 }

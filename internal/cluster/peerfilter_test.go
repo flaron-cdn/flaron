@@ -86,8 +86,8 @@ func TestPeerFilterWrapListenerSilentDropZeroBytes(t *testing.T) {
 	// Fake listener producing one disallowed remote IP followed by one allowed loopback conn.
 	disallowedServer, disallowedClient := net.Pipe()
 	allowedServer, allowedClient := net.Pipe()
-	defer disallowedClient.Close()
-	defer allowedClient.Close()
+	defer func() { _ = disallowedClient.Close() }()
+	defer func() { _ = allowedClient.Close() }()
 
 	fakeLn := &stubListener{
 		conns: []net.Conn{
@@ -104,7 +104,7 @@ func TestPeerFilterWrapListenerSilentDropZeroBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Accept failed: %v", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	if conn.RemoteAddr().String() != "198.51.100.5:54322" {
 		t.Fatalf("expected allowed conn, got %s", conn.RemoteAddr())

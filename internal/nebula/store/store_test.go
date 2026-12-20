@@ -150,7 +150,7 @@ func TestPut_RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 	if openSize != int64(len(data)) {
 		t.Errorf("Open size = %d, want %d", openSize, len(data))
 	}

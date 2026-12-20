@@ -696,7 +696,7 @@ func (h *Handler) proxyToLeader(w http.ResponseWriter, r *http.Request, leaderRa
 		writeError(w, http.StatusBadGateway, "leader unreachable")
 		return
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	for key, vals := range resp.Header {
 		if isHopByHopHeader(key) {

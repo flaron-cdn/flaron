@@ -76,7 +76,7 @@ func TestAuroraOriginDirectiveOverridesDefault(t *testing.T) {
 			rec := httptest.NewRecorder()
 			srv.ServeHTTPS(rec, req)
 			resp := rec.Result()
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 			body, _ := io.ReadAll(resp.Body)
 			if string(body) != tc.wantBody {
 				t.Errorf("body = %q, want %q", string(body), tc.wantBody)

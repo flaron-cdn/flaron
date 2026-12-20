@@ -17,7 +17,7 @@ func TestReady_SendsToSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer conn.Close()
+	t.Cleanup(func() { _ = conn.Close() })
 
 	t.Setenv("NOTIFY_SOCKET", sock)
 
@@ -39,7 +39,9 @@ func TestReady_SendsToSocket(t *testing.T) {
 
 func TestReady_NoSocket_Noop(t *testing.T) {
 	t.Setenv("NOTIFY_SOCKET", "")
-	os.Unsetenv("NOTIFY_SOCKET")
+	if err := os.Unsetenv("NOTIFY_SOCKET"); err != nil {
+		t.Fatalf("unsetenv: %v", err)
+	}
 
 	if err := sdnotify.Ready(); err != nil {
 		t.Fatalf("Ready without socket should be no-op, got: %v", err)
@@ -54,7 +56,7 @@ func TestStopping_SendsToSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer conn.Close()
+	t.Cleanup(func() { _ = conn.Close() })
 
 	t.Setenv("NOTIFY_SOCKET", sock)
 

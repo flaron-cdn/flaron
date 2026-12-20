@@ -83,14 +83,6 @@ func (b *bodyStage) bytes() []byte {
 	return b.buf
 }
 
-// len returns the current buffered byte count.
-func (b *bodyStage) len() int {
-	if b == nil {
-		return 0
-	}
-	return len(b.buf)
-}
-
 // overflowed reports whether any write or set exceeded the cap.
 func (b *bodyStage) overflowed() bool {
 	if b == nil {

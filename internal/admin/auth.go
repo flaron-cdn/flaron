@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -147,7 +148,7 @@ func (s *Service) Login(username, password string) (AuthInfo, error) {
 	if exists && !state.lockedUntil.IsZero() && time.Now().Before(state.lockedUntil) {
 		s.mu.Unlock()
 		s.recordLoginAudit(username, "failed")
-		return AuthInfo{}, fmt.Errorf(errInvalidCreds)
+		return AuthInfo{}, errors.New(errInvalidCreds)
 	}
 	s.mu.Unlock()
 
@@ -160,19 +161,19 @@ func (s *Service) Login(username, password string) (AuthInfo, error) {
 			[]byte(password),
 		)
 		s.recordLoginAudit(username, "failed")
-		return AuthInfo{}, fmt.Errorf(errInvalidCreds)
+		return AuthInfo{}, errors.New(errInvalidCreds)
 	}
 
 	if len(password) < minPasswordLength {
 		s.recordFailure(username)
 		s.recordLoginAudit(username, "failed")
-		return AuthInfo{}, fmt.Errorf(errInvalidCreds)
+		return AuthInfo{}, errors.New(errInvalidCreds)
 	}
 
 	if err := bcrypt.CompareHashAndPassword(user.PasswordHash, []byte(password)); err != nil {
 		s.recordFailure(username)
 		s.recordLoginAudit(username, "failed")
-		return AuthInfo{}, fmt.Errorf(errInvalidCreds)
+		return AuthInfo{}, errors.New(errInvalidCreds)
 	}
 
 	s.mu.Lock()

@@ -778,27 +778,27 @@ func (h *Handler) ingestTarball(body io.Reader) ([]ingestedFile, int64, int64, e
 		}
 		n, err := io.Copy(io.MultiWriter(hasher, tmp), tr)
 		if err != nil {
-			tmp.Close()
-			os.Remove(tmp.Name())
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
 			return nil, 0, 0, fmt.Errorf("reading tar entry %q: %w", hdr.Name, err)
 		}
 		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-			tmp.Close()
-			os.Remove(tmp.Name())
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
 			return nil, 0, 0, fmt.Errorf("seeking temp file for %q: %w", hdr.Name, err)
 		}
 
 		contentHash := hex.EncodeToString(hasher.Sum(nil))
 		totalBytes += n
 		if totalBytes > MaxTarballSize {
-			tmp.Close()
-			os.Remove(tmp.Name())
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
 			return nil, 0, 0, errTarballTooLarge
 		}
 
 		putErr := h.nebulaStore.Put(contentHash, tmp, n)
-		tmp.Close()
-		os.Remove(tmp.Name())
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
 		if putErr != nil {
 			if errors.Is(putErr, nebulastore.ErrAlreadyExists) {
 				dedupBytes += n

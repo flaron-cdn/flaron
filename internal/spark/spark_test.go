@@ -482,7 +482,9 @@ func TestStore_OldBucketCleanup(t *testing.T) {
 		b, _ := tx.CreateBucketIfNotExists([]byte("flare_kv_old-flare"))
 		return b.Put([]byte("stale"), []byte("should-be-dropped"))
 	})
-	db.Close()
+	if err := db.Close(); err != nil {
+		t.Fatalf("close bolt: %v", err)
+	}
 
 	s2, err := spark.Open(dbPath)
 	if err != nil {

@@ -160,7 +160,7 @@ func ComputeJA4(hello *tls.ClientHelloInfo) string {
 			if i > 0 {
 				sb.WriteByte(',')
 			}
-			sb.WriteString(fmt.Sprintf("%04x", c))
+			_, _ = fmt.Fprintf(&sb, "%04x", c)
 		}
 		sum := sha256.Sum256([]byte(sb.String()))
 		cipherHash = hex.EncodeToString(sum[:6])
@@ -192,14 +192,14 @@ func ComputeJA4(hello *tls.ClientHelloInfo) string {
 			if i > 0 {
 				sb.WriteByte(',')
 			}
-			sb.WriteString(fmt.Sprintf("%04x", c))
+			_, _ = fmt.Fprintf(&sb, "%04x", c)
 		}
 		sb.WriteByte('_')
 		for i, s := range sigs {
 			if i > 0 {
 				sb.WriteByte(',')
 			}
-			sb.WriteString(fmt.Sprintf("%04x", s))
+			_, _ = fmt.Fprintf(&sb, "%04x", s)
 		}
 		if len(hello.SupportedProtos) > 0 {
 			sb.WriteByte('_')

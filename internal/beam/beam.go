@@ -136,7 +136,7 @@ func (c *Client) Fetch(ctx context.Context, rawURL string, opts *FetchOptions) (
 		}
 		return nil, fmt.Errorf("beam: request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	// Read response with size limit — return error on overflow, don't truncate
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, c.maxResponseBody+1))

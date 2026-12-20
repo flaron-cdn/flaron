@@ -36,14 +36,6 @@ func (m *mockAPIKeyReader) GetAPIKey(keyID string) (*pb.APIKey, bool) {
 	return k, ok
 }
 
-type mockSettingsReader struct {
-	settings *pb.GlobalSettings
-}
-
-func (m *mockSettingsReader) GetGlobalSettings() *pb.GlobalSettings {
-	return m.settings
-}
-
 func hashPassword(t *testing.T, password string) []byte {
 	t.Helper()
 	h, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.MinCost)

@@ -105,7 +105,7 @@ func TestBboltPersistence_GzipAndLegacyUncompressedBackwardCompat(t *testing.T) 
 	if err != nil {
 		t.Fatalf("open bolt: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	ts := time.Date(2026, 6, 20, 14, 0, 0, 0, time.UTC)
 

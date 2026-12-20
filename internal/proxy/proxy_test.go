@@ -3,7 +3,6 @@ package proxy
 import (
 	"compress/gzip"
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -46,19 +45,7 @@ func (m *mockGeo) Lookup(ip net.IP) *GeoResult {
 	return m.results[ip.String()]
 }
 
-type mockCertStore struct {
-	certs map[string]*tls.Certificate
-}
-
-func (m *mockCertStore) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	if c, ok := m.certs[hello.ServerName]; ok {
-		return c, nil
-	}
-	return nil, fmt.Errorf("no cert for %s", hello.ServerName)
-}
-
 type domainEntry struct {
-	origin         string
 	originAddr     string
 	originPort     int32
 	originTLS      bool
@@ -78,7 +65,6 @@ type extraPort struct {
 
 type mockDomainStore struct {
 	domains map[string]domainEntry
-	nodeID  string
 }
 
 func (s *mockDomainStore) LookupDomain(host string) (*DomainInfo, bool) {
@@ -129,7 +115,7 @@ func TestRouteToCorrectOrigin(t *testing.T) {
 	origin := newTestOrigin(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Origin", "reached")
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, "origin response")
+		_, _ = fmt.Fprint(w, "origin response")
 	}))
 	defer origin.Close()
 
@@ -153,7 +139,7 @@ func TestRouteToCorrectOrigin(t *testing.T) {
 	srv.ServeHTTPS(rec, req)
 
 	resp := rec.Result()
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
@@ -211,7 +197,7 @@ func TestSecurityHeadersPresent(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 
 	resp := rec.Result()
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	headers := map[string]string{
 		"Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
@@ -478,7 +464,7 @@ func TestWebSocketBypass_NonWSRequestsPassThrough(t *testing.T) {
 	origin := newTestOrigin(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, "normal response")
+		_, _ = fmt.Fprint(w, "normal response")
 	}))
 	defer origin.Close()
 
@@ -616,7 +602,7 @@ func TestBodySizeLimitEnforced(t *testing.T) {
 
 func TestBodySizeAllowedWithinLimit(t *testing.T) {
 	origin := newTestOrigin(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.Copy(io.Discard, r.Body)
+		_, _ = io.Copy(io.Discard, r.Body)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer origin.Close()
@@ -744,7 +730,7 @@ func TestDomainRedirect_CustomStatus(t *testing.T) {
 func TestWildcardDomainMatch(t *testing.T) {
 	origin := newTestOrigin(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, "wildcard match")
+		_, _ = fmt.Fprint(w, "wildcard match")
 	}))
 	defer origin.Close()
 
@@ -784,7 +770,7 @@ func TestGzipCompression(t *testing.T) {
 	origin := newTestOrigin(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, largeBody)
+		_, _ = fmt.Fprint(w, largeBody)
 	}))
 	defer origin.Close()
 
@@ -822,7 +808,7 @@ func TestGzipCompression(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create gzip reader: %v", err)
 	}
-	defer gr.Close()
+	defer func() { _ = gr.Close() }()
 
 	decoded, err := io.ReadAll(gr)
 	if err != nil {
@@ -838,7 +824,7 @@ func TestNoCompressionForSmallResponses(t *testing.T) {
 	origin := newTestOrigin(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, "tiny")
+		_, _ = fmt.Fprint(w, "tiny")
 	}))
 	defer origin.Close()
 
@@ -872,7 +858,7 @@ func TestNoCompressionWithoutAcceptEncoding(t *testing.T) {
 	origin := newTestOrigin(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, largeBody)
+		_, _ = fmt.Fprint(w, largeBody)
 	}))
 	defer origin.Close()
 
@@ -913,7 +899,7 @@ func TestNoCompressionForBinaryContent(t *testing.T) {
 	origin := newTestOrigin(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, binaryBody)
+		_, _ = fmt.Fprint(w, binaryBody)
 	}))
 	defer origin.Close()
 
@@ -955,7 +941,7 @@ func TestIntegrationProxyRoundTrip(t *testing.T) {
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprintf(w, `{"host":%q,"path":%q}`, r.Host, r.URL.Path)
+		_, _ = fmt.Fprintf(w, `{"host":%q,"path":%q}`, r.Host, r.URL.Path)
 	}))
 	defer origin.Close()
 
@@ -998,7 +984,7 @@ func TestIntegrationProxyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)

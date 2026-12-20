@@ -520,10 +520,8 @@ func (s *Store) MergeFullState(state map[string]map[string]*Value) {
 // GCTombstones removes tombstones older than the given HLC timestamp.
 func (s *Store) GCTombstones(olderThan int64) int {
 	s.mu.RLock()
-	nsIDs := make([]string, 0, len(s.namespaces))
 	nsList := make([]*namespace, 0, len(s.namespaces))
-	for id, ns := range s.namespaces {
-		nsIDs = append(nsIDs, id)
+	for _, ns := range s.namespaces {
 		nsList = append(nsList, ns)
 	}
 	s.mu.RUnlock()

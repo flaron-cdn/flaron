@@ -389,7 +389,7 @@ func SelfRegister(ctx context.Context, client *http.Client, url string, req Regi
 	if err != nil {
 		return nil, fmt.Errorf("post register: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	// Cap response body — a broken or hostile peer could return a huge
 	// payload and pin memory per registration attempt otherwise.

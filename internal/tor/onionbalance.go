@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha3"
 	"crypto/sha512"
 	"encoding/base32"
 	"encoding/base64"
@@ -21,8 +22,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"golang.org/x/crypto/sha3"
 )
 
 const (
@@ -625,7 +624,7 @@ func deriveLayerKeys(blindedPub, subcred [32]byte, revisionCounter uint64, salt 
 	var revBE [8]byte
 	binary.BigEndian.PutUint64(revBE[:], revisionCounter)
 
-	xof := sha3.NewShake256()
+	xof := sha3.NewSHAKE256()
 	_, _ = xof.Write(blindedPub[:])
 	_, _ = xof.Write(subcred[:])
 	_, _ = xof.Write(revBE[:])

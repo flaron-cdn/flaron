@@ -41,7 +41,6 @@ type reqSecurityState struct {
 	forcePoW         bool
 	powBonus         uint8
 	strictRL         bool
-	cookieReplay     bool
 	clearanceChecked bool
 	clearanceValid   bool
 	clearanceClaims  ClearanceClaims
@@ -919,11 +918,6 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 		"verified":       true,
 		"headless_score": assessment.Score,
 	})
-}
-
-func (s *Shield) hasValidClearance(r *http.Request, host, clientIP, asn string, cfg *DomainShieldConfig) bool {
-	_, ok := s.verifyClearance(r, host, clientIP, asn, cfg)
-	return ok
 }
 
 func (s *Shield) verifyClearance(r *http.Request, host, clientIP, asn string, cfg *DomainShieldConfig) (ClearanceClaims, bool) {

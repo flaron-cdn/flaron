@@ -144,7 +144,7 @@ func TestRequireLoopbackBindListenActuallyLoopback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	if err := requireLoopbackBind(ln.Addr().String()); err != nil {
 		t.Errorf("requireLoopbackBind(%q) = %v, want nil", ln.Addr().String(), err)

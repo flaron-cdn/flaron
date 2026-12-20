@@ -126,7 +126,7 @@ func TestASNReaderFallbackAndSubnetPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("empty ASNReader: %v", err)
 	}
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 	if reader.Available() {
 		t.Fatal("empty ASNReader should not report Available")
 	}

@@ -141,7 +141,7 @@ func startMockTorControlPort(t *testing.T, singleOnion bool) (addr string, cooki
 				return
 			}
 			go func(c net.Conn) {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				r := bufio.NewReader(c)
 				var expectedClientHash []byte
 				for {
@@ -152,14 +152,14 @@ func startMockTorControlPort(t *testing.T, singleOnion bool) (addr string, cooki
 					line = strings.TrimSpace(line)
 					switch {
 					case strings.HasPrefix(line, "PROTOCOLINFO"):
-						fmt.Fprintf(c, "250-PROTOCOLINFO 1\r\n250-AUTH METHODS=SAFECOOKIE COOKIEFILE=%q\r\n250 OK\r\n", cookiePath)
+						_, _ = fmt.Fprintf(c, "250-PROTOCOLINFO 1\r\n250-AUTH METHODS=SAFECOOKIE COOKIEFILE=%q\r\n250 OK\r\n", cookiePath)
 					case strings.HasPrefix(line, "AUTHCHALLENGE SAFECOOKIE "):
 						cNonceHex := strings.TrimSpace(strings.TrimPrefix(line, "AUTHCHALLENGE SAFECOOKIE "))
 						cNonce, _ := hex.DecodeString(cNonceHex)
 						sNonce := []byte("server-nonce-test-bytes-12345678")
 						sHash := safeCookieHMAC(safeCookieServerKey, cookieBytes, cNonce, sNonce)
 						expectedClientHash = safeCookieHMAC(safeCookieClientKey, cookieBytes, cNonce, sNonce)
-						fmt.Fprintf(c, "250 AUTHCHALLENGE SERVERHASH=%X SERVERNONCE=%X\r\n", sHash, sNonce)
+						_, _ = fmt.Fprintf(c, "250 AUTHCHALLENGE SERVERHASH=%X SERVERNONCE=%X\r\n", sHash, sNonce)
 					case strings.HasPrefix(line, "AUTHENTICATE "):
 						gotHex := strings.TrimSpace(strings.TrimPrefix(line, "AUTHENTICATE "))
 						got, _ := hex.DecodeString(gotHex)
@@ -175,13 +175,13 @@ func startMockTorControlPort(t *testing.T, singleOnion bool) (addr string, cooki
 						if singleOnion {
 							val = "1"
 						}
-						fmt.Fprintf(c, "250-HiddenServiceSingleHopMode=%s\r\n250-HiddenServiceNonAnonymousMode=%s\r\n250 OK\r\n", val, val)
+						_, _ = fmt.Fprintf(c, "250-HiddenServiceSingleHopMode=%s\r\n250-HiddenServiceNonAnonymousMode=%s\r\n250 OK\r\n", val, val)
 					case line == "GETCONF HiddenServiceNonAnonymousMode":
 						val := "0"
 						if singleOnion {
 							val = "1"
 						}
-						fmt.Fprintf(c, "250 HiddenServiceNonAnonymousMode=%s\r\n", val)
+						_, _ = fmt.Fprintf(c, "250 HiddenServiceNonAnonymousMode=%s\r\n", val)
 					case strings.HasPrefix(line, "ADD_ONION "):
 						fields := strings.Fields(line)
 						k, err := ParseV3Key(fields[1])
@@ -212,7 +212,7 @@ func startMockTorControlPort(t *testing.T, singleOnion bool) (addr string, cooki
 							continue
 						}
 						added.Store(k.ServiceID(), line)
-						fmt.Fprintf(c, "250-ServiceID=%s\r\n250 OK\r\n", k.ServiceID())
+						_, _ = fmt.Fprintf(c, "250-ServiceID=%s\r\n250 OK\r\n", k.ServiceID())
 					case strings.HasPrefix(line, "DEL_ONION "):
 						sid := strings.TrimSpace(strings.TrimPrefix(line, "DEL_ONION "))
 						added.Delete(sid)
@@ -237,7 +237,7 @@ func TestControlClient_SafeCookieAuth_AddAndDelOnion(t *testing.T) {
 	defer stopSO()
 
 	ccSO := NewControlClient(ControlConfig{Addr: addrSO})
-	defer ccSO.Close()
+	defer func() { _ = ccSO.Close() }()
 
 	ver, err := ccSO.GetVersion(ctx)
 	if err != nil || ver != "0.4.8.12" {
@@ -290,7 +290,7 @@ func TestControlClient_SafeCookieAuth_AddAndDelOnion(t *testing.T) {
 	defer stop3H()
 
 	cc3H := NewControlClient(ControlConfig{Addr: addr3H})
-	defer cc3H.Close()
+	defer func() { _ = cc3H.Close() }()
 
 	so3H, err := cc3H.IsSingleOnionMode(ctx)
 	if err != nil || so3H {
@@ -1569,8 +1569,8 @@ func TestMiddleware_NullOriginCORS_AltSvcStrip_AndHijacker(t *testing.T) {
 
 	// 5. http.Hijacker + Unwrap() via http.NewResponseController(rw).Hijack().
 	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
+	defer func() { _ = c1.Close() }()
+	defer func() { _ = c2.Close() }()
 	go func() {
 		_, _ = io.ReadAll(c2)
 	}()
@@ -1591,8 +1591,8 @@ func TestMiddleware_NullOriginCORS_AltSvcStrip_AndHijacker(t *testing.T) {
 		t.Fatalf("Hijack() on non-hijacker inner = %v, want http.ErrNotSupported", err)
 	}
 	c3, c4 := net.Pipe()
-	defer c3.Close()
-	defer c4.Close()
+	defer func() { _ = c3.Close() }()
+	defer func() { _ = c4.Close() }()
 	orwBuf := &onionResponseWriter{
 		ResponseWriter: &hijackableResponseWriter{ResponseRecorder: httptest.NewRecorder(), conn: c3},
 		buffering:      true,

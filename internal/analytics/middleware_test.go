@@ -15,7 +15,7 @@ func TestMiddleware_RecordsEvent(t *testing.T) {
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Cache-Status", "HIT")
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("hello"))
+		_, _ = w.Write([]byte("hello"))
 	})
 
 	handler := analytics.Middleware(engine, inner)
@@ -54,7 +54,7 @@ func TestMiddleware_Records5xx(t *testing.T) {
 
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
-		w.Write([]byte("bad gateway"))
+		_, _ = w.Write([]byte("bad gateway"))
 	})
 
 	handler := analytics.Middleware(engine, inner)

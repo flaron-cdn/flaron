@@ -149,7 +149,7 @@ func (d *HTTPDistributor) DelegateIssue(ctx context.Context, peerAddr string, re
 	if err != nil {
 		return nil, fmt.Errorf("delegate issue to %s: %w", peerAddr, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -400,7 +400,7 @@ func (p *RelayingChallengeProvider) relay(ctx context.Context, req DNSChallengeR
 	if err != nil {
 		return fmt.Errorf("relay dns challenge to leader %s: %w", addr, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("relay dns challenge to leader %s: status %d: %s", addr, resp.StatusCode, strings.TrimSpace(string(msg)))

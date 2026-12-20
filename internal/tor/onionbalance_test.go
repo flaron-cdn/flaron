@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha3"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -27,7 +28,6 @@ import (
 
 	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
-	"golang.org/x/crypto/sha3"
 )
 
 func makeSyntheticIntroPoint(t *testing.T, backendID string, seedByte byte) IntroPoint {
@@ -363,7 +363,7 @@ func startMockOBTorControlPort(t *testing.T, validAfter string) *mockOBControlSe
 				return
 			}
 			go func(c net.Conn) {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				r := bufio.NewReader(c)
 				var expectedClientHash []byte
 				for {
@@ -374,14 +374,14 @@ func startMockOBTorControlPort(t *testing.T, validAfter string) *mockOBControlSe
 					line = strings.TrimRight(line, "\r\n")
 					switch {
 					case strings.HasPrefix(line, "PROTOCOLINFO"):
-						fmt.Fprintf(c, "250-PROTOCOLINFO 1\r\n250-AUTH METHODS=SAFECOOKIE COOKIEFILE=%q\r\n250 OK\r\n", cookiePath)
+						_, _ = fmt.Fprintf(c, "250-PROTOCOLINFO 1\r\n250-AUTH METHODS=SAFECOOKIE COOKIEFILE=%q\r\n250 OK\r\n", cookiePath)
 					case strings.HasPrefix(line, "AUTHCHALLENGE SAFECOOKIE "):
 						cNonceHex := strings.TrimSpace(strings.TrimPrefix(line, "AUTHCHALLENGE SAFECOOKIE "))
 						cNonce, _ := hex.DecodeString(cNonceHex)
 						sNonce := []byte("ob-server-nonce-bytes-0123456789")
 						sHash := safeCookieHMAC(safeCookieServerKey, cookieBytes, cNonce, sNonce)
 						expectedClientHash = safeCookieHMAC(safeCookieClientKey, cookieBytes, cNonce, sNonce)
-						fmt.Fprintf(c, "250 AUTHCHALLENGE SERVERHASH=%X SERVERNONCE=%X\r\n", sHash, sNonce)
+						_, _ = fmt.Fprintf(c, "250 AUTHCHALLENGE SERVERHASH=%X SERVERNONCE=%X\r\n", sHash, sNonce)
 					case strings.HasPrefix(line, "AUTHENTICATE "):
 						got, _ := hex.DecodeString(strings.TrimSpace(strings.TrimPrefix(line, "AUTHENTICATE ")))
 						if bytes.Equal(got, expectedClientHash) {
@@ -399,7 +399,7 @@ func startMockOBTorControlPort(t *testing.T, validAfter string) *mockOBControlSe
 						srv.mu.Lock()
 						va := srv.validAfter
 						srv.mu.Unlock()
-						fmt.Fprintf(c, "250-consensus/valid-after=%s\r\n250 OK\r\n", va)
+						_, _ = fmt.Fprintf(c, "250-consensus/valid-after=%s\r\n250 OK\r\n", va)
 					case line == "GETINFO sr/current":
 						srv.mu.Lock()
 						has := srv.hasSRVs
@@ -409,7 +409,7 @@ func startMockOBTorControlPort(t *testing.T, validAfter string) *mockOBControlSe
 							_, _ = io.WriteString(c, "551 No current SRV\r\n")
 							continue
 						}
-						fmt.Fprintf(c, "250-sr/current=%s\r\n250 OK\r\n", base64.StdEncoding.EncodeToString(val[:]))
+						_, _ = fmt.Fprintf(c, "250-sr/current=%s\r\n250 OK\r\n", base64.StdEncoding.EncodeToString(val[:]))
 					case line == "GETINFO sr/previous":
 						srv.mu.Lock()
 						has := srv.hasSRVs
@@ -419,7 +419,7 @@ func startMockOBTorControlPort(t *testing.T, validAfter string) *mockOBControlSe
 							_, _ = io.WriteString(c, "551 No previous SRV\r\n")
 							continue
 						}
-						fmt.Fprintf(c, "250-sr/previous=%s\r\n250 OK\r\n", base64.StdEncoding.EncodeToString(val[:]))
+						_, _ = fmt.Fprintf(c, "250-sr/previous=%s\r\n250 OK\r\n", base64.StdEncoding.EncodeToString(val[:]))
 					case line == "GETINFO dir/status-vote/current/consensus-microdesc":
 						srv.mu.Lock()
 						body := srv.nsAllBody
@@ -428,7 +428,7 @@ func startMockOBTorControlPort(t *testing.T, validAfter string) *mockOBControlSe
 							_, _ = io.WriteString(c, "250-dir/status-vote/current/consensus-microdesc=\r\n250 OK\r\n")
 							continue
 						}
-						fmt.Fprintf(c, "250+dir/status-vote/current/consensus-microdesc=\r\n%s\r\n.\r\n250 OK\r\n", dotStuffControlBody(body))
+						_, _ = fmt.Fprintf(c, "250+dir/status-vote/current/consensus-microdesc=\r\n%s\r\n.\r\n250 OK\r\n", dotStuffControlBody(body))
 					case line == "GETINFO md/all":
 						srv.mdAllCount.Add(1)
 						srv.mu.Lock()
@@ -438,7 +438,7 @@ func startMockOBTorControlPort(t *testing.T, validAfter string) *mockOBControlSe
 							_, _ = io.WriteString(c, "250-md/all=\r\n250 OK\r\n")
 							continue
 						}
-						fmt.Fprintf(c, "250+md/all=\r\n%s\r\n.\r\n250 OK\r\n", dotStuffControlBody(body))
+						_, _ = fmt.Fprintf(c, "250+md/all=\r\n%s\r\n.\r\n250 OK\r\n", dotStuffControlBody(body))
 					case line == "SIGNAL HUP":
 						srv.hupCount.Add(1)
 						_, _ = io.WriteString(c, "250 OK\r\n")
@@ -452,11 +452,11 @@ func startMockOBTorControlPort(t *testing.T, validAfter string) *mockOBControlSe
 						shouldFail := srv.failIDs[target]
 						srv.mu.Unlock()
 						if shouldFail || !hasDesc {
-							fmt.Fprintf(c, "650 HS_DESC FAILED %s NO_AUTH $AAA~hsdir REASON=NOT_FOUND\r\n", target)
+							_, _ = fmt.Fprintf(c, "650 HS_DESC FAILED %s NO_AUTH $AAA~hsdir REASON=NOT_FOUND\r\n", target)
 							continue
 						}
-						fmt.Fprintf(c, "650 HS_DESC RECEIVED %s NO_AUTH $AAA~hsdir\r\n", target)
-						fmt.Fprintf(c, "650+HS_DESC_CONTENT %s descid $AAA~hsdir\r\n%s\r\n.\r\n650 OK\r\n", target, dotStuffControlBody(desc))
+						_, _ = fmt.Fprintf(c, "650 HS_DESC RECEIVED %s NO_AUTH $AAA~hsdir\r\n", target)
+						_, _ = fmt.Fprintf(c, "650+HS_DESC_CONTENT %s descid $AAA~hsdir\r\n%s\r\n.\r\n650 OK\r\n", target, dotStuffControlBody(desc))
 					case strings.HasPrefix(line, "+HSPOST "):
 						hsAddr := ""
 						var postServers []string
@@ -498,7 +498,7 @@ func startMockOBTorControlPort(t *testing.T, validAfter string) *mockOBControlSe
 						srv.mu.Lock()
 						srv.detached[k.ServiceID()] = true
 						srv.mu.Unlock()
-						fmt.Fprintf(c, "250-ServiceID=%s\r\n250 OK\r\n", k.ServiceID())
+						_, _ = fmt.Fprintf(c, "250-ServiceID=%s\r\n250 OK\r\n", k.ServiceID())
 					case strings.HasPrefix(line, "DEL_ONION "):
 						sid := strings.TrimSpace(strings.TrimPrefix(line, "DEL_ONION "))
 						srv.mu.Lock()
@@ -791,7 +791,7 @@ func TestControlClient_SkipsAsync650EventsDuringSyncCommandsAndHSFetch(t *testin
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	go func() {
 		for {
@@ -800,7 +800,7 @@ func TestControlClient_SkipsAsync650EventsDuringSyncCommandsAndHSFetch(t *testin
 				return
 			}
 			go func(c net.Conn) {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				r := bufio.NewReader(c)
 				for {
 					line, err := r.ReadString('\n')
@@ -815,20 +815,20 @@ func TestControlClient_SkipsAsync650EventsDuringSyncCommandsAndHSFetch(t *testin
 						_, _ = io.WriteString(c, "250 OK\r\n")
 					case line == "GETINFO version":
 						// Emit unsolicited 650 single-line and multi-line events right before 250 reply.
-						fmt.Fprintf(c, "650 HS_DESC REQUESTED %s NO_AUTH $OTHER~hsdir\r\n", otherKey.ServiceID())
-						fmt.Fprintf(c, "650+HS_DESC_CONTENT %s otherdesc $OTHER~hsdir\r\nnoise-line-1\r\n..escaped-dot\r\n.\r\n650 OK\r\n", otherKey.ServiceID())
+						_, _ = fmt.Fprintf(c, "650 HS_DESC REQUESTED %s NO_AUTH $OTHER~hsdir\r\n", otherKey.ServiceID())
+						_, _ = fmt.Fprintf(c, "650+HS_DESC_CONTENT %s otherdesc $OTHER~hsdir\r\nnoise-line-1\r\n..escaped-dot\r\n.\r\n650 OK\r\n", otherKey.ServiceID())
 						_, _ = io.WriteString(c, "250-version=0.4.9.11\r\n250 OK\r\n")
 					case strings.HasPrefix(line, "SETEVENTS "):
-						fmt.Fprintf(c, "650 HS_DESC REQUESTED %s NO_AUTH $OTHER~hsdir\r\n", otherKey.ServiceID())
+						_, _ = fmt.Fprintf(c, "650 HS_DESC REQUESTED %s NO_AUTH $OTHER~hsdir\r\n", otherKey.ServiceID())
 						_, _ = io.WriteString(c, "250 OK\r\n")
 					case strings.HasPrefix(line, "HSFETCH "):
 						target := strings.TrimSpace(strings.TrimPrefix(line, "HSFETCH "))
 						// Simulate sibling concurrent fetch emitting 650 single-line & multi-line events BEFORE 250 OK.
-						fmt.Fprintf(c, "650 HS_DESC REQUESTED %s NO_AUTH $OTHER~hsdir\r\n", otherKey.ServiceID())
-						fmt.Fprintf(c, "650+HS_DESC_CONTENT %s otherdesc $OTHER~hsdir\r\nother-body\r\n.\r\n650 OK\r\n", otherKey.ServiceID())
+						_, _ = fmt.Fprintf(c, "650 HS_DESC REQUESTED %s NO_AUTH $OTHER~hsdir\r\n", otherKey.ServiceID())
+						_, _ = fmt.Fprintf(c, "650+HS_DESC_CONTENT %s otherdesc $OTHER~hsdir\r\nother-body\r\n.\r\n650 OK\r\n", otherKey.ServiceID())
 						_, _ = io.WriteString(c, "250 OK\r\n")
-						fmt.Fprintf(c, "650 HS_DESC RECEIVED %s NO_AUTH $TARGET~hsdir\r\n", target)
-						fmt.Fprintf(c, "650+HS_DESC_CONTENT %s descid $TARGET~hsdir\r\n%s\r\n.\r\n650 OK\r\n", target, dotStuffControlBody(targetDesc))
+						_, _ = fmt.Fprintf(c, "650 HS_DESC RECEIVED %s NO_AUTH $TARGET~hsdir\r\n", target)
+						_, _ = fmt.Fprintf(c, "650+HS_DESC_CONTENT %s descid $TARGET~hsdir\r\n%s\r\n.\r\n650 OK\r\n", target, dotStuffControlBody(targetDesc))
 					default:
 						_, _ = io.WriteString(c, "510 Unrecognized\r\n")
 					}
@@ -838,7 +838,7 @@ func TestControlClient_SkipsAsync650EventsDuringSyncCommandsAndHSFetch(t *testin
 	}()
 
 	cc := NewControlClient(ControlConfig{Addr: ln.Addr().String()})
-	defer cc.Close()
+	defer func() { _ = cc.Close() }()
 
 	// 1. Shared connection synchronous command skips unsolicited 650 single-line + multi-line events.
 	ver, err := cc.GetVersion(ctx)
@@ -888,11 +888,11 @@ func makeSyntheticConsensusHSDirs(t *testing.T, eligibleCount int) (nodes []HSDi
 		if hasHSDirFlag {
 			flags = "Fast Guard HSDir Running Stable Valid"
 		}
-		fmt.Fprintf(&nsSB, "r %s %s 2026-12-19 06:00:00 198.51.100.1 9001 0\n",
+		_, _ = fmt.Fprintf(&nsSB, "r %s %s 2026-12-19 06:00:00 198.51.100.1 9001 0\n",
 			nick, base64.RawStdEncoding.EncodeToString(rsaID[:]))
-		fmt.Fprintf(&nsSB, "m %s\n", mdDigest)
-		fmt.Fprintf(&nsSB, "s %s\n", flags)
-		fmt.Fprintf(&nsSB, "pr %s\n", prStr)
+		_, _ = fmt.Fprintf(&nsSB, "m %s\n", mdDigest)
+		_, _ = fmt.Fprintf(&nsSB, "s %s\n", flags)
+		_, _ = fmt.Fprintf(&nsSB, "pr %s\n", prStr)
 	}
 
 	for i := 0; i < eligibleCount; i++ {
@@ -1083,7 +1083,7 @@ func TestControlClient_GetHSDirNodes_ExplicitServerHSPost_AndManagerDualRingUplo
 	ctrlSrv.mu.Unlock()
 
 	cc := NewControlClient(ControlConfig{Addr: ctrlSrv.addr})
-	defer cc.Close()
+	defer func() { _ = cc.Close() }()
 
 	// 1. Verify GetSharedRandomValues.
 	gotCur, gotPrev, hasCur, hasPrev, err := cc.GetSharedRandomValues(ctx)

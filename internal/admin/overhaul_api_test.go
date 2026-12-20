@@ -868,7 +868,7 @@ func TestAudit_MutationMiddlewareAndPersistentStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("audit.Open: %v", err)
 	}
-	defer persStore.Close()
+	defer func() { _ = persStore.Close() }()
 
 	adapter := admin.NewPersistentAuditStore(persStore)
 

@@ -141,7 +141,7 @@ func TCPProbe(ctx context.Context, addr string, timeout time.Duration) (float64,
 		return 0, fmt.Errorf("tcp probe %s: %w", addr, err)
 	}
 	latency := float64(time.Since(start).Microseconds()) / 1000.0
-	conn.Close()
+	_ = conn.Close()
 	return math.Round(latency*100) / 100, nil
 }
 

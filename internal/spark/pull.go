@@ -138,7 +138,7 @@ func fetchRemote(ctx context.Context, targetAddr, siteID string, keys []string, 
 	if err != nil {
 		return nil, "", fmt.Errorf("http post: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, pullMaxResponseB))
 	if err != nil {

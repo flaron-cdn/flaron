@@ -89,7 +89,7 @@ func NewUIServer(cfg UIServerConfig) (*UIServer, error) {
 		return nil, fmt.Errorf("read embedded dist/index.html: %w", err)
 	}
 
-	var auditStore AuditStore = cfg.AuditStore
+	auditStore := cfg.AuditStore
 	if auditStore == nil && cfg.AuditLog != nil {
 		auditStore = cfg.AuditLog
 	}

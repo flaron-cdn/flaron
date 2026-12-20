@@ -141,7 +141,7 @@ func TestTLSTransport_RejectsPlainTCP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	_, _ = conn.Write([]byte("GET / HTTP/1.0\r\n\r\n"))
 	buf := make([]byte, 256)
@@ -195,7 +195,7 @@ func TestTLSTransport_RejectsUntrustedCert(t *testing.T) {
 	if dialErr != nil {
 		return // handshake rejected at dial — pass
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	// TLS 1.3 defers client cert verification. The server rejects after
 	// the handshake completes from the client's view. Writing data and

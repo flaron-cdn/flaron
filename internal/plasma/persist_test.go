@@ -17,8 +17,8 @@ func testDB(t *testing.T) *bolt.DB {
 		t.Fatalf("open bbolt: %v", err)
 	}
 	t.Cleanup(func() {
-		db.Close()
-		os.Remove(path)
+		_ = db.Close()
+		_ = os.Remove(path)
 	})
 	return db
 }

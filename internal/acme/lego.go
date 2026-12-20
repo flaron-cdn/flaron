@@ -219,7 +219,7 @@ func (l *LegoIssuer) init() error {
 
 	// We ARE the authoritative DNS server — skip NS propagation checks.
 	if err := client.Challenge.SetDNS01Provider(l.provider,
-		dns01.DisableCompletePropagationRequirement()); err != nil {
+		dns01.DisableAuthoritativeNssPropagationRequirement()); err != nil {
 		return fmt.Errorf("set dns01 provider: %w", err)
 	}
 

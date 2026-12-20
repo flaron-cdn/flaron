@@ -42,17 +42,6 @@ func newMigrateHandler(t *testing.T) (*MigrateHandler, *Store) {
 	return h, store
 }
 
-func tlsRequestWithCN(t *testing.T, cn string) *http.Request {
-	t.Helper()
-	r := httptest.NewRequest(http.MethodPost, "/internal/spark/migrate", nil)
-	r.TLS = &tls.ConnectionState{
-		PeerCertificates: []*x509.Certificate{
-			{Subject: pkix.Name{CommonName: cn}},
-		},
-	}
-	return r
-}
-
 func doMigrateRequest(t *testing.T, h *MigrateHandler, cn string, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(http.MethodPost, "/internal/spark/migrate", strings.NewReader(body))

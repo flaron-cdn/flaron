@@ -100,7 +100,7 @@ func TestWildcardUpstreamSNI_StrictTLSAgainstWildcardOnlyOrigin_HTTPAndWebSocket
 			if err != nil {
 				return
 			}
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n" +
 				"Upgrade: websocket\r\n" +
 				"Connection: Upgrade\r\n" +
@@ -173,7 +173,7 @@ func TestWildcardUpstreamSNI_StrictTLSAgainstWildcardOnlyOrigin_HTTPAndWebSocket
 	if err != nil {
 		t.Fatalf("dial edge: %v", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 
 	rawWSReq := "GET /ws HTTP/1.1\r\n" +

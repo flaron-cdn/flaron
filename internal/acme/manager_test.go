@@ -636,10 +636,7 @@ func TestManager_Start_WaitsForLeaderThenIssues(t *testing.T) {
 
 	// Wait for certs to appear (Start polls at LeaderPollInterval).
 	deadline := time.After(3 * time.Second)
-	for {
-		if len(d.fallback.issuedDomains()) >= 2 {
-			break
-		}
+	for len(d.fallback.issuedDomains()) < 2 {
 		select {
 		case <-deadline:
 			t.Fatalf("timed out waiting for initial certs, got %d: %v",
@@ -667,10 +664,7 @@ func TestManager_Start_LeaderAtStartup_IssuesImmediately(t *testing.T) {
 	}()
 
 	deadline := time.After(2 * time.Second)
-	for {
-		if len(d.fallback.issuedDomains()) >= 1 {
-			break
-		}
+	for len(d.fallback.issuedDomains()) < 1 {
 		select {
 		case <-deadline:
 			t.Fatal("timed out waiting for immediate cert issuance")
@@ -697,10 +691,7 @@ func TestManager_TriggerCheck_IssuesCertImmediately(t *testing.T) {
 
 	// Wait for initial CheckAndRenew to finish.
 	deadline := time.After(2 * time.Second)
-	for {
-		if len(d.fallback.issuedDomains()) >= 1 {
-			break
-		}
+	for len(d.fallback.issuedDomains()) < 1 {
 		select {
 		case <-deadline:
 			t.Fatal("timed out waiting for initial cert")
