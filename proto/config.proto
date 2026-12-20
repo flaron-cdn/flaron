@@ -185,6 +185,8 @@ message DomainConfig {
   repeated string comet_path_prefixes = 31;
   EdgeSovereigntyPolicy sovereignty = 32;
   string sovereignty_group_id = 33;
+  repeated string waf_body_bypass_prefixes = 34;
+  string waf_body_limit_action = 35; // "" | "reject" (default) | "skip"
 }
 
 message ExtraPort {

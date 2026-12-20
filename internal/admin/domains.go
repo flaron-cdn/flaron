@@ -51,6 +51,8 @@ type DomainResponse struct {
 	WafDetectionOnly           bool                            `json:"waf_detection_only,omitempty"`
 	WafMaxBodyBytes            int64                           `json:"waf_max_body_bytes,omitempty"`
 	WafCustomRules             []string                        `json:"waf_custom_rules,omitempty"`
+	WafBodyBypassPrefixes      []string                        `json:"waf_body_bypass_prefixes,omitempty"`
+	WafBodyLimitAction         string                          `json:"waf_body_limit_action,omitempty"`
 	CacheEnabled               bool                            `json:"cache_enabled,omitempty"`
 	ProbeInject                bool                            `json:"probe_inject,omitempty"`
 	ProbeInjectExcludePrefixes []string                        `json:"probe_inject_exclude_prefixes,omitempty"`
@@ -102,6 +104,8 @@ type DomainRequest struct {
 	WafDetectionOnly           bool                      `json:"waf_detection_only"`
 	WafMaxBodyBytes            int64                     `json:"waf_max_body_bytes,omitempty"`
 	WafCustomRules             []string                  `json:"waf_custom_rules,omitempty"`
+	WafBodyBypassPrefixes      []string                  `json:"waf_body_bypass_prefixes,omitempty"`
+	WafBodyLimitAction         string                    `json:"waf_body_limit_action,omitempty"`
 	CacheEnabled               bool                      `json:"cache_enabled"`
 	ProbeInject                bool                      `json:"probe_inject"`
 	ProbeInjectExcludePrefixes []string                  `json:"probe_inject_exclude_prefixes"`
@@ -147,6 +151,8 @@ func (h *Handler) domainToResponse(d *pb.DomainConfig) DomainResponse {
 		WafDetectionOnly:           d.WafDetectionOnly,
 		WafMaxBodyBytes:            d.WafMaxBodyBytes,
 		WafCustomRules:             d.WafCustomRules,
+		WafBodyBypassPrefixes:      d.WafBodyBypassPrefixes,
+		WafBodyLimitAction:         d.WafBodyLimitAction,
 		CacheEnabled:               d.CacheEnabled,
 		ProbeInject:                d.ProbeInject,
 		ProbeInjectExcludePrefixes: d.ProbeInjectExcludePrefixes,
@@ -263,6 +269,48 @@ func validateDomainWAFCustomRules(rules []string) error {
 	return waf.ValidateCustomRules(rules)
 }
 
+func validateWAFBodyBypassPrefixes(prefixes []string) ([]string, error) {
+	if len(prefixes) == 0 {
+		return nil, nil
+	}
+	if len(prefixes) > 64 {
+		return nil, fmt.Errorf("waf_body_bypass_prefixes cannot exceed 64 entries")
+	}
+	seen := make(map[string]struct{}, len(prefixes))
+	out := make([]string, 0, len(prefixes))
+	for i, raw := range prefixes {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if strings.ContainsRune(p, 0) || strings.Contains(p, "\\") || strings.Contains(p, "..") {
+			return nil, fmt.Errorf("waf_body_bypass_prefixes[%d] contains invalid path characters", i)
+		}
+		if !strings.HasPrefix(p, "/") {
+			return nil, fmt.Errorf("waf_body_bypass_prefixes[%d] must start with /", i)
+		}
+		if len(p) > 1 {
+			p = strings.TrimRight(p, "/")
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func validateWAFBodyLimitAction(action string) (string, error) {
+	a := strings.ToLower(strings.TrimSpace(action))
+	switch a {
+	case "", waf.BodyLimitActionReject, waf.BodyLimitActionSkip:
+		return a, nil
+	default:
+		return "", fmt.Errorf("waf_body_limit_action must be 'reject' or 'skip'")
+	}
+}
+
 func domainFromRequest(req *DomainRequest) (*pb.DomainConfig, error) {
 	if req.WafParanoiaLevel < 0 || req.WafParanoiaLevel > 4 {
 		return nil, fmt.Errorf("waf_paranoia_level must be between 0 and 4")
@@ -285,6 +333,14 @@ func domainFromRequest(req *DomainRequest) (*pb.DomainConfig, error) {
 		return nil, err
 	}
 	if err := validateDomainWAFCustomRules(req.WafCustomRules); err != nil {
+		return nil, err
+	}
+	wafBypassPrefixes, err := validateWAFBodyBypassPrefixes(req.WafBodyBypassPrefixes)
+	if err != nil {
+		return nil, err
+	}
+	wafBodyLimitAction, err := validateWAFBodyLimitAction(req.WafBodyLimitAction)
+	if err != nil {
 		return nil, err
 	}
 	sovereignty, err := sovereigntyPolicyFromDTO(req.Sovereignty)
@@ -321,6 +377,8 @@ func domainFromRequest(req *DomainRequest) (*pb.DomainConfig, error) {
 		WafDetectionOnly:           req.WafDetectionOnly,
 		WafMaxBodyBytes:            req.WafMaxBodyBytes,
 		WafCustomRules:             req.WafCustomRules,
+		WafBodyBypassPrefixes:      wafBypassPrefixes,
+		WafBodyLimitAction:         wafBodyLimitAction,
 		CacheEnabled:               req.CacheEnabled,
 		ProbeInject:                req.ProbeInject,
 		ProbeInjectExcludePrefixes: req.ProbeInjectExcludePrefixes,

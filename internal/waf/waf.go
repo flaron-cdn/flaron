@@ -1,6 +1,7 @@
 package waf
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -31,6 +33,13 @@ const (
 	// DefaultRequestBodyNoFilesLimit caps non-multipart request bodies
 	// inspected by Coraza (1 MiB by default).
 	DefaultRequestBodyNoFilesLimit = 1 << 20 // 1 MiB
+
+	// BodyLimitActionReject rejects oversized request bodies with HTTP 413.
+	BodyLimitActionReject = "reject"
+
+	// BodyLimitActionSkip bypasses WAF body inspection when a request body
+	// exceeds the inspection cap, streaming it directly to the origin.
+	BodyLimitActionSkip = "skip"
 
 	// internalWAFPLHeader is an internal-only synthetic header injected solely
 	// into Coraza transactions (never copied from client headers or forwarded
@@ -147,10 +156,12 @@ func hasExecAction(lower string) bool {
 
 // DomainWAFConfig holds per-domain WAF settings stored in the Raft cluster.
 type DomainWAFConfig struct {
-	Enabled       bool
-	ParanoiaLevel int
-	DetectionOnly bool
-	MaxBodyBytes  int64
+	Enabled            bool
+	ParanoiaLevel      int
+	DetectionOnly      bool
+	MaxBodyBytes       int64
+	BodyBypassPrefixes []string
+	BodyLimitAction    string
 }
 
 // DomainConfigProvider retrieves WAF configuration for a given domain.
@@ -466,9 +477,17 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 		m.logMatchedRules(tx, host, clientIP, r.URL.RequestURI(), cfg.DetectionOnly, it.RuleID)
 		if !cfg.DetectionOnly {
 			analytics.MarkWAFBlockedWithRule(r, firstMatchedRuleID(tx, it.RuleID))
+			writeWAFErrorCORS(w, r)
 			w.WriteHeader(it.Status)
 			return tx, true
 		}
+	}
+
+	// Skip body buffering and phase-2 body rules on configured bypass prefixes
+	// (e.g. binary/encrypted media uploads) while keeping phase-1 header/URI
+	// inspection active above.
+	if matchesBodyBypassPrefix(r, cfg.BodyBypassPrefixes) {
+		return tx, false
 	}
 
 	// WebSocket upgrades are GET handshakes without a request body; skip body
@@ -488,18 +507,54 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 				effectiveLimit = noFilesLimit
 			}
 		}
+		skipOversized := strings.EqualFold(strings.TrimSpace(cfg.BodyLimitAction), BodyLimitActionSkip)
 		if effectiveLimit > 0 && r.ContentLength > effectiveLimit {
+			if skipOversized {
+				return tx, false
+			}
 			m.logger.Warn("request body exceeds WAF inspection limit",
 				"host", host, "content_length", r.ContentLength, "limit", effectiveLimit)
 			if !cfg.DetectionOnly {
 				analytics.MarkWAFBlockedWithRule(r, "body_limit")
+				writeWAFErrorCORS(w, r)
 				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
 				return tx, true
 			}
 		}
 
 		bodyReader := io.Reader(r.Body)
-		if effectiveLimit > 0 {
+		if skipOversized && effectiveLimit > 0 && r.ContentLength < 0 {
+			// Unknown/chunked Content-Length: probe up to effectiveLimit+1 bytes.
+			// If the body exceeds the cap, splice the buffered prefix back onto
+			// the live stream and skip Coraza body inspection.
+			origBody := r.Body
+			buf, readErr := io.ReadAll(io.LimitReader(origBody, effectiveLimit+1))
+			if readErr != nil {
+				m.logger.Warn("failed to read request body into WAF",
+					"host", host, "error", readErr)
+				if !cfg.DetectionOnly {
+					analytics.MarkWAFBlockedWithRule(r, "body_read_error")
+					writeWAFErrorCORS(w, r)
+					http.Error(w, "Bad Request", http.StatusBadRequest)
+					return tx, true
+				}
+				r.Body = &compositeReadCloser{
+					Reader: io.MultiReader(bytes.NewReader(buf), origBody),
+					Closer: origBody,
+				}
+				return tx, false
+			}
+			if int64(len(buf)) > effectiveLimit {
+				r.Body = &compositeReadCloser{
+					Reader: io.MultiReader(bytes.NewReader(buf), origBody),
+					Closer: origBody,
+				}
+				return tx, false
+			}
+			_ = origBody.Close()
+			r.Body = io.NopCloser(bytes.NewReader(buf))
+			bodyReader = bytes.NewReader(buf)
+		} else if effectiveLimit > 0 {
 			bodyReader = &limitCheckReader{r: r.Body, max: effectiveLimit}
 		}
 
@@ -509,6 +564,7 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 				"host", host, "error", err)
 			if !cfg.DetectionOnly {
 				analytics.MarkWAFBlockedWithRule(r, "body_read_error")
+				writeWAFErrorCORS(w, r)
 				var maxBytesErr *http.MaxBytesError
 				if errors.Is(err, errBodyLimitExceeded) || errors.As(err, &maxBytesErr) {
 					http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
@@ -522,6 +578,7 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 			m.logMatchedRules(tx, host, clientIP, r.URL.RequestURI(), cfg.DetectionOnly, it.RuleID)
 			if !cfg.DetectionOnly {
 				analytics.MarkWAFBlockedWithRule(r, firstMatchedRuleID(tx, it.RuleID))
+				writeWAFErrorCORS(w, r)
 				w.WriteHeader(it.Status)
 				return tx, true
 			}
@@ -534,6 +591,7 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 			"host", host, "error", err)
 		if !cfg.DetectionOnly {
 			analytics.MarkWAFBlockedWithRule(r, "body_process_error")
+			writeWAFErrorCORS(w, r)
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return tx, true
 		}
@@ -542,6 +600,7 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 		m.logMatchedRules(tx, host, clientIP, r.URL.RequestURI(), cfg.DetectionOnly, it.RuleID)
 		if !cfg.DetectionOnly {
 			analytics.MarkWAFBlockedWithRule(r, firstMatchedRuleID(tx, it.RuleID))
+			writeWAFErrorCORS(w, r)
 			w.WriteHeader(it.Status)
 			return tx, true
 		}
@@ -555,6 +614,67 @@ func (m *Middleware) inspectRequest(w http.ResponseWriter, r *http.Request, host
 	}
 
 	return tx, false
+}
+
+type compositeReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+func writeWAFErrorCORS(w http.ResponseWriter, r *http.Request) {
+	if r == nil || r.Header.Get("Origin") == "" {
+		return
+	}
+	if w.Header().Get("Access-Control-Allow-Origin") == "" {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Add("Vary", "Origin")
+	}
+}
+
+func cleanWAFPath(raw string) string {
+	if raw == "" {
+		return "/"
+	}
+	cleaned := path.Clean(raw)
+	if !strings.HasPrefix(cleaned, "/") {
+		cleaned = "/" + cleaned
+	}
+	return cleaned
+}
+
+func hasAmbiguousWAFPathEncoding(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return true
+	}
+	if strings.Contains(r.URL.Path, "\\") || strings.Contains(r.URL.Path, "..") {
+		return true
+	}
+	raw := strings.ToLower(r.URL.EscapedPath())
+	return strings.Contains(raw, "%2f") || strings.Contains(raw, "%5c") || strings.Contains(raw, "%2e")
+}
+
+func matchesBodyBypassPrefix(r *http.Request, prefixes []string) bool {
+	if len(prefixes) == 0 || hasAmbiguousWAFPathEncoding(r) {
+		return false
+	}
+	cleanedPath := cleanWAFPath(r.URL.Path)
+	rawPath := r.URL.Path
+	for _, prefix := range prefixes {
+		p := strings.TrimSpace(prefix)
+		if p == "" || !strings.HasPrefix(p, "/") {
+			continue
+		}
+		cleanPrefix := cleanWAFPath(p)
+		if cleanPrefix == "/" {
+			return true
+		}
+		matchClean := cleanedPath == cleanPrefix || strings.HasPrefix(cleanedPath, cleanPrefix+"/")
+		matchRaw := rawPath == cleanPrefix || strings.HasPrefix(rawPath, cleanPrefix+"/")
+		if matchClean && matchRaw {
+			return true
+		}
+	}
+	return false
 }
 
 var errBodyLimitExceeded = errors.New("waf: request body exceeds inspection limit")

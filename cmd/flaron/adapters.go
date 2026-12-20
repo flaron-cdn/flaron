@@ -396,10 +396,12 @@ func (s *storeWAFConfig) WAFConfigForDomain(domain string) (waf.DomainWAFConfig,
 		return waf.DomainWAFConfig{}, false
 	}
 	return waf.DomainWAFConfig{
-		Enabled:       dc.WafEnabled,
-		ParanoiaLevel: int(dc.WafParanoiaLevel),
-		DetectionOnly: dc.WafDetectionOnly,
-		MaxBodyBytes:  dc.WafMaxBodyBytes,
+		Enabled:            dc.WafEnabled,
+		ParanoiaLevel:      int(dc.WafParanoiaLevel),
+		DetectionOnly:      dc.WafDetectionOnly,
+		MaxBodyBytes:       dc.WafMaxBodyBytes,
+		BodyBypassPrefixes: dc.WafBodyBypassPrefixes,
+		BodyLimitAction:    dc.WafBodyLimitAction,
 	}, true
 }
 

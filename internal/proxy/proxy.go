@@ -239,6 +239,7 @@ func New(cfg Config) (*Server, error) {
 			}
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
+				writeProxyErrorCORS(w, r)
 				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
 				return
 			}
@@ -427,6 +428,7 @@ func (s *Server) HTTPSHandler() http.Handler {
 		}
 		if maxBody > 0 {
 			if r.ContentLength > maxBody {
+				writeProxyErrorCORS(w, r)
 				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
 				return
 			}
@@ -944,6 +946,16 @@ func ScrubIngressHeaders(next http.Handler) http.Handler {
 // scrubIncomingHeaders removes spoofable legacy edge headers right before
 // forwarding a request to an origin (defense-in-depth; intentionally preserves
 // authoritative X-Flaron-* and X-Geo-* headers stamped by earlier Flaron stages).
+func writeProxyErrorCORS(w http.ResponseWriter, r *http.Request) {
+	if r == nil || r.Header.Get("Origin") == "" {
+		return
+	}
+	if w.Header().Get("Access-Control-Allow-Origin") == "" {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Add("Vary", "Origin")
+	}
+}
+
 func scrubIncomingHeaders(r *http.Request) {
 	for k := range r.Header {
 		lower := strings.ToLower(k)

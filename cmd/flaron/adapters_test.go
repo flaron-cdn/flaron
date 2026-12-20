@@ -211,10 +211,12 @@ func mustCertStore(t *testing.T) *certstore.Store {
 func TestStoreWAFConfig_Enabled(t *testing.T) {
 	store := config.NewStore()
 	store.SetDomain(&pb.DomainConfig{
-		Domain:           "waf.com",
-		WafEnabled:       true,
-		WafParanoiaLevel: 2,
-		WafDetectionOnly: true,
+		Domain:                "waf.com",
+		WafEnabled:            true,
+		WafParanoiaLevel:      2,
+		WafDetectionOnly:      true,
+		WafBodyBypassPrefixes: []string{"/_matrix/media"},
+		WafBodyLimitAction:    "skip",
 	})
 
 	adapter := &storeWAFConfig{store: store}
@@ -230,6 +232,12 @@ func TestStoreWAFConfig_Enabled(t *testing.T) {
 	}
 	if !cfg.DetectionOnly {
 		t.Error("expected detection-only mode")
+	}
+	if len(cfg.BodyBypassPrefixes) != 1 || cfg.BodyBypassPrefixes[0] != "/_matrix/media" {
+		t.Errorf("body bypass prefixes: got %v, want [/_matrix/media]", cfg.BodyBypassPrefixes)
+	}
+	if cfg.BodyLimitAction != "skip" {
+		t.Errorf("body limit action: got %q, want skip", cfg.BodyLimitAction)
 	}
 }
 

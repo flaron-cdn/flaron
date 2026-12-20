@@ -229,6 +229,8 @@ export interface DomainConfig {
 	waf_detection_only?: boolean;
 	waf_max_body_bytes?: number;
 	waf_custom_rules?: string[];
+	waf_body_bypass_prefixes?: string[];
+	waf_body_limit_action?: '' | 'reject' | 'skip';
 	cache_enabled?: boolean;
 	probe_inject?: boolean;
 	probe_inject_exclude_prefixes?: string[];

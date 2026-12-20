@@ -1208,20 +1208,22 @@ type DomainConfig struct {
 	// populate or validate these fields in v1.0; tag 22 is locked so the
 	// v1.1 Quasar implementation is a body change only. Tag pinned by
 	// cascade 2026-04-09.
-	BucketBindings      []*BucketBinding       `protobuf:"bytes,22,rep,name=bucket_bindings,json=bucketBindings,proto3" json:"bucket_bindings,omitempty"`
-	Shield              *ShieldConfig          `protobuf:"bytes,23,opt,name=shield,proto3" json:"shield,omitempty"`
-	CachePolicy         *CachePolicyConfig     `protobuf:"bytes,24,opt,name=cache_policy,json=cachePolicy,proto3" json:"cache_policy,omitempty"`
-	AcmeStaging         TriState               `protobuf:"varint,25,opt,name=acme_staging,json=acmeStaging,proto3,enum=flaron.TriState" json:"acme_staging,omitempty"`
-	WafMaxBodyBytes     int64                  `protobuf:"varint,26,opt,name=waf_max_body_bytes,json=wafMaxBodyBytes,proto3" json:"waf_max_body_bytes,omitempty"`
-	ProxyTimeoutSeconds int32                  `protobuf:"varint,27,opt,name=proxy_timeout_seconds,json=proxyTimeoutSeconds,proto3" json:"proxy_timeout_seconds,omitempty"`
-	WafCustomRules      []string               `protobuf:"bytes,28,rep,name=waf_custom_rules,json=wafCustomRules,proto3" json:"waf_custom_rules,omitempty"`
-	SecurityHeaders     *SecurityHeadersConfig `protobuf:"bytes,29,opt,name=security_headers,json=securityHeaders,proto3" json:"security_headers,omitempty"`
-	CometProfile        string                 `protobuf:"bytes,30,opt,name=comet_profile,json=cometProfile,proto3" json:"comet_profile,omitempty"`
-	CometPathPrefixes   []string               `protobuf:"bytes,31,rep,name=comet_path_prefixes,json=cometPathPrefixes,proto3" json:"comet_path_prefixes,omitempty"`
-	Sovereignty         *EdgeSovereigntyPolicy `protobuf:"bytes,32,opt,name=sovereignty,proto3" json:"sovereignty,omitempty"`
-	SovereigntyGroupId  string                 `protobuf:"bytes,33,opt,name=sovereignty_group_id,json=sovereigntyGroupId,proto3" json:"sovereignty_group_id,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	BucketBindings        []*BucketBinding       `protobuf:"bytes,22,rep,name=bucket_bindings,json=bucketBindings,proto3" json:"bucket_bindings,omitempty"`
+	Shield                *ShieldConfig          `protobuf:"bytes,23,opt,name=shield,proto3" json:"shield,omitempty"`
+	CachePolicy           *CachePolicyConfig     `protobuf:"bytes,24,opt,name=cache_policy,json=cachePolicy,proto3" json:"cache_policy,omitempty"`
+	AcmeStaging           TriState               `protobuf:"varint,25,opt,name=acme_staging,json=acmeStaging,proto3,enum=flaron.TriState" json:"acme_staging,omitempty"`
+	WafMaxBodyBytes       int64                  `protobuf:"varint,26,opt,name=waf_max_body_bytes,json=wafMaxBodyBytes,proto3" json:"waf_max_body_bytes,omitempty"`
+	ProxyTimeoutSeconds   int32                  `protobuf:"varint,27,opt,name=proxy_timeout_seconds,json=proxyTimeoutSeconds,proto3" json:"proxy_timeout_seconds,omitempty"`
+	WafCustomRules        []string               `protobuf:"bytes,28,rep,name=waf_custom_rules,json=wafCustomRules,proto3" json:"waf_custom_rules,omitempty"`
+	SecurityHeaders       *SecurityHeadersConfig `protobuf:"bytes,29,opt,name=security_headers,json=securityHeaders,proto3" json:"security_headers,omitempty"`
+	CometProfile          string                 `protobuf:"bytes,30,opt,name=comet_profile,json=cometProfile,proto3" json:"comet_profile,omitempty"`
+	CometPathPrefixes     []string               `protobuf:"bytes,31,rep,name=comet_path_prefixes,json=cometPathPrefixes,proto3" json:"comet_path_prefixes,omitempty"`
+	Sovereignty           *EdgeSovereigntyPolicy `protobuf:"bytes,32,opt,name=sovereignty,proto3" json:"sovereignty,omitempty"`
+	SovereigntyGroupId    string                 `protobuf:"bytes,33,opt,name=sovereignty_group_id,json=sovereigntyGroupId,proto3" json:"sovereignty_group_id,omitempty"`
+	WafBodyBypassPrefixes []string               `protobuf:"bytes,34,rep,name=waf_body_bypass_prefixes,json=wafBodyBypassPrefixes,proto3" json:"waf_body_bypass_prefixes,omitempty"`
+	WafBodyLimitAction    string                 `protobuf:"bytes,35,opt,name=waf_body_limit_action,json=wafBodyLimitAction,proto3" json:"waf_body_limit_action,omitempty"` // "" | "reject" (default) | "skip"
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *DomainConfig) Reset() {
@@ -1481,6 +1483,20 @@ func (x *DomainConfig) GetSovereignty() *EdgeSovereigntyPolicy {
 func (x *DomainConfig) GetSovereigntyGroupId() string {
 	if x != nil {
 		return x.SovereigntyGroupId
+	}
+	return ""
+}
+
+func (x *DomainConfig) GetWafBodyBypassPrefixes() []string {
+	if x != nil {
+		return x.WafBodyBypassPrefixes
+	}
+	return nil
+}
+
+func (x *DomainConfig) GetWafBodyLimitAction() string {
+	if x != nil {
+		return x.WafBodyLimitAction
 	}
 	return ""
 }
@@ -11581,7 +11597,7 @@ const file_proto_config_proto_rawDesc = "" +
 	"\fhsts_preload\x18\x04 \x01(\x0e2\x10.flaron.TriStateR\vhstsPreload\x12&\n" +
 	"\x0fx_frame_options\x18\x05 \x01(\tR\rxFrameOptions\x12'\n" +
 	"\x0freferrer_policy\x18\x06 \x01(\tR\x0ereferrerPolicy\x12*\n" +
-	"\anosniff\x18\a \x01(\x0e2\x10.flaron.TriStateR\anosniff\"\xf8\v\n" +
+	"\anosniff\x18\a \x01(\x0e2\x10.flaron.TriStateR\anosniff\"\xe4\f\n" +
 	"\fDomainConfig\x12\x16\n" +
 	"\x06domain\x18\x01 \x01(\tR\x06domain\x12\x16\n" +
 	"\x06origin\x18\x02 \x01(\tR\x06origin\x12\x1c\n" +
@@ -11621,7 +11637,9 @@ const file_proto_config_proto_rawDesc = "" +
 	"\rcomet_profile\x18\x1e \x01(\tR\fcometProfile\x12.\n" +
 	"\x13comet_path_prefixes\x18\x1f \x03(\tR\x11cometPathPrefixes\x12?\n" +
 	"\vsovereignty\x18  \x01(\v2\x1d.flaron.EdgeSovereigntyPolicyR\vsovereignty\x120\n" +
-	"\x14sovereignty_group_id\x18! \x01(\tR\x12sovereigntyGroupId\"\\\n" +
+	"\x14sovereignty_group_id\x18! \x01(\tR\x12sovereigntyGroupId\x127\n" +
+	"\x18waf_body_bypass_prefixes\x18\" \x03(\tR\x15wafBodyBypassPrefixes\x121\n" +
+	"\x15waf_body_limit_action\x18# \x01(\tR\x12wafBodyLimitAction\"\\\n" +
 	"\tExtraPort\x12\x12\n" +
 	"\x04port\x18\x01 \x01(\x05R\x04port\x12\x1a\n" +
 	"\bprotocol\x18\x02 \x01(\tR\bprotocol\x12\x1f\n" +

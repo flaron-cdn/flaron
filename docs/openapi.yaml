@@ -412,6 +412,16 @@ components:
           type: array
           items:
             type: string
+        waf_body_bypass_prefixes:
+          type: array
+          items:
+            type: string
+        waf_body_limit_action:
+          type: string
+          enum:
+          - ""
+          - reject
+          - skip
         cache_enabled:
           type: boolean
         probe_inject:

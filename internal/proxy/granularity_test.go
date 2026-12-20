@@ -356,3 +356,45 @@ func TestHealthChecker_WithOriginCATrustAndPinnedCA(t *testing.T) {
 		t.Errorf("expected system-only-fail origin to fail HTTPS health check against private CA")
 	}
 }
+
+func TestProxy_413IncludesCORSWhenOriginPresent(t *testing.T) {
+	origin := newTestOrigin(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(origin.Close)
+	addr, port := parseHostPort(t, origin.URL)
+
+	store := &mockDomainStore{
+		domains: map[string]domainEntry{
+			"upload.example.com": {originAddr: addr, originPort: port, maxBody: 32},
+		},
+	}
+	srv := newTestServer(t, store, &mockGeo{}, "edge-test")
+	handler := srv.HTTPSHandler()
+
+	// With Origin: emits ACAO: * and Vary: Origin.
+	reqCORS := httptest.NewRequest(http.MethodPost, "https://upload.example.com/file", strings.NewReader(strings.Repeat("x", 128)))
+	reqCORS.Host = "upload.example.com"
+	reqCORS.Header.Set("Origin", "https://app.example.com")
+	recCORS := httptest.NewRecorder()
+	handler.ServeHTTP(recCORS, reqCORS)
+	if recCORS.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413, got %d", recCORS.Code)
+	}
+	if recCORS.Header().Get("Access-Control-Allow-Origin") != "*" || !strings.Contains(recCORS.Header().Get("Vary"), "Origin") {
+		t.Fatalf("expected ACAO: * and Vary: Origin, got ACAO=%q Vary=%q",
+			recCORS.Header().Get("Access-Control-Allow-Origin"), recCORS.Header().Get("Vary"))
+	}
+
+	// Without Origin: omits ACAO.
+	reqNoOrigin := httptest.NewRequest(http.MethodPost, "https://upload.example.com/file", strings.NewReader(strings.Repeat("x", 128)))
+	reqNoOrigin.Host = "upload.example.com"
+	recNoOrigin := httptest.NewRecorder()
+	handler.ServeHTTP(recNoOrigin, reqNoOrigin)
+	if recNoOrigin.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413, got %d", recNoOrigin.Code)
+	}
+	if recNoOrigin.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("expected empty ACAO without Origin, got %q", recNoOrigin.Header().Get("Access-Control-Allow-Origin"))
+	}
+}

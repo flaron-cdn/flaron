@@ -29,11 +29,26 @@
 	let wafParanoia = $state('0');
 	let wafDetectOnly = $state(false);
 	let wafMaxBodyBytes = $state(0);
+	let wafBodyLimitAction = $state('reject');
+	let wafBodyBypassText = $state('');
 	let wafCustomRulesText = $state('');
 	let customRulesOpen = $state(false);
 	let saving = $state(false);
 	let globalWaf = $state<WAFConfig | null>(null);
 	let initialSnap = $state('');
+
+	const BODY_LIMIT_ACTION_OPTIONS: SelectOption[] = [
+		{
+			value: 'reject',
+			label: 'Reject with 413 (Default)',
+			description: 'Blocks requests larger than the WAF inspection limit.'
+		},
+		{
+			value: 'skip',
+			label: 'Skip body inspection and stream',
+			description: 'Streams oversized uploads straight to origin (still bounded by Site Max Body Size).'
+		}
+	];
 
 	// Inline quick exclusion creator for admins
 	let showAddExcl = $state(false);
@@ -82,6 +97,8 @@
 			wafParanoia: Number(wafParanoia) || 0,
 			wafDetectOnly,
 			wafMaxBodyBytes: Number(wafMaxBodyBytes) || 0,
+			wafBodyLimitAction: wafBodyLimitAction === 'skip' ? 'skip' : 'reject',
+			wafBodyBypassPrefixes: parseCustomRulesLines(wafBodyBypassText),
 			wafCustomRules: parseCustomRulesLines(wafCustomRulesText)
 		});
 	}
@@ -91,6 +108,8 @@
 		wafParanoia = String(d.waf_paranoia_level ?? 0);
 		wafDetectOnly = Boolean(d.waf_detection_only);
 		wafMaxBodyBytes = d.waf_max_body_bytes ?? 0;
+		wafBodyLimitAction = d.waf_body_limit_action === 'skip' ? 'skip' : 'reject';
+		wafBodyBypassText = joinLines(d.waf_body_bypass_prefixes);
 		wafCustomRulesText = joinLines(d.waf_custom_rules);
 		initialSnap = snap();
 	}
@@ -134,7 +153,9 @@
 				waf_enabled: wafEnabled,
 				waf_paranoia_level: Number(wafParanoia) || 0,
 				waf_detection_only: wafDetectOnly,
-				waf_max_body_bytes: Number(wafMaxBodyBytes) || 0
+				waf_max_body_bytes: Number(wafMaxBodyBytes) || 0,
+				waf_body_limit_action: wafBodyLimitAction === 'skip' ? 'skip' : 'reject',
+				waf_body_bypass_prefixes: parseCustomRulesLines(wafBodyBypassText)
 			};
 			if (authStore.isAdmin) {
 				payload.waf_custom_rules = parseCustomRulesLines(wafCustomRulesText);
@@ -248,6 +269,36 @@
 					disabled={!wafEnabled}
 					hint="0 inherits Global WAF default (independent of proxy upload limit)"
 				/>
+			</div>
+
+			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 {!wafEnabled ? 'opacity-55' : ''}">
+				<div>
+					<label class="label" for="dwaf-limit-action">When Body Exceeds Inspection Limit</label>
+					<FilterableSelect
+						id="dwaf-limit-action"
+						disabled={!wafEnabled}
+						bind:value={wafBodyLimitAction}
+						options={BODY_LIMIT_ACTION_OPTIONS}
+					/>
+					<p class="field-hint">
+						Use <code class="font-mono">Skip</code> for media or encrypted upload sites so large files stream straight to the origin.
+					</p>
+				</div>
+
+				<div>
+					<label class="label" for="dwaf-bypass-prefixes">Bypass Body Inspection (Path Prefixes)</label>
+					<textarea
+						id="dwaf-bypass-prefixes"
+						class="textarea font-mono text-xs"
+						rows="3"
+						disabled={!wafEnabled}
+						placeholder={`/_matrix/media\n/_matrix/client/v1/media`}
+						bind:value={wafBodyBypassText}
+					></textarea>
+					<p class="field-hint">
+						One prefix per line. Header and URI rules still run; binary uploads stream directly to origin.
+					</p>
+				</div>
 			</div>
 		</div>
 	</div>
