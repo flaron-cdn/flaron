@@ -128,7 +128,7 @@ func (cf *CompiledFlare) Invoke(ctx context.Context, req *http.Request, invCtx *
 
 	// Inline teardown — re-instantiation from compiled module ensures
 	// memory zeroing between invocations (security requirement 1.4).
-	inst.mod.Close(execCtx)
+	_ = inst.mod.Close(execCtx)
 
 	return result, err
 }
@@ -358,8 +358,8 @@ func (cf *CompiledFlare) Close(ctx context.Context) {
 	}
 	close(cf.pool)
 	for inst := range cf.pool {
-		inst.mod.Close(ctx)
+		_ = inst.mod.Close(ctx)
 	}
-	cf.compiled.Close(ctx)
-	cf.wazRuntime.Close(ctx)
+	_ = cf.compiled.Close(ctx)
+	_ = cf.wazRuntime.Close(ctx)
 }

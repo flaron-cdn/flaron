@@ -646,7 +646,9 @@ func TestManager_Start_WaitsForLeaderThenIssues(t *testing.T) {
 	}
 
 	cancel()
-	<-done
+	if err := <-done; err != nil {
+		t.Fatalf("Start returned error: %v", err)
+	}
 }
 
 func TestManager_Start_LeaderAtStartup_IssuesImmediately(t *testing.T) {
@@ -673,7 +675,9 @@ func TestManager_Start_LeaderAtStartup_IssuesImmediately(t *testing.T) {
 	}
 
 	cancel()
-	<-done
+	if err := <-done; err != nil {
+		t.Fatalf("Start returned error: %v", err)
+	}
 }
 
 func TestManager_TriggerCheck_IssuesCertImmediately(t *testing.T) {
@@ -724,7 +728,9 @@ func TestManager_TriggerCheck_IssuesCertImmediately(t *testing.T) {
 	}
 
 	cancel()
-	<-done
+	if err := <-done; err != nil {
+		t.Fatalf("Start returned error: %v", err)
+	}
 }
 
 func mustIssueMgrTestBundle(t *testing.T, domain string) *certstore.CertBundle {
@@ -858,7 +864,9 @@ func TestStart_LeaderPushesAllCertsToPeers(t *testing.T) {
 	}
 
 	cancel()
-	<-done
+	if err := <-done; err != nil {
+		t.Fatalf("Start returned error: %v", err)
+	}
 
 	d.transport.mu.Lock()
 	calls := make([]pushCall, len(d.transport.pushCalls))

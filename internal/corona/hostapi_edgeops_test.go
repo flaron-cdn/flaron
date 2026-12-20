@@ -187,7 +187,7 @@ func TestEdgeOpsArgsUnmarshal(t *testing.T) {
 func TestRegisterHostAPI_WithEdgeOps(t *testing.T) {
 	ctx := context.Background()
 	r := wazero.NewRuntime(ctx)
-	defer r.Close(ctx)
+	defer func() { _ = r.Close(ctx) }()
 
 	snowflake, err := edgeops.NewSnowflakeGenerator(1)
 	if err != nil {
@@ -213,7 +213,7 @@ func TestRegisterHostAPI_WithEdgeOps(t *testing.T) {
 func TestRegisterHostAPI_ExportedFunctions(t *testing.T) {
 	ctx := context.Background()
 	r := wazero.NewRuntime(ctx)
-	defer r.Close(ctx)
+	defer func() { _ = r.Close(ctx) }()
 
 	cfg := HostAPIConfig{}
 	if err := RegisterHostAPI(ctx, r, cfg); err != nil {

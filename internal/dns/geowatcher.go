@@ -38,7 +38,7 @@ func NewGeoWatcher(dbPath string, reloader GeoReloader, logger *slog.Logger) (*G
 	base := filepath.Base(dbPath)
 
 	if err := w.Add(dir); err != nil {
-		w.Close()
+		_ = w.Close()
 		return nil, err
 	}
 

@@ -272,7 +272,7 @@ func TestDispatchEvent_FlareNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new runtime: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 
 	err = DispatchEvent(context.Background(), rt, "nonexistent", WSEvent{
 		Type: WSEventOpen,

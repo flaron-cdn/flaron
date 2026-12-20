@@ -221,7 +221,7 @@ func DispatchEvent(ctx context.Context, rt *Runtime, flareName string, event WSE
 	if err != nil {
 		return fmt.Errorf("corona: ws dispatch instantiate %q: %w", flareName, err)
 	}
-	defer inst.mod.Close(wazCtx)
+	defer func() { _ = inst.mod.Close(wazCtx) }()
 
 	exportName := "ws_" + string(event.Type)
 	fn := inst.mod.ExportedFunction(exportName)

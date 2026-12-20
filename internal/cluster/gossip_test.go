@@ -449,7 +449,7 @@ func TestGossip_DefaultBindAddr(t *testing.T) {
 		t.Skipf("default bind unavailable: %v", err)
 		return
 	}
-	defer g.Shutdown()
+	defer func() { _ = g.Shutdown() }()
 	if g.cfg.BindAddr == "" {
 		t.Error("expected BindAddr to be populated with the default")
 	}
@@ -481,7 +481,7 @@ func TestGossip_AdvertiseAddrOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewGossip: %v", err)
 	}
-	defer g.Shutdown()
+	defer func() { _ = g.Shutdown() }()
 }
 
 // TestSlogWriterAdapter_Levels exercises each prefix-to-level branch in

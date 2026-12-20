@@ -106,7 +106,7 @@ func (rt *Runtime) LoadModule(ctx context.Context, cfg *FlareConfig) error {
 
 	compiled, err := r.CompileModule(ctx, cfg.WasmBytes)
 	if err != nil {
-		r.Close(ctx)
+		_ = r.Close(ctx)
 		return fmt.Errorf("corona: compile module %q: %w", cfg.Name, err)
 	}
 

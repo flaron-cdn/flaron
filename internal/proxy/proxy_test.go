@@ -1050,6 +1050,6 @@ func parseHostPort(t *testing.T, rawURL string) (string, int32) {
 		t.Fatalf("failed to parse %q: %v", rawURL, err)
 	}
 	var port int
-	fmt.Sscanf(portStr, "%d", &port)
+	_, _ = fmt.Sscanf(portStr, "%d", &port)
 	return host, int32(port)
 }

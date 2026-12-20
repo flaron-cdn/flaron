@@ -454,7 +454,7 @@ func runJoin(logger *slog.Logger) error {
 			logger.Warn("join request failed", "peer", peer, "error", err)
 			continue
 		}
-		resp.Body.Close()
+		_ = resp.Body.Close()
 
 		if resp.StatusCode == http.StatusOK {
 			logger.Info("joined via peer", "peer", peer)

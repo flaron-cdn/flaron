@@ -450,7 +450,7 @@ func (n *Node) RaftTerm() uint64 {
 	stats := n.raft.Stats()
 	var term uint64
 	if v, ok := stats["term"]; ok {
-		fmt.Sscanf(v, "%d", &term)
+		_, _ = fmt.Sscanf(v, "%d", &term)
 	}
 	return term
 }

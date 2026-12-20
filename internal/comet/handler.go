@@ -647,7 +647,7 @@ func (m *Manager) fetchAndServeMiss(
 		m.writeErrorResponse(w, r, profile, res.Status, StatusMISS)
 		return
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 
 	statusLabel := StatusMISS
 	if res.FromPeer {
@@ -896,7 +896,7 @@ func (m *Manager) tryServeDiskHit(
 	if err != nil {
 		return false
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	now := m.now()
 	if !entry.ExpiresAt.IsZero() && now.After(entry.ExpiresAt) {

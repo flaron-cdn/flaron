@@ -274,7 +274,7 @@ func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 				return
 			}
 			// Non-A/AAAA apex queries fall through to step 5 so apex MX/TXT/NS/SOA/CAA/HTTPS work normally.
-		} else if !(resolvedOwner == "@" && (q.Qtype == dns.TypeNS || q.Qtype == dns.TypeSOA || q.Qtype == dns.TypeDNSKEY)) {
+		} else if resolvedOwner != "@" || (q.Qtype != dns.TypeNS && q.Qtype != dns.TypeSOA && q.Qtype != dns.TypeDNSKEY) {
 			h.resolveCNAMEChain(m, origQname, cnameRecs[0], q.Qtype, w, ecs)
 			isNX := m.Rcode == dns.RcodeNameError
 			isND := !isNX && len(m.Answer) == 0

@@ -49,7 +49,7 @@ func TestHostFunctions_DriveAllWithContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
-	defer mod.Close(ctx)
+	defer func() { _ = mod.Close(ctx) }()
 
 	fn := mod.ExportedFunction("drive_all_hosts")
 	if fn == nil {
@@ -76,7 +76,7 @@ func TestHostFunctions_DriveAllNilContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
-	defer mod.Close(ctx)
+	defer func() { _ = mod.Close(ctx) }()
 
 	fn := mod.ExportedFunction("drive_all_hosts")
 	if fn == nil {
@@ -107,7 +107,7 @@ func TestHostFunctions_DriveAllWriteFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
-	defer mod.Close(ctx)
+	defer func() { _ = mod.Close(ctx) }()
 
 	// Force guest allocator to the very end of memory so any non-zero write
 	// fails the bounds check (ptr + size > memSize).
@@ -152,7 +152,7 @@ func TestHostFunctions_DriveAllRateLimited(t *testing.T) {
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
-	defer mod.Close(ctx)
+	defer func() { _ = mod.Close(ctx) }()
 
 	fn := mod.ExportedFunction("drive_all_hosts")
 	if fn == nil {
@@ -196,7 +196,7 @@ func TestHostFunctions_DriveAllWithWSCallbacks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
-	defer mod.Close(ctx)
+	defer func() { _ = mod.Close(ctx) }()
 
 	fn := mod.ExportedFunction("drive_all_hosts")
 	if fn == nil {
@@ -231,7 +231,7 @@ func TestHostFunctions_DriveAllWSCallbacksError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
-	defer mod.Close(ctx)
+	defer func() { _ = mod.Close(ctx) }()
 
 	fn := mod.ExportedFunction("drive_all_hosts")
 	if _, err := fn.Call(ctx); err != nil {
@@ -254,7 +254,7 @@ func TestHostFunctions_BeamFetchLimitDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rt: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 	rt.SetHostAPIConfig(HostAPIConfig{
 		BeamClient: beam.NewClient(beam.Config{}),
 		NodeID:     "x",
@@ -283,7 +283,7 @@ func TestHostFunctions_BeamFetchLimitDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
-	defer mod.Close(ctx)
+	defer func() { _ = mod.Close(ctx) }()
 	if fn := mod.ExportedFunction("drive_all_hosts"); fn != nil {
 		_, _ = fn.Call(ctx)
 	}
@@ -303,7 +303,7 @@ func TestHostFunctions_WSSendOversize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
-	defer mod.Close(ctx)
+	defer func() { _ = mod.Close(ctx) }()
 
 	fn := mod.ExportedFunction("drive_ws_send_oversize")
 	if fn == nil {
@@ -329,7 +329,7 @@ func TestHostFunctions_DriveBadPtrs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
-	defer mod.Close(ctx)
+	defer func() { _ = mod.Close(ctx) }()
 
 	fn := mod.ExportedFunction("drive_bad_ptrs")
 	if fn == nil {
@@ -355,7 +355,7 @@ func TestHostFunctions_DriveUnknownAlgo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
-	defer mod.Close(ctx)
+	defer func() { _ = mod.Close(ctx) }()
 
 	fn := mod.ExportedFunction("drive_unknown_algo")
 	if fn == nil {
@@ -382,7 +382,7 @@ func TestHostFunctions_DriveAllMinimalRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
-	defer mod.Close(ctx)
+	defer func() { _ = mod.Close(ctx) }()
 
 	fn := mod.ExportedFunction("drive_all_hosts")
 	if fn == nil {
@@ -448,7 +448,7 @@ func TestWSHandler_FullRoundTrip(t *testing.T) {
 		t.Skipf("websocket dial against httptest with Host override is environment-dependent: %v", err)
 		return
 	}
-	defer conn.CloseNow()
+	defer func() { _ = conn.CloseNow() }()
 
 	if err := conn.Write(ctx, websocket.MessageText, []byte("ping")); err != nil {
 		t.Fatalf("write: %v", err)
@@ -520,7 +520,7 @@ func TestWSHandler_HostlessRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	defer conn.CloseNow()
+	defer func() { _ = conn.CloseNow() }()
 
 	// Read the unsolicited "open:<connID>" frame.
 	_, data, err := conn.Read(ctx)
@@ -597,7 +597,7 @@ func TestMiddleware_GlobalLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 	rt.SetHostAPIConfig(HostAPIConfig{NodeID: "x"})
 
 	// Saturate the semaphore.
@@ -692,7 +692,7 @@ func TestMiddleware_ModuleNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 
 	// Flare config exists in store, but no module is loaded in the runtime.
 	store := NewFlareStore()
@@ -743,7 +743,7 @@ func TestRuntime_LoadModule_BadWasm(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 
 	cfg := &FlareConfig{
 		Name:      "bad",
@@ -803,7 +803,7 @@ func TestIntegration_BeamFetchSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rt: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 
 	beamClient := newBeamClientForTestServer(origin)
 	rt.SetHostAPIConfig(HostAPIConfig{
@@ -835,7 +835,7 @@ func TestIntegration_BeamFetchSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
-	defer mod.Close(ctx)
+	defer func() { _ = mod.Close(ctx) }()
 
 	// Directly call beam_fetch with the test server's URL — drive_fetch isn't
 	// exported, so we use a tiny guest helper: write target URL to a known
@@ -913,14 +913,14 @@ func TestWSHandler_SessionLimit(t *testing.T) {
 	}
 	// Drain the open frame so the read loop is running.
 	_, _, _ = conn1.Read(ctx)
-	defer conn1.CloseNow()
+	defer func() { _ = conn1.CloseNow() }()
 
 	// Second dial should be rejected with TryAgainLater (status 1013).
 	conn2, _, err := websocket.Dial(ctx, wsURL, nil)
 	if err == nil {
 		// Some clients accept the upgrade but the server immediately closes.
 		// Read should fail next.
-		defer conn2.CloseNow()
+		defer func() { _ = conn2.CloseNow() }()
 		_, _, err = conn2.Read(ctx)
 	}
 	if err == nil {
@@ -935,7 +935,7 @@ func TestCompiledFlare_NoHandleRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rt: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 	rt.SetHostAPIConfig(HostAPIConfig{NodeID: "x"})
 
 	// Minimal valid wasm with no exports.
@@ -974,7 +974,7 @@ func TestWriteToGuest_EmptyData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
-	defer mod.Close(ctx)
+	defer func() { _ = mod.Close(ctx) }()
 
 	ptr, size, err := ic.writeToGuest(ctx, mod, nil)
 	if err != nil {
@@ -1212,7 +1212,7 @@ func TestInvoke_DurationDefaultAndCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rt: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 	rt.SetHostAPIConfig(HostAPIConfig{NodeID: "x"})
 
 	wasmBytes := loadTestFlare(t)
@@ -1254,7 +1254,7 @@ func TestInvoke_EnvLoop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rt: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 	rt.SetHostAPIConfig(HostAPIConfig{NodeID: "x"})
 
 	cfg := &FlareConfig{
@@ -1287,7 +1287,7 @@ func TestDispatchEvent_DurationDefaultAndCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rt: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 	rt.SetHostAPIConfig(HostAPIConfig{NodeID: "x"})
 
 	for _, tc := range []struct {
@@ -1327,7 +1327,7 @@ func TestDispatchEvent_GlobalLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rt: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 	rt.SetHostAPIConfig(HostAPIConfig{NodeID: "x"})
 
 	cfg := &FlareConfig{
@@ -1360,7 +1360,7 @@ func TestDispatchEvent_ConcurrencyLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rt: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 	rt.SetHostAPIConfig(HostAPIConfig{NodeID: "x"})
 
 	limits := DefaultResourceLimits()
@@ -1394,7 +1394,7 @@ func TestLoadModule_CacheDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rt: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 	rt.SetHostAPIConfig(HostAPIConfig{NodeID: "x"})
 
 	cfg := &FlareConfig{
@@ -1422,7 +1422,7 @@ func TestLoadModule_ConcurrencyDefaults(t *testing.T) {
 			if err != nil {
 				t.Fatalf("rt: %v", err)
 			}
-			defer rt.Close(context.Background())
+			defer func() { _ = rt.Close(context.Background()) }()
 			rt.SetHostAPIConfig(HostAPIConfig{NodeID: "x"})
 
 			limits := DefaultResourceLimits()

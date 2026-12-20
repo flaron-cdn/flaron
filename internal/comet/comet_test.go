@@ -494,7 +494,7 @@ func TestComet_WeightedEviction_AndConcurrentActiveReader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open active reader: %v", err)
 	}
-	defer activeFile.Close()
+	defer func() { _ = activeFile.Close() }()
 
 	// Shrink quota to 2048 bytes -> must evict /expired.bin (expired) AND /old-large-idle.bin
 	// (highest size*age*idle score), keeping /fresh-small-hot.bin (1024 bytes)!
@@ -632,7 +632,7 @@ func TestComet_PeerShieldPull_AndInternalEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET internal stats: %v", err)
 	}
-	defer respStats.Body.Close()
+	defer func() { _ = respStats.Body.Close() }()
 	var parsedStats Stats
 	if err := json.NewDecoder(respStats.Body).Decode(&parsedStats); err != nil {
 		t.Fatalf("decode internal stats: %v", err)
@@ -649,7 +649,7 @@ func TestComet_PeerShieldPull_AndInternalEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST internal purge: %v", err)
 	}
-	defer respPurge.Body.Close()
+	defer func() { _ = respPurge.Body.Close() }()
 	var purgeResp InternalPurgeResponse
 	if err := json.NewDecoder(respPurge.Body).Decode(&purgeResp); err != nil {
 		t.Fatalf("decode purge response: %v", err)

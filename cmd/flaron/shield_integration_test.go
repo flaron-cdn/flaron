@@ -474,7 +474,7 @@ func TestEdgeHTTP2ALPNAndStreamingServerConfig(t *testing.T) {
 	}
 	defer func() { _ = ln.Close() }()
 	go func() { _ = srv.Serve(ln) }()
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	client := &http.Client{
 		Transport: &http2.Transport{

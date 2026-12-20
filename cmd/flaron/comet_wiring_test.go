@@ -41,7 +41,7 @@ func TestCometPipelineWiring_SkipsRAMCacheAndServesFromDisk(t *testing.T) {
 	if err != nil {
 		t.Fatalf("comet.NewManager: %v", err)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	mgr.SetProfiles([]*pb.CometProfile{{
 		Name:         "media-cdn",

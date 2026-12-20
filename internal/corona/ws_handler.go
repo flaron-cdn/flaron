@@ -104,7 +104,7 @@ func (r *WSRouter) serveFlare(w http.ResponseWriter, req *http.Request, domain s
 	}
 	// Default to going-away on unexpected exit. Explicit close paths below
 	// override this with the right status code via Close().
-	defer conn.CloseNow()
+	defer func() { _ = conn.CloseNow() }()
 
 	connID := r.newConnID()
 

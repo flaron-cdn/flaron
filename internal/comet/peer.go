@@ -208,7 +208,7 @@ func (m *Manager) ServeInternalBlob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "store read error", http.StatusInternalServerError)
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	now := m.now()
 	if !entry.ExpiresAt.IsZero() && now.After(entry.ExpiresAt) {

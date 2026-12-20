@@ -1014,7 +1014,7 @@ func TestIntegration_MiddlewareNoMatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 
 	mw := NewMiddleware(rt, store, "edge-test", nil)
 	called := false

@@ -349,7 +349,7 @@ func TestRuntime_SetHostAPIConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 
 	cfg := HostAPIConfig{NodeID: "test-node"}
 	rt.SetHostAPIConfig(cfg)
@@ -368,7 +368,7 @@ func TestRuntime_NewWithCacheDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRuntime with cache: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 	if rt.cache == nil {
 		t.Error("cache should be initialised")
 	}

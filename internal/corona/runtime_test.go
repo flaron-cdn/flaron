@@ -11,7 +11,7 @@ func TestNewRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 
 	if rt.globalMaxExec != defaultGlobalMaxExec {
 		t.Errorf("globalMaxExec = %d, want %d", rt.globalMaxExec, defaultGlobalMaxExec)
@@ -23,7 +23,7 @@ func TestRuntime_GlobalSemaphore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 
 	if !rt.AcquireGlobal() {
 		t.Error("first acquire should succeed")
@@ -88,7 +88,7 @@ func TestRuntime_LoadUnloadModule(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)
 	}
-	defer rt.Close(context.Background())
+	defer func() { _ = rt.Close(context.Background()) }()
 
 	// Minimal valid Wasm module (empty module: magic + version + no sections)
 	wasmBytes := minimalWasmModule()
@@ -141,7 +141,7 @@ func TestRuntime_LoadAfterClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)
 	}
-	rt.Close(context.Background())
+	_ = rt.Close(context.Background())
 
 	err = rt.LoadModule(context.Background(), &FlareConfig{
 		Name:      "test",
