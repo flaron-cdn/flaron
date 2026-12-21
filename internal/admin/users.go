@@ -18,6 +18,7 @@ type MeResponse struct {
 	Username       string   `json:"username"`
 	Role           string   `json:"role"`
 	IsAdmin        bool     `json:"is_admin"`
+	CanManage      bool     `json:"can_manage"`
 	AllowedDomains []string `json:"allowed_domains"`
 	Scopes         []string `json:"scopes,omitempty"`
 	KeyID          string   `json:"key_id,omitempty"`
@@ -84,6 +85,7 @@ func (h *Handler) handleGetMe(w http.ResponseWriter, r *http.Request) {
 		Username:       info.Username,
 		Role:           info.Role.String(),
 		IsAdmin:        info.IsAdmin(),
+		CanManage:      info.CanManage(),
 		AllowedDomains: nonNilStrings(info.AllowedDomains),
 		Scopes:         scopes,
 		KeyID:          info.KeyID,

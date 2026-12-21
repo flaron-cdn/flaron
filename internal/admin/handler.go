@@ -275,15 +275,15 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/dns/zones/{zone}", h.requireAuth(h.handleGetZone))
 	mux.HandleFunc("PATCH /api/v1/dns/zones/{zone}", h.requireAuth(h.handlePatchZone))
 	mux.HandleFunc("DELETE /api/v1/dns/zones/{zone}", h.requireAuth(h.requireAdmin(h.handleDeleteZone)))
-	mux.HandleFunc("POST /api/v1/dns/zones/{zone}/sync", h.requireAuth(h.requireAdmin(h.handleSyncZone)))
+	mux.HandleFunc("POST /api/v1/dns/zones/{zone}/sync", h.requireAuth(h.requireManage(h.handleSyncZone)))
 	mux.HandleFunc("GET /api/v1/dns/zones/{zone}/records", h.requireAuth(h.handleListRecords))
 	mux.HandleFunc("POST /api/v1/dns/zones/{zone}/records", h.requireAuth(h.handleCreateRecord))
 	mux.HandleFunc("PUT /api/v1/dns/zones/{zone}/records/{name}/{type}", h.requireAuth(h.handleUpdateRecord))
 	mux.HandleFunc("DELETE /api/v1/dns/zones/{zone}/records/{name}/{type}", h.requireAuth(h.handleDeleteRecord))
 
 	mux.HandleFunc("GET /api/v1/dns/zones/{zone}/dnssec", h.requireAuth(h.handleGetZoneDNSSEC))
-	mux.HandleFunc("PUT /api/v1/dns/zones/{zone}/dnssec", h.requireAuth(h.requireAdmin(h.handleUpdateZoneDNSSEC)))
-	mux.HandleFunc("POST /api/v1/dns/zones/{zone}/dnssec/rollover", h.requireAuth(h.requireAdmin(h.handleRolloverZoneDNSSEC)))
+	mux.HandleFunc("PUT /api/v1/dns/zones/{zone}/dnssec", h.requireAuth(h.requireManage(h.handleUpdateZoneDNSSEC)))
+	mux.HandleFunc("POST /api/v1/dns/zones/{zone}/dnssec/rollover", h.requireAuth(h.requireManage(h.handleRolloverZoneDNSSEC)))
 
 	mux.HandleFunc("GET /api/v1/dns/zones/{zone}/tokens", h.requireAuth(h.handleListDNSTokens))
 	mux.HandleFunc("POST /api/v1/dns/zones/{zone}/tokens", h.requireAuth(h.handleCreateDNSToken))
@@ -291,13 +291,13 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/dns/zones/{zone}/tokens/{id}", h.requireAuth(h.handleDeleteDNSToken))
 
 	mux.HandleFunc("GET /api/v1/dns/pools", h.requireAuth(h.handleListDNSPools))
-	mux.HandleFunc("POST /api/v1/dns/pools", h.requireAuth(h.requireAdmin(h.handleCreateDNSPool)))
+	mux.HandleFunc("POST /api/v1/dns/pools", h.requireAuth(h.requireManage(h.handleCreateDNSPool)))
 	mux.HandleFunc("GET /api/v1/dns/pools/{name}", h.requireAuth(h.handleGetDNSPool))
-	mux.HandleFunc("PUT /api/v1/dns/pools/{name}", h.requireAuth(h.requireAdmin(h.handleUpdateDNSPool)))
-	mux.HandleFunc("DELETE /api/v1/dns/pools/{name}", h.requireAuth(h.requireAdmin(h.handleDeleteDNSPool)))
+	mux.HandleFunc("PUT /api/v1/dns/pools/{name}", h.requireAuth(h.requireManage(h.handleUpdateDNSPool)))
+	mux.HandleFunc("DELETE /api/v1/dns/pools/{name}", h.requireAuth(h.requireManage(h.handleDeleteDNSPool)))
 	mux.HandleFunc("GET /api/v1/dns/pools/{name}/health", h.requireAuth(h.handleGetDNSPoolHealth))
 
-	mux.HandleFunc("GET /api/v1/dns/rrl/stats", h.requireAuth(h.requireAdmin(h.handleDNSRRLStats)))
+	mux.HandleFunc("GET /api/v1/dns/rrl/stats", h.requireAuth(h.requireManage(h.handleDNSRRLStats)))
 
 	// Public Scoped Token DDNS & ACME DNS-01 Endpoints (token-auth + rate-limited)
 	mux.HandleFunc("GET /api/v1/ddns/update", h.handleDDNSUpdate)
@@ -307,17 +307,17 @@ func (h *Handler) Routes() http.Handler {
 
 	// Origins
 	mux.HandleFunc("GET /api/v1/origins", h.requireAuth(h.handleListOrigins))
-	mux.HandleFunc("POST /api/v1/origins", h.requireAuth(h.requireAdmin(h.handleCreateOrigin)))
+	mux.HandleFunc("POST /api/v1/origins", h.requireAuth(h.requireManage(h.handleCreateOrigin)))
 	mux.HandleFunc("GET /api/v1/origins/{name}", h.requireAuth(h.handleGetOrigin))
-	mux.HandleFunc("PUT /api/v1/origins/{name}", h.requireAuth(h.requireAdmin(h.handleUpdateOrigin)))
-	mux.HandleFunc("DELETE /api/v1/origins/{name}", h.requireAuth(h.requireAdmin(h.handleDeleteOrigin)))
+	mux.HandleFunc("PUT /api/v1/origins/{name}", h.requireAuth(h.requireManage(h.handleUpdateOrigin)))
+	mux.HandleFunc("DELETE /api/v1/origins/{name}", h.requireAuth(h.requireManage(h.handleDeleteOrigin)))
 
 	// Nameserver groups
 	mux.HandleFunc("GET /api/v1/nameservers", h.requireAuth(h.handleListNameserverGroups))
-	mux.HandleFunc("POST /api/v1/nameservers", h.requireAuth(h.requireAdmin(h.handleCreateNameserverGroup)))
+	mux.HandleFunc("POST /api/v1/nameservers", h.requireAuth(h.requireManage(h.handleCreateNameserverGroup)))
 	mux.HandleFunc("GET /api/v1/nameservers/{name}", h.requireAuth(h.handleGetNameserverGroup))
-	mux.HandleFunc("PUT /api/v1/nameservers/{name}", h.requireAuth(h.requireAdmin(h.handleUpdateNameserverGroup)))
-	mux.HandleFunc("DELETE /api/v1/nameservers/{name}", h.requireAuth(h.requireAdmin(h.handleDeleteNameserverGroup)))
+	mux.HandleFunc("PUT /api/v1/nameservers/{name}", h.requireAuth(h.requireManage(h.handleUpdateNameserverGroup)))
+	mux.HandleFunc("DELETE /api/v1/nameservers/{name}", h.requireAuth(h.requireManage(h.handleDeleteNameserverGroup)))
 
 	// Proxy Domains & Bulk
 	mux.HandleFunc("GET /api/v1/domains", h.requireAuth(h.handleListDomains))
@@ -343,13 +343,13 @@ func (h *Handler) Routes() http.Handler {
 
 	// TLS Certificates, Renewal Locks & Trusted Origin CAs
 	mux.HandleFunc("GET /api/v1/certs", h.requireAuth(h.handleListCerts))
-	mux.HandleFunc("POST /api/v1/certs", h.requireAuth(h.requireAdmin(h.handleUploadCert)))
-	mux.HandleFunc("GET /api/v1/certs/locks", h.requireAuth(h.requireAdmin(h.handleListCertLocks)))
-	mux.HandleFunc("POST /api/v1/certs/bulk-renew", h.requireAuth(h.requireAdmin(h.handleBulkRenewCerts)))
+	mux.HandleFunc("POST /api/v1/certs", h.requireAuth(h.requireManage(h.handleUploadCert)))
+	mux.HandleFunc("GET /api/v1/certs/locks", h.requireAuth(h.requireManage(h.handleListCertLocks)))
+	mux.HandleFunc("POST /api/v1/certs/bulk-renew", h.requireAuth(h.requireManage(h.handleBulkRenewCerts)))
 	mux.HandleFunc("GET /api/v1/certs/{domain}", h.requireAuth(h.handleGetCert))
-	mux.HandleFunc("DELETE /api/v1/certs/{domain}", h.requireAuth(h.requireAdmin(h.handleDeleteCert)))
-	mux.HandleFunc("POST /api/v1/certs/{domain}/renew", h.requireAuth(h.requireAdmin(h.handleRenewCert)))
-	mux.HandleFunc("DELETE /api/v1/certs/{domain}/lock", h.requireAuth(h.requireAdmin(h.handleReleaseCertLock)))
+	mux.HandleFunc("DELETE /api/v1/certs/{domain}", h.requireAuth(h.requireManage(h.handleDeleteCert)))
+	mux.HandleFunc("POST /api/v1/certs/{domain}/renew", h.requireAuth(h.requireManage(h.handleRenewCert)))
+	mux.HandleFunc("DELETE /api/v1/certs/{domain}/lock", h.requireAuth(h.requireManage(h.handleReleaseCertLock)))
 
 	mux.HandleFunc("GET /api/v1/origin-cas", h.requireAuth(h.requireAdmin(h.handleListOriginCAs)))
 	mux.HandleFunc("POST /api/v1/origin-cas", h.requireAuth(h.requireAdmin(h.handleCreateOriginCA)))
@@ -359,12 +359,12 @@ func (h *Handler) Routes() http.Handler {
 
 	// Comet Pull-Through Media Cache
 	mux.HandleFunc("GET /api/v1/comet/profiles", h.requireAuth(h.handleListCometProfiles))
-	mux.HandleFunc("POST /api/v1/comet/profiles", h.requireAuth(h.requireAdmin(h.handleCreateCometProfile)))
+	mux.HandleFunc("POST /api/v1/comet/profiles", h.requireAuth(h.requireManage(h.handleCreateCometProfile)))
 	mux.HandleFunc("GET /api/v1/comet/profiles/{name}", h.requireAuth(h.handleGetCometProfile))
-	mux.HandleFunc("PUT /api/v1/comet/profiles/{name}", h.requireAuth(h.requireAdmin(h.handleUpdateCometProfile)))
-	mux.HandleFunc("DELETE /api/v1/comet/profiles/{name}", h.requireAuth(h.requireAdmin(h.handleDeleteCometProfile)))
-	mux.HandleFunc("GET /api/v1/comet/stats", h.requireAuth(h.requireAdmin(h.handleCometStats)))
-	mux.HandleFunc("POST /api/v1/comet/purge", h.requireAuth(h.requireAdmin(h.handleCometPurge)))
+	mux.HandleFunc("PUT /api/v1/comet/profiles/{name}", h.requireAuth(h.requireManage(h.handleUpdateCometProfile)))
+	mux.HandleFunc("DELETE /api/v1/comet/profiles/{name}", h.requireAuth(h.requireManage(h.handleDeleteCometProfile)))
+	mux.HandleFunc("GET /api/v1/comet/stats", h.requireAuth(h.requireManage(h.handleCometStats)))
+	mux.HandleFunc("POST /api/v1/comet/purge", h.requireAuth(h.requireManage(h.handleCometPurge)))
 
 	// Cluster, Nodes, Drain & Peer Allowlist
 	mux.HandleFunc("GET /api/v1/cluster/status", h.requireAuth(h.handleClusterStatus))
@@ -399,19 +399,19 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("PUT /api/v1/georouting", h.requireAuth(h.requireAdmin(h.handleUpdateGeoRouting)))
 
 	mux.HandleFunc("GET /api/v1/sovereignty/groups", h.requireAuth(h.handleListSovereigntyGroups))
-	mux.HandleFunc("POST /api/v1/sovereignty/groups", h.requireAuth(h.requireAdmin(h.handleCreateSovereigntyGroup)))
+	mux.HandleFunc("POST /api/v1/sovereignty/groups", h.requireAuth(h.requireManage(h.handleCreateSovereigntyGroup)))
 	mux.HandleFunc("GET /api/v1/sovereignty/groups/{id}", h.requireAuth(h.handleGetSovereigntyGroup))
-	mux.HandleFunc("PUT /api/v1/sovereignty/groups/{id}", h.requireAuth(h.requireAdmin(h.handleUpdateSovereigntyGroup)))
-	mux.HandleFunc("DELETE /api/v1/sovereignty/groups/{id}", h.requireAuth(h.requireAdmin(h.handleDeleteSovereigntyGroup)))
+	mux.HandleFunc("PUT /api/v1/sovereignty/groups/{id}", h.requireAuth(h.requireManage(h.handleUpdateSovereigntyGroup)))
+	mux.HandleFunc("DELETE /api/v1/sovereignty/groups/{id}", h.requireAuth(h.requireManage(h.handleDeleteSovereigntyGroup)))
 	mux.HandleFunc("POST /api/v1/sovereignty/preview", h.requireAuth(h.handlePreviewSovereignty))
 
 	// Tor v3 Onion Services & Exit-Node Fleet Status
 	mux.HandleFunc("GET /api/v1/tor/services", h.requireAuth(h.handleListTorServices))
-	mux.HandleFunc("POST /api/v1/tor/services", h.requireAuth(h.requireAdmin(h.handleCreateTorService)))
+	mux.HandleFunc("POST /api/v1/tor/services", h.requireAuth(h.requireManage(h.handleCreateTorService)))
 	mux.HandleFunc("GET /api/v1/tor/services/{id}", h.requireAuth(h.handleGetTorService))
-	mux.HandleFunc("PUT /api/v1/tor/services/{id}", h.requireAuth(h.requireAdmin(h.handleUpdateTorService)))
-	mux.HandleFunc("DELETE /api/v1/tor/services/{id}", h.requireAuth(h.requireAdmin(h.handleDeleteTorService)))
-	mux.HandleFunc("GET /api/v1/tor/status", h.requireAuth(h.requireAdmin(h.handleTorStatus)))
+	mux.HandleFunc("PUT /api/v1/tor/services/{id}", h.requireAuth(h.requireManage(h.handleUpdateTorService)))
+	mux.HandleFunc("DELETE /api/v1/tor/services/{id}", h.requireAuth(h.requireManage(h.handleDeleteTorService)))
+	mux.HandleFunc("GET /api/v1/tor/status", h.requireAuth(h.requireManage(h.handleTorStatus)))
 
 	// Analytics, Reports, Security Telemetry, Dynamic Mitigations & Audit
 	mux.HandleFunc("GET /api/v1/analytics", h.requireAuth(h.handleAnalytics))
@@ -419,9 +419,9 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/analytics/export", h.requireAuth(h.handleAnalyticsExport))
 	mux.HandleFunc("GET /api/v1/security/summary", h.requireAuth(h.handleSecuritySummary))
 	mux.HandleFunc("GET /api/v1/security/events", h.requireAuth(h.handleSecurityEvents))
-	mux.HandleFunc("GET /api/v1/security/mitigations", h.requireAuth(h.requireAdmin(h.handleListMitigations)))
-	mux.HandleFunc("POST /api/v1/security/mitigations", h.requireAuth(h.requireAdmin(h.handleCreateMitigation)))
-	mux.HandleFunc("DELETE /api/v1/security/mitigations/{id}", h.requireAuth(h.requireAdmin(h.handleDeleteMitigation)))
+	mux.HandleFunc("GET /api/v1/security/mitigations", h.requireAuth(h.requireManage(h.handleListMitigations)))
+	mux.HandleFunc("POST /api/v1/security/mitigations", h.requireAuth(h.requireManage(h.handleCreateMitigation)))
+	mux.HandleFunc("DELETE /api/v1/security/mitigations/{id}", h.requireAuth(h.requireManage(h.handleDeleteMitigation)))
 	mux.HandleFunc("GET /api/v1/audit", h.requireAuth(h.requireAdmin(h.handleListAudit)))
 
 	// Aurora Rules & Maps
@@ -463,28 +463,28 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/domains/{domain}/plasma/keys/{key}", h.requireAuth(h.requireAdmin(h.handleDeletePlasmaKey)))
 
 	// Halo Gateway Auth & AAA (Realms, Users, Invites, Tokens, Email Providers, Templates, Keys, Audit)
-	mux.HandleFunc("GET /api/v1/domains/{domain}/halo", h.requireAuth(h.requireAdmin(h.handleGetHaloConfig)))
-	mux.HandleFunc("PUT /api/v1/domains/{domain}/halo", h.requireAuth(h.requireAdmin(h.handleUpdateHaloConfig)))
-	mux.HandleFunc("POST /api/v1/domains/{domain}/halo/users", h.requireAuth(h.requireAdmin(h.handleCreateHaloUser)))
-	mux.HandleFunc("DELETE /api/v1/domains/{domain}/halo/users/{username}", h.requireAuth(h.requireAdmin(h.handleDeleteHaloUser)))
-	mux.HandleFunc("PUT /api/v1/domains/{domain}/halo/users/{username}/password", h.requireAuth(h.requireAdmin(h.handleUpdateHaloUserPassword)))
+	mux.HandleFunc("GET /api/v1/domains/{domain}/halo", h.requireAuth(h.requireManage(h.handleGetHaloConfig)))
+	mux.HandleFunc("PUT /api/v1/domains/{domain}/halo", h.requireAuth(h.requireManage(h.handleUpdateHaloConfig)))
+	mux.HandleFunc("POST /api/v1/domains/{domain}/halo/users", h.requireAuth(h.requireManage(h.handleCreateHaloUser)))
+	mux.HandleFunc("DELETE /api/v1/domains/{domain}/halo/users/{username}", h.requireAuth(h.requireManage(h.handleDeleteHaloUser)))
+	mux.HandleFunc("PUT /api/v1/domains/{domain}/halo/users/{username}/password", h.requireAuth(h.requireManage(h.handleUpdateHaloUserPassword)))
 
-	mux.HandleFunc("GET /api/v1/halo/realms", h.requireAuth(h.requireAdmin(h.handleListHaloRealms)))
+	mux.HandleFunc("GET /api/v1/halo/realms", h.requireAuth(h.requireManage(h.handleListHaloRealms)))
 	mux.HandleFunc("POST /api/v1/halo/realms", h.requireAuth(h.requireAdmin(h.handleCreateHaloRealm)))
-	mux.HandleFunc("GET /api/v1/halo/realms/{id}", h.requireAuth(h.requireAdmin(h.handleGetHaloRealm)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}", h.requireAuth(h.requireManage(h.handleGetHaloRealm)))
 	mux.HandleFunc("PUT /api/v1/halo/realms/{id}", h.requireAuth(h.requireAdmin(h.handleUpdateHaloRealm)))
 	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}", h.requireAuth(h.requireAdmin(h.handleDeleteHaloRealm)))
 	mux.HandleFunc("POST /api/v1/halo/realms/{id}/keys/rotate", h.requireAuth(h.requireAdmin(h.handleRotateHaloRealmKey)))
-	mux.HandleFunc("GET /api/v1/halo/realms/{id}/jwks", h.requireAuth(h.requireAdmin(h.handleGetHaloRealmJWKS)))
-	mux.HandleFunc("POST /api/v1/halo/realms/{id}/templates/preview", h.requireAuth(h.requireAdmin(h.handlePreviewHaloTemplates)))
-	mux.HandleFunc("GET /api/v1/halo/realms/{id}/users", h.requireAuth(h.requireAdmin(h.handleListHaloRealmUsers)))
-	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users", h.requireAuth(h.requireAdmin(h.handleCreateHaloRealmUser)))
-	mux.HandleFunc("PUT /api/v1/halo/realms/{id}/users/{userId}", h.requireAuth(h.requireAdmin(h.handleUpdateHaloRealmUser)))
-	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}/users/{userId}", h.requireAuth(h.requireAdmin(h.handleDeleteHaloRealmUser)))
-	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users/{userId}/revoke", h.requireAuth(h.requireAdmin(h.handleRevokeHaloRealmUserSessions)))
-	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users/{userId}/reset-mfa", h.requireAuth(h.requireAdmin(h.handleResetHaloRealmUserMFA)))
-	mux.HandleFunc("GET /api/v1/halo/realms/{id}/tokens", h.requireAuth(h.requireAdmin(h.handleListHaloRealmTokens)))
-	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}/tokens/{tokenHash}", h.requireAuth(h.requireAdmin(h.handleDeleteHaloRealmToken)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}/jwks", h.requireAuth(h.requireManage(h.handleGetHaloRealmJWKS)))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/templates/preview", h.requireAuth(h.requireManage(h.handlePreviewHaloTemplates)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}/users", h.requireAuth(h.requireManage(h.handleListHaloRealmUsers)))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users", h.requireAuth(h.requireManage(h.handleCreateHaloRealmUser)))
+	mux.HandleFunc("PUT /api/v1/halo/realms/{id}/users/{userId}", h.requireAuth(h.requireManage(h.handleUpdateHaloRealmUser)))
+	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}/users/{userId}", h.requireAuth(h.requireManage(h.handleDeleteHaloRealmUser)))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users/{userId}/revoke", h.requireAuth(h.requireManage(h.handleRevokeHaloRealmUserSessions)))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users/{userId}/reset-mfa", h.requireAuth(h.requireManage(h.handleResetHaloRealmUserMFA)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}/tokens", h.requireAuth(h.requireManage(h.handleListHaloRealmTokens)))
+	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}/tokens/{tokenHash}", h.requireAuth(h.requireManage(h.handleDeleteHaloRealmToken)))
 
 	mux.HandleFunc("GET /api/v1/halo/email-providers", h.requireAuth(h.requireAdmin(h.handleListHaloEmailProviders)))
 	mux.HandleFunc("POST /api/v1/halo/email-providers", h.requireAuth(h.requireAdmin(h.handleCreateHaloEmailProvider)))
@@ -495,38 +495,38 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/halo/audit", h.requireAuth(h.requireAdmin(h.handleListHaloAudit)))
 
 	// Shield Bot Protection, Theme Preview, Form-Gate & Privacy Pass Issuer
-	mux.HandleFunc("GET /api/v1/domains/{domain}/shield", h.requireAuth(h.requireAdmin(h.handleGetShieldConfig)))
-	mux.HandleFunc("PUT /api/v1/domains/{domain}/shield", h.requireAuth(h.requireAdmin(h.handleUpdateShieldConfig)))
-	mux.HandleFunc("DELETE /api/v1/domains/{domain}/shield", h.requireAuth(h.requireAdmin(h.handleDeleteShieldConfig)))
-	mux.HandleFunc("GET /api/v1/domains/{domain}/shield/assets/{name}", h.requireAuth(h.requireAdmin(h.handleGetShieldAsset)))
-	mux.HandleFunc("PUT /api/v1/domains/{domain}/shield/assets/{name}", h.requireAuth(h.requireAdmin(h.handleUploadShieldAsset)))
-	mux.HandleFunc("DELETE /api/v1/domains/{domain}/shield/assets/{name}", h.requireAuth(h.requireAdmin(h.handleDeleteShieldAsset)))
-	mux.HandleFunc("POST /api/v1/domains/{domain}/shield/preview", h.requireAuth(h.requireAdmin(h.handlePreviewShield)))
-	mux.HandleFunc("POST /api/v1/domains/{domain}/shield/under-attack", h.requireAuth(h.requireAdmin(h.handleToggleShieldUnderAttack)))
-	mux.HandleFunc("POST /api/v1/domains/{domain}/shield/rotate-gate-secret", h.requireAuth(h.requireAdmin(h.handleRotateShieldGateSecret)))
+	mux.HandleFunc("GET /api/v1/domains/{domain}/shield", h.requireAuth(h.requireManage(h.handleGetShieldConfig)))
+	mux.HandleFunc("PUT /api/v1/domains/{domain}/shield", h.requireAuth(h.requireManage(h.handleUpdateShieldConfig)))
+	mux.HandleFunc("DELETE /api/v1/domains/{domain}/shield", h.requireAuth(h.requireManage(h.handleDeleteShieldConfig)))
+	mux.HandleFunc("GET /api/v1/domains/{domain}/shield/assets/{name}", h.requireAuth(h.requireManage(h.handleGetShieldAsset)))
+	mux.HandleFunc("PUT /api/v1/domains/{domain}/shield/assets/{name}", h.requireAuth(h.requireManage(h.handleUploadShieldAsset)))
+	mux.HandleFunc("DELETE /api/v1/domains/{domain}/shield/assets/{name}", h.requireAuth(h.requireManage(h.handleDeleteShieldAsset)))
+	mux.HandleFunc("POST /api/v1/domains/{domain}/shield/preview", h.requireAuth(h.requireManage(h.handlePreviewShield)))
+	mux.HandleFunc("POST /api/v1/domains/{domain}/shield/under-attack", h.requireAuth(h.requireManage(h.handleToggleShieldUnderAttack)))
+	mux.HandleFunc("POST /api/v1/domains/{domain}/shield/rotate-gate-secret", h.requireAuth(h.requireManage(h.handleRotateShieldGateSecret)))
 	mux.HandleFunc("GET /api/v1/shield/privacypass", h.requireAuth(h.requireAdmin(h.handleGetShieldPrivacyPassIssuer)))
 	mux.HandleFunc("POST /api/v1/shield/privacypass/rotate", h.requireAuth(h.requireAdmin(h.handleRotateShieldPrivacyPassIssuer)))
 
 	// Cache Policy & Cluster Purge
-	mux.HandleFunc("GET /api/v1/domains/{domain}/cache-policy", h.requireAuth(h.requireAdmin(h.handleGetCachePolicy)))
-	mux.HandleFunc("PUT /api/v1/domains/{domain}/cache-policy", h.requireAuth(h.requireAdmin(h.handleUpdateCachePolicy)))
-	mux.HandleFunc("DELETE /api/v1/domains/{domain}/cache-policy", h.requireAuth(h.requireAdmin(h.handleDeleteCachePolicy)))
-	mux.HandleFunc("POST /api/v1/domains/{domain}/cache/purge", h.requireAuth(h.requireAdmin(h.handlePurgeDomainCache)))
+	mux.HandleFunc("GET /api/v1/domains/{domain}/cache-policy", h.requireAuth(h.requireManage(h.handleGetCachePolicy)))
+	mux.HandleFunc("PUT /api/v1/domains/{domain}/cache-policy", h.requireAuth(h.requireManage(h.handleUpdateCachePolicy)))
+	mux.HandleFunc("DELETE /api/v1/domains/{domain}/cache-policy", h.requireAuth(h.requireManage(h.handleDeleteCachePolicy)))
+	mux.HandleFunc("POST /api/v1/domains/{domain}/cache/purge", h.requireAuth(h.requireManage(h.handlePurgeDomainCache)))
 
 	// Nebula Static Sites (mount both canonical CLI/test paths and SPA aliases)
 	mux.HandleFunc("GET /api/v1/nebula/sites", h.requireAuth(h.handleListNebulaSites))
 	mux.HandleFunc("POST /api/v1/sites/{site_id}/deployments", h.requireDeployAuth(h.handleCreateDeployment))
 	mux.HandleFunc("POST /api/v1/sites/{site_id}/nebula/deploy", h.requireDeployAuth(h.handleCreateDeployment))
-	mux.HandleFunc("GET /api/v1/sites/{site_id}/nebula", h.requireAuth(h.requireAdmin(h.handleGetNebulaStatus)))
-	mux.HandleFunc("GET /api/v1/sites/{site_id}/nebula/status", h.requireAuth(h.requireAdmin(h.handleGetNebulaStatus)))
-	mux.HandleFunc("GET /api/v1/sites/{site_id}/nebula/deployments/{deploy_id}", h.requireAuth(h.requireAdmin(h.handleGetDeployment)))
-	mux.HandleFunc("DELETE /api/v1/sites/{site_id}/nebula/deployment", h.requireAuth(h.requireAdmin(h.handleDeleteNebulaDeployment)))
-	mux.HandleFunc("GET /api/v1/sites/{site_id}/nebula/stats/hits", h.requireAuth(h.requireAdmin(h.handleGetNebulaHitStats)))
-	mux.HandleFunc("GET /api/v1/sites/{site_id}/nebula/hits", h.requireAuth(h.requireAdmin(h.handleGetNebulaHitStats)))
-	mux.HandleFunc("PUT /api/v1/sites/{site_id}/nebula/config", h.requireAuth(h.requireAdmin(h.handleUpdateNebulaConfig)))
-	mux.HandleFunc("POST /api/v1/sites/{site_id}/nebula/purge", h.requireAuth(h.requireAdmin(h.handleNebulaPurge)))
-	mux.HandleFunc("GET /api/v1/sites/{site_id}/nebula/retention", h.requireAuth(h.requireAdmin(h.handleGetNebulaRetention)))
-	mux.HandleFunc("POST /api/v1/sites/{site_id}/nebula/retention/gc", h.requireAuth(h.requireAdmin(h.handleTriggerNebulaRetentionGC)))
+	mux.HandleFunc("GET /api/v1/sites/{site_id}/nebula", h.requireAuth(h.requireManage(h.handleGetNebulaStatus)))
+	mux.HandleFunc("GET /api/v1/sites/{site_id}/nebula/status", h.requireAuth(h.requireManage(h.handleGetNebulaStatus)))
+	mux.HandleFunc("GET /api/v1/sites/{site_id}/nebula/deployments/{deploy_id}", h.requireAuth(h.requireManage(h.handleGetDeployment)))
+	mux.HandleFunc("DELETE /api/v1/sites/{site_id}/nebula/deployment", h.requireAuth(h.requireManage(h.handleDeleteNebulaDeployment)))
+	mux.HandleFunc("GET /api/v1/sites/{site_id}/nebula/stats/hits", h.requireAuth(h.requireManage(h.handleGetNebulaHitStats)))
+	mux.HandleFunc("GET /api/v1/sites/{site_id}/nebula/hits", h.requireAuth(h.requireManage(h.handleGetNebulaHitStats)))
+	mux.HandleFunc("PUT /api/v1/sites/{site_id}/nebula/config", h.requireAuth(h.requireManage(h.handleUpdateNebulaConfig)))
+	mux.HandleFunc("POST /api/v1/sites/{site_id}/nebula/purge", h.requireAuth(h.requireManage(h.handleNebulaPurge)))
+	mux.HandleFunc("GET /api/v1/sites/{site_id}/nebula/retention", h.requireAuth(h.requireManage(h.handleGetNebulaRetention)))
+	mux.HandleFunc("POST /api/v1/sites/{site_id}/nebula/retention/gc", h.requireAuth(h.requireManage(h.handleTriggerNebulaRetentionGC)))
 
 	// Quasar Object Storage (Objects are Read + Delete only)
 	if h.quasarControl != nil {
@@ -618,6 +618,17 @@ func (h *Handler) requireDeployAuth(next http.HandlerFunc) http.HandlerFunc {
 					return
 				}
 			}
+		}
+		next(w, r)
+	}
+}
+
+func (h *Handler) requireManage(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		info, _ := GetAuthInfoFromRequest(r)
+		if !info.CanManage() {
+			writeError(w, http.StatusForbidden, "manage or admin scope required")
+			return
 		}
 		next(w, r)
 	}

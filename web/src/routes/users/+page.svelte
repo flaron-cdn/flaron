@@ -60,6 +60,7 @@
 	const ALL_SCOPES = [
 		{ id: 'read', label: 'read — Read-only API access' },
 		{ id: 'write', label: 'write — Update sites, DNS, and edge rules' },
+		{ id: 'manage', label: 'manage — Manage origins, certs, Shield, cache, Nebula, DNS ops, and Halo users' },
 		{ id: 'admin', label: 'admin — Full cluster & user administration' },
 		{ id: 'deploy_sites', label: 'deploy_sites — Upload Nebula static site bundles' }
 	];

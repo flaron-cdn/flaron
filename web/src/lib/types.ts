@@ -146,6 +146,7 @@ export interface AuthMe {
 	username: string;
 	role: 'admin' | 'operator' | string;
 	is_admin: boolean;
+	can_manage?: boolean;
 	allowed_domains: string[];
 	scopes?: string[];
 	key_id?: string;

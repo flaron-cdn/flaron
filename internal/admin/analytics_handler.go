@@ -215,7 +215,7 @@ func (h *Handler) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !info.IsAdmin() && domain == "" {
+	if !info.CanManage() && domain == "" {
 		buckets = filterBucketsByDomains(buckets, info.AllowedDomains)
 	}
 
@@ -247,7 +247,7 @@ func (h *Handler) queryAnalyticsReport(r *http.Request) (analytics.Report, []ana
 
 	// Non-admin operators querying without an explicit domain only receive metrics
 	// scoped to their AllowedDomains (never fleet-wide totals or other tenants' data).
-	if !info.IsAdmin() && domain == "" {
+	if !info.CanManage() && domain == "" {
 		var (
 			buckets  []analytics.Bucket
 			peerErrs []analytics.PeerError
@@ -541,7 +541,7 @@ func (h *Handler) handleSecuritySummary(w http.ResponseWriter, r *http.Request) 
 	domain := strings.TrimSpace(r.URL.Query().Get("domain"))
 
 	info, _ := GetAuthInfoFromRequest(r)
-	if !info.IsAdmin() {
+	if !info.CanManage() {
 		if domain == "" {
 			writeError(w, http.StatusForbidden, "admin role or explicit permitted domain required")
 			return
@@ -660,7 +660,7 @@ func (h *Handler) handleSecurityEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !info.IsAdmin() && domain == "" {
+	if !info.CanManage() && domain == "" {
 		filtered := make([]analytics.SecurityEvent, 0, len(events))
 		for _, ev := range events {
 			if info.CanAccessDomain(ev.Domain) {

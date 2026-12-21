@@ -484,22 +484,25 @@ func (h *Handler) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Restrict admin-only routing primitives for non-admin operators (CRIT-09):
-	// no arbitrary bucket_bindings, no extra_ports, and no raw-IP/unknown origin SSRF.
+	// bucket_bindings and waf_custom_rules require full admin; extra_ports,
+	// sovereignty, and unknown-origin checks allow manage or admin scope.
 	if !info.IsAdmin() {
 		if len(req.BucketBindings) > 0 {
 			writeError(w, http.StatusForbidden, "admin role required to configure bucket_bindings")
-			return
-		}
-		if len(req.ExtraPorts) > 0 {
-			writeError(w, http.StatusForbidden, "admin role required to configure extra_ports")
 			return
 		}
 		if len(req.WafCustomRules) > 0 {
 			writeError(w, http.StatusForbidden, "admin role required to configure waf_custom_rules")
 			return
 		}
+	}
+	if !info.CanManage() {
+		if len(req.ExtraPorts) > 0 {
+			writeError(w, http.StatusForbidden, "manage or admin scope required to configure extra_ports")
+			return
+		}
 		if (req.Sovereignty != nil && strings.TrimSpace(req.Sovereignty.Mode) != "") || strings.TrimSpace(req.SovereigntyGroupID) != "" {
-			writeError(w, http.StatusForbidden, "admin role required to configure sovereignty policy")
+			writeError(w, http.StatusForbidden, "manage or admin scope required to configure sovereignty policy")
 			return
 		}
 		if req.Origin != "" {
@@ -576,18 +579,20 @@ func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 
 	req.Domain = domainName
 
-	// Restrict admin-only routing primitives for non-admin operators (CRIT-09).
+	// Restrict high-risk routing primitives for non-admin/non-manager operators (CRIT-09).
 	if !info.IsAdmin() {
 		if req.BucketBindings != nil {
 			writeError(w, http.StatusForbidden, "admin role required to modify bucket_bindings")
 			return
 		}
-		if len(req.ExtraPorts) > 0 {
-			writeError(w, http.StatusForbidden, "admin role required to modify extra_ports")
-			return
-		}
 		if req.WafCustomRules != nil && !stringSlicesEqual(req.WafCustomRules, existing.WafCustomRules) {
 			writeError(w, http.StatusForbidden, "admin role required to modify waf_custom_rules")
+			return
+		}
+	}
+	if !info.CanManage() {
+		if len(req.ExtraPorts) > 0 {
+			writeError(w, http.StatusForbidden, "manage or admin scope required to modify extra_ports")
 			return
 		}
 		if req.Sovereignty != nil {
@@ -597,12 +602,12 @@ func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if !sovereigntyPoliciesEqual(parsedSov, existing.Sovereignty) {
-				writeError(w, http.StatusForbidden, "admin role required to modify sovereignty policy")
+				writeError(w, http.StatusForbidden, "manage or admin scope required to modify sovereignty policy")
 				return
 			}
 		}
 		if gid := strings.TrimSpace(req.SovereigntyGroupID); gid != "" && gid != existing.SovereigntyGroupId {
-			writeError(w, http.StatusForbidden, "admin role required to modify sovereignty_group_id")
+			writeError(w, http.StatusForbidden, "manage or admin scope required to modify sovereignty_group_id")
 			return
 		}
 		if req.Origin != "" && req.Origin != existing.Origin {
@@ -631,7 +636,7 @@ func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	if req.BucketBindings == nil || !info.IsAdmin() {
 		domain.BucketBindings = existing.BucketBindings
 	}
-	if !info.IsAdmin() {
+	if !info.CanManage() {
 		domain.ExtraPorts = existing.ExtraPorts
 		domain.Sovereignty = existing.Sovereignty
 		domain.SovereigntyGroupId = existing.SovereigntyGroupId
@@ -639,7 +644,7 @@ func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	if req.WafCustomRules == nil || !info.IsAdmin() {
 		domain.WafCustomRules = existing.WafCustomRules
 	}
-	if info.IsAdmin() {
+	if info.CanManage() {
 		if _, err := validateSovereigntyGroupRef(h.store, domain.SovereigntyGroupId); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -711,8 +716,8 @@ func (h *Handler) handleBulkUpdateDomains(w http.ResponseWriter, r *http.Request
 			dc.ProbeInject = *req.ProbeInject
 		}
 		if req.ShieldEnabled != nil || req.ShieldMode != nil {
-			if !info.IsAdmin() {
-				errs[name] = "admin role required to modify shield"
+			if !info.CanManage() {
+				errs[name] = "manage or admin scope required to modify shield"
 				continue
 			}
 			if dc.Shield == nil {
@@ -753,9 +758,9 @@ func (h *Handler) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Prevent non-admin operators from deleting domains with admin-managed security
+	// Prevent non-admin/non-manager operators from deleting domains with managed security
 	// controls (then recreating them without Halo/Shield/Nebula/CachePolicy) (CRIT-09).
-	if !info.IsAdmin() {
+	if !info.CanManage() {
 		if existing, ok := h.store.GetDomain(domainName); ok {
 			if existing.GetHalo().GetEnabled() ||
 				existing.GetShield().GetEnabled() ||
@@ -800,7 +805,7 @@ func (h *Handler) autoCreateDYNA(domain string, info AuthInfo) {
 		return
 	}
 	// Verify operator has access to the parent DNS zone before proposing a DYNA record (LOW-08).
-	if !info.IsAdmin() && !info.CanAccessDomain(matchedZone) {
+	if !info.CanManage() && !info.CanAccessDomain(matchedZone) {
 		h.logger.Debug("caller lacks access to parent DNS zone, skipping auto-DYNA", "domain", domain, "zone", matchedZone)
 		return
 	}

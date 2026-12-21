@@ -72,10 +72,12 @@ func apiKeyToResponse(k *pb.APIKey) APIKeyResponse {
 var scopeStringMap = map[string]pb.APIKeyScope{
 	"read":               pb.APIKeyScope_SCOPE_READ,
 	"write":              pb.APIKeyScope_SCOPE_WRITE,
+	"manage":             pb.APIKeyScope_SCOPE_MANAGE,
 	"admin":              pb.APIKeyScope_SCOPE_ADMIN,
 	"deploy_sites":       pb.APIKeyScope_SCOPE_DEPLOY_SITES,
 	"SCOPE_READ":         pb.APIKeyScope_SCOPE_READ,
 	"SCOPE_WRITE":        pb.APIKeyScope_SCOPE_WRITE,
+	"SCOPE_MANAGE":       pb.APIKeyScope_SCOPE_MANAGE,
 	"SCOPE_ADMIN":        pb.APIKeyScope_SCOPE_ADMIN,
 	"SCOPE_DEPLOY_SITES": pb.APIKeyScope_SCOPE_DEPLOY_SITES,
 }
@@ -83,6 +85,7 @@ var scopeStringMap = map[string]pb.APIKeyScope{
 var scopeEnumMap = map[pb.APIKeyScope]string{
 	pb.APIKeyScope_SCOPE_READ:         "read",
 	pb.APIKeyScope_SCOPE_WRITE:        "write",
+	pb.APIKeyScope_SCOPE_MANAGE:       "manage",
 	pb.APIKeyScope_SCOPE_ADMIN:        "admin",
 	pb.APIKeyScope_SCOPE_DEPLOY_SITES: "deploy_sites",
 }
@@ -146,11 +149,15 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// Non-admins cannot mint SCOPE_ADMIN API keys.
+	// Non-admins cannot mint SCOPE_ADMIN API keys; non-managers cannot mint SCOPE_MANAGE.
 	if !info.IsAdmin() {
 		for _, s := range scopes {
 			if s == pb.APIKeyScope_SCOPE_ADMIN {
 				writeError(w, http.StatusForbidden, "only admins can create admin-scoped keys")
+				return
+			}
+			if s == pb.APIKeyScope_SCOPE_MANAGE && !info.CanManage() {
+				writeError(w, http.StatusForbidden, "only admins or managers can create manage-scoped keys")
 				return
 			}
 		}

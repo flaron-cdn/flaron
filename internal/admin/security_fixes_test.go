@@ -568,3 +568,147 @@ func TestSecurity_LOW01_LOW05_LOW08_CSP_ShieldURL_AutoDYNA(t *testing.T) {
 		}
 	}
 }
+
+func TestRBAC_ManageScopeTier(t *testing.T) {
+	h, store, _ := newTestAPIHandler(true)
+	store.SetOrigin(&pb.OriginServer{Name: "web", Address: "198.51.100.10", Port: 443, Tls: true})
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-eu", PublicIp: "198.51.100.20", Continent: "EU", Country: "DE"})
+	store.SetSovereigntyGroup(&pb.SovereigntyPolicyGroup{
+		Id:   "eu-only",
+		Name: "EU Only",
+		Policy: &pb.EdgeSovereigntyPolicy{
+			Mode:       pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_ALLOW,
+			Continents: []string{"EU"},
+		},
+	})
+	store.SetDomain(&pb.DomainConfig{Domain: "example.com", Origin: "web"})
+	store.SetDNSZone(&pb.ZoneConfig{Zone: "example.com", PrimaryNs: "ns1.example.com.", Serial: 1})
+	store.SetAPIKey(&pb.APIKey{KeyId: "k-manage", Owner: "admin", Scopes: []pb.APIKeyScope{pb.APIKeyScope_SCOPE_MANAGE}})
+	store.SetAPIKey(&pb.APIKey{KeyId: "k-write", Owner: "admin", Scopes: []pb.APIKeyScope{pb.APIKeyScope_SCOPE_READ, pb.APIKeyScope_SCOPE_WRITE}})
+	store.SetAPIKey(&pb.APIKey{KeyId: "k-admin", Owner: "admin", Scopes: []pb.APIKeyScope{pb.APIKeyScope_SCOPE_ADMIN}})
+	store.SetAPIKey(&pb.APIKey{KeyId: "k-op-manage", Owner: "op", Scopes: []pb.APIKeyScope{pb.APIKeyScope_SCOPE_MANAGE}})
+
+	routes := h.Routes()
+
+	manageAuth := &admin.AuthInfo{
+		Username:       "admin",
+		Role:           pb.UserRole_ADMIN,
+		AllowedDomains: []string{"*"},
+		KeyID:          "k-manage",
+		Scopes:         []pb.APIKeyScope{pb.APIKeyScope_SCOPE_MANAGE},
+	}
+	writeAuth := &admin.AuthInfo{
+		Username:       "admin",
+		Role:           pb.UserRole_ADMIN,
+		AllowedDomains: []string{"*"},
+		KeyID:          "k-write",
+		Scopes:         []pb.APIKeyScope{pb.APIKeyScope_SCOPE_READ, pb.APIKeyScope_SCOPE_WRITE},
+	}
+	opManageAuth := &admin.AuthInfo{
+		Username:       "op",
+		Role:           pb.UserRole_OPERATOR,
+		AllowedDomains: []string{"example.com"},
+		KeyID:          "k-op-manage",
+		Scopes:         []pb.APIKeyScope{pb.APIKeyScope_SCOPE_MANAGE},
+	}
+
+	// 1. /api/v1/me reports can_manage=true, is_admin=false for manage key.
+	wMe := doRequest(t, routes, "GET", "/api/v1/me", "", manageAuth)
+	if wMe.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/me (manage): want 200, got %d (%s)", wMe.Code, wMe.Body.String())
+	}
+	var me admin.MeResponse
+	if err := json.Unmarshal(wMe.Body.Bytes(), &me); err != nil {
+		t.Fatalf("decode me: %v", err)
+	}
+	if !me.CanManage || me.IsAdmin {
+		t.Fatalf("GET /api/v1/me (manage): want can_manage=true is_admin=false, got %+v", me)
+	}
+
+	// 2. OPERATOR user CANNOT hold CanManage even if SCOPE_MANAGE were present.
+	if opManageAuth.CanManage() {
+		t.Fatal("OPERATOR with SCOPE_MANAGE must return CanManage() == false")
+	}
+	if w := doRequest(t, routes, "POST", "/api/v1/origins", `{"name":"op-orig","address":"198.51.100.30","port":443,"tls":true}`, opManageAuth); w.Code != http.StatusForbidden {
+		t.Errorf("OPERATOR+SCOPE_MANAGE POST /api/v1/origins: want 403, got %d", w.Code)
+	}
+	if w := doRequest(t, routes, "POST", "/api/v1/keys", `{"scopes":["manage"]}`, operatorAuth("example.com")); w.Code != http.StatusForbidden {
+		t.Errorf("OPERATOR minting manage key: want 403, got %d", w.Code)
+	}
+
+	// 3. write key remains blocked on origins, minting manage, and Shield/Cache/Halo.
+	for _, tc := range []struct{ method, path, body string }{
+		{"POST", "/api/v1/origins", `{"name":"w-orig","address":"198.51.100.31","port":443,"tls":true}`},
+		{"POST", "/api/v1/keys", `{"scopes":["manage"]}`},
+		{"PUT", "/api/v1/domains/example.com/shield", `{"enabled":true,"mode":"enforce"}`},
+		{"PUT", "/api/v1/domains/example.com/cache-policy", `{"cache_unauth_html":true}`},
+		{"PUT", "/api/v1/domains/example.com/halo", `{"enabled":false}`},
+	} {
+		if w := doRequest(t, routes, tc.method, tc.path, tc.body, writeAuth); w.Code != http.StatusForbidden {
+			t.Errorf("write key %s %s: want 403, got %d (%s)", tc.method, tc.path, w.Code, w.Body.String())
+		}
+	}
+
+	// 4. manage key SUCCEEDS on operational endpoints.
+	if w := doRequest(t, routes, "POST", "/api/v1/origins", `{"name":"managed-orig","address":"198.51.100.40","port":443,"tls":true}`, manageAuth); w.Code != http.StatusCreated {
+		t.Errorf("manage POST /api/v1/origins: want 201, got %d (%s)", w.Code, w.Body.String())
+	}
+	// The mock proposer records entries without mutating store directly; seed it for GET/PUT/DELETE.
+	store.SetOrigin(&pb.OriginServer{Name: "managed-orig", Address: "198.51.100.40", Port: 443, Tls: true})
+	if w := doRequest(t, routes, "GET", "/api/v1/origins/managed-orig", "", manageAuth); w.Code != http.StatusOK {
+		t.Errorf("manage GET /api/v1/origins/managed-orig: want 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	if w := doRequest(t, routes, "PUT", "/api/v1/origins/managed-orig", `{"name":"managed-orig","address":"198.51.100.41","port":443,"tls":true}`, manageAuth); w.Code != http.StatusOK {
+		t.Errorf("manage PUT /api/v1/origins/managed-orig: want 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	if w := doRequest(t, routes, "POST", "/api/v1/domains", `{"domain":"managed.example.com","origin":"managed-orig","sovereignty_group_id":"eu-only"}`, manageAuth); w.Code != http.StatusCreated {
+		t.Errorf("manage POST /api/v1/domains with sovereignty_group_id: want 201, got %d (%s)", w.Code, w.Body.String())
+	}
+	if w := doRequest(t, routes, "PUT", "/api/v1/domains/example.com/shield", `{"enabled":true,"mode":"enforce"}`, manageAuth); w.Code != http.StatusOK {
+		t.Errorf("manage PUT shield: want 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	if w := doRequest(t, routes, "PUT", "/api/v1/domains/example.com/cache-policy", `{"cache_unauth_html":true}`, manageAuth); w.Code != http.StatusOK {
+		t.Errorf("manage PUT cache-policy: want 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	if w := doRequest(t, routes, "POST", "/api/v1/domains/example.com/cache/purge", "", manageAuth); w.Code == http.StatusForbidden {
+		t.Errorf("manage POST cache/purge must not be 403, got %d (%s)", w.Code, w.Body.String())
+	}
+	if w := doRequest(t, routes, "PUT", "/api/v1/domains/example.com/halo", `{"enabled":false}`, manageAuth); w.Code != http.StatusOK {
+		t.Errorf("manage PUT halo: want 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	if w := doRequest(t, routes, "DELETE", "/api/v1/origins/managed-orig", "", manageAuth); w.Code != http.StatusOK {
+		t.Errorf("manage DELETE /api/v1/origins/managed-orig: want 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	if !manageAuth.CanDeploySite("example.com") {
+		t.Error("manage key should satisfy CanDeploySite")
+	}
+
+	// 5. manage key is strictly 403 Forbidden on full admin endpoints.
+	adminOnly := []struct{ method, path, body string }{
+		{"GET", "/api/v1/users", ""},
+		{"POST", "/api/v1/users", `{"username":"u2","password":"long-password-12345","role":"operator"}`},
+		{"POST", "/api/v1/keys", `{"scopes":["admin"]}`},
+		{"DELETE", "/api/v1/keys/k-admin", ""},
+		{"PUT", "/api/v1/settings", `{}`},
+		{"POST", "/api/v1/settings/rotate-session-key", ""},
+		{"POST", "/api/v1/cluster/transfer-leadership", ""},
+		{"PUT", "/api/v1/waf", `{"global_enabled":true}`},
+		{"GET", "/api/v1/origin-cas", ""},
+		{"POST", "/api/v1/shield/privacypass/rotate", ""},
+		{"GET", "/api/v1/domains/example.com/secrets", ""},
+		{"POST", "/api/v1/flares", `{}`},
+		{"POST", "/api/v1/halo/realms", `{"id":"r2"}`},
+		{"POST", "/api/v1/halo/realms/r1/keys/rotate", ""},
+		{"GET", "/api/v1/halo/email-providers", ""},
+		{"GET", "/api/v1/halo/audit", ""},
+		{"GET", "/api/v1/audit", ""},
+		{"DELETE", "/api/v1/dns/zones/example.com", ""},
+		{"POST", "/api/v1/domains", `{"domain":"bad1.example.com","origin":"web","bucket_bindings":[{"logical_name":"b","bucket_id":"b1"}]}`},
+		{"POST", "/api/v1/domains", `{"domain":"bad2.example.com","origin":"web","waf_custom_rules":["SecAction \"id:1,phase:1,pass\""]}`},
+	}
+	for _, tc := range adminOnly {
+		if w := doRequest(t, routes, tc.method, tc.path, tc.body, manageAuth); w.Code != http.StatusForbidden {
+			t.Errorf("manage key %s %s: want 403, got %d (%s)", tc.method, tc.path, w.Code, w.Body.String())
+		}
+	}
+}

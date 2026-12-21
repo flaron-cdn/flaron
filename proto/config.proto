@@ -1002,6 +1002,7 @@ enum APIKeyScope {
   SCOPE_WRITE = 2;
   SCOPE_ADMIN = 3;
   SCOPE_DEPLOY_SITES = 4;
+  SCOPE_MANAGE = 5;
 }
 
 message APIKey {

@@ -722,9 +722,9 @@ func (h *Handler) handleCreateZone(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "access denied for zone")
 		return
 	}
-	if !info.IsAdmin() && (len(req.ForwardRules) > 0 || req.Secondary != nil || req.Transfer != nil || req.RRLOverride != nil ||
+	if !info.CanManage() && (len(req.ForwardRules) > 0 || req.Secondary != nil || req.Transfer != nil || req.RRLOverride != nil ||
 		(req.Sovereignty != nil && strings.TrimSpace(req.Sovereignty.Mode) != "") || strings.TrimSpace(req.SovereigntyGroupID) != "") {
-		writeError(w, http.StatusForbidden, "admin role required to configure forwarding, transfers, secondary sync, RRL, or sovereignty")
+		writeError(w, http.StatusForbidden, "manage or admin scope required to configure forwarding, transfers, secondary sync, RRL, or sovereignty")
 		return
 	}
 
@@ -1093,8 +1093,8 @@ func (h *Handler) handlePatchZone(w http.ResponseWriter, r *http.Request) {
 	_, hasRRLKey := rawFields["rrl_override"]
 	_, hasSovKey := rawFields["sovereignty"]
 	_, hasSovGrpKey := rawFields["sovereignty_group_id"]
-	if !info.IsAdmin() && (hasForwardKey || hasSecondaryKey || hasTransferKey || hasRRLKey || hasSovKey || hasSovGrpKey) {
-		writeError(w, http.StatusForbidden, "admin role required to modify forwarding, transfers, secondary sync, RRL, or sovereignty")
+	if !info.CanManage() && (hasForwardKey || hasSecondaryKey || hasTransferKey || hasRRLKey || hasSovKey || hasSovGrpKey) {
+		writeError(w, http.StatusForbidden, "manage or admin scope required to modify forwarding, transfers, secondary sync, RRL, or sovereignty")
 		return
 	}
 

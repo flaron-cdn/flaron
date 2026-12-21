@@ -53,11 +53,26 @@ func (a AuthInfo) IsAdmin() bool {
 	return true
 }
 
+// CanManage reports whether the identity can perform operational site and
+// infrastructure management (origins, certs, per-domain Shield/Cache/Halo,
+// Comet, Nebula, DNS ops, Sovereignty groups, Tor services, security mitigations).
+// Requires an ADMIN user role, and when authenticated via API key, requires
+// SCOPE_MANAGE or SCOPE_ADMIN.
+func (a AuthInfo) CanManage() bool {
+	if a.Role != pb.UserRole_ADMIN {
+		return false
+	}
+	if a.KeyID != "" {
+		return a.HasScope(pb.APIKeyScope_SCOPE_MANAGE)
+	}
+	return true
+}
+
 // HasScope reports whether the identity carries the specified API key scope.
 // Session-authenticated requests (KeyID == "") inherit their user role directly.
 func (a AuthInfo) HasScope(target pb.APIKeyScope) bool {
 	if a.KeyID == "" {
-		if target == pb.APIKeyScope_SCOPE_ADMIN {
+		if target == pb.APIKeyScope_SCOPE_ADMIN || target == pb.APIKeyScope_SCOPE_MANAGE {
 			return a.Role == pb.UserRole_ADMIN
 		}
 		return true
@@ -65,6 +80,12 @@ func (a AuthInfo) HasScope(target pb.APIKeyScope) bool {
 	for _, s := range a.Scopes {
 		if s == target || s == pb.APIKeyScope_SCOPE_ADMIN {
 			return true
+		}
+		if s == pb.APIKeyScope_SCOPE_MANAGE {
+			switch target {
+			case pb.APIKeyScope_SCOPE_READ, pb.APIKeyScope_SCOPE_WRITE, pb.APIKeyScope_SCOPE_MANAGE:
+				return true
+			}
 		}
 	}
 	return false
@@ -77,7 +98,7 @@ func (a AuthInfo) CanRead() bool {
 	}
 	for _, s := range a.Scopes {
 		switch s {
-		case pb.APIKeyScope_SCOPE_READ, pb.APIKeyScope_SCOPE_WRITE, pb.APIKeyScope_SCOPE_ADMIN:
+		case pb.APIKeyScope_SCOPE_READ, pb.APIKeyScope_SCOPE_WRITE, pb.APIKeyScope_SCOPE_MANAGE, pb.APIKeyScope_SCOPE_ADMIN:
 			return true
 		}
 	}
@@ -91,7 +112,7 @@ func (a AuthInfo) CanWrite() bool {
 	}
 	for _, s := range a.Scopes {
 		switch s {
-		case pb.APIKeyScope_SCOPE_WRITE, pb.APIKeyScope_SCOPE_ADMIN:
+		case pb.APIKeyScope_SCOPE_WRITE, pb.APIKeyScope_SCOPE_MANAGE, pb.APIKeyScope_SCOPE_ADMIN:
 			return true
 		}
 	}
@@ -107,10 +128,10 @@ func (a AuthInfo) CanDeploySite(siteID string) bool {
 	if a.KeyID == "" {
 		return true
 	}
-	if !a.HasScope(pb.APIKeyScope_SCOPE_DEPLOY_SITES) {
+	if !a.CanManage() && !a.HasScope(pb.APIKeyScope_SCOPE_DEPLOY_SITES) {
 		return false
 	}
-	if len(a.AllowedSites) > 0 {
+	if !a.CanManage() && len(a.AllowedSites) > 0 {
 		for _, s := range a.AllowedSites {
 			if (s == "*" && a.Role == pb.UserRole_ADMIN) || s == siteID {
 				return true

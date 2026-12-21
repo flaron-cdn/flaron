@@ -478,7 +478,7 @@ func (h *Handler) handleListCometProfiles(w http.ResponseWriter, r *http.Request
 	byProfile := make(map[string][]string)
 	info, _ := GetAuthInfoFromRequest(r)
 	for _, d := range h.store.ListDomains() {
-		if d.CometProfile != "" && (info.IsAdmin() || info.CanAccessDomain(d.Domain)) {
+		if d.CometProfile != "" && (info.CanManage() || info.CanAccessDomain(d.Domain)) {
 			byProfile[d.CometProfile] = append(byProfile[d.CometProfile], d.Domain)
 		}
 	}
@@ -500,7 +500,7 @@ func (h *Handler) handleGetCometProfile(w http.ResponseWriter, r *http.Request) 
 	}
 	info, _ := GetAuthInfoFromRequest(r)
 	domains := h.domainsUsingCometProfile(name)
-	if !info.IsAdmin() {
+	if !info.CanManage() {
 		domains = info.FilterDomains(domains)
 	}
 	writeJSON(w, http.StatusOK, h.cometProfileToResponse(p, domains))

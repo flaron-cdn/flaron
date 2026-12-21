@@ -702,6 +702,7 @@ const (
 	APIKeyScope_SCOPE_WRITE               APIKeyScope = 2
 	APIKeyScope_SCOPE_ADMIN               APIKeyScope = 3
 	APIKeyScope_SCOPE_DEPLOY_SITES        APIKeyScope = 4
+	APIKeyScope_SCOPE_MANAGE              APIKeyScope = 5
 )
 
 // Enum value maps for APIKeyScope.
@@ -712,6 +713,7 @@ var (
 		2: "SCOPE_WRITE",
 		3: "SCOPE_ADMIN",
 		4: "SCOPE_DEPLOY_SITES",
+		5: "SCOPE_MANAGE",
 	}
 	APIKeyScope_value = map[string]int32{
 		"API_KEY_SCOPE_UNSPECIFIED": 0,
@@ -719,6 +721,7 @@ var (
 		"SCOPE_WRITE":               2,
 		"SCOPE_ADMIN":               3,
 		"SCOPE_DEPLOY_SITES":        4,
+		"SCOPE_MANAGE":              5,
 	}
 )
 
@@ -12975,14 +12978,15 @@ const file_proto_config_proto_rawDesc = "" +
 	"\bUserRole\x12\x19\n" +
 	"\x15USER_ROLE_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05ADMIN\x10\x01\x12\f\n" +
-	"\bOPERATOR\x10\x02*v\n" +
+	"\bOPERATOR\x10\x02*\x88\x01\n" +
 	"\vAPIKeyScope\x12\x1d\n" +
 	"\x19API_KEY_SCOPE_UNSPECIFIED\x10\x00\x12\x0e\n" +
 	"\n" +
 	"SCOPE_READ\x10\x01\x12\x0f\n" +
 	"\vSCOPE_WRITE\x10\x02\x12\x0f\n" +
 	"\vSCOPE_ADMIN\x10\x03\x12\x16\n" +
-	"\x12SCOPE_DEPLOY_SITES\x10\x04*Z\n" +
+	"\x12SCOPE_DEPLOY_SITES\x10\x04\x12\x10\n" +
+	"\fSCOPE_MANAGE\x10\x05*Z\n" +
 	"\x0eRetentionState\x12\x1f\n" +
 	"\x1bRETENTION_STATE_UNSPECIFIED\x10\x00\x12\n" +
 	"\n" +

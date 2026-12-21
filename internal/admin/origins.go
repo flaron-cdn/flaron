@@ -198,7 +198,7 @@ func (h *Handler) handleListOrigins(w http.ResponseWriter, r *http.Request) {
 	info, _ := GetAuthInfoFromRequest(r)
 	origins := h.store.ListOrigins()
 	result := make([]OriginResponse, 0, len(origins))
-	if info.IsAdmin() {
+	if info.CanManage() {
 		for _, o := range origins {
 			result = append(result, originToResponse(o))
 		}
@@ -264,7 +264,7 @@ func (h *Handler) handleGetOrigin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	domains := h.domainsUsingOrigin(name)
-	if !info.IsAdmin() {
+	if !info.CanManage() {
 		filtered := info.FilterDomains(domains)
 		if len(filtered) == 0 {
 			writeError(w, http.StatusNotFound, "origin not found")

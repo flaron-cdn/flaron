@@ -160,6 +160,8 @@ components:
             - operator
         is_admin:
           type: boolean
+        can_manage:
+          type: boolean
         allowed_domains:
           type: array
           items:
@@ -1550,6 +1552,7 @@ components:
             enum:
               - read
               - write
+              - manage
               - admin
               - deploy_sites
         allowed_sites:

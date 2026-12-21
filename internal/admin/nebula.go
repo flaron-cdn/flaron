@@ -692,10 +692,17 @@ func (h *Handler) requireDeployScope(r *http.Request, siteID string) error {
 	}
 
 	hasScope := false
+	isManagerOrAdmin := false
 	for _, s := range apiKey.Scopes {
-		if s == pb.APIKeyScope_SCOPE_DEPLOY_SITES || s == pb.APIKeyScope_SCOPE_ADMIN {
+		if s == pb.APIKeyScope_SCOPE_MANAGE || s == pb.APIKeyScope_SCOPE_ADMIN {
+			if info.Role == pb.UserRole_ADMIN {
+				hasScope = true
+				isManagerOrAdmin = true
+				break
+			}
+		}
+		if s == pb.APIKeyScope_SCOPE_DEPLOY_SITES {
 			hasScope = true
-			break
 		}
 	}
 	if !hasScope {
@@ -706,7 +713,7 @@ func (h *Handler) requireDeployScope(r *http.Request, siteID string) error {
 		return fmt.Errorf("access denied for site %q", siteID)
 	}
 
-	if len(apiKey.AllowedSites) > 0 {
+	if !isManagerOrAdmin && len(apiKey.AllowedSites) > 0 {
 		allowed := false
 		for _, s := range apiKey.AllowedSites {
 			if (s == "*" && info.Role == pb.UserRole_ADMIN) || s == siteID {
