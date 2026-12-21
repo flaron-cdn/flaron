@@ -145,9 +145,10 @@ func (m *Middleware) handleLogin(w http.ResponseWriter, r *http.Request, domain 
 
 	username := strings.TrimSpace(r.FormValue("username"))
 	password := r.FormValue("password")
+	rememberMe := parseRememberMe(r.FormValue("remember_me"))
 
 	if realm != nil {
-		m.handleRealmPasswordLogin(w, r, domain, cfg, realm, username, password, nextURL, limiterKey, now)
+		m.handleRealmPasswordLogin(w, r, domain, cfg, realm, username, password, nextURL, limiterKey, rememberMe, now)
 		return
 	}
 
@@ -180,14 +181,8 @@ func (m *Middleware) handleLogin(w http.ResponseWriter, r *http.Request, domain 
 		return
 	}
 
-	ttl := int(cfg.SessionTtlDays)
-	if ttl <= 0 {
-		ttl = defaultTTLDays
-	}
-	maxAge := ttl * 86400
-
 	cvalue := signCookie(domain, username, targetUser.PasswordHash, cfg.CookieSigningKey, now)
-	SetSessionCookie(w, r, cfg, nil, cvalue, maxAge)
+	SetSessionCookie(w, r, cfg, nil, cvalue, sessionCookieMaxAge(cfg, nil, rememberMe))
 
 	// Clear CSRF cookie after successful login
 	SetCSRFCookie(w, r, cfg, "", -1)
@@ -208,7 +203,7 @@ func (m *Middleware) handleLogin(w http.ResponseWriter, r *http.Request, domain 
 	http.Redirect(w, r, nextURL, http.StatusSeeOther)
 }
 
-func (m *Middleware) handleRealmPasswordLogin(w http.ResponseWriter, r *http.Request, domain string, cfg *pb.HaloConfig, realm *pb.HaloRealm, identifier, password, nextURL, limiterKey string, now time.Time) {
+func (m *Middleware) handleRealmPasswordLogin(w http.ResponseWriter, r *http.Request, domain string, cfg *pb.HaloConfig, realm *pb.HaloRealm, identifier, password, nextURL, limiterKey string, rememberMe bool, now time.Time) {
 	// Fail closed when the full Halo AAA FlowHandler is not attached so realm
 	// MFA/email-verification/policy enforcement can never be bypassed.
 	m.hookMu.RLock()
@@ -245,13 +240,6 @@ func (m *Middleware) handleRealmPasswordLogin(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	ttlDays := int(realm.SessionTtlDays)
-	if ttlDays <= 0 {
-		ttlDays = int(cfg.SessionTtlDays)
-	}
-	if ttlDays <= 0 {
-		ttlDays = defaultTTLDays
-	}
 	signingKey := effectiveSigningKey(cfg, realm)
 	cvalue := SignCookieV2(SessionClaimsV2{
 		RealmID:      realm.Id,
@@ -262,7 +250,7 @@ func (m *Middleware) handleRealmPasswordLogin(w http.ResponseWriter, r *http.Req
 		IssuedAt:     now,
 	}, user.PasswordHash, signingKey)
 
-	SetSessionCookie(w, r, cfg, realm, cvalue, ttlDays*86400)
+	SetSessionCookie(w, r, cfg, realm, cvalue, sessionCookieMaxAge(cfg, realm, rememberMe))
 	SetCSRFCookie(w, r, cfg, "", -1)
 
 	if mut := m.Mutator(); mut != nil {
@@ -471,12 +459,15 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Oxygen,Ubunt
 .halo-login__password-toggle{position:absolute;right:.5rem;top:50%%;transform:translateY(-50%%);padding:.25rem;color:#5a6478;background:none;border:none;cursor:pointer;display:flex;align-items:center;transition:color 100ms ease}
 .halo-login__password-toggle:hover{color:#8892a4}
 .halo-login__password-toggle svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
-.halo-login__submit{display:flex;align-items:center;justify-content:center;width:100%%;padding:.5rem 1rem;background:#3b82f6;color:#fff;font-family:inherit;font-size:inherit;font-weight:600;border:none;border-radius:6px;cursor:pointer;margin-top:1.5rem;transition:background 100ms ease}
+.halo-login__submit{display:flex;align-items:center;justify-content:center;width:100%%;padding:.5rem 1rem;background:#3b82f6;color:#fff;font-family:inherit;font-size:inherit;font-weight:600;border:none;border-radius:6px;cursor:pointer;margin-top:1rem;transition:background 100ms ease}
 .halo-login__submit:hover{background:#2563eb}
 .halo-login__submit:active{background:#1d4ed8}
 .halo-login__submit:focus-visible{outline:2px solid #3b82f6;outline-offset:2px}
 .halo-login__submit:disabled{opacity:.5;cursor:not-allowed}
-.halo-login__footer{text-align:center;font-size:.75rem;color:#5a6478;margin-top:1.5rem;padding-top:1rem;border-top:1px solid rgba(255,255,255,.08)}
+.halo-login__check{display:flex;align-items:center;gap:.5rem;margin-top:.25rem;font-size:.8125rem;color:#8892a4;cursor:pointer}
+.halo-login__check input[type="checkbox"]{width:.95rem;height:.95rem;margin:0;accent-color:#3b82f6;cursor:pointer}
+.halo-login__cookie-note{text-align:center;font-size:.75rem;color:#5a6478;margin-top:.85rem}
+.halo-login__footer{text-align:center;font-size:.75rem;color:#5a6478;margin-top:1.25rem;padding-top:1rem;border-top:1px solid rgba(255,255,255,.08)}
 .halo-login__footer-brand{font-family:"SF Mono",SFMono-Regular,ui-monospace,"DejaVu Sans Mono",Menlo,Consolas,monospace;font-weight:700;letter-spacing:.08em}
 </style>
 </head>
@@ -505,8 +496,13 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Oxygen,Ubunt
 </button>
 </div>
 </div>
+<label class="halo-login__check" for="remember_me">
+<input id="remember_me" name="remember_me" type="checkbox" value="1">
+<span>Remember me</span>
+</label>
 <button class="halo-login__submit" type="submit">Sign in</button>
 </form>
+<p class="halo-login__cookie-note">Signing in uses a cookie.</p>
 <div class="halo-login__footer"><span class="halo-login__footer-brand">Protected by FLARON</span></div>
 </div>
 </div>

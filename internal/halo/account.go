@@ -348,7 +348,7 @@ func (a *AccountService) handleChangePassword(w http.ResponseWriter, r *http.Req
 	if rc.Session != nil {
 		amr = rc.Session.AMR
 	}
-	waIssueV2Session(w, r, rc, updated, amr, now)
+	waIssueV2Session(w, r, rc, updated, amr, false, now)
 
 	if provider := a.lookupEmailProvider(m.Store(), rc.Realm); provider != nil && updated.Email != "" {
 		_ = a.sendEmail(r.Context(), provider, rc, updated, "security_alert", updated.Email, "", "", r)
@@ -386,7 +386,7 @@ func (a *AccountService) handleDisablePassword(w http.ResponseWriter, r *http.Re
 	if rc.Session != nil {
 		amr = rc.Session.AMR
 	}
-	waIssueV2Session(w, r, rc, updated, amr, now)
+	waIssueV2Session(w, r, rc, updated, amr, false, now)
 	EmitAudit(m, r, waRouteCtxWithUser(rc, updated), AuditEventPasswordChange, "success", "password_disabled")
 	a.respondSuccess(w, r, rc, updated, "Password sign-in disabled.", acctRenderExtras{successMsg: "Password sign-in disabled."})
 }

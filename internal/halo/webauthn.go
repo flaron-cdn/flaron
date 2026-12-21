@@ -47,6 +47,7 @@ type waPendingState struct {
 	NextURL       string               `json:"next,omitempty"`
 	PasskeyName   string               `json:"name,omitempty"`
 	BaseAMR       []string             `json:"base_amr,omitempty"`
+	RememberMe    bool                 `json:"remember_me,omitempty"`
 	Session       webauthn.SessionData `json:"session"`
 }
 
@@ -296,7 +297,7 @@ func (s *WebAuthnService) handleMFAPost(w http.ResponseWriter, r *http.Request, 
 		amr = append(amr, pending.PrimaryAMR)
 	}
 	amr = append(amr, verifiedMethod, "mfa")
-	waIssueV2Session(w, r, rc, user, amr, now)
+	waIssueV2Session(w, r, rc, user, amr, pending.RememberMe, now)
 	ClearMFAPendingCookie(w, r, rc.Config)
 	SetCSRFCookie(w, r, rc.Config, "", -1)
 
@@ -346,8 +347,9 @@ func (s *WebAuthnService) mfaError(w http.ResponseWriter, r *http.Request, rc *R
 // --- WebAuthn Login Begin / Finish ---
 
 type waLoginBeginRequest struct {
-	Username string `json:"username"`
-	Next     string `json:"next"`
+	Username   string `json:"username"`
+	Next       string `json:"next"`
+	RememberMe bool   `json:"remember_me"`
 }
 
 func (s *WebAuthnService) handleLoginBegin(w http.ResponseWriter, r *http.Request, rc *RouteContext) {
@@ -397,10 +399,11 @@ func (s *WebAuthnService) handleLoginBegin(w http.ResponseWriter, r *http.Reques
 		assertion *protocol.CredentialAssertion
 		session   *webauthn.SessionData
 		state     = waPendingState{
-			Kind:    "login",
-			RealmID: rc.Realm.Id,
-			Host:    rc.Host,
-			NextURL: req.Next,
+			Kind:       "login",
+			RealmID:    rc.Realm.Id,
+			Host:       rc.Host,
+			NextURL:    req.Next,
+			RememberMe: req.RememberMe,
 		}
 	)
 
@@ -423,6 +426,7 @@ func (s *WebAuthnService) handleLoginBegin(w http.ResponseWriter, r *http.Reques
 		}
 		state.Kind = "mfa"
 		state.UserID = user.Id
+		state.RememberMe = mfaPending.RememberMe
 		if strings.TrimSpace(mfaPending.PrimaryAMR) != "" {
 			state.BaseAMR = []string{mfaPending.PrimaryAMR}
 		}
@@ -683,6 +687,7 @@ func (s *WebAuthnService) handleLoginFinish(w http.ResponseWriter, r *http.Reque
 					Host:       rc.Host,
 					PrimaryAMR: "hwk",
 					NextURL:    nextURL,
+					RememberMe: state.RememberMe,
 				}, now)
 				writeHaloJSON(w, http.StatusOK, map[string]any{
 					"authenticated": false,
@@ -698,7 +703,7 @@ func (s *WebAuthnService) handleLoginFinish(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	waIssueV2Session(w, r, rc, user, amr, now)
+	waIssueV2Session(w, r, rc, user, amr, state.RememberMe, now)
 	_ = mut.UpdateLastLogin(r.Context(), rc.Realm.Id, user.Id, now.Unix())
 
 	s.recordAuthMetric(rc.Realm.Id, "passkey", "success")
@@ -1057,14 +1062,7 @@ func waIsMFARequired(realm *pb.HaloRealm) bool {
 	return realm != nil && realm.AuthPolicy != nil && strings.EqualFold(strings.TrimSpace(realm.AuthPolicy.MfaPolicy), "required")
 }
 
-func waIssueV2Session(w http.ResponseWriter, r *http.Request, rc *RouteContext, user *pb.HaloUserRecord, amr []string, now time.Time) {
-	ttlDays := int(rc.Realm.SessionTtlDays)
-	if ttlDays <= 0 && rc.Config != nil {
-		ttlDays = int(rc.Config.SessionTtlDays)
-	}
-	if ttlDays <= 0 {
-		ttlDays = defaultTTLDays
-	}
+func waIssueV2Session(w http.ResponseWriter, r *http.Request, rc *RouteContext, user *pb.HaloUserRecord, amr []string, rememberMe bool, now time.Time) {
 	signingKey := effectiveSigningKey(rc.Config, rc.Realm)
 	val := SignCookieV2(SessionClaimsV2{
 		RealmID:      rc.Realm.Id,
@@ -1074,7 +1072,7 @@ func waIssueV2Session(w http.ResponseWriter, r *http.Request, rc *RouteContext, 
 		AMR:          sanitizeAMR(amr),
 		IssuedAt:     now,
 	}, user.PasswordHash, signingKey)
-	SetSessionCookie(w, r, rc.Config, rc.Realm, val, ttlDays*86400)
+	SetSessionCookie(w, r, rc.Config, rc.Realm, val, sessionCookieMaxAge(rc.Config, rc.Realm, rememberMe))
 }
 
 func waVerifyCSRF(r *http.Request, cfg *pb.HaloConfig) bool {

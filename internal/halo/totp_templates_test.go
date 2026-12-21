@@ -493,9 +493,38 @@ func TestRender_AllDefaultPages_CSPNonceAndZeroInlineHandlers(t *testing.T) {
 				t.Fatalf("account template Sign Out All Devices form must post name=\"_csrf\"")
 			}
 		}
-		if name == "login" && !strings.Contains(htmlStr, `id="passkey-err" class="alert alert-err" role="alert" hidden`) {
-			t.Fatalf("login template missing inline passkey error alert")
+		if name == "login" {
+			if !strings.Contains(htmlStr, `id="passkey-err" class="alert alert-err" role="alert" hidden`) {
+				t.Fatalf("login template missing inline passkey error alert")
+			}
+			if !strings.Contains(htmlStr, `id="remember_me" name="remember_me" type="checkbox" value="1">`) ||
+				strings.Contains(htmlStr, `name="remember_me" type="checkbox" value="1" checked`) {
+				t.Fatalf("login template must render unchecked remember_me checkbox")
+			}
+			if !strings.Contains(htmlStr, `remember_me: !!(document.getElementById("remember_me") && document.getElementById("remember_me").checked)`) {
+				t.Fatalf("login template passkey script missing remember_me payload field")
+			}
+			wantNotice := `Signing in uses a cookie (See <a href="https://example.com/privacy" rel="noopener noreferrer">Privacy Notice</a>)`
+			if !strings.Contains(htmlStr, wantNotice) {
+				t.Fatalf("login template missing privacy notice %q", wantNotice)
+			}
 		}
+	}
+
+	// Passkey-only login renders unchecked remember_me and plain notice when PrivacyURL is absent.
+	pkOnly := baseData
+	pkOnly.PrivacyURL = ""
+	pkOnly.AllowedMethods = PageAllowedMethods{Passkey: true}
+	pkOut, err := r.RenderPage("login", nil, pkOnly)
+	if err != nil {
+		t.Fatalf("RenderPage(login passkey-only): %v", err)
+	}
+	pkHTML := string(pkOut)
+	if !strings.Contains(pkHTML, `id="remember_me" name="remember_me" type="checkbox" value="1">`) {
+		t.Fatalf("passkey-only login template missing remember_me checkbox")
+	}
+	if !strings.Contains(pkHTML, `<p class="cookie-note">Signing in uses a cookie.</p>`) {
+		t.Fatalf("passkey-only login template missing fallback cookie notice")
 	}
 }
 

@@ -413,6 +413,71 @@ func TestLogin_Success(t *testing.T) {
 	}
 }
 
+func TestLogin_RememberMeAndCookieNotice(t *testing.T) {
+	cfg := testHaloConfig(t)
+	cfg.SessionTtlDays = 10
+	s := NewStore()
+	s.Sync("example.com", cfg)
+
+	now := time.Date(2026, 4, 7, 12, 0, 0, 0, time.UTC)
+	mw := NewMiddleware(s, WithTimeFunc(func() time.Time { return now }))
+	handler := mw.Wrap(http.NotFoundHandler())
+
+	// GET login form includes unchecked remember_me and cookie notice.
+	getReq := httptest.NewRequest(http.MethodGet, "https://example.com/.edge/login", nil)
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	body := getRec.Body.String()
+	if !strings.Contains(body, `name="remember_me"`) || strings.Contains(body, `name="remember_me" type="checkbox" value="1" checked`) {
+		t.Fatalf("legacy login form must include unchecked remember_me checkbox")
+	}
+	if !strings.Contains(body, "Signing in uses a cookie.") {
+		t.Fatalf("legacy login form missing cookie notice")
+	}
+
+	postLogin := func(remember string) *http.Cookie {
+		csrfToken := "csrf-legacy-rm"
+		form := url.Values{
+			"username": {"admin"},
+			"password": {"correcthorse"},
+			"_csrf":    {csrfToken},
+			"next":     {"/dashboard"},
+		}
+		if remember != "" {
+			form.Set("remember_me", remember)
+		}
+		req := httptest.NewRequest(http.MethodPost, "https://example.com/.edge/login", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.RemoteAddr = "1.2.3.4:1234"
+		req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: csrfToken})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("login remember=%q status=%d, want 303", remember, rec.Code)
+		}
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == defaultCookieName {
+				return c
+			}
+		}
+		t.Fatalf("missing session cookie for remember=%q", remember)
+		return nil
+	}
+
+	sessCookie := postLogin("")
+	if sessCookie.MaxAge != 0 {
+		t.Fatalf("default login cookie MaxAge = %d, want 0 (session cookie)", sessCookie.MaxAge)
+	}
+	if strings.Contains(strings.ToLower(sessCookie.Raw), "max-age=") {
+		t.Fatalf("default login cookie must omit Max-Age attribute: %q", sessCookie.Raw)
+	}
+
+	persistCookie := postLogin("1")
+	if persistCookie.MaxAge != 10*86400 {
+		t.Fatalf("remember_me=1 cookie MaxAge = %d, want %d", persistCookie.MaxAge, 10*86400)
+	}
+}
+
 func TestLogin_WrongPassword(t *testing.T) {
 	cfg := testHaloConfig(t)
 	s := NewStore()

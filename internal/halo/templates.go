@@ -653,6 +653,9 @@ input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible
   margin-top: 0.6rem;
 }
 .links { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem; margin-top: 1.25rem; font-size: 0.85rem; }
+.check-row { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 1rem; font-size: 0.875rem; font-weight: 400; cursor: pointer; }
+.check-row input[type="checkbox"] { width: 1rem; height: 1rem; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.cookie-note { margin: 0.85rem 0 0; font-size: 0.8rem; color: var(--muted); text-align: center; }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 .footer { margin-top: 1.5rem; font-size: 0.8rem; color: var(--muted); display: flex; gap: 1rem; }
@@ -726,14 +729,25 @@ var defaultPageTemplates = map[string]string{
     <label for="password">Password</label>
     <input id="password" name="password" type="password" autocomplete="current-password" required>
   </div>
+  <label class="check-row" for="remember_me">
+    <input id="remember_me" name="remember_me" type="checkbox" value="1">
+    <span>Remember me</span>
+  </label>
 ` + pageFormGateHTML + `
   <button class="btn" type="submit">Sign in</button>
 </form>
 {{end}}
 {{if .AllowedMethods.Passkey}}
+{{if not .AllowedMethods.Password}}
+<label class="check-row" for="remember_me">
+  <input id="remember_me" name="remember_me" type="checkbox" value="1">
+  <span>Remember me</span>
+</label>
+{{end}}
 <div id="passkey-err" class="alert alert-err" role="alert" hidden></div>
 <button id="passkey-login-btn" class="btn btn-secondary" type="button" data-begin="/.edge/webauthn/login/begin" data-finish="/.edge/webauthn/login/finish" data-next="{{.NextURL}}">Sign in with a passkey</button>
 {{end}}
+<p class="cookie-note">Signing in uses a cookie{{if .PrivacyURL}} (See <a href="{{.PrivacyURL}}" rel="noopener noreferrer">Privacy Notice</a>){{else}}.{{end}}</p>
 <div class="links">
   {{if .Links.ForgotURL}}<a href="{{.Links.ForgotURL}}">Forgot password?</a>{{end}}
   {{if and .AllowedMethods.MagicLink .Links.MagicURL}}<a href="{{.Links.MagicURL}}">Email sign-in link</a>{{end}}
@@ -777,7 +791,7 @@ var defaultPageTemplates = map[string]string{
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: (document.getElementById("username") || {}).value || "", next: next })
+      body: JSON.stringify({ username: (document.getElementById("username") || {}).value || "", next: next, remember_me: !!(document.getElementById("remember_me") && document.getElementById("remember_me").checked) })
     })
       .then(function(r){
         return r.json().then(function(body){

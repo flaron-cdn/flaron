@@ -48,6 +48,7 @@ type MFAPendingState struct {
 	Host       string `json:"host"`
 	PrimaryAMR string `json:"primary_amr"`
 	NextURL    string `json:"next_url"`
+	RememberMe bool   `json:"remember_me,omitempty"`
 }
 
 // EmailSenderFactory builds an email.Sender from a ProviderConfig. Overridable in tests.
@@ -273,10 +274,10 @@ func (h *FlowHandler) handleRealmLoginRoute(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	h.completeFirstFactorSignIn(w, r, rc, user, "pwd", nextURL)
+	h.completeFirstFactorSignIn(w, r, rc, user, "pwd", nextURL, parseRememberMe(r.FormValue("remember_me")))
 }
 
-func (h *FlowHandler) completeFirstFactorSignIn(w http.ResponseWriter, r *http.Request, rc *RouteContext, user *pb.HaloUserRecord, primaryAMR, nextURL string) {
+func (h *FlowHandler) completeFirstFactorSignIn(w http.ResponseWriter, r *http.Request, rc *RouteContext, user *pb.HaloUserRecord, primaryAMR, nextURL string, rememberMe bool) {
 	now := rc.Middleware.Now()
 	signingKey := effectiveSigningKey(rc.Config, rc.Realm)
 	nextURL = sanitizeFlowNextURL(nextURL)
@@ -288,6 +289,7 @@ func (h *FlowHandler) completeFirstFactorSignIn(w http.ResponseWriter, r *http.R
 			Host:       rc.Host,
 			PrimaryAMR: primaryAMR,
 			NextURL:    nextURL,
+			RememberMe: rememberMe,
 		})
 		SetMFAPendingCookie(w, r, rc.Config, stateBytes, signingKey, now)
 		SetCSRFCookie(w, r, rc.Config, "", -1)
@@ -308,14 +310,6 @@ func (h *FlowHandler) completeFirstFactorSignIn(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	ttlDays := int(rc.Realm.SessionTtlDays)
-	if ttlDays <= 0 {
-		ttlDays = int(rc.Config.SessionTtlDays)
-	}
-	if ttlDays <= 0 {
-		ttlDays = defaultTTLDays
-	}
-
 	cvalue := SignCookieV2(SessionClaimsV2{
 		RealmID:      rc.Realm.Id,
 		Host:         rc.Host,
@@ -325,7 +319,7 @@ func (h *FlowHandler) completeFirstFactorSignIn(w http.ResponseWriter, r *http.R
 		IssuedAt:     now,
 	}, user.PasswordHash, signingKey)
 
-	SetSessionCookie(w, r, rc.Config, rc.Realm, cvalue, ttlDays*86400)
+	SetSessionCookie(w, r, rc.Config, rc.Realm, cvalue, sessionCookieMaxAge(rc.Config, rc.Realm, rememberMe))
 	SetCSRFCookie(w, r, rc.Config, "", -1)
 
 	if mut := rc.Middleware.Mutator(); mut != nil {

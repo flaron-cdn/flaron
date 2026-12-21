@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -397,8 +398,9 @@ func TestWebAuthn_RegisterUVLoginCloneDetectionAndOnion(t *testing.T) {
 	}
 
 	// 3. Discoverable Passwordless UV Login (empty username, UV=true, signCount=2).
-	doPasskeyLogin := func(signCount uint32, uv bool) *httptest.ResponseRecorder {
-		reqB := httptest.NewRequest(http.MethodPost, "https://"+host+EndpointWebAuthnLoginBegin, strings.NewReader(`{"next":"/admin/panel"}`))
+	doPasskeyLogin := func(signCount uint32, uv, rememberMe bool) *httptest.ResponseRecorder {
+		beginPayload := fmt.Sprintf(`{"next":"/admin/panel","remember_me":%v}`, rememberMe)
+		reqB := httptest.NewRequest(http.MethodPost, "https://"+host+EndpointWebAuthnLoginBegin, strings.NewReader(beginPayload))
 		recB := httptest.NewRecorder()
 		handler.ServeHTTP(recB, reqB)
 		if recB.Code != http.StatusOK {
@@ -424,7 +426,7 @@ func TestWebAuthn_RegisterUVLoginCloneDetectionAndOnion(t *testing.T) {
 		return recF
 	}
 
-	recLogin := doPasskeyLogin(2, true)
+	recLogin := doPasskeyLogin(2, true, false)
 	if recLogin.Code != http.StatusOK {
 		t.Fatalf("discoverable UV login status=%d body=%s", recLogin.Code, recLogin.Body.String())
 	}
@@ -440,6 +442,9 @@ func TestWebAuthn_RegisterUVLoginCloneDetectionAndOnion(t *testing.T) {
 	if passkeySession == nil {
 		t.Fatal("expected v2 session cookie from passkey login")
 	}
+	if passkeySession.MaxAge != 0 {
+		t.Fatalf("expected session cookie (MaxAge=0) when remember_me=false, got %d", passkeySession.MaxAge)
+	}
 
 	// UV passkey satisfies MFA in 1 step -> /admin (RequireMfa: true) succeeds immediately!
 	reqAdmin := httptest.NewRequest(http.MethodGet, "https://"+host+"/admin/panel", nil)
@@ -450,11 +455,23 @@ func TestWebAuthn_RegisterUVLoginCloneDetectionAndOnion(t *testing.T) {
 		t.Fatalf("UV passkey session should satisfy RequireMfa route: code=%d jwt=%q", recAdmin.Code, recAdmin.Header().Get("X-Got-JWT"))
 	}
 
-	// 4. Sign-count monotonic advance (signCount=3) succeeds; rollback (signCount=2) triggers clone alert 403!
-	if rec3 := doPasskeyLogin(3, true); rec3.Code != http.StatusOK {
+	// 4. Sign-count monotonic advance (signCount=3) with remember_me=true succeeds and sets persistent TTL;
+	// rollback (signCount=2) triggers clone alert 403!
+	rec3 := doPasskeyLogin(3, true, true)
+	if rec3.Code != http.StatusOK {
 		t.Fatalf("monotonic sign_count=3 failed: %d %s", rec3.Code, rec3.Body.String())
 	}
-	recClone := doPasskeyLogin(2, true)
+	var passkeyPersist *http.Cookie
+	for _, c := range rec3.Result().Cookies() {
+		if c.Name == defaultCookieName {
+			passkeyPersist = c
+		}
+	}
+	wantPersist := sessionCookieMaxAge(f.domainCfg, f.realm, true)
+	if passkeyPersist == nil || passkeyPersist.MaxAge != wantPersist {
+		t.Fatalf("expected persistent passkey cookie MaxAge=%d, got %+v", wantPersist, passkeyPersist)
+	}
+	recClone := doPasskeyLogin(2, true, false)
 	if recClone.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 on sign_count rollback clone, got %d %s", recClone.Code, recClone.Body.String())
 	}
@@ -567,6 +584,7 @@ func TestTOTP_EnrollReplayGuardRecoveryAndMFAStepUp(t *testing.T) {
 		Host:       host,
 		PrimaryAMR: "pwd",
 		NextURL:    "/admin/home",
+		RememberMe: true,
 	}, f.now)
 	mfaCookie := pendingRec.Result().Cookies()[0]
 
@@ -608,6 +626,15 @@ func TestTOTP_EnrollReplayGuardRecoveryAndMFAStepUp(t *testing.T) {
 	recMFAOK := postMFA(code2)
 	if recMFAOK.Code != http.StatusOK || !strings.Contains(recMFAOK.Body.String(), `"totp"`) {
 		t.Fatalf("POST /.edge/mfa TOTP failed: %d %s", recMFAOK.Code, recMFAOK.Body.String())
+	}
+	var mfaSess *http.Cookie
+	for _, c := range recMFAOK.Result().Cookies() {
+		if c.Name == defaultCookieName {
+			mfaSess = c
+		}
+	}
+	if wantMFA := sessionCookieMaxAge(f.domainCfg, f.realm, true); mfaSess == nil || mfaSess.MaxAge != wantMFA {
+		t.Fatalf("MFA step-up did not preserve RememberMe=true: got %+v, want MaxAge=%d", mfaSess, wantMFA)
 	}
 
 	// 5. Replaying the exact same TOTP code MUST fail (401)!

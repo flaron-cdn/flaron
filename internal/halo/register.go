@@ -279,7 +279,7 @@ func (h *FlowHandler) handleRegister(w http.ResponseWriter, r *http.Request, rc 
 		return
 	}
 
-	h.completeFirstFactorSignIn(w, r, rc, user, "pwd", nextURL)
+	h.completeFirstFactorSignIn(w, r, rc, user, "pwd", nextURL, parseRememberMe(r.FormValue("remember_me")))
 }
 
 func validateUsername(username string) error {

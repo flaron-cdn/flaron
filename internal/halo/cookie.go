@@ -48,6 +48,35 @@ func cookieName(name string) string {
 	return name
 }
 
+// parseRememberMe reports whether a form value opts into a persistent session cookie.
+func parseRememberMe(val string) bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "1", "true", "on", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+// sessionCookieMaxAge returns 0 (browser-session cookie) when rememberMe is false,
+// or the resolved TTL in seconds (realm -> domain config -> defaultTTLDays) when true.
+func sessionCookieMaxAge(cfg *pb.HaloConfig, realm *pb.HaloRealm, rememberMe bool) int {
+	if !rememberMe {
+		return 0
+	}
+	var ttlDays int
+	if realm != nil && realm.SessionTtlDays > 0 {
+		ttlDays = int(realm.SessionTtlDays)
+	}
+	if ttlDays <= 0 && cfg != nil && cfg.SessionTtlDays > 0 {
+		ttlDays = int(cfg.SessionTtlDays)
+	}
+	if ttlDays <= 0 {
+		ttlDays = defaultTTLDays
+	}
+	return ttlDays * 86400
+}
+
 // isOnionHTTPRequest reports whether the request entered via Flaron's loopback
 // Tor v3 .onion listener where TLS is terminated by the Tor rendezvous circuit
 // rather than HTTPS, requiring __Host- relaxation and Secure: false.

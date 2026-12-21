@@ -165,7 +165,7 @@ func (h *FlowHandler) redeemMagicToken(w http.ResponseWriter, r *http.Request, r
 
 	// Magic link counts as 1 factor ("eml"). If MFA is required on realm or user,
 	// completeFirstFactorSignIn issues a signed MFA pending cookie and redirects to /.edge/mfa.
-	h.completeFirstFactorSignIn(w, r, rc, user, "eml", nextURL)
+	h.completeFirstFactorSignIn(w, r, rc, user, "eml", nextURL, parseRememberMe(r.FormValue("remember_me")))
 }
 
 func (h *FlowHandler) renderMagicConfirmPage(w http.ResponseWriter, r *http.Request, rc *RouteContext, rawToken, nextURL string) {
@@ -191,6 +191,12 @@ func (h *FlowHandler) renderMagicConfirmPage(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
+	cookieNote := `<p class="cookie-note">Signing in uses a cookie.</p>`
+	if rc.Realm.Theme != nil && isSafeTemplateURL(rc.Realm.Theme.PrivacyUrl) {
+		cookieNote = fmt.Sprintf(`<p class="cookie-note">Signing in uses a cookie (See <a href="%s" rel="noopener noreferrer">Privacy Notice</a>)</p>`,
+			html.EscapeString(strings.TrimSpace(rc.Realm.Theme.PrivacyUrl)))
+	}
+
 	body := fmt.Sprintf(`<!DOCTYPE html>
 <html lang="en" data-color-mode="%s">
 <head>
@@ -204,7 +210,12 @@ body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify
 .card { width: 100%%; max-width: 420px; background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 2rem; }
 h1 { margin: 0 0 0.5rem; font-size: 1.3rem; }
 p { margin: 0 0 1.25rem; color: var(--muted); font-size: 0.92rem; }
+.check-row { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 1rem; font-size: 0.875rem; font-weight: 400; cursor: pointer; }
+.check-row input[type="checkbox"] { width: 1rem; height: 1rem; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .btn { width: 100%%; padding: 0.7rem 1rem; border: none; border-radius: 8px; background: var(--accent); color: #ffffff; font-size: 0.95rem; font-weight: 500; cursor: pointer; }
+.cookie-note { margin: 0.85rem 0 0; font-size: 0.8rem; color: var(--muted); text-align: center; }
+.cookie-note a { color: var(--accent); text-decoration: none; }
+.cookie-note a:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -215,8 +226,13 @@ p { margin: 0 0 1.25rem; color: var(--muted); font-size: 0.92rem; }
     <input type="hidden" name="csrf_token" value="%s">
     <input type="hidden" name="token" value="%s">
     <input type="hidden" name="next" value="%s">
+    <label class="check-row" for="remember_me">
+      <input id="remember_me" name="remember_me" type="checkbox" value="1">
+      <span>Remember me</span>
+    </label>
     <button class="btn" type="submit">Continue to sign in</button>
   </form>
+  %s
 </main>
 </body>
 </html>`,
@@ -228,6 +244,7 @@ p { margin: 0 0 1.25rem; color: var(--muted); font-size: 0.92rem; }
 		html.EscapeString(csrfTok),
 		html.EscapeString(rawToken),
 		html.EscapeString(nextURL),
+		cookieNote,
 	)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

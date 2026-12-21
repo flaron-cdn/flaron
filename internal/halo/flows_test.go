@@ -2,6 +2,7 @@ package halo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -831,5 +832,179 @@ func TestFlows_SecurityRemediation_RateLimitsReservedClaimsAndBcryptCap(t *testi
 		if err := ApplyAndValidateProfileForm(req, pol, &pb.HaloUserRecord{}, false); err == nil {
 			t.Fatalf("expected reserved custom field %q to be rejected", reserved)
 		}
+	}
+}
+
+func TestFlows_RememberMeAndMagicPrivacyNotice(t *testing.T) {
+	h := newFlowTestHarness(t, &pb.HaloAuthPolicy{
+		RegistrationMode:    "open",
+		EmailMode:           "none",
+		AllowedLoginMethods: []string{"password", "magic_link"},
+	})
+	h.realm.Theme = &pb.HaloThemeConfig{PrivacyUrl: "https://example.com/privacy"}
+	h.store.SyncRealm(h.realm)
+
+	pwHash, _ := bcrypt.GenerateFromPassword([]byte("correct-horse-battery-staple-99"), bcrypt.MinCost)
+	h.store.SyncUser(&pb.HaloUserRecord{
+		Id:            "01RMUSER",
+		RealmId:       h.realm.Id,
+		Username:      "alice_rm",
+		Email:         "alice.rm@example.com",
+		EmailVerified: true,
+		PasswordHash:  pwHash,
+		SessionEpoch:  1,
+	})
+
+	// 1. Password login: default off (session cookie) vs remember_me=1 (persistent TTL).
+	csrf, cookies := h.getCSRF(EndpointLogin)
+	sessRec := h.postForm(EndpointLogin, url.Values{
+		"csrf_token": {csrf},
+		"username":   {"alice_rm"},
+		"password":   {"correct-horse-battery-staple-99"},
+	}, cookies)
+	if sessRec.Code != http.StatusSeeOther {
+		t.Fatalf("default realm login status=%d, want 303", sessRec.Code)
+	}
+	var gotSess *http.Cookie
+	for _, c := range sessRec.Result().Cookies() {
+		if c.Name == defaultCookieName {
+			gotSess = c
+		}
+	}
+	if gotSess == nil || gotSess.MaxAge != 0 {
+		t.Fatalf("expected session cookie (MaxAge=0) when remember_me unset, got %+v", gotSess)
+	}
+
+	csrf2, cookies2 := h.getCSRF(EndpointLogin)
+	remRec := h.postForm(EndpointLogin, url.Values{
+		"csrf_token":  {csrf2},
+		"username":    {"alice_rm"},
+		"password":    {"correct-horse-battery-staple-99"},
+		"remember_me": {"1"},
+	}, cookies2)
+	if remRec.Code != http.StatusSeeOther {
+		t.Fatalf("remember_me realm login status=%d, want 303", remRec.Code)
+	}
+	var gotRem *http.Cookie
+	for _, c := range remRec.Result().Cookies() {
+		if c.Name == defaultCookieName {
+			gotRem = c
+		}
+	}
+	wantMaxAge := int(h.realm.SessionTtlDays) * 86400
+	if gotRem == nil || gotRem.MaxAge != wantMaxAge {
+		t.Fatalf("expected persistent cookie MaxAge=%d when remember_me=1, got %+v", wantMaxAge, gotRem)
+	}
+
+	// 2. Magic link confirm page renders unchecked remember_me and safe Privacy Notice link.
+	requestMagicTok := func() string {
+		prev := len(h.emails)
+		mc, mcookies := h.getCSRF(EndpointMagic)
+		rec := h.postForm(EndpointMagic, url.Values{
+			"csrf_token": {mc},
+			"email":      {"alice.rm@example.com"},
+		}, mcookies)
+		if rec.Code != http.StatusOK || len(h.emails) != prev+1 {
+			t.Fatalf("request magic failed: status=%d emails=%d", rec.Code, len(h.emails))
+		}
+		return extractQueryTokenFromEmail(t, h.emails[len(h.emails)-1].msg.TextBody, "token")
+	}
+
+	tok1 := requestMagicTok()
+	getReq := httptest.NewRequest(http.MethodGet, "https://app.example.com"+EndpointMagic+"?token="+url.QueryEscape(tok1), nil)
+	getRec := httptest.NewRecorder()
+	h.handler().ServeHTTP(getRec, getReq)
+	magicHTML := getRec.Body.String()
+	if !strings.Contains(magicHTML, `id="remember_me" name="remember_me" type="checkbox" value="1">`) ||
+		strings.Contains(magicHTML, `value="1" checked`) {
+		t.Fatalf("magic confirm page must render unchecked remember_me checkbox")
+	}
+	wantNotice := `Signing in uses a cookie (See <a href="https://example.com/privacy" rel="noopener noreferrer">Privacy Notice</a>)`
+	if !strings.Contains(magicHTML, wantNotice) {
+		t.Fatalf("magic confirm page missing expected privacy notice %q", wantNotice)
+	}
+
+	// Unsafe javascript: PrivacyUrl must be omitted.
+	h.realm.Theme = &pb.HaloThemeConfig{PrivacyUrl: "javascript:alert(1)"}
+	h.store.SyncRealm(h.realm)
+	getRecUnsafe := httptest.NewRecorder()
+	h.handler().ServeHTTP(getRecUnsafe, httptest.NewRequest(http.MethodGet, "https://app.example.com"+EndpointMagic+"?token="+url.QueryEscape(tok1), nil))
+	if strings.Contains(getRecUnsafe.Body.String(), "javascript:") || !strings.Contains(getRecUnsafe.Body.String(), "Signing in uses a cookie.") {
+		t.Fatalf("magic confirm page must drop unsafe PrivacyUrl and fall back to plain notice")
+	}
+
+	// Redeem tok1 without remember_me -> session cookie (MaxAge=0).
+	mc1, mcookies1 := h.getCSRF(EndpointMagic + "?token=" + url.QueryEscape(tok1))
+	red1 := h.postForm(EndpointMagic, url.Values{"csrf_token": {mc1}, "token": {tok1}}, mcookies1)
+	if red1.Code != http.StatusSeeOther {
+		t.Fatalf("magic redeem without remember_me status=%d", red1.Code)
+	}
+	var mCookie1 *http.Cookie
+	for _, c := range red1.Result().Cookies() {
+		if c.Name == defaultCookieName {
+			mCookie1 = c
+		}
+	}
+	if mCookie1 == nil || mCookie1.MaxAge != 0 {
+		t.Fatalf("expected session cookie from magic redeem, got %+v", mCookie1)
+	}
+
+	// Redeem tok2 with remember_me=1 -> persistent cookie.
+	tok2 := requestMagicTok()
+	mc2, mcookies2 := h.getCSRF(EndpointMagic + "?token=" + url.QueryEscape(tok2))
+	red2 := h.postForm(EndpointMagic, url.Values{"csrf_token": {mc2}, "token": {tok2}, "remember_me": {"1"}}, mcookies2)
+	if red2.Code != http.StatusSeeOther {
+		t.Fatalf("magic redeem with remember_me status=%d", red2.Code)
+	}
+	var mCookie2 *http.Cookie
+	for _, c := range red2.Result().Cookies() {
+		if c.Name == defaultCookieName {
+			mCookie2 = c
+		}
+	}
+	if mCookie2 == nil || mCookie2.MaxAge != wantMaxAge {
+		t.Fatalf("expected persistent cookie MaxAge=%d from magic redeem, got %+v", wantMaxAge, mCookie2)
+	}
+
+	// 3. MFA step-up propagates remember_me flag through MFAPendingState.
+	h.store.SyncUser(&pb.HaloUserRecord{
+		Id:            "01RMMFA",
+		RealmId:       h.realm.Id,
+		Username:      "mfa_rm",
+		Email:         "mfa.rm@example.com",
+		EmailVerified: true,
+		PasswordHash:  pwHash,
+		SessionEpoch:  1,
+		Totp:          &pb.HaloTOTPConfig{Enabled: true, Secret: []byte("12345678901234567890")},
+	})
+	mfaCSRF, mfaCookies := h.getCSRF(EndpointLogin)
+	mfaStart := h.postForm(EndpointLogin, url.Values{
+		"csrf_token":  {mfaCSRF},
+		"username":    {"mfa_rm"},
+		"password":    {"correct-horse-battery-staple-99"},
+		"remember_me": {"1"},
+	}, mfaCookies)
+	if mfaStart.Code != http.StatusSeeOther || mfaStart.Header().Get("Location") != EndpointMFA {
+		t.Fatalf("expected redirect to MFA, got %d -> %q", mfaStart.Code, mfaStart.Header().Get("Location"))
+	}
+	var pendingCookie *http.Cookie
+	for _, c := range mfaStart.Result().Cookies() {
+		if c.Name == mfaCookieName {
+			pendingCookie = c
+		}
+	}
+	if pendingCookie == nil {
+		t.Fatal("missing mfa pending cookie")
+	}
+	rawPending, err := ValidatePendingCookie("mfa", pendingCookie.Value, effectiveSigningKey(h.cfg, h.realm), h.mw.Now())
+	if err != nil {
+		t.Fatalf("ValidatePendingCookie: %v", err)
+	}
+	var st MFAPendingState
+	if err := json.Unmarshal(rawPending, &st); err != nil {
+		t.Fatalf("unmarshal MFAPendingState: %v", err)
+	}
+	if !st.RememberMe {
+		t.Fatal("expected MFAPendingState.RememberMe == true")
 	}
 }

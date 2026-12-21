@@ -250,3 +250,41 @@ func TestPendingCookies_MFAAndWebAuthn(t *testing.T) {
 		t.Fatal("expected error on expired pending cookie")
 	}
 }
+
+func TestParseRememberMeAndSessionCookieMaxAge(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want bool
+	}{
+		{"", false},
+		{"0", false},
+		{"false", false},
+		{"off", false},
+		{"no", false},
+		{"1", true},
+		{"true", true},
+		{"TRUE", true},
+		{" on ", true},
+		{"yes", true},
+	} {
+		if got := parseRememberMe(tc.in); got != tc.want {
+			t.Errorf("parseRememberMe(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+
+	cfg := &pb.HaloConfig{SessionTtlDays: 14}
+	realm := &pb.HaloRealm{SessionTtlDays: 7}
+
+	if got := sessionCookieMaxAge(cfg, realm, false); got != 0 {
+		t.Errorf("rememberMe=false MaxAge = %d, want 0", got)
+	}
+	if got := sessionCookieMaxAge(cfg, realm, true); got != 7*86400 {
+		t.Errorf("realm TTL MaxAge = %d, want %d", got, 7*86400)
+	}
+	if got := sessionCookieMaxAge(cfg, &pb.HaloRealm{}, true); got != 14*86400 {
+		t.Errorf("config fallback TTL MaxAge = %d, want %d", got, 14*86400)
+	}
+	if got := sessionCookieMaxAge(&pb.HaloConfig{}, &pb.HaloRealm{}, true); got != defaultTTLDays*86400 {
+		t.Errorf("default TTL MaxAge = %d, want %d", got, defaultTTLDays*86400)
+	}
+}
