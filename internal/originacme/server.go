@@ -809,21 +809,32 @@ func parseJWK(jwk map[string]any) (crypto.PublicKey, error) {
 		if err1 != nil || err2 != nil {
 			return nil, errors.New("invalid ec jwk coordinates")
 		}
-		var curve elliptic.Curve
+		var (
+			curve     elliptic.Curve
+			coordSize int
+		)
 		switch crv {
 		case "P-256":
 			curve = elliptic.P256()
+			coordSize = 32
 		case "P-384":
 			curve = elliptic.P384()
+			coordSize = 48
 		default:
 			return nil, errors.New("unsupported ec curve")
 		}
-		x := new(big.Int).SetBytes(xb)
-		y := new(big.Int).SetBytes(yb)
-		if !curve.IsOnCurve(x, y) {
+		if len(xb) != coordSize || len(yb) != coordSize {
+			return nil, errors.New("invalid ec jwk coordinate length")
+		}
+		uncompressed := make([]byte, 1+2*coordSize)
+		uncompressed[0] = 0x04
+		copy(uncompressed[1:1+coordSize], xb)
+		copy(uncompressed[1+coordSize:], yb)
+		pub, err := ecdsa.ParseUncompressedPublicKey(curve, uncompressed)
+		if err != nil {
 			return nil, errors.New("ec public key not on curve")
 		}
-		return &ecdsa.PublicKey{Curve: curve, X: x, Y: y}, nil
+		return pub, nil
 	case "RSA":
 		ns, _ := jwk["n"].(string)
 		es, _ := jwk["e"].(string)
