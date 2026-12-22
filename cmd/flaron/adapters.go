@@ -494,7 +494,22 @@ type nodeClusterManager struct {
 	node *cluster.Node
 }
 
-func (n *nodeClusterManager) LeadershipTransfer() error {
+func (n *nodeClusterManager) LeadershipTransfer(targetID string) error {
+	if targetID != "" {
+		cfgFuture := n.node.Raft().GetConfiguration()
+		if err := cfgFuture.Error(); err != nil {
+			return err
+		}
+		for _, srv := range cfgFuture.Configuration().Servers {
+			if string(srv.ID) == targetID {
+				if srv.Suffrage != raft.Voter {
+					return fmt.Errorf("%w: %q is not a voter", admin.ErrVoterNotFound, targetID)
+				}
+				return n.node.Raft().LeadershipTransferToServer(srv.ID, srv.Address).Error()
+			}
+		}
+		return fmt.Errorf("%w: %q", admin.ErrVoterNotFound, targetID)
+	}
 	future := n.node.Raft().LeadershipTransfer()
 	return future.Error()
 }

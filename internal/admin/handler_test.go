@@ -827,11 +827,13 @@ func TestListDomains_IncludesAllowedEdges(t *testing.T) {
 
 type mockClusterManager struct {
 	transferErr error
+	targetID    string
 	removeErr   error
 	removedID   string
 }
 
-func (m *mockClusterManager) LeadershipTransfer() error {
+func (m *mockClusterManager) LeadershipTransfer(targetID string) error {
+	m.targetID = targetID
 	return m.transferErr
 }
 
@@ -849,6 +851,49 @@ func TestTransferLeadership_Success(t *testing.T) {
 	w := doRequest(t, h.Routes(), "POST", "/api/v1/cluster/transfer-leadership", "", adminAuth())
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if cm.targetID != "" {
+		t.Fatalf("expected empty targetID, got %q", cm.targetID)
+	}
+}
+
+func TestTransferLeadership_TargetID(t *testing.T) {
+	store := config.NewStore()
+	proposer := &mockRaftProposer{isLeader: true}
+	cm := &mockClusterManager{}
+	h := admin.NewHandler(store, proposer, admin.WithClusterManager(cm))
+
+	// JSON body
+	w := doRequest(t, h.Routes(), "POST", "/api/v1/cluster/transfer-leadership", `{"target_id":"node-3"}`, adminAuth())
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if cm.targetID != "node-3" {
+		t.Fatalf("expected targetID node-3, got %q", cm.targetID)
+	}
+
+	// Query param
+	cm.targetID = ""
+	w = doRequest(t, h.Routes(), "POST", "/api/v1/cluster/transfer-leadership?target_id=node-4", "", adminAuth())
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if cm.targetID != "node-4" {
+		t.Fatalf("expected targetID node-4, got %q", cm.targetID)
+	}
+
+	// Unknown voter
+	cm.transferErr = admin.ErrVoterNotFound
+	w = doRequest(t, h.Routes(), "POST", "/api/v1/cluster/transfer-leadership", `{"target_id":"missing"}`, adminAuth())
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown voter, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Invalid JSON body
+	cm.transferErr = nil
+	w = doRequest(t, h.Routes(), "POST", "/api/v1/cluster/transfer-leadership", `{bad`, adminAuth())
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid JSON, got %d: %s", w.Code, w.Body.String())
 	}
 }
 

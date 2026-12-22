@@ -6624,6 +6624,22 @@ paths:
         - APIKeyHeader: []
       parameters:
         - "$ref": "#/components/parameters/CSRFHeader"
+        - name: target_id
+          in: query
+          required: false
+          description: Optional Raft voter server ID to transfer leadership to directly
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target_id:
+                  type: string
+                  description: Optional Raft voter server ID to transfer leadership to directly
       responses:
         "200":
           description: Success

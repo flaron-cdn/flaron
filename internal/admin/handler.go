@@ -36,7 +36,7 @@ type RaftProposer interface {
 
 // ClusterManager abstracts Raft cluster management operations.
 type ClusterManager interface {
-	LeadershipTransfer() error
+	LeadershipTransfer(targetID string) error
 	RemoveServer(id string) error
 }
 
