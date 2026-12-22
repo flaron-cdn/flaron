@@ -801,8 +801,17 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	syncFlareStore(node, p.coronaRuntime, p.flareStore, logger)
 	syncTrustedOriginCAs(node, p.originCATrust, logger)
 
-	// Wire Flaron Origin CA + Edge->Origin mTLS client cert manager.
-	mtlsMgr := originpki.NewMTLSClientCertManager(nodeID, secret)
+	// Wire Flaron Origin CA + Edge->Origin mTLS client cert manager using the
+	// cluster-wide secret so every edge can decrypt Raft-replicated CA keys.
+	originPKISecret := strings.TrimSpace(os.Getenv("FLARON_SHIELD_SECRET"))
+	if originPKISecret == "" {
+		originPKISecret = strings.TrimSpace(os.Getenv("FLARON_ADMIN_SECRET"))
+	}
+	if originPKISecret == "" {
+		originPKISecret = secret
+	}
+	mtlsMgr := originpki.NewMTLSClientCertManager(nodeID, originPKISecret)
+	mtlsMgr.SetLogger(logger.With("component", "origin-mtls"))
 	p.originCATrust.SetMTLSClientCertProvider(mtlsMgr)
 	reloadOriginPKI := func() {
 		cas := node.Store().ListManagedCAs()
@@ -817,6 +826,26 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	}
 	reloadOriginPKI()
 	node.FSM().SetOriginPKIChangeFunc(reloadOriginPKI)
+
+	// Automatically re-encrypt any legacy ManagedCA / OriginACMEEAB records
+	// that were originally encrypted with this node's per-node FLARON_NODE_SECRET
+	// once this node holds Raft leadership.
+	if originPKISecret != secret {
+		g.Go(func() error {
+			migrateLegacyOriginPKI(node, secret, originPKISecret, logger.With("component", "origin-pki-migrate"))
+			leaderCh := node.Raft().LeaderCh()
+			for {
+				select {
+				case <-ctx.Done():
+					return nil
+				case isLeader := <-leaderCh:
+					if isLeader {
+						migrateLegacyOriginPKI(node, secret, originPKISecret, logger.With("component", "origin-pki-migrate"))
+					}
+				}
+			}
+		})
+	}
 
 	// Wire outbound origin tunnel hub (WSS /.edge/tunnel + internal mTLS :4648 fallback).
 	tunnelHub := tunnel.NewHub(tunnel.HubConfig{
@@ -1005,7 +1034,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		acmeLocalChallenge: acmeSetup.localChallenge,
 		torMgr:             p.torMgr,
 		torController:      torCtrl,
-		originPKISecret:    secret,
+		originPKISecret:    originPKISecret,
 		tunnelStatus:       tunnelHub,
 		haloMutator:        haloLocalMut,
 		clusterRL:          p.clusterRL,
@@ -1038,7 +1067,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		return err
 	}
 
-	adminSrv.originACME = originacme.NewServer(node.Store(), secret, nil).Handler()
+	adminSrv.originACME = originacme.NewServer(node.Store(), originPKISecret, nil).Handler()
 	adminSrv.finalize()
 	adminSrv.mux.Handle("/internal/tunnel/", tunnelHub.InternalHandler())
 
@@ -2841,6 +2870,48 @@ func (a *adminSetup) start(g *errgroup.Group, ctx context.Context, logger *slog.
 		}
 		return nil
 	})
+}
+
+// migrateLegacyOriginPKI re-encrypts any ManagedCA or OriginACMEEAB records
+// that can be decrypted with this node's per-node FLARON_NODE_SECRET but not
+// with the cluster-wide originPKISecret, preserving existing CA certificates
+// and key material across the fleet with zero rotation required.
+func migrateLegacyOriginPKI(node *cluster.Node, legacySecret, clusterSecret string, logger *slog.Logger) {
+	if node == nil || !node.IsLeader() || legacySecret == "" || legacySecret == clusterSecret {
+		return
+	}
+	for _, ca := range node.Store().ListManagedCAs() {
+		updated, changed, err := originpki.ReencryptManagedCA(ca, legacySecret, clusterSecret)
+		if err != nil || !changed || updated == nil {
+			continue
+		}
+		payload, err := proto.Marshal(updated)
+		if err != nil {
+			logger.Warn("failed to marshal migrated managed ca", "id", ca.Id, "error", err)
+			continue
+		}
+		if err := node.Apply(&pb.RaftLogEntry{Type: pb.EntryType_ORIGIN_PKI_UPSERT, Payload: payload}, 10*time.Second); err != nil {
+			logger.Warn("failed to apply migrated managed ca", "id", ca.Id, "error", err)
+			continue
+		}
+		logger.Info("migrated legacy origin PKI CA to cluster-wide secret", "id", ca.Id, "origin", ca.OriginName)
+	}
+	for _, eab := range node.Store().ListOriginACMEEABs("") {
+		updated, changed, err := originpki.ReencryptACMEEAB(eab, legacySecret, clusterSecret)
+		if err != nil || !changed || updated == nil {
+			continue
+		}
+		payload, err := proto.Marshal(updated)
+		if err != nil {
+			logger.Warn("failed to marshal migrated acme eab", "kid", eab.Kid, "error", err)
+			continue
+		}
+		if err := node.Apply(&pb.RaftLogEntry{Type: pb.EntryType_ORIGIN_ACME_EAB_UPSERT, Payload: payload}, 10*time.Second); err != nil {
+			logger.Warn("failed to apply migrated acme eab", "kid", eab.Kid, "error", err)
+			continue
+		}
+		logger.Info("migrated legacy origin ACME EAB to cluster-wide secret", "kid", eab.Kid, "origin", eab.OriginName)
+	}
 }
 
 // requireLoopbackBind returns an error if addr does not bind to a loopback

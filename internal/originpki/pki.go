@@ -16,13 +16,16 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"google.golang.org/protobuf/proto"
 )
 
 // Well-known ManagedCA IDs and kinds stored in Raft.
@@ -454,11 +457,63 @@ func randomSerial() (*big.Int, error) {
 	return serial, nil
 }
 
+// ReencryptManagedCA migrates a ManagedCA's encrypted private key from oldSecret
+// to newSecret without altering the CA certificate or key material. Returns
+// (nil, false, nil) if the key is already decryptable with newSecret.
+func ReencryptManagedCA(ca *pb.ManagedCA, oldSecret, newSecret string) (*pb.ManagedCA, bool, error) {
+	if ca == nil || len(ca.EncryptedKeyPem) == 0 {
+		return nil, false, nil
+	}
+	if _, _, err := ParseCA(ca, newSecret); err == nil {
+		return nil, false, nil
+	}
+	if oldSecret == "" || oldSecret == newSecret {
+		return nil, false, errors.New("cannot decrypt managed ca with new secret and no distinct old secret")
+	}
+	plainKeyPEM, err := DecryptSecret(oldSecret, ca.EncryptedKeyPem)
+	if err != nil {
+		return nil, false, err
+	}
+	reenc, err := EncryptSecret(newSecret, plainKeyPEM)
+	if err != nil {
+		return nil, false, err
+	}
+	cp := proto.Clone(ca).(*pb.ManagedCA)
+	cp.EncryptedKeyPem = reenc
+	return cp, true, nil
+}
+
+// ReencryptACMEEAB migrates an OriginACMEEAB's encrypted HMAC key from oldSecret
+// to newSecret. Returns (nil, false, nil) if already decryptable with newSecret.
+func ReencryptACMEEAB(eab *pb.OriginACMEEAB, oldSecret, newSecret string) (*pb.OriginACMEEAB, bool, error) {
+	if eab == nil || len(eab.EncryptedHmacKey) == 0 {
+		return nil, false, nil
+	}
+	if _, err := DecryptSecret(newSecret, eab.EncryptedHmacKey); err == nil {
+		return nil, false, nil
+	}
+	if oldSecret == "" || oldSecret == newSecret {
+		return nil, false, errors.New("cannot decrypt acme eab with new secret and no distinct old secret")
+	}
+	plainHMAC, err := DecryptSecret(oldSecret, eab.EncryptedHmacKey)
+	if err != nil {
+		return nil, false, err
+	}
+	reenc, err := EncryptSecret(newSecret, plainHMAC)
+	if err != nil {
+		return nil, false, err
+	}
+	cp := proto.Clone(eab).(*pb.OriginACMEEAB)
+	cp.EncryptedHmacKey = reenc
+	return cp, true, nil
+}
+
 // MTLSClientCertManager caches short-lived edge-to-origin mTLS client certs
 // minted from Raft-replicated cluster or per-origin mTLS CAs.
 type MTLSClientCertManager struct {
 	nodeID string
 	secret string
+	logger *slog.Logger
 
 	mu     sync.RWMutex
 	cas    map[string]*parsedCA
@@ -487,16 +542,31 @@ func NewMTLSClientCertManager(nodeID, secret string) *MTLSClientCertManager {
 	}
 }
 
+// SetLogger attaches a structured logger so decrypt errors and reloads are visible.
+func (m *MTLSClientCertManager) SetLogger(l *slog.Logger) {
+	m.mu.Lock()
+	m.logger = l
+	m.mu.Unlock()
+}
+
 // Reload updates cached mTLS CA keys from Raft ManagedCA records and clears
 // stale leaf certs whenever a parent CA changes or is removed.
 func (m *MTLSClientCertManager) Reload(cas []*pb.ManagedCA) {
+	m.mu.RLock()
+	logger := m.logger
+	m.mu.RUnlock()
+
 	next := make(map[string]*parsedCA)
+	loadedIDs := make([]string, 0)
 	for _, ca := range cas {
 		if ca == nil || (ca.Kind != KindMTLSCluster && ca.Kind != KindMTLSOrigin) {
 			continue
 		}
 		cert, key, err := ParseCA(ca, m.secret)
 		if err != nil {
+			if logger != nil {
+				logger.Warn("failed to decrypt managed mTLS CA; check cluster secret alignment", "id", ca.Id, "origin", ca.OriginName, "error", err)
+			}
 			continue
 		}
 		sum := sha256.Sum256(cert.Raw)
@@ -505,7 +575,9 @@ func (m *MTLSClientCertManager) Reload(cas []*pb.ManagedCA) {
 			key:  key,
 			fp:   hex.EncodeToString(sum[:]),
 		}
+		loadedIDs = append(loadedIDs, ca.Id)
 	}
+	sort.Strings(loadedIDs)
 
 	m.mu.Lock()
 	m.cas = next
@@ -516,6 +588,10 @@ func (m *MTLSClientCertManager) Reload(cas []*pb.ManagedCA) {
 		}
 	}
 	m.mu.Unlock()
+
+	if logger != nil {
+		logger.Info("reloaded edge-to-origin mTLS CAs", "count", len(loadedIDs), "ids", loadedIDs)
+	}
 }
 
 // GetClientCertificate returns a valid client certificate for the requested

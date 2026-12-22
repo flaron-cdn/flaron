@@ -108,3 +108,47 @@ func TestOriginCAAndMTLS(t *testing.T) {
 		t.Fatalf("origin-a client cert should verify against origin-a CA: %v", err)
 	}
 }
+
+func TestReencryptManagedCAAndEAB(t *testing.T) {
+	const oldSecret = "per-node-secret-aaa"
+	const newSecret = "cluster-wide-secret-bbb"
+
+	ca, err := GenerateCA(KindMTLSOrigin, "churr", "", oldSecret)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+	if _, _, err := ParseCA(ca, newSecret); err == nil {
+		t.Fatal("expected ParseCA with newSecret to fail before migration")
+	}
+
+	migrated, changed, err := ReencryptManagedCA(ca, oldSecret, newSecret)
+	if err != nil || !changed || migrated == nil {
+		t.Fatalf("ReencryptManagedCA failed: changed=%v err=%v", changed, err)
+	}
+	if migrated.CertPem != ca.CertPem {
+		t.Fatal("migration must preserve exact CertPem")
+	}
+	if _, _, err := ParseCA(migrated, newSecret); err != nil {
+		t.Fatalf("expected migrated CA to decrypt with newSecret: %v", err)
+	}
+	if _, changedAgain, err := ReencryptManagedCA(migrated, oldSecret, newSecret); err != nil || changedAgain {
+		t.Fatalf("expected already-migrated CA to be a no-op: changed=%v err=%v", changedAgain, err)
+	}
+
+	encHMAC, err := EncryptSecret(oldSecret, []byte("test-hmac-value"))
+	if err != nil {
+		t.Fatalf("EncryptSecret: %v", err)
+	}
+	eab := &pb.OriginACMEEAB{Kid: "feab_1", OriginName: "churr", EncryptedHmacKey: encHMAC}
+	eabMig, eabChanged, err := ReencryptACMEEAB(eab, oldSecret, newSecret)
+	if err != nil || !eabChanged || eabMig == nil {
+		t.Fatalf("ReencryptACMEEAB failed: changed=%v err=%v", eabChanged, err)
+	}
+	plain, err := DecryptSecret(newSecret, eabMig.EncryptedHmacKey)
+	if err != nil || string(plain) != "test-hmac-value" {
+		t.Fatalf("expected migrated EAB to decrypt to original HMAC, got %q err=%v", string(plain), err)
+	}
+	if _, again, err := ReencryptACMEEAB(eabMig, oldSecret, newSecret); err != nil || again {
+		t.Fatalf("expected already-migrated EAB to be a no-op: changed=%v err=%v", again, err)
+	}
+}
