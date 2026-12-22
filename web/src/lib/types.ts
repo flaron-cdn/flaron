@@ -2,7 +2,13 @@
 
 export type TriState = '' | 'enabled' | 'disabled';
 export type OriginTLSVerifyMode = '' | 'strict' | 'permissive_warn' | 'insecure';
-export type OriginCATrustPolicy = '' | 'system_and_cluster' | 'pinned_only' | 'system_only';
+export type OriginCATrustPolicy =
+	| ''
+	| 'system_and_cluster'
+	| 'pinned_only'
+	| 'system_only'
+	| 'flaron_ca_only';
+export type OriginMTLSMode = '' | 'off' | 'cluster' | 'per_origin';
 export type OriginHTTPProtocol = '' | 'auto' | 'http1' | 'http2';
 export type LogLevel = '' | 'debug' | 'info' | 'warn' | 'error';
 export type EdgeSovereigntyMode = '' | 'allow' | 'deny' | 'unrestricted';
@@ -121,6 +127,7 @@ export interface TrustedOriginCA {
 	not_after?: string;
 	added_at?: string;
 	added_by?: string;
+	scoped_origin?: string;
 	pinned_origins?: string[];
 }
 
@@ -238,6 +245,8 @@ export interface DomainConfig {
 	max_body_bytes?: number;
 	proxy_timeout_seconds?: number;
 	acme_staging?: TriState;
+	acme_http01_passthrough?: boolean;
+	acme_http01_port?: number;
 	security_headers?: SecurityHeadersConfig | null;
 	ipv6_preferred?: boolean;
 	redirect_to?: string;
@@ -800,7 +809,65 @@ export interface OriginServer {
 	http_protocol?: OriginHTTPProtocol;
 	ipv6_preferred?: TriState;
 	max_body_bytes?: number;
+	acme_http01_passthrough?: boolean;
+	acme_http01_port?: number;
+	mtls_mode?: OriginMTLSMode;
+	tunnel_enabled?: boolean;
 	health_check?: HealthCheckConfig | null;
+}
+
+export interface ManagedCAStatus {
+	initialized: boolean;
+	id?: string;
+	kind?: string;
+	origin_name?: string;
+	cert_pem?: string;
+	retiring_cert_pem?: string;
+	created_at?: string;
+	rotated_at?: string;
+	not_after?: string;
+}
+
+export interface IssuedOriginCert {
+	cert_pem: string;
+	key_pem: string;
+	ca_pem: string;
+	chain_pem: string;
+	serial: string;
+	sha256_fingerprint: string;
+	sans: string[];
+	not_before: string;
+	not_after: string;
+}
+
+export interface OriginACMEEAB {
+	kid: string;
+	origin_name: string;
+	label?: string;
+	allowed_domains: string[];
+	created_at?: string;
+	created_by?: string;
+	expires_at?: string;
+	directory_url?: string;
+	hmac_key?: string;
+}
+
+export interface OriginTunnelToken {
+	id: string;
+	origin_name: string;
+	label?: string;
+	created_at?: string;
+	created_by?: string;
+	token?: string;
+	command?: string;
+}
+
+export interface OriginTunnelStatus {
+	origin: string;
+	connected: boolean;
+	local_count: number;
+	total_count: number;
+	connected_nodes: string[];
 }
 
 // --- DNS, Nameservers & GeoRouting ---

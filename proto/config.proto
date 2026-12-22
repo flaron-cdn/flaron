@@ -71,6 +71,12 @@ enum EntryType {
   HALO_EMAIL_PROVIDER_UPSERT = 59;
   HALO_EMAIL_PROVIDER_DELETE = 60;
   SHIELD_PP_ISSUER_UPSERT = 61;
+  ORIGIN_PKI_UPSERT = 62;
+  ORIGIN_PKI_DELETE = 63;
+  ORIGIN_ACME_EAB_UPSERT = 64;
+  ORIGIN_ACME_EAB_DELETE = 65;
+  ORIGIN_TUNNEL_TOKEN_UPSERT = 66;
+  ORIGIN_TUNNEL_TOKEN_DELETE = 67;
 }
 
 message RaftLogEntry {
@@ -98,6 +104,14 @@ enum OriginCATrustPolicy {
   ORIGIN_CA_TRUST_SYSTEM_AND_CLUSTER = 1;
   ORIGIN_CA_TRUST_PINNED_ONLY = 2;
   ORIGIN_CA_TRUST_SYSTEM_ONLY = 3;
+  ORIGIN_CA_TRUST_FLARON_CA_ONLY = 4;
+}
+
+enum OriginMTLSMode {
+  ORIGIN_MTLS_UNSPECIFIED = 0;
+  ORIGIN_MTLS_OFF = 1;
+  ORIGIN_MTLS_CLUSTER = 2;
+  ORIGIN_MTLS_PER_ORIGIN = 3;
 }
 
 enum OriginHTTPProtocol {
@@ -187,6 +201,8 @@ message DomainConfig {
   string sovereignty_group_id = 33;
   repeated string waf_body_bypass_prefixes = 34;
   string waf_body_limit_action = 35; // "" | "reject" (default) | "skip"
+  bool acme_http01_passthrough = 36;
+  int32 acme_http01_port = 37;
 }
 
 message ExtraPort {
@@ -654,6 +670,10 @@ message OriginServer {
   TriState ipv6_preferred = 17;
   int64 max_body_bytes = 18;
   HealthCheckConfig health_check = 19;
+  bool acme_http01_passthrough = 20;
+  int32 acme_http01_port = 21;
+  OriginMTLSMode mtls_mode = 22;
+  bool tunnel_enabled = 23;
 }
 
 // --- DNS ---
@@ -1371,6 +1391,43 @@ message TrustedOriginCA {
   int64 not_after = 8;
   int64 added_at = 9;
   string added_by = 10;
+  // When non-empty, this CA is strictly scoped to the named origin and is
+  // never added to the global cluster CA trust pool.
+  string scoped_origin = 11;
+}
+
+// --- Managed Origin PKI (Flaron Origin CA & Edge->Origin mTLS CAs) ---
+
+message ManagedCA {
+  string id = 1; // "origin_ca" | "mtls_cluster" | "mtls_origin:<origin_name>"
+  string kind = 2; // "origin_ca" | "mtls_cluster" | "mtls_origin"
+  string origin_name = 3;
+  string cert_pem = 4;
+  bytes encrypted_key_pem = 5;
+  string retiring_cert_pem = 6;
+  int64 created_at = 7;
+  int64 rotated_at = 8;
+  int64 not_after = 9;
+}
+
+message OriginACMEEAB {
+  string kid = 1;
+  string origin_name = 2;
+  string label = 3;
+  bytes encrypted_hmac_key = 4;
+  repeated string allowed_domains = 5;
+  int64 created_at = 6;
+  string created_by = 7;
+  int64 expires_at = 8;
+}
+
+message OriginTunnelToken {
+  string id = 1;
+  string origin_name = 2;
+  string label = 3;
+  bytes token_hash = 4; // SHA-256 of secret portion
+  int64 created_at = 5;
+  string created_by = 6;
 }
 
 // --- Comet (Pull-Through Disk Media Cache) ---
@@ -1438,4 +1495,7 @@ message Snapshot {
   map<string, HaloTokenRecord> halo_tokens = 34;
   map<string, HaloEmailProvider> halo_email_providers = 35;
   ShieldPrivacyPassIssuer shield_pp_issuer = 36;
+  map<string, ManagedCA> managed_cas = 37;
+  map<string, OriginACMEEAB> origin_acme_eabs = 38;
+  map<string, OriginTunnelToken> origin_tunnel_tokens = 39;
 }

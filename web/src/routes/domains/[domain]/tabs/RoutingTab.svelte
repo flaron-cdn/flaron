@@ -69,6 +69,8 @@
 	let maxBodyBytes = $state(0);
 	let proxyTimeoutSeconds = $state(0);
 	let acmeStaging = $state<TriState>('');
+	let acmeHttp01Passthrough = $state(false);
+	let acmeHttp01Port = $state(0);
 	let allowedEdges = $state<string[]>([]);
 	let extraPorts = $state<ExtraPort[]>([]);
 	let hcPath = $state('');
@@ -179,6 +181,8 @@
 			maxBodyBytes: Number(maxBodyBytes) || 0,
 			proxyTimeoutSeconds: Number(proxyTimeoutSeconds) || 0,
 			acmeStaging,
+			acmeHttp01Passthrough,
+			acmeHttp01Port: Number(acmeHttp01Port) || 0,
 			allowedEdges: [...allowedEdges].sort(),
 			sovereigntyPolicy,
 			sovereigntyGroupId: sovereigntyGroupId.trim(),
@@ -208,6 +212,8 @@
 		maxBodyBytes = d.max_body_bytes ?? 0;
 		proxyTimeoutSeconds = d.proxy_timeout_seconds ?? 0;
 		acmeStaging = (d.acme_staging as TriState) ?? '';
+		acmeHttp01Passthrough = Boolean(d.acme_http01_passthrough);
+		acmeHttp01Port = d.acme_http01_port ?? 0;
 		allowedEdges = [...(d.allowed_edges ?? [])];
 		sovereigntyGroupId = d.sovereignty_group_id ?? '';
 		sovereigntyPolicy = d.sovereignty ? { ...d.sovereignty } : null;
@@ -290,6 +296,7 @@
 		if (proxyTimeoutSeconds > 0) parts.push(`Timeout ${proxyTimeoutSeconds}s`);
 		if (acmeStaging === 'enabled') parts.push('ACME Staging');
 		else if (acmeStaging === 'disabled') parts.push('ACME Prod');
+		if (acmeHttp01Passthrough) parts.push('HTTP-01 passthrough');
 		if (ipv6Preferred) parts.push('IPv6 preferred');
 		if (probeInject) parts.push('RUM probe ON');
 		if (extraPorts.length > 0) parts.push(`${extraPorts.length} extra port(s)`);
@@ -339,6 +346,8 @@
 				max_body_bytes: Number(maxBodyBytes) || 0,
 				proxy_timeout_seconds: Number(proxyTimeoutSeconds) || 0,
 				acme_staging: acmeStaging,
+				acme_http01_passthrough: acmeHttp01Passthrough,
+				acme_http01_port: Number(acmeHttp01Port) || 0,
 				security_headers: buildSecurityHeadersPayload(),
 				allowed_edges: allowedEdges,
 				extra_ports: extraPorts
@@ -635,6 +644,52 @@
 							{/each}
 						</div>
 					{/if}
+				</div>
+
+				<!-- Origin ACME HTTP-01 & Edge IP Feed -->
+				<div class="space-y-3 border p-4" style="border-color: var(--border); border-radius: 5px;">
+					<h3 class="text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
+						Origin Certificates &amp; Edge IP Feed
+					</h3>
+					<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+						<ToggleSwitch
+							id="rt-acme-http01"
+							bind:checked={acmeHttp01Passthrough}
+							label="ACME HTTP-01 Passthrough"
+							description="Proxy validated /.well-known/acme-challenge/* GET requests over HTTP so your origin can renew its own TLS cert behind Flaron."
+						/>
+						{#if acmeHttp01Passthrough}
+							<div>
+								<label class="label" for="rt-acme-http01-port">Origin HTTP-01 Port (0 = 80)</label>
+								<input
+									id="rt-acme-http01-port"
+									type="number"
+									min="0"
+									max="65535"
+									class="input font-mono"
+									bind:value={acmeHttp01Port}
+								/>
+							</div>
+						{/if}
+					</div>
+					<div
+						class="flex flex-wrap items-center justify-between gap-2 border px-3 py-2 text-xs"
+						style="background: var(--bg-raised); border-color: var(--border); border-radius: 3px;"
+					>
+						<span class="font-mono" style="color: var(--text-primary);">
+							https://{domain.domain.replace(/^\*\./, '')}/.edge/ips
+						</span>
+						<button
+							type="button"
+							class="btn btn-sm btn-secondary"
+							onclick={() => {
+								navigator.clipboard?.writeText(`https://${domain.domain.replace(/^\*\./, '')}/.edge/ips`);
+								toastStore.success('Edge IP feed URL copied.');
+							}}
+						>
+							Copy Feed URL
+						</button>
+					</div>
 				</div>
 
 				<!-- Active Health Check -->

@@ -32,7 +32,7 @@
 		StatCard
 	} from '$lib/components';
 	import type { ColumnDef, FacetChip, SectionTabItem, SelectOption } from '$lib/components';
-	import type { OriginServer } from '$lib/types';
+	import type { ManagedCAStatus, OriginServer } from '$lib/types';
 
 	interface TrustedOriginCA {
 		id: string;
@@ -45,6 +45,7 @@
 		not_after?: string;
 		added_at?: string;
 		added_by?: string;
+		scoped_origin?: string;
 		pinned_origins?: string[];
 	}
 
@@ -84,6 +85,9 @@
 	let trustedCAs = $state<TrustedRow[]>([]);
 	let rejectedCAs = $state<RejectedRow[]>([]);
 	let origins = $state<OriginServer[]>([]);
+	let flaronOriginCA = $state<ManagedCAStatus>({ initialized: false });
+	let mtlsClusterCA = $state<ManagedCAStatus>({ initialized: false });
+	let pkiBusy = $state<string>('');
 	let tlsSummary = $state<OriginTLSSummary>({
 		default_mode: 'strict',
 		permissive_origins: [],
@@ -167,7 +171,7 @@
 	async function loadAll() {
 		loading = true;
 		try {
-			const [trustedResp, rejectedResp, originList] = await Promise.all([
+			const [trustedResp, rejectedResp, originList, originCASt, mtlsCASt] = await Promise.all([
 				api.get<{
 					trusted_cas?: TrustedOriginCA[];
 					insecure_skip_verify?: boolean;
@@ -186,8 +190,12 @@
 						origin_tls_summary: undefined,
 						peer_errors: []
 					})),
-				api.get<OriginServer[]>('/api/v1/origins').catch(() => [] as OriginServer[])
+				api.get<OriginServer[]>('/api/v1/origins').catch(() => [] as OriginServer[]),
+				api.get<ManagedCAStatus>('/api/v1/origin-ca/status').catch(() => ({ initialized: false })),
+				api.get<ManagedCAStatus>('/api/v1/origin-mtls/status').catch(() => ({ initialized: false }))
 			]);
+			flaronOriginCA = originCASt ?? { initialized: false };
+			mtlsClusterCA = mtlsCASt ?? { initialized: false };
 
 			trustedCAs = (trustedResp?.trusted_cas ?? []).map((ca, idx) => ({
 				...ca,
@@ -230,6 +238,31 @@
 	onMount(() => {
 		loadAll();
 	});
+
+	async function manageCA(endpoint: string, busyKey: string, label: string) {
+		pkiBusy = busyKey;
+		try {
+			await api.post(endpoint);
+			toastStore.success(`${label} updated.`);
+			await loadAll();
+		} catch (err) {
+			toastStore.error(err instanceof ApiError ? err.message : `Failed to update ${label}`);
+		} finally {
+			pkiBusy = '';
+		}
+	}
+
+	async function copyManagedCAPEM(url: string, label: string) {
+		try {
+			const res = await fetch(url, { credentials: 'same-origin' });
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			const pem = await res.text();
+			await navigator.clipboard.writeText(pem);
+			toastStore.success(`${label} PEM copied.`);
+		} catch {
+			toastStore.error(`Failed to copy ${label} PEM.`);
+		}
+	}
 
 	function openAddModal() {
 		addName = '';
@@ -422,6 +455,113 @@
 	</PageHeader>
 
 	<SectionTabs tabs={certTabs} activeId="origin-cas" ariaLabel="Certificate sections" />
+
+	<!-- Flaron Managed Origin CA & Edge Client mTLS CA -->
+	<div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+		<div class="border p-4" style="background: var(--bg-surface); border-color: var(--border); border-radius: 5px;">
+			<div class="flex items-start justify-between gap-3">
+				<div>
+					<h3 class="text-sm font-semibold" style="color: var(--text-primary);">Flaron Origin Root CA</h3>
+					<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
+						Signs origin server certs &amp; backs internal RFC 8555 ACME (EAB).
+					</p>
+				</div>
+				<Badge variant={flaronOriginCA.initialized ? 'success' : 'neutral'} dot>
+					{flaronOriginCA.initialized ? 'Active' : 'Not initialized'}
+				</Badge>
+			</div>
+			{#if flaronOriginCA.not_after}
+				<p class="mt-2 font-mono text-[11px]" style="color: var(--text-muted);">
+					Expires {formatDateTime(flaronOriginCA.not_after)}
+				</p>
+			{/if}
+			<div class="mt-3 flex flex-wrap gap-2">
+				{#if !flaronOriginCA.initialized && authStore.canManage}
+					<button
+						type="button"
+						class="btn btn-sm btn-primary"
+						disabled={pkiBusy === 'origin-ca-init'}
+						onclick={() => manageCA('/api/v1/origin-ca/init', 'origin-ca-init', 'Flaron Origin CA')}
+					>
+						Initialize CA
+					</button>
+				{/if}
+				{#if flaronOriginCA.initialized}
+					<button
+						type="button"
+						class="btn btn-sm btn-secondary"
+						onclick={() => copyManagedCAPEM('/api/v1/origin-ca/root.pem', 'Origin Root CA')}
+					>
+						<Copy class="h-3.5 w-3.5" />
+						Copy Root PEM
+					</button>
+					{#if authStore.isAdmin}
+						<button
+							type="button"
+							class="btn btn-sm btn-secondary"
+							disabled={pkiBusy === 'origin-ca-rotate'}
+							onclick={() => manageCA('/api/v1/origin-ca/rotate', 'origin-ca-rotate', 'Flaron Origin CA')}
+						>
+							<RefreshCw class="h-3.5 w-3.5" />
+							Rotate
+						</button>
+					{/if}
+				{/if}
+			</div>
+		</div>
+
+		<div class="border p-4" style="background: var(--bg-surface); border-color: var(--border); border-radius: 5px;">
+			<div class="flex items-start justify-between gap-3">
+				<div>
+					<h3 class="text-sm font-semibold" style="color: var(--text-primary);">Edge Client mTLS CA</h3>
+					<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
+						Authenticated origin pulls — verify edges cryptographically instead of IP lists.
+					</p>
+				</div>
+				<Badge variant={mtlsClusterCA.initialized ? 'success' : 'neutral'} dot>
+					{mtlsClusterCA.initialized ? 'Active' : 'Not initialized'}
+				</Badge>
+			</div>
+			{#if mtlsClusterCA.not_after}
+				<p class="mt-2 font-mono text-[11px]" style="color: var(--text-muted);">
+					Expires {formatDateTime(mtlsClusterCA.not_after)}
+				</p>
+			{/if}
+			<div class="mt-3 flex flex-wrap gap-2">
+				{#if !mtlsClusterCA.initialized && authStore.canManage}
+					<button
+						type="button"
+						class="btn btn-sm btn-primary"
+						disabled={pkiBusy === 'mtls-ca-init'}
+						onclick={() => manageCA('/api/v1/origin-mtls/ca/init', 'mtls-ca-init', 'Edge mTLS CA')}
+					>
+						Initialize CA
+					</button>
+				{/if}
+				{#if mtlsClusterCA.initialized}
+					<button
+						type="button"
+						class="btn btn-sm btn-secondary"
+						onclick={() => copyManagedCAPEM('/api/v1/origin-mtls/ca.pem', 'Edge mTLS CA')}
+					>
+						<Copy class="h-3.5 w-3.5" />
+						Copy CA PEM
+					</button>
+					{#if authStore.isAdmin}
+						<button
+							type="button"
+							class="btn btn-sm btn-secondary"
+							disabled={pkiBusy === 'mtls-ca-rotate'}
+							onclick={() => manageCA('/api/v1/origin-mtls/ca/rotate', 'mtls-ca-rotate', 'Edge mTLS CA')}
+						>
+							<RefreshCw class="h-3.5 w-3.5" />
+							Rotate
+						</button>
+					{/if}
+				{/if}
+			</div>
+		</div>
+	</div>
 
 	<!-- Origin TLS Posture Summary Banner -->
 	{#if hasNonStrictPosture}
@@ -671,7 +811,12 @@
 			{#snippet rowSnippet(row)}
 				{@const days = daysUntil(row.not_after)}
 				<td class="px-4 py-3">
-					<div class="font-semibold">{row.name || 'Unnamed CA'}</div>
+					<div class="flex flex-wrap items-center gap-1.5">
+						<span class="font-semibold">{row.name || 'Unnamed CA'}</span>
+						{#if row.scoped_origin}
+							<Badge variant="neutral" mono>Origin: {row.scoped_origin}</Badge>
+						{/if}
+					</div>
 					<div class="max-w-xs truncate text-xs" style="color: var(--text-muted);" title={row.subject}>
 						{row.subject || '—'}
 					</div>

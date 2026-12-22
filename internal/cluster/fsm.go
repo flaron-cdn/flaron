@@ -131,6 +131,12 @@ type HaloEmailProviderChangeFunc func()
 // ShieldPPIssuerChangeFunc is called by the FSM whenever the Shield Privacy Pass issuer changes or restores.
 type ShieldPPIssuerChangeFunc func()
 
+// OriginPKIChangeFunc is called by the FSM whenever managed origin PKI CAs change or restore.
+type OriginPKIChangeFunc func()
+
+// OriginTunnelChangeFunc is called by the FSM whenever origin tunnel tokens change or restore.
+type OriginTunnelChangeFunc func(deletedTokenID string)
+
 type fsmCallbacks struct {
 	onAuroraChange              AuroraChangeFunc
 	onAuroraMapChange           AuroraMapChangeFunc
@@ -163,6 +169,8 @@ type fsmCallbacks struct {
 	onHaloTokenChange           HaloTokenChangeFunc
 	onHaloEmailProviderChange   HaloEmailProviderChangeFunc
 	onShieldPPIssuerChange      ShieldPPIssuerChangeFunc
+	onOriginPKIChange           OriginPKIChangeFunc
+	onOriginTunnelChange        OriginTunnelChangeFunc
 }
 
 // FSM implements raft.FSM backed by a config.Store.
@@ -409,6 +417,20 @@ func (f *FSM) SetShieldPPIssuerChangeFunc(fn ShieldPPIssuerChangeFunc) {
 	f.cbMu.Unlock()
 }
 
+// SetOriginPKIChangeFunc sets a callback invoked whenever managed origin PKI CAs change or restore.
+func (f *FSM) SetOriginPKIChangeFunc(fn OriginPKIChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onOriginPKIChange = fn
+	f.cbMu.Unlock()
+}
+
+// SetOriginTunnelChangeFunc sets a callback invoked whenever origin tunnel tokens change or restore.
+func (f *FSM) SetOriginTunnelChangeFunc(fn OriginTunnelChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onOriginTunnelChange = fn
+	f.cbMu.Unlock()
+}
+
 func (f *FSM) Store() *config.Store {
 	return f.store
 }
@@ -540,6 +562,18 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 		err = f.applyHaloEmailProviderDelete(entry.Payload)
 	case pb.EntryType_SHIELD_PP_ISSUER_UPSERT:
 		err = f.applyShieldPPIssuerUpsert(entry.Payload)
+	case pb.EntryType_ORIGIN_PKI_UPSERT:
+		err = f.applyOriginPKIUpsert(entry.Payload)
+	case pb.EntryType_ORIGIN_PKI_DELETE:
+		err = f.applyOriginPKIDelete(entry.Payload)
+	case pb.EntryType_ORIGIN_ACME_EAB_UPSERT:
+		err = f.applyOriginACMEEABUpsert(entry.Payload)
+	case pb.EntryType_ORIGIN_ACME_EAB_DELETE:
+		err = f.applyOriginACMEEABDelete(entry.Payload)
+	case pb.EntryType_ORIGIN_TUNNEL_TOKEN_UPSERT:
+		err = f.applyOriginTunnelTokenUpsert(entry.Payload)
+	case pb.EntryType_ORIGIN_TUNNEL_TOKEN_DELETE:
+		err = f.applyOriginTunnelTokenDelete(entry.Payload)
 	default:
 		// Rolling upgrade safety: an old binary must skip entry types introduced
 		// in a newer binary rather than wedge the FSM.
@@ -701,6 +735,12 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	}
 	if cbs.onShieldPPIssuerChange != nil {
 		cbs.onShieldPPIssuerChange()
+	}
+	if cbs.onOriginPKIChange != nil {
+		cbs.onOriginPKIChange()
+	}
+	if cbs.onOriginTunnelChange != nil {
+		cbs.onOriginTunnelChange("")
 	}
 	f.logger.Info("restored snapshot", "raft_index", snap.RaftIndex, "domains", len(snap.Domains), "quasar_buckets", len(f.store.ListBuckets()))
 	return nil
@@ -2180,6 +2220,109 @@ func (f *FSM) applyShieldPPIssuerUpsert(payload []byte) error {
 		cbs.onShieldPPIssuerChange()
 	}
 	f.logger.Info("shield privacy pass issuer updated", "key_id", issuer.KeyId, "retiring_keys", len(issuer.RetiringKeys))
+	return nil
+}
+
+func (f *FSM) applyOriginPKIUpsert(payload []byte) error {
+	cbs := f.callbacks()
+	var ca pb.ManagedCA
+	if err := proto.Unmarshal(payload, &ca); err != nil {
+		return fmt.Errorf("unmarshal origin pki upsert: %w", err)
+	}
+	if ca.Id == "" {
+		return fmt.Errorf("origin pki upsert missing id")
+	}
+	if ca.CreatedAt == 0 {
+		ca.CreatedAt = time.Now().Unix()
+	}
+	f.store.SetManagedCA(&ca)
+	if cbs.onOriginPKIChange != nil {
+		cbs.onOriginPKIChange()
+	}
+	f.logger.Info("origin pki ca updated", "id", ca.Id, "kind", ca.Kind, "origin", ca.OriginName)
+	return nil
+}
+
+func (f *FSM) applyOriginPKIDelete(payload []byte) error {
+	cbs := f.callbacks()
+	var ca pb.ManagedCA
+	if err := proto.Unmarshal(payload, &ca); err != nil {
+		return fmt.Errorf("unmarshal origin pki delete: %w", err)
+	}
+	if ca.Id == "" {
+		return fmt.Errorf("origin pki delete missing id")
+	}
+	f.store.DeleteManagedCA(ca.Id)
+	if cbs.onOriginPKIChange != nil {
+		cbs.onOriginPKIChange()
+	}
+	f.logger.Info("origin pki ca deleted", "id", ca.Id)
+	return nil
+}
+
+func (f *FSM) applyOriginACMEEABUpsert(payload []byte) error {
+	var eab pb.OriginACMEEAB
+	if err := proto.Unmarshal(payload, &eab); err != nil {
+		return fmt.Errorf("unmarshal origin acme eab upsert: %w", err)
+	}
+	if eab.Kid == "" {
+		return fmt.Errorf("origin acme eab upsert missing kid")
+	}
+	if eab.CreatedAt == 0 {
+		eab.CreatedAt = time.Now().Unix()
+	}
+	f.store.SetOriginACMEEAB(&eab)
+	f.logger.Info("origin acme eab updated", "kid", eab.Kid, "origin", eab.OriginName)
+	return nil
+}
+
+func (f *FSM) applyOriginACMEEABDelete(payload []byte) error {
+	var eab pb.OriginACMEEAB
+	if err := proto.Unmarshal(payload, &eab); err != nil {
+		return fmt.Errorf("unmarshal origin acme eab delete: %w", err)
+	}
+	if eab.Kid == "" {
+		return fmt.Errorf("origin acme eab delete missing kid")
+	}
+	f.store.DeleteOriginACMEEAB(eab.Kid)
+	f.logger.Info("origin acme eab deleted", "kid", eab.Kid)
+	return nil
+}
+
+func (f *FSM) applyOriginTunnelTokenUpsert(payload []byte) error {
+	cbs := f.callbacks()
+	var tok pb.OriginTunnelToken
+	if err := proto.Unmarshal(payload, &tok); err != nil {
+		return fmt.Errorf("unmarshal origin tunnel token upsert: %w", err)
+	}
+	if tok.Id == "" {
+		return fmt.Errorf("origin tunnel token upsert missing id")
+	}
+	if tok.CreatedAt == 0 {
+		tok.CreatedAt = time.Now().Unix()
+	}
+	f.store.SetOriginTunnelToken(&tok)
+	if cbs.onOriginTunnelChange != nil {
+		cbs.onOriginTunnelChange("")
+	}
+	f.logger.Info("origin tunnel token updated", "id", tok.Id, "origin", tok.OriginName)
+	return nil
+}
+
+func (f *FSM) applyOriginTunnelTokenDelete(payload []byte) error {
+	cbs := f.callbacks()
+	var tok pb.OriginTunnelToken
+	if err := proto.Unmarshal(payload, &tok); err != nil {
+		return fmt.Errorf("unmarshal origin tunnel token delete: %w", err)
+	}
+	if tok.Id == "" {
+		return fmt.Errorf("origin tunnel token delete missing id")
+	}
+	f.store.DeleteOriginTunnelToken(tok.Id)
+	if cbs.onOriginTunnelChange != nil {
+		cbs.onOriginTunnelChange(tok.Id)
+	}
+	f.logger.Info("origin tunnel token deleted", "id", tok.Id)
 	return nil
 }
 

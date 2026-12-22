@@ -85,6 +85,9 @@ func (s *proxyDomainStore) LookupDomain(host string) (*proxy.DomainInfo, bool) {
 		OriginTLSInsecureSkipVerify: s.originTLSInsecureVerify,
 		ProxyTimeout:                time.Duration(dc.ProxyTimeoutSeconds) * time.Second,
 		SecurityHeaders:             dc.SecurityHeaders,
+		OriginName:                  dc.Origin,
+		ACMEHTTP01Passthrough:       dc.AcmeHttp01Passthrough,
+		ACMEHTTP01Port:              dc.AcmeHttp01Port,
 	}
 
 	// Resolve the origin server address and per-origin transport settings from the store.
@@ -106,6 +109,15 @@ func (s *proxyDomainStore) LookupDomain(host string) (*proxy.DomainInfo, bool) {
 		info.OriginMaxIdleConnsPerHost = int(origin.MaxIdleConnsPerHost)
 		info.OriginHTTPProtocol = origin.HttpProtocol
 		info.OriginMaxBodyBytes = origin.MaxBodyBytes
+		info.OriginName = origin.Name
+		info.OriginMTLSMode = origin.MtlsMode
+		info.OriginTunnelEnabled = origin.TunnelEnabled
+		if origin.AcmeHttp01Passthrough {
+			info.ACMEHTTP01Passthrough = true
+		}
+		if info.ACMEHTTP01Port <= 0 && origin.AcmeHttp01Port > 0 {
+			info.ACMEHTTP01Port = origin.AcmeHttp01Port
+		}
 	} else if dc.Origin != "" {
 		info.OriginAddr = dc.Origin
 		info.OriginPort = 80
@@ -147,6 +159,9 @@ func (s *proxyDomainStore) LookupOrigin(name string) (*proxy.OriginInfo, bool) {
 		MaxIdleConnsPerHost:   int(origin.MaxIdleConnsPerHost),
 		HTTPProtocol:          origin.HttpProtocol,
 		MaxBodyBytes:          origin.MaxBodyBytes,
+		Name:                  origin.Name,
+		MTLSMode:              origin.MtlsMode,
+		TunnelEnabled:         origin.TunnelEnabled,
 	}, true
 }
 

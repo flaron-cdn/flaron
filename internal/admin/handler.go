@@ -69,6 +69,8 @@ type Handler struct {
 	dnsPoolHealth       DNSPoolHealthProvider
 	dnsRRLFanout        DNSRRLFanout
 	torController       TorController
+	originPKISecret     string
+	tunnelStatus        TunnelStatusProvider
 	haloEmailSenderOpts []haloemail.Option
 	ddnsLimiter         *ddnsRateLimiter
 	originTLSInsecure   bool
@@ -247,6 +249,17 @@ func WithOriginTLSInsecure(insecure bool) Option {
 	return func(h *Handler) { h.originTLSInsecure = insecure }
 }
 
+// WithOriginPKISecret sets the cluster secret used to encrypt managed origin CA
+// private keys and ACME EAB HMAC keys at rest in Raft.
+func WithOriginPKISecret(secret string) Option {
+	return func(h *Handler) { h.originPKISecret = secret }
+}
+
+// WithTunnelStatusProvider attaches live cluster-wide tunnel connectivity reporting.
+func WithTunnelStatusProvider(p TunnelStatusProvider) Option {
+	return func(h *Handler) { h.tunnelStatus = p }
+}
+
 func NewHandler(store *config.Store, proposer RaftProposer, opts ...Option) *Handler {
 	h := &Handler{
 		store:       store,
@@ -312,6 +325,22 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("PUT /api/v1/origins/{name}", h.requireAuth(h.requireManage(h.handleUpdateOrigin)))
 	mux.HandleFunc("DELETE /api/v1/origins/{name}", h.requireAuth(h.requireManage(h.handleDeleteOrigin)))
 
+	// Per-Origin Pinned CAs (manage-scoped), Origin Certs, mTLS, ACME EAB & Tunnels
+	mux.HandleFunc("GET /api/v1/origins/{name}/pinned-cas", h.requireAuth(h.requireManage(h.handleListOriginPinnedCAs)))
+	mux.HandleFunc("POST /api/v1/origins/{name}/pinned-cas", h.requireAuth(h.requireManage(h.handlePinOriginCA)))
+	mux.HandleFunc("DELETE /api/v1/origins/{name}/pinned-cas/{id}", h.requireAuth(h.requireManage(h.handleUnpinOriginCA)))
+	mux.HandleFunc("POST /api/v1/origins/{name}/rejected-cas/{fingerprint}/pin", h.requireAuth(h.requireManage(h.handlePinRejectedCAForOrigin)))
+	mux.HandleFunc("POST /api/v1/origins/{name}/origin-cert", h.requireAuth(h.requireManage(h.handleMintOriginCert)))
+	mux.HandleFunc("GET /api/v1/origins/{name}/mtls-ca.pem", h.requireAuth(h.requireManage(h.handleGetPerOriginMTLSCAPEM)))
+	mux.HandleFunc("POST /api/v1/origins/{name}/mtls-ca/rotate", h.requireAuth(h.requireManage(h.handleRotatePerOriginMTLSCA)))
+	mux.HandleFunc("GET /api/v1/origins/{name}/acme-eab", h.requireAuth(h.requireManage(h.handleListOriginACMEEABs)))
+	mux.HandleFunc("POST /api/v1/origins/{name}/acme-eab", h.requireAuth(h.requireManage(h.handleCreateOriginACMEEAB)))
+	mux.HandleFunc("DELETE /api/v1/origins/{name}/acme-eab/{kid}", h.requireAuth(h.requireManage(h.handleDeleteOriginACMEEAB)))
+	mux.HandleFunc("GET /api/v1/origins/{name}/tunnel-tokens", h.requireAuth(h.requireManage(h.handleListOriginTunnelTokens)))
+	mux.HandleFunc("POST /api/v1/origins/{name}/tunnel-tokens", h.requireAuth(h.requireManage(h.handleCreateOriginTunnelToken)))
+	mux.HandleFunc("DELETE /api/v1/origins/{name}/tunnel-tokens/{id}", h.requireAuth(h.requireManage(h.handleDeleteOriginTunnelToken)))
+	mux.HandleFunc("GET /api/v1/origins/{name}/tunnel-status", h.requireAuth(h.requireManage(h.handleGetOriginTunnelStatus)))
+
 	// Nameserver groups
 	mux.HandleFunc("GET /api/v1/nameservers", h.requireAuth(h.handleListNameserverGroups))
 	mux.HandleFunc("POST /api/v1/nameservers", h.requireAuth(h.requireManage(h.handleCreateNameserverGroup)))
@@ -351,11 +380,21 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/certs/{domain}/renew", h.requireAuth(h.requireManage(h.handleRenewCert)))
 	mux.HandleFunc("DELETE /api/v1/certs/{domain}/lock", h.requireAuth(h.requireManage(h.handleReleaseCertLock)))
 
-	mux.HandleFunc("GET /api/v1/origin-cas", h.requireAuth(h.requireAdmin(h.handleListOriginCAs)))
+	mux.HandleFunc("GET /api/v1/origin-cas", h.requireAuth(h.requireManage(h.handleListOriginCAs)))
 	mux.HandleFunc("POST /api/v1/origin-cas", h.requireAuth(h.requireAdmin(h.handleCreateOriginCA)))
 	mux.HandleFunc("DELETE /api/v1/origin-cas/{id}", h.requireAuth(h.requireAdmin(h.handleDeleteOriginCA)))
-	mux.HandleFunc("GET /api/v1/origin-cas/rejected", h.requireAuth(h.requireAdmin(h.handleListRejectedOriginCAs)))
+	mux.HandleFunc("GET /api/v1/origin-cas/rejected", h.requireAuth(h.requireManage(h.handleListRejectedOriginCAs)))
 	mux.HandleFunc("POST /api/v1/origin-cas/rejected/{fingerprint}/trust", h.requireAuth(h.requireAdmin(h.handleTrustRejectedOriginCA)))
+
+	// Flaron Managed Origin CA & Edge->Origin Cluster mTLS CA
+	mux.HandleFunc("GET /api/v1/origin-ca/status", h.requireAuth(h.handleGetOriginCAStatus))
+	mux.HandleFunc("GET /api/v1/origin-ca/root.pem", h.requireAuth(h.handleGetOriginCARootPEM))
+	mux.HandleFunc("POST /api/v1/origin-ca/init", h.requireAuth(h.requireManage(h.handleInitOriginCA)))
+	mux.HandleFunc("POST /api/v1/origin-ca/rotate", h.requireAuth(h.requireAdmin(h.handleRotateOriginCA)))
+	mux.HandleFunc("GET /api/v1/origin-mtls/status", h.requireAuth(h.handleGetOriginMTLSStatus))
+	mux.HandleFunc("GET /api/v1/origin-mtls/ca.pem", h.requireAuth(h.handleGetOriginMTLSClusterCAPEM))
+	mux.HandleFunc("POST /api/v1/origin-mtls/ca/init", h.requireAuth(h.requireManage(h.handleInitOriginMTLSCA)))
+	mux.HandleFunc("POST /api/v1/origin-mtls/ca/rotate", h.requireAuth(h.requireAdmin(h.handleRotateOriginMTLSCA)))
 
 	// Comet Pull-Through Media Cache
 	mux.HandleFunc("GET /api/v1/comet/profiles", h.requireAuth(h.handleListCometProfiles))
@@ -376,6 +415,7 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/cluster/allowed-peers", h.requireAuth(h.requireAdmin(h.handleDeleteAllowedPeer)))
 	mux.HandleFunc("DELETE /api/v1/cluster/allowed-peers/{ip...}", h.requireAuth(h.requireAdmin(h.handleDeleteAllowedPeer)))
 
+	mux.HandleFunc("GET /api/v1/edges/cidrs", h.requireAuth(h.handleGetEdgeCIDRs))
 	mux.HandleFunc("GET /api/v1/edges", h.requireAuth(h.handleListEdges))
 	mux.HandleFunc("GET /api/v1/edges/{id}", h.requireAuth(h.handleGetEdge))
 	mux.HandleFunc("PUT /api/v1/edges/{id}", h.requireAuth(h.requireAdmin(h.handleUpdateEdge)))

@@ -72,6 +72,7 @@ type TrustedOriginCAResponse struct {
 	NotAfter          string   `json:"not_after,omitempty"`
 	AddedAt           string   `json:"added_at,omitempty"`
 	AddedBy           string   `json:"added_by,omitempty"`
+	ScopedOrigin      string   `json:"scoped_origin,omitempty"`
 	PinnedOrigins     []string `json:"pinned_origins,omitempty"`
 }
 
@@ -107,6 +108,7 @@ func trustedOriginCAToResponse(ca *pb.TrustedOriginCA) TrustedOriginCAResponse {
 		Issuer:            ca.GetIssuer(),
 		SHA256Fingerprint: ca.GetSha256Fingerprint(),
 		AddedBy:           ca.GetAddedBy(),
+		ScopedOrigin:      ca.GetScopedOrigin(),
 	}
 	if ca.GetNotBefore() > 0 {
 		resp.NotBefore = time.Unix(ca.GetNotBefore(), 0).UTC().Format(time.RFC3339)
@@ -315,9 +317,14 @@ func (h *Handler) handleListRejectedOriginCAs(w http.ResponseWriter, r *http.Req
 		rejected, peerErrs = h.originCAFanout.QueryRejectedOriginCAs(r.Context())
 	}
 
-	// Exclude any issuer whose fingerprint is already trusted in Raft.
+	// Exclude any issuer whose fingerprint is globally trusted in Raft.
+	// Origin-scoped CAs are excluded from this filter so other origins still
+	// see the rejected cert until explicitly pinned or globally trusted.
 	trustedFPs := make(map[string]struct{})
 	for _, ca := range h.store.ListTrustedOriginCAs() {
+		if strings.TrimSpace(ca.GetScopedOrigin()) != "" {
+			continue
+		}
 		trustedFPs[strings.ToLower(ca.GetSha256Fingerprint())] = struct{}{}
 	}
 	filtered := make([]RejectedOriginCAEntry, 0, len(rejected))

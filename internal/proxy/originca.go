@@ -45,29 +45,42 @@ type RejectedOriginCA struct {
 	NodeID            string    `json:"node_id,omitempty"`
 }
 
+// MTLSClientCertProvider supplies edge-to-origin mTLS client certificates.
+type MTLSClientCertProvider interface {
+	GetClientCertificate(mode pb.OriginMTLSMode, originName string) (*tls.Certificate, error)
+}
+
 // OriginTLSOptions configures per-origin TLS verification and CA trust scoping.
 type OriginTLSOptions struct {
+	OriginName    string
 	OriginHost    string
 	ServerName    string
 	VerifyMode    pb.OriginTLSVerifyMode
 	CATrustPolicy pb.OriginCATrustPolicy
 	TrustedCAIDs  []string
+	MTLSMode      pb.OriginMTLSMode
 }
 
 // OriginCATrustStore manages the combined system + cluster-trusted private
-// origin CA pool, per-origin pinned CA pools, and a bounded LRU of observed
+// origin CA pool, Flaron Origin CA pool, per-origin pinned CA pools, edge->origin
+// mTLS client certificate provider, and a bounded LRU of observed
 // untrusted/rejected origin certs.
 type OriginCATrustStore struct {
 	nodeID string
 
-	mu          sync.RWMutex
-	systemPool  *x509.CertPool
-	pool        *x509.CertPool
-	certsByID   map[string][]*x509.Certificate
-	pinnedPools map[string]*x509.CertPool
-	trustedFPs  map[string]struct{}
-	rejected    map[string]*RejectedOriginCA
-	onChanges   []func()
+	mu                sync.RWMutex
+	systemPool        *x509.CertPool
+	pool              *x509.CertPool
+	flaronCAPool      *x509.CertPool
+	flaronCertPEM     string
+	flaronRetiringPEM string
+	lastCAs           []*pb.TrustedOriginCA
+	certsByID         map[string][]*x509.Certificate
+	pinnedPools       map[string]*x509.CertPool
+	trustedFPs        map[string]struct{}
+	rejected          map[string]*RejectedOriginCA
+	mtlsProvider      MTLSClientCertProvider
+	onChanges         []func()
 }
 
 // NewOriginCATrustStore constructs an OriginCATrustStore initialized with the
@@ -79,13 +92,44 @@ func NewOriginCATrustStore(nodeID string) *OriginCATrustStore {
 	}
 	pool := sysPool.Clone()
 	return &OriginCATrustStore{
-		nodeID:      nodeID,
-		systemPool:  sysPool,
-		pool:        pool,
-		certsByID:   make(map[string][]*x509.Certificate),
-		pinnedPools: make(map[string]*x509.CertPool),
-		trustedFPs:  make(map[string]struct{}),
-		rejected:    make(map[string]*RejectedOriginCA),
+		nodeID:       nodeID,
+		systemPool:   sysPool,
+		pool:         pool,
+		flaronCAPool: x509.NewCertPool(),
+		certsByID:    make(map[string][]*x509.Certificate),
+		pinnedPools:  make(map[string]*x509.CertPool),
+		trustedFPs:   make(map[string]struct{}),
+		rejected:     make(map[string]*RejectedOriginCA),
+	}
+}
+
+// SetMTLSClientCertProvider attaches the manager that supplies edge->origin mTLS client certs.
+func (s *OriginCATrustStore) SetMTLSClientCertProvider(p MTLSClientCertProvider) {
+	s.mu.Lock()
+	s.mtlsProvider = p
+	cbs := make([]func(), len(s.onChanges))
+	copy(cbs, s.onChanges)
+	s.mu.Unlock()
+	for _, cb := range cbs {
+		if cb != nil {
+			cb()
+		}
+	}
+}
+
+// SetFlaronOriginCA updates the Flaron-managed Origin CA (active + optional
+// retiring cert PEM), adding it to both the dedicated flaron_ca_only pool and
+// the default system_and_cluster pool.
+func (s *OriginCATrustStore) SetFlaronOriginCA(certPEM, retiringCertPEM string) {
+	s.mu.Lock()
+	s.flaronCertPEM = strings.TrimSpace(certPEM)
+	s.flaronRetiringPEM = strings.TrimSpace(retiringCertPEM)
+	cbs := s.rebuildLocked()
+	s.mu.Unlock()
+	for _, cb := range cbs {
+		if cb != nil {
+			cb()
+		}
 	}
 }
 
@@ -112,21 +156,67 @@ func (s *OriginCATrustStore) AddOnChange(fn func()) {
 	s.mu.Unlock()
 }
 
-// Reload rebuilds the active root CA pool from SystemCertPool + Raft TrustedOriginCAs,
-// rebuilds the per-ID certificate index for pinned origin pools, prunes any newly
-// trusted fingerprints from the rejected cache, and triggers onChange callbacks.
+// Reload rebuilds the active root CA pool from SystemCertPool + global Raft
+// TrustedOriginCAs (strictly excluding origin-scoped CAs from the global pool)
+// + Flaron Origin CA, rebuilds the per-ID certificate index for pinned origin
+// pools, prunes any newly trusted fingerprints from the rejected cache, and
+// triggers onChange callbacks.
 func (s *OriginCATrustStore) Reload(cas []*pb.TrustedOriginCA) {
+	s.mu.Lock()
+	s.lastCAs = append([]*pb.TrustedOriginCA(nil), cas...)
+	cbs := s.rebuildLocked()
+	s.mu.Unlock()
+
+	for _, cb := range cbs {
+		if cb != nil {
+			cb()
+		}
+	}
+}
+
+func (s *OriginCATrustStore) rebuildLocked() []func() {
 	sysPool, err := x509.SystemCertPool()
 	if err != nil || sysPool == nil {
 		sysPool = x509.NewCertPool()
 	}
 	pool := sysPool.Clone()
-	certsByID := make(map[string][]*x509.Certificate, len(cas))
-	fps := make(map[string]struct{}, len(cas))
-	for _, ca := range cas {
+	flaronPool := x509.NewCertPool()
+	certsByID := make(map[string][]*x509.Certificate, len(s.lastCAs))
+	fps := make(map[string]struct{}, len(s.lastCAs))
+
+	addPEMToPool := func(raw string, target ...*x509.CertPool) {
+		rest := []byte(raw)
+		for len(rest) > 0 {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			if block.Type != "CERTIFICATE" {
+				continue
+			}
+			cert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				continue
+			}
+			for _, p := range target {
+				p.AddCert(cert)
+			}
+			fps[certSHA256Hex(cert)] = struct{}{}
+		}
+	}
+	if s.flaronCertPEM != "" {
+		addPEMToPool(s.flaronCertPEM, pool, flaronPool)
+	}
+	if s.flaronRetiringPEM != "" {
+		addPEMToPool(s.flaronRetiringPEM, pool, flaronPool)
+	}
+
+	for _, ca := range s.lastCAs {
 		if ca == nil || strings.TrimSpace(ca.Pem) == "" {
 			continue
 		}
+		isScoped := strings.TrimSpace(ca.GetScopedOrigin()) != ""
 		var parsed []*x509.Certificate
 		rest := []byte(ca.Pem)
 		for len(rest) > 0 {
@@ -142,22 +232,27 @@ func (s *OriginCATrustStore) Reload(cas []*pb.TrustedOriginCA) {
 			if err != nil {
 				continue
 			}
-			pool.AddCert(cert)
+			// Security invariant: origin-scoped CAs are NEVER added to the
+			// global cluster CA pool; they can only be trusted by pinning.
+			if !isScoped {
+				pool.AddCert(cert)
+				fps[certSHA256Hex(cert)] = struct{}{}
+			}
 			parsed = append(parsed, cert)
-			fp := certSHA256Hex(cert)
-			fps[fp] = struct{}{}
 		}
 		if id := strings.TrimSpace(ca.Id); id != "" && len(parsed) > 0 {
 			certsByID[id] = parsed
 		}
-		if fp := strings.ToLower(strings.TrimSpace(ca.Sha256Fingerprint)); fp != "" {
-			fps[fp] = struct{}{}
+		if !isScoped {
+			if fp := strings.ToLower(strings.TrimSpace(ca.Sha256Fingerprint)); fp != "" {
+				fps[fp] = struct{}{}
+			}
 		}
 	}
 
-	s.mu.Lock()
 	s.systemPool = sysPool
 	s.pool = pool
+	s.flaronCAPool = flaronPool
 	s.certsByID = certsByID
 	s.pinnedPools = make(map[string]*x509.CertPool)
 	s.trustedFPs = fps
@@ -166,13 +261,7 @@ func (s *OriginCATrustStore) Reload(cas []*pb.TrustedOriginCA) {
 	}
 	cbs := make([]func(), len(s.onChanges))
 	copy(cbs, s.onChanges)
-	s.mu.Unlock()
-
-	for _, cb := range cbs {
-		if cb != nil {
-			cb()
-		}
-	}
+	return cbs
 }
 
 // RootCAs returns the current immutable *x509.CertPool snapshot (system + all cluster CAs).
@@ -190,6 +279,13 @@ func (s *OriginCATrustStore) RootCAsForPolicy(policy pb.OriginCATrustPolicy, tru
 		s.mu.RLock()
 		defer s.mu.RUnlock()
 		return s.systemPool
+	case pb.OriginCATrustPolicy_ORIGIN_CA_TRUST_FLARON_CA_ONLY:
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if s.flaronCAPool != nil {
+			return s.flaronCAPool
+		}
+		return x509.NewCertPool()
 	case pb.OriginCATrustPolicy_ORIGIN_CA_TRUST_PINNED_ONLY:
 		key, sortedIDs := canonicalCAIDsKey(trustedCAIDs)
 		s.mu.RLock()
@@ -289,21 +385,43 @@ func (s *OriginCATrustStore) TLSConfig(originHost, serverName string, insecureSk
 }
 
 // TLSConfigForOrigin builds a *tls.Config enforcing per-origin TLS verification
-// mode (STRICT, PERMISSIVE_WARN, INSECURE) and CA trust scope (SYSTEM_AND_CLUSTER,
-// PINNED_ONLY, SYSTEM_ONLY).
+// mode (STRICT, PERMISSIVE_WARN, INSECURE), CA trust scope (SYSTEM_AND_CLUSTER,
+// PINNED_ONLY, SYSTEM_ONLY, FLARON_CA_ONLY), and optional edge->origin mTLS.
 func (s *OriginCATrustStore) TLSConfigForOrigin(opts OriginTLSOptions) *tls.Config {
+	var getClientCert func(*tls.CertificateRequestInfo) (*tls.Certificate, error)
+	if opts.MTLSMode == pb.OriginMTLSMode_ORIGIN_MTLS_CLUSTER || opts.MTLSMode == pb.OriginMTLSMode_ORIGIN_MTLS_PER_ORIGIN {
+		s.mu.RLock()
+		provider := s.mtlsProvider
+		s.mu.RUnlock()
+		if provider != nil {
+			mode := opts.MTLSMode
+			originName := opts.OriginName
+			getClientCert = func(_ *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				cc, err := provider.GetClientCertificate(mode, originName)
+				if err != nil {
+					return nil, err
+				}
+				if cc == nil {
+					return &tls.Certificate{}, nil
+				}
+				return cc, nil
+			}
+		}
+	}
 	if opts.VerifyMode == pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_INSECURE {
 		return &tls.Config{
-			ServerName:         opts.ServerName,
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: true, //nolint:gosec // explicitly configured per-origin INSECURE mode
+			ServerName:           opts.ServerName,
+			MinVersion:           tls.VersionTLS12,
+			InsecureSkipVerify:   true, //nolint:gosec // explicitly configured per-origin INSECURE mode
+			GetClientCertificate: getClientCert,
 		}
 	}
 	return &tls.Config{
-		ServerName:         opts.ServerName,
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: true, //nolint:gosec // strict X.509 verification is enforced in VerifyConnection
-		VerifyConnection:   s.VerifyConnectionWithOptions(opts),
+		ServerName:           opts.ServerName,
+		MinVersion:           tls.VersionTLS12,
+		InsecureSkipVerify:   true, //nolint:gosec // strict X.509 verification is enforced in VerifyConnection
+		VerifyConnection:     s.VerifyConnectionWithOptions(opts),
+		GetClientCertificate: getClientCert,
 	}
 }
 

@@ -53,6 +53,9 @@ type Store struct {
 	haloTokens          map[string]*pb.HaloTokenRecord // keyed by "realm_id/token_hash"
 	haloEmailProviders  map[string]*pb.HaloEmailProvider
 	shieldPPIssuer      *pb.ShieldPrivacyPassIssuer
+	managedCAs          map[string]*pb.ManagedCA
+	originACMEEABs      map[string]*pb.OriginACMEEAB
+	originTunnelTokens  map[string]*pb.OriginTunnelToken
 	raftIndex           uint64
 }
 
@@ -89,6 +92,9 @@ func NewStore() *Store {
 		haloUsers:          make(map[string]*pb.HaloUserRecord),
 		haloTokens:         make(map[string]*pb.HaloTokenRecord),
 		haloEmailProviders: make(map[string]*pb.HaloEmailProvider),
+		managedCAs:         make(map[string]*pb.ManagedCA),
+		originACMEEABs:     make(map[string]*pb.OriginACMEEAB),
+		originTunnelTokens: make(map[string]*pb.OriginTunnelToken),
 	}
 }
 
@@ -1171,6 +1177,9 @@ func (s *Store) Snapshot() *pb.Snapshot {
 		HaloUsers:           make(map[string]*pb.HaloUserRecord, len(s.haloUsers)),
 		HaloTokens:          make(map[string]*pb.HaloTokenRecord, len(s.haloTokens)),
 		HaloEmailProviders:  make(map[string]*pb.HaloEmailProvider, len(s.haloEmailProviders)),
+		ManagedCas:          make(map[string]*pb.ManagedCA, len(s.managedCAs)),
+		OriginAcmeEabs:      make(map[string]*pb.OriginACMEEAB, len(s.originACMEEABs)),
+		OriginTunnelTokens:  make(map[string]*pb.OriginTunnelToken, len(s.originTunnelTokens)),
 		GlobalSettings:      s.global,
 		RaftIndex:           s.raftIndex,
 		SchemaVersion:       1,
@@ -1262,6 +1271,15 @@ func (s *Store) Snapshot() *pb.Snapshot {
 	}
 	if s.shieldPPIssuer != nil {
 		snap.ShieldPpIssuer = proto.Clone(s.shieldPPIssuer).(*pb.ShieldPrivacyPassIssuer)
+	}
+	for k, v := range s.managedCAs {
+		snap.ManagedCas[k] = proto.Clone(v).(*pb.ManagedCA)
+	}
+	for k, v := range s.originACMEEABs {
+		snap.OriginAcmeEabs[k] = proto.Clone(v).(*pb.OriginACMEEAB)
+	}
+	for k, v := range s.originTunnelTokens {
+		snap.OriginTunnelTokens[k] = proto.Clone(v).(*pb.OriginTunnelToken)
 	}
 	if len(s.domainSecrets) > 0 {
 		snap.DomainSecrets = make(map[string]*pb.DomainSecretMap, len(s.domainSecrets))
@@ -1453,6 +1471,7 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 			NotAfter:          v.NotAfter,
 			AddedAt:           v.AddedAt,
 			AddedBy:           v.AddedBy,
+			ScopedOrigin:      v.ScopedOrigin,
 		}
 	}
 
@@ -1609,6 +1628,51 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 		s.shieldPPIssuer = proto.Clone(snap.ShieldPpIssuer).(*pb.ShieldPrivacyPassIssuer)
 	} else {
 		s.shieldPPIssuer = nil
+	}
+
+	s.managedCAs = make(map[string]*pb.ManagedCA, len(snap.ManagedCas))
+	for k, v := range snap.ManagedCas {
+		if v == nil {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.ManagedCA)
+		if cp.Id == "" {
+			cp.Id = k
+		}
+		if cp.Id == "" {
+			continue
+		}
+		s.managedCAs[cp.Id] = cp
+	}
+
+	s.originACMEEABs = make(map[string]*pb.OriginACMEEAB, len(snap.OriginAcmeEabs))
+	for k, v := range snap.OriginAcmeEabs {
+		if v == nil {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.OriginACMEEAB)
+		if cp.Kid == "" {
+			cp.Kid = k
+		}
+		if cp.Kid == "" {
+			continue
+		}
+		s.originACMEEABs[cp.Kid] = cp
+	}
+
+	s.originTunnelTokens = make(map[string]*pb.OriginTunnelToken, len(snap.OriginTunnelTokens))
+	for k, v := range snap.OriginTunnelTokens {
+		if v == nil {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.OriginTunnelToken)
+		if cp.Id == "" {
+			cp.Id = k
+		}
+		if cp.Id == "" {
+			continue
+		}
+		s.originTunnelTokens[cp.Id] = cp
 	}
 
 	s.global = snap.GlobalSettings
@@ -1886,6 +1950,7 @@ func (s *Store) SetTrustedOriginCA(ca *pb.TrustedOriginCA) {
 		NotAfter:          ca.NotAfter,
 		AddedAt:           ca.AddedAt,
 		AddedBy:           ca.AddedBy,
+		ScopedOrigin:      ca.ScopedOrigin,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2505,4 +2570,147 @@ func (s *Store) SetShieldPPIssuer(issuer *pb.ShieldPrivacyPassIssuer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.shieldPPIssuer = cp
+}
+
+// --- ManagedCA CRUD (Flaron Origin CA & Edge->Origin mTLS CAs) ---
+
+// GetManagedCA returns a cloned ManagedCA by ID ("origin_ca", "mtls_cluster", or "mtls_origin:<name>").
+func (s *Store) GetManagedCA(id string) (*pb.ManagedCA, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ca, ok := s.managedCAs[id]
+	if !ok || ca == nil {
+		return nil, false
+	}
+	return proto.Clone(ca).(*pb.ManagedCA), true
+}
+
+// ListManagedCAs returns all ManagedCA records sorted by ID.
+func (s *Store) ListManagedCAs() []*pb.ManagedCA {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*pb.ManagedCA, 0, len(s.managedCAs))
+	for _, ca := range s.managedCAs {
+		if ca != nil {
+			out = append(out, proto.Clone(ca).(*pb.ManagedCA))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
+	return out
+}
+
+// SetManagedCA stores or updates a ManagedCA.
+func (s *Store) SetManagedCA(ca *pb.ManagedCA) {
+	if ca == nil || ca.Id == "" {
+		return
+	}
+	cp := proto.Clone(ca).(*pb.ManagedCA)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.managedCAs[cp.Id] = cp
+}
+
+// DeleteManagedCA deletes a ManagedCA by ID.
+func (s *Store) DeleteManagedCA(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.managedCAs, id)
+}
+
+// --- OriginACMEEAB CRUD ---
+
+// GetOriginACMEEAB returns a cloned OriginACMEEAB by key ID (kid).
+func (s *Store) GetOriginACMEEAB(kid string) (*pb.OriginACMEEAB, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	eab, ok := s.originACMEEABs[kid]
+	if !ok || eab == nil {
+		return nil, false
+	}
+	return proto.Clone(eab).(*pb.OriginACMEEAB), true
+}
+
+// ListOriginACMEEABs returns all EAB records (optionally filtered by originName), sorted by kid.
+func (s *Store) ListOriginACMEEABs(originName string) []*pb.OriginACMEEAB {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*pb.OriginACMEEAB, 0, len(s.originACMEEABs))
+	for _, eab := range s.originACMEEABs {
+		if eab == nil {
+			continue
+		}
+		if originName != "" && eab.OriginName != originName {
+			continue
+		}
+		out = append(out, proto.Clone(eab).(*pb.OriginACMEEAB))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Kid < out[j].Kid })
+	return out
+}
+
+// SetOriginACMEEAB stores or updates an OriginACMEEAB.
+func (s *Store) SetOriginACMEEAB(eab *pb.OriginACMEEAB) {
+	if eab == nil || eab.Kid == "" {
+		return
+	}
+	cp := proto.Clone(eab).(*pb.OriginACMEEAB)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.originACMEEABs[cp.Kid] = cp
+}
+
+// DeleteOriginACMEEAB removes an OriginACMEEAB by kid.
+func (s *Store) DeleteOriginACMEEAB(kid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.originACMEEABs, kid)
+}
+
+// --- OriginTunnelToken CRUD ---
+
+// GetOriginTunnelToken returns a cloned OriginTunnelToken by ID.
+func (s *Store) GetOriginTunnelToken(id string) (*pb.OriginTunnelToken, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	tok, ok := s.originTunnelTokens[id]
+	if !ok || tok == nil {
+		return nil, false
+	}
+	return proto.Clone(tok).(*pb.OriginTunnelToken), true
+}
+
+// ListOriginTunnelTokens returns all tunnel tokens (optionally filtered by originName), sorted by ID.
+func (s *Store) ListOriginTunnelTokens(originName string) []*pb.OriginTunnelToken {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*pb.OriginTunnelToken, 0, len(s.originTunnelTokens))
+	for _, tok := range s.originTunnelTokens {
+		if tok == nil {
+			continue
+		}
+		if originName != "" && tok.OriginName != originName {
+			continue
+		}
+		out = append(out, proto.Clone(tok).(*pb.OriginTunnelToken))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
+	return out
+}
+
+// SetOriginTunnelToken stores or updates an OriginTunnelToken.
+func (s *Store) SetOriginTunnelToken(tok *pb.OriginTunnelToken) {
+	if tok == nil || tok.Id == "" {
+		return
+	}
+	cp := proto.Clone(tok).(*pb.OriginTunnelToken)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.originTunnelTokens[cp.Id] = cp
+}
+
+// DeleteOriginTunnelToken removes an OriginTunnelToken by ID.
+func (s *Store) DeleteOriginTunnelToken(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.originTunnelTokens, id)
 }

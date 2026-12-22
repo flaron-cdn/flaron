@@ -59,6 +59,8 @@ type DomainResponse struct {
 	MaxBodyBytes               int64                           `json:"max_body_bytes,omitempty"`
 	ProxyTimeoutSeconds        int32                           `json:"proxy_timeout_seconds,omitempty"`
 	AcmeStaging                string                          `json:"acme_staging,omitempty"`
+	ACMEHTTP01Passthrough      bool                            `json:"acme_http01_passthrough,omitempty"`
+	ACMEHTTP01Port             int32                           `json:"acme_http01_port,omitempty"`
 	SecurityHeaders            *SecurityHeadersDTO             `json:"security_headers,omitempty"`
 	Ipv6Preferred              bool                            `json:"ipv6_preferred,omitempty"`
 	RedirectTo                 string                          `json:"redirect_to,omitempty"`
@@ -112,6 +114,8 @@ type DomainRequest struct {
 	MaxBodyBytes               int64                     `json:"max_body_bytes"`
 	ProxyTimeoutSeconds        int32                     `json:"proxy_timeout_seconds,omitempty"`
 	AcmeStaging                string                    `json:"acme_staging,omitempty"`
+	ACMEHTTP01Passthrough      bool                      `json:"acme_http01_passthrough,omitempty"`
+	ACMEHTTP01Port             int32                     `json:"acme_http01_port,omitempty"`
 	SecurityHeaders            *SecurityHeadersDTO       `json:"security_headers,omitempty"`
 	Ipv6Preferred              bool                      `json:"ipv6_preferred"`
 	RedirectTo                 string                    `json:"redirect_to"`
@@ -159,6 +163,8 @@ func (h *Handler) domainToResponse(d *pb.DomainConfig) DomainResponse {
 		MaxBodyBytes:               d.MaxBodyBytes,
 		ProxyTimeoutSeconds:        d.ProxyTimeoutSeconds,
 		AcmeStaging:                formatTriState(d.AcmeStaging),
+		ACMEHTTP01Passthrough:      d.AcmeHttp01Passthrough,
+		ACMEHTTP01Port:             d.AcmeHttp01Port,
 		SecurityHeaders:            securityHeadersToDTO(d.SecurityHeaders),
 		Ipv6Preferred:              d.Ipv6Preferred,
 		RedirectTo:                 d.RedirectTo,
@@ -368,6 +374,10 @@ func domainFromRequest(req *DomainRequest) (*pb.DomainConfig, error) {
 		}
 	}
 
+	if req.ACMEHTTP01Port < 0 || req.ACMEHTTP01Port > 65535 {
+		return nil, fmt.Errorf("acme_http01_port must be between 0 and 65535")
+	}
+
 	d := &pb.DomainConfig{
 		Domain:                     req.Domain,
 		Origin:                     req.Origin,
@@ -385,6 +395,8 @@ func domainFromRequest(req *DomainRequest) (*pb.DomainConfig, error) {
 		MaxBodyBytes:               req.MaxBodyBytes,
 		ProxyTimeoutSeconds:        req.ProxyTimeoutSeconds,
 		AcmeStaging:                acmeStaging,
+		AcmeHttp01Passthrough:      req.ACMEHTTP01Passthrough,
+		AcmeHttp01Port:             req.ACMEHTTP01Port,
 		SecurityHeaders:            secHeaders,
 		Ipv6Preferred:              req.Ipv6Preferred,
 		RedirectTo:                 req.RedirectTo,

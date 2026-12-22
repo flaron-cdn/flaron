@@ -819,6 +819,8 @@ type adminExtraDeps struct {
 	acmeLocalChallenge *acme.RaftChallengeProvider
 	torMgr             *tor.Manager
 	torController      admin.TorController
+	originPKISecret    string
+	tunnelStatus       admin.TunnelStatusProvider
 	haloMutator        halo.Mutator
 	clusterRL          *shield.ClusterRateCoordinator
 	isDraining         func() bool

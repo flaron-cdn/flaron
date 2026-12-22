@@ -75,6 +75,11 @@ type DomainInfo struct {
 	OriginMaxIdleConnsPerHost   int
 	OriginHTTPProtocol          pb.OriginHTTPProtocol
 	OriginMaxBodyBytes          int64
+	OriginName                  string
+	OriginMTLSMode              pb.OriginMTLSMode
+	OriginTunnelEnabled         bool
+	ACMEHTTP01Passthrough       bool
+	ACMEHTTP01Port              int32
 	ProxyTimeout                time.Duration
 	Websocket                   bool
 	MaxBodyBytes                int64
@@ -108,6 +113,9 @@ type OriginInfo struct {
 	MaxIdleConnsPerHost   int
 	HTTPProtocol          pb.OriginHTTPProtocol
 	MaxBodyBytes          int64
+	Name                  string
+	MTLSMode              pb.OriginMTLSMode
+	TunnelEnabled         bool
 }
 
 // OriginResolver resolves a named origin to an OriginInfo. Used when an
@@ -133,11 +141,13 @@ type Config struct {
 }
 
 type transportKey struct {
+	originName            string
 	originHost            string
 	serverName            string
 	verifyMode            pb.OriginTLSVerifyMode
 	caTrustPolicy         pb.OriginCATrustPolicy
 	trustedCAIDsKey       string
+	mtlsMode              pb.OriginMTLSMode
 	dialTimeout           time.Duration
 	tlsHandshakeTimeout   time.Duration
 	responseHeaderTimeout time.Duration
@@ -146,12 +156,20 @@ type transportKey struct {
 	httpProtocol          pb.OriginHTTPProtocol
 }
 
+// TunnelTransport routes requests and WebSocket upgrades through outbound
+// origin tunnel connections (implemented by internal/tunnel.Hub).
+type TunnelTransport interface {
+	RoundTrip(originName string, req *http.Request) (*http.Response, error)
+	ProxyWebSocket(originName string, w http.ResponseWriter, r *http.Request) error
+}
+
 type Server struct {
 	store                       DomainStore
 	geo                         GeoResolver
 	certs                       CertProvider
 	originResolver              OriginResolver
 	originCATrust               *OriginCATrustStore
+	tunnelHub                   TunnelTransport
 	sovereignty                 SovereigntyChecker
 	adminHostMu                 sync.RWMutex
 	adminHost                   string
@@ -583,6 +601,9 @@ func (s *Server) HTTPHandler() http.Handler {
 			http.Error(w, "Misdirected Request", http.StatusMisdirectedRequest)
 			return
 		}
+		if s.HandleACMEHTTP01(w, r) {
+			return
+		}
 		reqURI := r.URL.RequestURI()
 		if !isSafeRedirectRequestURI(reqURI) {
 			http.Error(w, "Bad Request", http.StatusBadRequest)
@@ -686,11 +707,14 @@ func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type upstreamTLSOpts struct {
+	originName            string
 	serverName            string
 	wildcardSNI           bool
 	verifyMode            pb.OriginTLSVerifyMode
 	caTrustPolicy         pb.OriginCATrustPolicy
 	trustedCAIDs          []string
+	mtlsMode              pb.OriginMTLSMode
+	tunnelEnabled         bool
 	dialTimeout           time.Duration
 	tlsHandshakeTimeout   time.Duration
 	responseHeaderTimeout time.Duration
@@ -699,8 +723,16 @@ type upstreamTLSOpts struct {
 	httpProtocol          pb.OriginHTTPProtocol
 }
 
+// SetTunnelHub attaches the outbound origin tunnel hub for TunnelEnabled origins.
+func (s *Server) SetTunnelHub(hub TunnelTransport) {
+	s.tunnelHub = hub
+}
+
 func (s *Server) roundTrip(req *http.Request) (*http.Response, error) {
 	opts, _ := req.Context().Value(ctxKeyUpstreamTLS).(upstreamTLSOpts)
+	if opts.tunnelEnabled && s.tunnelHub != nil && opts.originName != "" {
+		return s.tunnelHub.RoundTrip(opts.originName, req)
+	}
 	tr := s.transportForOrigin(req.URL, opts)
 	return tr.RoundTrip(req)
 }
@@ -752,11 +784,13 @@ func (s *Server) transportForOrigin(target *url.URL, opts upstreamTLSOpts) *http
 	}
 
 	key := transportKey{
+		originName:            opts.originName,
 		originHost:            originHost,
 		serverName:            serverName,
 		verifyMode:            verifyMode,
 		caTrustPolicy:         caTrustPolicy,
 		trustedCAIDsKey:       caKey,
+		mtlsMode:              opts.mtlsMode,
 		dialTimeout:           opts.dialTimeout,
 		tlsHandshakeTimeout:   tlsHandshakeTimeout,
 		responseHeaderTimeout: opts.responseHeaderTimeout,
@@ -796,11 +830,13 @@ func (s *Server) transportForOrigin(target *url.URL, opts upstreamTLSOpts) *http
 		var tlsCfg *tls.Config
 		if s.originCATrust != nil {
 			tlsCfg = s.originCATrust.TLSConfigForOrigin(OriginTLSOptions{
+				OriginName:    opts.originName,
 				OriginHost:    originHost,
 				ServerName:    serverName,
 				VerifyMode:    verifyMode,
 				CATrustPolicy: caTrustPolicy,
 				TrustedCAIDs:  opts.trustedCAIDs,
+				MTLSMode:      opts.mtlsMode,
 			})
 		} else {
 			insecure := verifyMode == pb.OriginTLSVerifyMode_ORIGIN_TLS_VERIFY_INSECURE ||
@@ -1222,11 +1258,14 @@ func (s *Server) resolveProxyTarget(r *http.Request, domain *DomainInfo) (*url.U
 		}
 		sni, wildcardSNI := resolveUpstreamSNI(r, domain)
 		return s.resolveDomainOrigin(r, domain), upstreamTLSOpts{
+			originName:            domain.OriginName,
 			serverName:            sni,
 			wildcardSNI:           wildcardSNI,
 			verifyMode:            s.effectiveOriginTLSVerifyMode(domain.OriginTLSVerifyMode, domain.OriginTLSInsecureSkipVerify),
 			caTrustPolicy:         domain.OriginCATrustPolicy,
 			trustedCAIDs:          domain.OriginTrustedCAIDs,
+			mtlsMode:              domain.OriginMTLSMode,
+			tunnelEnabled:         domain.OriginTunnelEnabled,
 			dialTimeout:           dialTimeout,
 			tlsHandshakeTimeout:   domain.OriginTLSHandshakeTimeout,
 			responseHeaderTimeout: domain.OriginResponseHeaderTimeout,
@@ -1256,11 +1295,14 @@ func (s *Server) resolveProxyTarget(r *http.Request, domain *DomainInfo) (*url.U
 		dialTimeout = info.DialTimeout
 	}
 	return originInfoURL(info), upstreamTLSOpts{
+		originName:            info.Name,
 		serverName:            sni,
 		wildcardSNI:           wildcardSNI,
 		verifyMode:            s.effectiveOriginTLSVerifyMode(info.TLSVerifyMode, info.TLSInsecureSkipVerify),
 		caTrustPolicy:         info.CATrustPolicy,
 		trustedCAIDs:          info.TrustedCAIDs,
+		mtlsMode:              info.MTLSMode,
+		tunnelEnabled:         info.TunnelEnabled,
 		dialTimeout:           dialTimeout,
 		tlsHandshakeTimeout:   info.TLSHandshakeTimeout,
 		responseHeaderTimeout: info.ResponseHeaderTimeout,

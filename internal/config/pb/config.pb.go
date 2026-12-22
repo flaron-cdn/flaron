@@ -87,6 +87,12 @@ const (
 	EntryType_HALO_EMAIL_PROVIDER_UPSERT EntryType = 59
 	EntryType_HALO_EMAIL_PROVIDER_DELETE EntryType = 60
 	EntryType_SHIELD_PP_ISSUER_UPSERT    EntryType = 61
+	EntryType_ORIGIN_PKI_UPSERT          EntryType = 62
+	EntryType_ORIGIN_PKI_DELETE          EntryType = 63
+	EntryType_ORIGIN_ACME_EAB_UPSERT     EntryType = 64
+	EntryType_ORIGIN_ACME_EAB_DELETE     EntryType = 65
+	EntryType_ORIGIN_TUNNEL_TOKEN_UPSERT EntryType = 66
+	EntryType_ORIGIN_TUNNEL_TOKEN_DELETE EntryType = 67
 )
 
 // Enum value maps for EntryType.
@@ -154,6 +160,12 @@ var (
 		59: "HALO_EMAIL_PROVIDER_UPSERT",
 		60: "HALO_EMAIL_PROVIDER_DELETE",
 		61: "SHIELD_PP_ISSUER_UPSERT",
+		62: "ORIGIN_PKI_UPSERT",
+		63: "ORIGIN_PKI_DELETE",
+		64: "ORIGIN_ACME_EAB_UPSERT",
+		65: "ORIGIN_ACME_EAB_DELETE",
+		66: "ORIGIN_TUNNEL_TOKEN_UPSERT",
+		67: "ORIGIN_TUNNEL_TOKEN_DELETE",
 	}
 	EntryType_value = map[string]int32{
 		"ENTRY_TYPE_UNSPECIFIED":     0,
@@ -218,6 +230,12 @@ var (
 		"HALO_EMAIL_PROVIDER_UPSERT": 59,
 		"HALO_EMAIL_PROVIDER_DELETE": 60,
 		"SHIELD_PP_ISSUER_UPSERT":    61,
+		"ORIGIN_PKI_UPSERT":          62,
+		"ORIGIN_PKI_DELETE":          63,
+		"ORIGIN_ACME_EAB_UPSERT":     64,
+		"ORIGIN_ACME_EAB_DELETE":     65,
+		"ORIGIN_TUNNEL_TOKEN_UPSERT": 66,
+		"ORIGIN_TUNNEL_TOKEN_DELETE": 67,
 	}
 )
 
@@ -356,6 +374,7 @@ const (
 	OriginCATrustPolicy_ORIGIN_CA_TRUST_SYSTEM_AND_CLUSTER OriginCATrustPolicy = 1
 	OriginCATrustPolicy_ORIGIN_CA_TRUST_PINNED_ONLY        OriginCATrustPolicy = 2
 	OriginCATrustPolicy_ORIGIN_CA_TRUST_SYSTEM_ONLY        OriginCATrustPolicy = 3
+	OriginCATrustPolicy_ORIGIN_CA_TRUST_FLARON_CA_ONLY     OriginCATrustPolicy = 4
 )
 
 // Enum value maps for OriginCATrustPolicy.
@@ -365,12 +384,14 @@ var (
 		1: "ORIGIN_CA_TRUST_SYSTEM_AND_CLUSTER",
 		2: "ORIGIN_CA_TRUST_PINNED_ONLY",
 		3: "ORIGIN_CA_TRUST_SYSTEM_ONLY",
+		4: "ORIGIN_CA_TRUST_FLARON_CA_ONLY",
 	}
 	OriginCATrustPolicy_value = map[string]int32{
 		"ORIGIN_CA_TRUST_UNSPECIFIED":        0,
 		"ORIGIN_CA_TRUST_SYSTEM_AND_CLUSTER": 1,
 		"ORIGIN_CA_TRUST_PINNED_ONLY":        2,
 		"ORIGIN_CA_TRUST_SYSTEM_ONLY":        3,
+		"ORIGIN_CA_TRUST_FLARON_CA_ONLY":     4,
 	}
 )
 
@@ -399,6 +420,58 @@ func (x OriginCATrustPolicy) Number() protoreflect.EnumNumber {
 // Deprecated: Use OriginCATrustPolicy.Descriptor instead.
 func (OriginCATrustPolicy) EnumDescriptor() ([]byte, []int) {
 	return file_proto_config_proto_rawDescGZIP(), []int{3}
+}
+
+type OriginMTLSMode int32
+
+const (
+	OriginMTLSMode_ORIGIN_MTLS_UNSPECIFIED OriginMTLSMode = 0
+	OriginMTLSMode_ORIGIN_MTLS_OFF         OriginMTLSMode = 1
+	OriginMTLSMode_ORIGIN_MTLS_CLUSTER     OriginMTLSMode = 2
+	OriginMTLSMode_ORIGIN_MTLS_PER_ORIGIN  OriginMTLSMode = 3
+)
+
+// Enum value maps for OriginMTLSMode.
+var (
+	OriginMTLSMode_name = map[int32]string{
+		0: "ORIGIN_MTLS_UNSPECIFIED",
+		1: "ORIGIN_MTLS_OFF",
+		2: "ORIGIN_MTLS_CLUSTER",
+		3: "ORIGIN_MTLS_PER_ORIGIN",
+	}
+	OriginMTLSMode_value = map[string]int32{
+		"ORIGIN_MTLS_UNSPECIFIED": 0,
+		"ORIGIN_MTLS_OFF":         1,
+		"ORIGIN_MTLS_CLUSTER":     2,
+		"ORIGIN_MTLS_PER_ORIGIN":  3,
+	}
+)
+
+func (x OriginMTLSMode) Enum() *OriginMTLSMode {
+	p := new(OriginMTLSMode)
+	*p = x
+	return p
+}
+
+func (x OriginMTLSMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (OriginMTLSMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_config_proto_enumTypes[4].Descriptor()
+}
+
+func (OriginMTLSMode) Type() protoreflect.EnumType {
+	return &file_proto_config_proto_enumTypes[4]
+}
+
+func (x OriginMTLSMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use OriginMTLSMode.Descriptor instead.
+func (OriginMTLSMode) EnumDescriptor() ([]byte, []int) {
+	return file_proto_config_proto_rawDescGZIP(), []int{4}
 }
 
 type OriginHTTPProtocol int32
@@ -434,11 +507,11 @@ func (x OriginHTTPProtocol) String() string {
 }
 
 func (OriginHTTPProtocol) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[4].Descriptor()
+	return file_proto_config_proto_enumTypes[5].Descriptor()
 }
 
 func (OriginHTTPProtocol) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[4]
+	return &file_proto_config_proto_enumTypes[5]
 }
 
 func (x OriginHTTPProtocol) Number() protoreflect.EnumNumber {
@@ -447,7 +520,7 @@ func (x OriginHTTPProtocol) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use OriginHTTPProtocol.Descriptor instead.
 func (OriginHTTPProtocol) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{4}
+	return file_proto_config_proto_rawDescGZIP(), []int{5}
 }
 
 type EdgeSovereigntyMode int32
@@ -486,11 +559,11 @@ func (x EdgeSovereigntyMode) String() string {
 }
 
 func (EdgeSovereigntyMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[5].Descriptor()
+	return file_proto_config_proto_enumTypes[6].Descriptor()
 }
 
 func (EdgeSovereigntyMode) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[5]
+	return &file_proto_config_proto_enumTypes[6]
 }
 
 func (x EdgeSovereigntyMode) Number() protoreflect.EnumNumber {
@@ -499,7 +572,7 @@ func (x EdgeSovereigntyMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use EdgeSovereigntyMode.Descriptor instead.
 func (EdgeSovereigntyMode) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{5}
+	return file_proto_config_proto_rawDescGZIP(), []int{6}
 }
 
 type DNSPoolStrategy int32
@@ -538,11 +611,11 @@ func (x DNSPoolStrategy) String() string {
 }
 
 func (DNSPoolStrategy) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[6].Descriptor()
+	return file_proto_config_proto_enumTypes[7].Descriptor()
 }
 
 func (DNSPoolStrategy) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[6]
+	return &file_proto_config_proto_enumTypes[7]
 }
 
 func (x DNSPoolStrategy) Number() protoreflect.EnumNumber {
@@ -551,7 +624,7 @@ func (x DNSPoolStrategy) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DNSPoolStrategy.Descriptor instead.
 func (DNSPoolStrategy) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{6}
+	return file_proto_config_proto_rawDescGZIP(), []int{7}
 }
 
 type DNSRecordType int32
@@ -629,11 +702,11 @@ func (x DNSRecordType) String() string {
 }
 
 func (DNSRecordType) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[7].Descriptor()
+	return file_proto_config_proto_enumTypes[8].Descriptor()
 }
 
 func (DNSRecordType) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[7]
+	return &file_proto_config_proto_enumTypes[8]
 }
 
 func (x DNSRecordType) Number() protoreflect.EnumNumber {
@@ -642,7 +715,7 @@ func (x DNSRecordType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DNSRecordType.Descriptor instead.
 func (DNSRecordType) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{7}
+	return file_proto_config_proto_rawDescGZIP(), []int{8}
 }
 
 type UserRole int32
@@ -678,11 +751,11 @@ func (x UserRole) String() string {
 }
 
 func (UserRole) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[8].Descriptor()
+	return file_proto_config_proto_enumTypes[9].Descriptor()
 }
 
 func (UserRole) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[8]
+	return &file_proto_config_proto_enumTypes[9]
 }
 
 func (x UserRole) Number() protoreflect.EnumNumber {
@@ -691,7 +764,7 @@ func (x UserRole) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use UserRole.Descriptor instead.
 func (UserRole) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{8}
+	return file_proto_config_proto_rawDescGZIP(), []int{9}
 }
 
 type APIKeyScope int32
@@ -736,11 +809,11 @@ func (x APIKeyScope) String() string {
 }
 
 func (APIKeyScope) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[9].Descriptor()
+	return file_proto_config_proto_enumTypes[10].Descriptor()
 }
 
 func (APIKeyScope) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[9]
+	return &file_proto_config_proto_enumTypes[10]
 }
 
 func (x APIKeyScope) Number() protoreflect.EnumNumber {
@@ -749,7 +822,7 @@ func (x APIKeyScope) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use APIKeyScope.Descriptor instead.
 func (APIKeyScope) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{9}
+	return file_proto_config_proto_rawDescGZIP(), []int{10}
 }
 
 type RetentionState int32
@@ -788,11 +861,11 @@ func (x RetentionState) String() string {
 }
 
 func (RetentionState) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[10].Descriptor()
+	return file_proto_config_proto_enumTypes[11].Descriptor()
 }
 
 func (RetentionState) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[10]
+	return &file_proto_config_proto_enumTypes[11]
 }
 
 func (x RetentionState) Number() protoreflect.EnumNumber {
@@ -801,7 +874,7 @@ func (x RetentionState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RetentionState.Descriptor instead.
 func (RetentionState) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{10}
+	return file_proto_config_proto_rawDescGZIP(), []int{11}
 }
 
 type ReplicationLevel int32
@@ -840,11 +913,11 @@ func (x ReplicationLevel) String() string {
 }
 
 func (ReplicationLevel) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_config_proto_enumTypes[11].Descriptor()
+	return file_proto_config_proto_enumTypes[12].Descriptor()
 }
 
 func (ReplicationLevel) Type() protoreflect.EnumType {
-	return &file_proto_config_proto_enumTypes[11]
+	return &file_proto_config_proto_enumTypes[12]
 }
 
 func (x ReplicationLevel) Number() protoreflect.EnumNumber {
@@ -853,7 +926,7 @@ func (x ReplicationLevel) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ReplicationLevel.Descriptor instead.
 func (ReplicationLevel) EnumDescriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{11}
+	return file_proto_config_proto_rawDescGZIP(), []int{12}
 }
 
 type RaftLogEntry struct {
@@ -1225,6 +1298,8 @@ type DomainConfig struct {
 	SovereigntyGroupId    string                 `protobuf:"bytes,33,opt,name=sovereignty_group_id,json=sovereigntyGroupId,proto3" json:"sovereignty_group_id,omitempty"`
 	WafBodyBypassPrefixes []string               `protobuf:"bytes,34,rep,name=waf_body_bypass_prefixes,json=wafBodyBypassPrefixes,proto3" json:"waf_body_bypass_prefixes,omitempty"`
 	WafBodyLimitAction    string                 `protobuf:"bytes,35,opt,name=waf_body_limit_action,json=wafBodyLimitAction,proto3" json:"waf_body_limit_action,omitempty"` // "" | "reject" (default) | "skip"
+	AcmeHttp01Passthrough bool                   `protobuf:"varint,36,opt,name=acme_http01_passthrough,json=acmeHttp01Passthrough,proto3" json:"acme_http01_passthrough,omitempty"`
+	AcmeHttp01Port        int32                  `protobuf:"varint,37,opt,name=acme_http01_port,json=acmeHttp01Port,proto3" json:"acme_http01_port,omitempty"`
 	unknownFields         protoimpl.UnknownFields
 	sizeCache             protoimpl.SizeCache
 }
@@ -1502,6 +1577,20 @@ func (x *DomainConfig) GetWafBodyLimitAction() string {
 		return x.WafBodyLimitAction
 	}
 	return ""
+}
+
+func (x *DomainConfig) GetAcmeHttp01Passthrough() bool {
+	if x != nil {
+		return x.AcmeHttp01Passthrough
+	}
+	return false
+}
+
+func (x *DomainConfig) GetAcmeHttp01Port() int32 {
+	if x != nil {
+		return x.AcmeHttp01Port
+	}
+	return 0
 }
 
 type ExtraPort struct {
@@ -5220,6 +5309,10 @@ type OriginServer struct {
 	Ipv6Preferred                TriState               `protobuf:"varint,17,opt,name=ipv6_preferred,json=ipv6Preferred,proto3,enum=flaron.TriState" json:"ipv6_preferred,omitempty"`
 	MaxBodyBytes                 int64                  `protobuf:"varint,18,opt,name=max_body_bytes,json=maxBodyBytes,proto3" json:"max_body_bytes,omitempty"`
 	HealthCheck                  *HealthCheckConfig     `protobuf:"bytes,19,opt,name=health_check,json=healthCheck,proto3" json:"health_check,omitempty"`
+	AcmeHttp01Passthrough        bool                   `protobuf:"varint,20,opt,name=acme_http01_passthrough,json=acmeHttp01Passthrough,proto3" json:"acme_http01_passthrough,omitempty"`
+	AcmeHttp01Port               int32                  `protobuf:"varint,21,opt,name=acme_http01_port,json=acmeHttp01Port,proto3" json:"acme_http01_port,omitempty"`
+	MtlsMode                     OriginMTLSMode         `protobuf:"varint,22,opt,name=mtls_mode,json=mtlsMode,proto3,enum=flaron.OriginMTLSMode" json:"mtls_mode,omitempty"`
+	TunnelEnabled                bool                   `protobuf:"varint,23,opt,name=tunnel_enabled,json=tunnelEnabled,proto3" json:"tunnel_enabled,omitempty"`
 	unknownFields                protoimpl.UnknownFields
 	sizeCache                    protoimpl.SizeCache
 }
@@ -5385,6 +5478,34 @@ func (x *OriginServer) GetHealthCheck() *HealthCheckConfig {
 		return x.HealthCheck
 	}
 	return nil
+}
+
+func (x *OriginServer) GetAcmeHttp01Passthrough() bool {
+	if x != nil {
+		return x.AcmeHttp01Passthrough
+	}
+	return false
+}
+
+func (x *OriginServer) GetAcmeHttp01Port() int32 {
+	if x != nil {
+		return x.AcmeHttp01Port
+	}
+	return 0
+}
+
+func (x *OriginServer) GetMtlsMode() OriginMTLSMode {
+	if x != nil {
+		return x.MtlsMode
+	}
+	return OriginMTLSMode_ORIGIN_MTLS_UNSPECIFIED
+}
+
+func (x *OriginServer) GetTunnelEnabled() bool {
+	if x != nil {
+		return x.TunnelEnabled
+	}
+	return false
 }
 
 type ZoneConfig struct {
@@ -10947,8 +11068,11 @@ type TrustedOriginCA struct {
 	NotAfter          int64                  `protobuf:"varint,8,opt,name=not_after,json=notAfter,proto3" json:"not_after,omitempty"`
 	AddedAt           int64                  `protobuf:"varint,9,opt,name=added_at,json=addedAt,proto3" json:"added_at,omitempty"`
 	AddedBy           string                 `protobuf:"bytes,10,opt,name=added_by,json=addedBy,proto3" json:"added_by,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// When non-empty, this CA is strictly scoped to the named origin and is
+	// never added to the global cluster CA trust pool.
+	ScopedOrigin  string `protobuf:"bytes,11,opt,name=scoped_origin,json=scopedOrigin,proto3" json:"scoped_origin,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TrustedOriginCA) Reset() {
@@ -11051,6 +11175,305 @@ func (x *TrustedOriginCA) GetAddedBy() string {
 	return ""
 }
 
+func (x *TrustedOriginCA) GetScopedOrigin() string {
+	if x != nil {
+		return x.ScopedOrigin
+	}
+	return ""
+}
+
+type ManagedCA struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Id              string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`     // "origin_ca" | "mtls_cluster" | "mtls_origin:<origin_name>"
+	Kind            string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"` // "origin_ca" | "mtls_cluster" | "mtls_origin"
+	OriginName      string                 `protobuf:"bytes,3,opt,name=origin_name,json=originName,proto3" json:"origin_name,omitempty"`
+	CertPem         string                 `protobuf:"bytes,4,opt,name=cert_pem,json=certPem,proto3" json:"cert_pem,omitempty"`
+	EncryptedKeyPem []byte                 `protobuf:"bytes,5,opt,name=encrypted_key_pem,json=encryptedKeyPem,proto3" json:"encrypted_key_pem,omitempty"`
+	RetiringCertPem string                 `protobuf:"bytes,6,opt,name=retiring_cert_pem,json=retiringCertPem,proto3" json:"retiring_cert_pem,omitempty"`
+	CreatedAt       int64                  `protobuf:"varint,7,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	RotatedAt       int64                  `protobuf:"varint,8,opt,name=rotated_at,json=rotatedAt,proto3" json:"rotated_at,omitempty"`
+	NotAfter        int64                  `protobuf:"varint,9,opt,name=not_after,json=notAfter,proto3" json:"not_after,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *ManagedCA) Reset() {
+	*x = ManagedCA{}
+	mi := &file_proto_config_proto_msgTypes[100]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ManagedCA) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ManagedCA) ProtoMessage() {}
+
+func (x *ManagedCA) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_config_proto_msgTypes[100]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ManagedCA.ProtoReflect.Descriptor instead.
+func (*ManagedCA) Descriptor() ([]byte, []int) {
+	return file_proto_config_proto_rawDescGZIP(), []int{100}
+}
+
+func (x *ManagedCA) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *ManagedCA) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+func (x *ManagedCA) GetOriginName() string {
+	if x != nil {
+		return x.OriginName
+	}
+	return ""
+}
+
+func (x *ManagedCA) GetCertPem() string {
+	if x != nil {
+		return x.CertPem
+	}
+	return ""
+}
+
+func (x *ManagedCA) GetEncryptedKeyPem() []byte {
+	if x != nil {
+		return x.EncryptedKeyPem
+	}
+	return nil
+}
+
+func (x *ManagedCA) GetRetiringCertPem() string {
+	if x != nil {
+		return x.RetiringCertPem
+	}
+	return ""
+}
+
+func (x *ManagedCA) GetCreatedAt() int64 {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return 0
+}
+
+func (x *ManagedCA) GetRotatedAt() int64 {
+	if x != nil {
+		return x.RotatedAt
+	}
+	return 0
+}
+
+func (x *ManagedCA) GetNotAfter() int64 {
+	if x != nil {
+		return x.NotAfter
+	}
+	return 0
+}
+
+type OriginACMEEAB struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Kid              string                 `protobuf:"bytes,1,opt,name=kid,proto3" json:"kid,omitempty"`
+	OriginName       string                 `protobuf:"bytes,2,opt,name=origin_name,json=originName,proto3" json:"origin_name,omitempty"`
+	Label            string                 `protobuf:"bytes,3,opt,name=label,proto3" json:"label,omitempty"`
+	EncryptedHmacKey []byte                 `protobuf:"bytes,4,opt,name=encrypted_hmac_key,json=encryptedHmacKey,proto3" json:"encrypted_hmac_key,omitempty"`
+	AllowedDomains   []string               `protobuf:"bytes,5,rep,name=allowed_domains,json=allowedDomains,proto3" json:"allowed_domains,omitempty"`
+	CreatedAt        int64                  `protobuf:"varint,6,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	CreatedBy        string                 `protobuf:"bytes,7,opt,name=created_by,json=createdBy,proto3" json:"created_by,omitempty"`
+	ExpiresAt        int64                  `protobuf:"varint,8,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *OriginACMEEAB) Reset() {
+	*x = OriginACMEEAB{}
+	mi := &file_proto_config_proto_msgTypes[101]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OriginACMEEAB) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OriginACMEEAB) ProtoMessage() {}
+
+func (x *OriginACMEEAB) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_config_proto_msgTypes[101]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OriginACMEEAB.ProtoReflect.Descriptor instead.
+func (*OriginACMEEAB) Descriptor() ([]byte, []int) {
+	return file_proto_config_proto_rawDescGZIP(), []int{101}
+}
+
+func (x *OriginACMEEAB) GetKid() string {
+	if x != nil {
+		return x.Kid
+	}
+	return ""
+}
+
+func (x *OriginACMEEAB) GetOriginName() string {
+	if x != nil {
+		return x.OriginName
+	}
+	return ""
+}
+
+func (x *OriginACMEEAB) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *OriginACMEEAB) GetEncryptedHmacKey() []byte {
+	if x != nil {
+		return x.EncryptedHmacKey
+	}
+	return nil
+}
+
+func (x *OriginACMEEAB) GetAllowedDomains() []string {
+	if x != nil {
+		return x.AllowedDomains
+	}
+	return nil
+}
+
+func (x *OriginACMEEAB) GetCreatedAt() int64 {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return 0
+}
+
+func (x *OriginACMEEAB) GetCreatedBy() string {
+	if x != nil {
+		return x.CreatedBy
+	}
+	return ""
+}
+
+func (x *OriginACMEEAB) GetExpiresAt() int64 {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return 0
+}
+
+type OriginTunnelToken struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	OriginName    string                 `protobuf:"bytes,2,opt,name=origin_name,json=originName,proto3" json:"origin_name,omitempty"`
+	Label         string                 `protobuf:"bytes,3,opt,name=label,proto3" json:"label,omitempty"`
+	TokenHash     []byte                 `protobuf:"bytes,4,opt,name=token_hash,json=tokenHash,proto3" json:"token_hash,omitempty"` // SHA-256 of secret portion
+	CreatedAt     int64                  `protobuf:"varint,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	CreatedBy     string                 `protobuf:"bytes,6,opt,name=created_by,json=createdBy,proto3" json:"created_by,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OriginTunnelToken) Reset() {
+	*x = OriginTunnelToken{}
+	mi := &file_proto_config_proto_msgTypes[102]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OriginTunnelToken) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OriginTunnelToken) ProtoMessage() {}
+
+func (x *OriginTunnelToken) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_config_proto_msgTypes[102]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OriginTunnelToken.ProtoReflect.Descriptor instead.
+func (*OriginTunnelToken) Descriptor() ([]byte, []int) {
+	return file_proto_config_proto_rawDescGZIP(), []int{102}
+}
+
+func (x *OriginTunnelToken) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *OriginTunnelToken) GetOriginName() string {
+	if x != nil {
+		return x.OriginName
+	}
+	return ""
+}
+
+func (x *OriginTunnelToken) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *OriginTunnelToken) GetTokenHash() []byte {
+	if x != nil {
+		return x.TokenHash
+	}
+	return nil
+}
+
+func (x *OriginTunnelToken) GetCreatedAt() int64 {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return 0
+}
+
+func (x *OriginTunnelToken) GetCreatedBy() string {
+	if x != nil {
+		return x.CreatedBy
+	}
+	return ""
+}
+
 type CometProfile struct {
 	state                   protoimpl.MessageState `protogen:"open.v1"`
 	Name                    string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
@@ -11078,7 +11501,7 @@ type CometProfile struct {
 
 func (x *CometProfile) Reset() {
 	*x = CometProfile{}
-	mi := &file_proto_config_proto_msgTypes[100]
+	mi := &file_proto_config_proto_msgTypes[103]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11090,7 +11513,7 @@ func (x *CometProfile) String() string {
 func (*CometProfile) ProtoMessage() {}
 
 func (x *CometProfile) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[100]
+	mi := &file_proto_config_proto_msgTypes[103]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11103,7 +11526,7 @@ func (x *CometProfile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CometProfile.ProtoReflect.Descriptor instead.
 func (*CometProfile) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{100}
+	return file_proto_config_proto_rawDescGZIP(), []int{103}
 }
 
 func (x *CometProfile) GetName() string {
@@ -11279,13 +11702,16 @@ type Snapshot struct {
 	HaloTokens          map[string]*HaloTokenRecord        `protobuf:"bytes,34,rep,name=halo_tokens,json=haloTokens,proto3" json:"halo_tokens,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	HaloEmailProviders  map[string]*HaloEmailProvider      `protobuf:"bytes,35,rep,name=halo_email_providers,json=haloEmailProviders,proto3" json:"halo_email_providers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	ShieldPpIssuer      *ShieldPrivacyPassIssuer           `protobuf:"bytes,36,opt,name=shield_pp_issuer,json=shieldPpIssuer,proto3" json:"shield_pp_issuer,omitempty"`
+	ManagedCas          map[string]*ManagedCA              `protobuf:"bytes,37,rep,name=managed_cas,json=managedCas,proto3" json:"managed_cas,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	OriginAcmeEabs      map[string]*OriginACMEEAB          `protobuf:"bytes,38,rep,name=origin_acme_eabs,json=originAcmeEabs,proto3" json:"origin_acme_eabs,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	OriginTunnelTokens  map[string]*OriginTunnelToken      `protobuf:"bytes,39,rep,name=origin_tunnel_tokens,json=originTunnelTokens,proto3" json:"origin_tunnel_tokens,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
 
 func (x *Snapshot) Reset() {
 	*x = Snapshot{}
-	mi := &file_proto_config_proto_msgTypes[101]
+	mi := &file_proto_config_proto_msgTypes[104]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11297,7 +11723,7 @@ func (x *Snapshot) String() string {
 func (*Snapshot) ProtoMessage() {}
 
 func (x *Snapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_config_proto_msgTypes[101]
+	mi := &file_proto_config_proto_msgTypes[104]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11310,7 +11736,7 @@ func (x *Snapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Snapshot.ProtoReflect.Descriptor instead.
 func (*Snapshot) Descriptor() ([]byte, []int) {
-	return file_proto_config_proto_rawDescGZIP(), []int{101}
+	return file_proto_config_proto_rawDescGZIP(), []int{104}
 }
 
 func (x *Snapshot) GetDomains() map[string]*DomainConfig {
@@ -11565,6 +11991,27 @@ func (x *Snapshot) GetShieldPpIssuer() *ShieldPrivacyPassIssuer {
 	return nil
 }
 
+func (x *Snapshot) GetManagedCas() map[string]*ManagedCA {
+	if x != nil {
+		return x.ManagedCas
+	}
+	return nil
+}
+
+func (x *Snapshot) GetOriginAcmeEabs() map[string]*OriginACMEEAB {
+	if x != nil {
+		return x.OriginAcmeEabs
+	}
+	return nil
+}
+
+func (x *Snapshot) GetOriginTunnelTokens() map[string]*OriginTunnelToken {
+	if x != nil {
+		return x.OriginTunnelTokens
+	}
+	return nil
+}
+
 var File_proto_config_proto protoreflect.FileDescriptor
 
 const file_proto_config_proto_rawDesc = "" +
@@ -11600,7 +12047,7 @@ const file_proto_config_proto_rawDesc = "" +
 	"\fhsts_preload\x18\x04 \x01(\x0e2\x10.flaron.TriStateR\vhstsPreload\x12&\n" +
 	"\x0fx_frame_options\x18\x05 \x01(\tR\rxFrameOptions\x12'\n" +
 	"\x0freferrer_policy\x18\x06 \x01(\tR\x0ereferrerPolicy\x12*\n" +
-	"\anosniff\x18\a \x01(\x0e2\x10.flaron.TriStateR\anosniff\"\xe4\f\n" +
+	"\anosniff\x18\a \x01(\x0e2\x10.flaron.TriStateR\anosniff\"\xc6\r\n" +
 	"\fDomainConfig\x12\x16\n" +
 	"\x06domain\x18\x01 \x01(\tR\x06domain\x12\x16\n" +
 	"\x06origin\x18\x02 \x01(\tR\x06origin\x12\x1c\n" +
@@ -11642,7 +12089,9 @@ const file_proto_config_proto_rawDesc = "" +
 	"\vsovereignty\x18  \x01(\v2\x1d.flaron.EdgeSovereigntyPolicyR\vsovereignty\x120\n" +
 	"\x14sovereignty_group_id\x18! \x01(\tR\x12sovereigntyGroupId\x127\n" +
 	"\x18waf_body_bypass_prefixes\x18\" \x03(\tR\x15wafBodyBypassPrefixes\x121\n" +
-	"\x15waf_body_limit_action\x18# \x01(\tR\x12wafBodyLimitAction\"\\\n" +
+	"\x15waf_body_limit_action\x18# \x01(\tR\x12wafBodyLimitAction\x126\n" +
+	"\x17acme_http01_passthrough\x18$ \x01(\bR\x15acmeHttp01Passthrough\x12(\n" +
+	"\x10acme_http01_port\x18% \x01(\x05R\x0eacmeHttp01Port\"\\\n" +
 	"\tExtraPort\x12\x12\n" +
 	"\x04port\x18\x01 \x01(\x05R\x04port\x12\x1a\n" +
 	"\bprotocol\x18\x02 \x01(\tR\bprotocol\x12\x1f\n" +
@@ -12082,7 +12531,7 @@ const file_proto_config_proto_rawDesc = "" +
 	"pathPrefix\x12\x1f\n" +
 	"\vttl_seconds\x18\x02 \x01(\x05R\n" +
 	"ttlSeconds\x12\x16\n" +
-	"\x06bypass\x18\x03 \x01(\bR\x06bypass\"\x8e\a\n" +
+	"\x06bypass\x18\x03 \x01(\bR\x06bypass\"\xcc\b\n" +
 	"\fOriginServer\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x12\n" +
@@ -12103,7 +12552,11 @@ const file_proto_config_proto_rawDesc = "" +
 	"\rhttp_protocol\x18\x10 \x01(\x0e2\x1a.flaron.OriginHTTPProtocolR\fhttpProtocol\x127\n" +
 	"\x0eipv6_preferred\x18\x11 \x01(\x0e2\x10.flaron.TriStateR\ripv6Preferred\x12$\n" +
 	"\x0emax_body_bytes\x18\x12 \x01(\x03R\fmaxBodyBytes\x12<\n" +
-	"\fhealth_check\x18\x13 \x01(\v2\x19.flaron.HealthCheckConfigR\vhealthCheck\"\xfb\x06\n" +
+	"\fhealth_check\x18\x13 \x01(\v2\x19.flaron.HealthCheckConfigR\vhealthCheck\x126\n" +
+	"\x17acme_http01_passthrough\x18\x14 \x01(\bR\x15acmeHttp01Passthrough\x12(\n" +
+	"\x10acme_http01_port\x18\x15 \x01(\x05R\x0eacmeHttp01Port\x123\n" +
+	"\tmtls_mode\x18\x16 \x01(\x0e2\x16.flaron.OriginMTLSModeR\bmtlsMode\x12%\n" +
+	"\x0etunnel_enabled\x18\x17 \x01(\bR\rtunnelEnabled\"\xfb\x06\n" +
 	"\n" +
 	"ZoneConfig\x12\x12\n" +
 	"\x04zone\x18\x01 \x01(\tR\x04zone\x12\x1d\n" +
@@ -12691,7 +13144,7 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x02ip\x18\x01 \x01(\tR\x02ip\x12\x14\n" +
 	"\x05label\x18\x02 \x01(\tR\x05label\x12\x19\n" +
 	"\badded_at\x18\x03 \x01(\x03R\aaddedAt\x12\x19\n" +
-	"\badded_by\x18\x04 \x01(\tR\aaddedBy\"\x9a\x02\n" +
+	"\badded_by\x18\x04 \x01(\tR\aaddedBy\"\xbf\x02\n" +
 	"\x0fTrustedOriginCA\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x10\n" +
@@ -12704,7 +13157,45 @@ const file_proto_config_proto_rawDesc = "" +
 	"\tnot_after\x18\b \x01(\x03R\bnotAfter\x12\x19\n" +
 	"\badded_at\x18\t \x01(\x03R\aaddedAt\x12\x19\n" +
 	"\badded_by\x18\n" +
-	" \x01(\tR\aaddedBy\"\x98\a\n" +
+	" \x01(\tR\aaddedBy\x12#\n" +
+	"\rscoped_origin\x18\v \x01(\tR\fscopedOrigin\"\x9e\x02\n" +
+	"\tManagedCA\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
+	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x1f\n" +
+	"\vorigin_name\x18\x03 \x01(\tR\n" +
+	"originName\x12\x19\n" +
+	"\bcert_pem\x18\x04 \x01(\tR\acertPem\x12*\n" +
+	"\x11encrypted_key_pem\x18\x05 \x01(\fR\x0fencryptedKeyPem\x12*\n" +
+	"\x11retiring_cert_pem\x18\x06 \x01(\tR\x0fretiringCertPem\x12\x1d\n" +
+	"\n" +
+	"created_at\x18\a \x01(\x03R\tcreatedAt\x12\x1d\n" +
+	"\n" +
+	"rotated_at\x18\b \x01(\x03R\trotatedAt\x12\x1b\n" +
+	"\tnot_after\x18\t \x01(\x03R\bnotAfter\"\x8c\x02\n" +
+	"\rOriginACMEEAB\x12\x10\n" +
+	"\x03kid\x18\x01 \x01(\tR\x03kid\x12\x1f\n" +
+	"\vorigin_name\x18\x02 \x01(\tR\n" +
+	"originName\x12\x14\n" +
+	"\x05label\x18\x03 \x01(\tR\x05label\x12,\n" +
+	"\x12encrypted_hmac_key\x18\x04 \x01(\fR\x10encryptedHmacKey\x12'\n" +
+	"\x0fallowed_domains\x18\x05 \x03(\tR\x0eallowedDomains\x12\x1d\n" +
+	"\n" +
+	"created_at\x18\x06 \x01(\x03R\tcreatedAt\x12\x1d\n" +
+	"\n" +
+	"created_by\x18\a \x01(\tR\tcreatedBy\x12\x1d\n" +
+	"\n" +
+	"expires_at\x18\b \x01(\x03R\texpiresAt\"\xb7\x01\n" +
+	"\x11OriginTunnelToken\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1f\n" +
+	"\vorigin_name\x18\x02 \x01(\tR\n" +
+	"originName\x12\x14\n" +
+	"\x05label\x18\x03 \x01(\tR\x05label\x12\x1d\n" +
+	"\n" +
+	"token_hash\x18\x04 \x01(\fR\ttokenHash\x12\x1d\n" +
+	"\n" +
+	"created_at\x18\x05 \x01(\x03R\tcreatedAt\x12\x1d\n" +
+	"\n" +
+	"created_by\x18\x06 \x01(\tR\tcreatedBy\"\x98\a\n" +
 	"\fCometProfile\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
 	"\aenabled\x18\x02 \x01(\bR\aenabled\x12#\n" +
@@ -12732,7 +13223,7 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x12cors_allow_origins\x18\x13 \x03(\tR\x10corsAllowOrigins\x1aD\n" +
 	"\x16CustomErrorBodiesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x05R\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb3%\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb0)\n" +
 	"\bSnapshot\x127\n" +
 	"\adomains\x18\x01 \x03(\v2\x1d.flaron.Snapshot.DomainsEntryR\adomains\x127\n" +
 	"\aorigins\x18\x02 \x03(\v2\x1d.flaron.Snapshot.OriginsEntryR\aorigins\x12;\n" +
@@ -12780,7 +13271,11 @@ const file_proto_config_proto_rawDesc = "" +
 	"\vhalo_tokens\x18\" \x03(\v2 .flaron.Snapshot.HaloTokensEntryR\n" +
 	"haloTokens\x12Z\n" +
 	"\x14halo_email_providers\x18# \x03(\v2(.flaron.Snapshot.HaloEmailProvidersEntryR\x12haloEmailProviders\x12I\n" +
-	"\x10shield_pp_issuer\x18$ \x01(\v2\x1f.flaron.ShieldPrivacyPassIssuerR\x0eshieldPpIssuer\x1aP\n" +
+	"\x10shield_pp_issuer\x18$ \x01(\v2\x1f.flaron.ShieldPrivacyPassIssuerR\x0eshieldPpIssuer\x12A\n" +
+	"\vmanaged_cas\x18% \x03(\v2 .flaron.Snapshot.ManagedCasEntryR\n" +
+	"managedCas\x12N\n" +
+	"\x10origin_acme_eabs\x18& \x03(\v2$.flaron.Snapshot.OriginAcmeEabsEntryR\x0eoriginAcmeEabs\x12Z\n" +
+	"\x14origin_tunnel_tokens\x18' \x03(\v2(.flaron.Snapshot.OriginTunnelTokensEntryR\x12originTunnelTokens\x1aP\n" +
 	"\fDomainsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12*\n" +
 	"\x05value\x18\x02 \x01(\v2\x14.flaron.DomainConfigR\x05value:\x028\x01\x1aP\n" +
@@ -12862,7 +13357,16 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\v2\x17.flaron.HaloTokenRecordR\x05value:\x028\x01\x1a`\n" +
 	"\x17HaloEmailProvidersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12/\n" +
-	"\x05value\x18\x02 \x01(\v2\x19.flaron.HaloEmailProviderR\x05value:\x028\x01*\xa8\v\n" +
+	"\x05value\x18\x02 \x01(\v2\x19.flaron.HaloEmailProviderR\x05value:\x028\x01\x1aP\n" +
+	"\x0fManagedCasEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12'\n" +
+	"\x05value\x18\x02 \x01(\v2\x11.flaron.ManagedCAR\x05value:\x028\x01\x1aX\n" +
+	"\x13OriginAcmeEabsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12+\n" +
+	"\x05value\x18\x02 \x01(\v2\x15.flaron.OriginACMEEABR\x05value:\x028\x01\x1a`\n" +
+	"\x17OriginTunnelTokensEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12/\n" +
+	"\x05value\x18\x02 \x01(\v2\x19.flaron.OriginTunnelTokenR\x05value:\x028\x01*\xce\f\n" +
 	"\tEntryType\x12\x1a\n" +
 	"\x16ENTRY_TYPE_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rCONFIG_UPDATE\x10\x01\x12\x11\n" +
@@ -12927,7 +13431,13 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x11HALO_TOKEN_DELETE\x10:\x12\x1e\n" +
 	"\x1aHALO_EMAIL_PROVIDER_UPSERT\x10;\x12\x1e\n" +
 	"\x1aHALO_EMAIL_PROVIDER_DELETE\x10<\x12\x1b\n" +
-	"\x17SHIELD_PP_ISSUER_UPSERT\x10=*T\n" +
+	"\x17SHIELD_PP_ISSUER_UPSERT\x10=\x12\x15\n" +
+	"\x11ORIGIN_PKI_UPSERT\x10>\x12\x15\n" +
+	"\x11ORIGIN_PKI_DELETE\x10?\x12\x1a\n" +
+	"\x16ORIGIN_ACME_EAB_UPSERT\x10@\x12\x1a\n" +
+	"\x16ORIGIN_ACME_EAB_DELETE\x10A\x12\x1e\n" +
+	"\x1aORIGIN_TUNNEL_TOKEN_UPSERT\x10B\x12\x1e\n" +
+	"\x1aORIGIN_TUNNEL_TOKEN_DELETE\x10C*T\n" +
 	"\bTriState\x12\x19\n" +
 	"\x15TRI_STATE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11TRI_STATE_ENABLED\x10\x01\x12\x16\n" +
@@ -12936,12 +13446,18 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x1dORIGIN_TLS_VERIFY_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18ORIGIN_TLS_VERIFY_STRICT\x10\x01\x12%\n" +
 	"!ORIGIN_TLS_VERIFY_PERMISSIVE_WARN\x10\x02\x12\x1e\n" +
-	"\x1aORIGIN_TLS_VERIFY_INSECURE\x10\x03*\xa0\x01\n" +
+	"\x1aORIGIN_TLS_VERIFY_INSECURE\x10\x03*\xc4\x01\n" +
 	"\x13OriginCATrustPolicy\x12\x1f\n" +
 	"\x1bORIGIN_CA_TRUST_UNSPECIFIED\x10\x00\x12&\n" +
 	"\"ORIGIN_CA_TRUST_SYSTEM_AND_CLUSTER\x10\x01\x12\x1f\n" +
 	"\x1bORIGIN_CA_TRUST_PINNED_ONLY\x10\x02\x12\x1f\n" +
-	"\x1bORIGIN_CA_TRUST_SYSTEM_ONLY\x10\x03*R\n" +
+	"\x1bORIGIN_CA_TRUST_SYSTEM_ONLY\x10\x03\x12\"\n" +
+	"\x1eORIGIN_CA_TRUST_FLARON_CA_ONLY\x10\x04*w\n" +
+	"\x0eOriginMTLSMode\x12\x1b\n" +
+	"\x17ORIGIN_MTLS_UNSPECIFIED\x10\x00\x12\x13\n" +
+	"\x0fORIGIN_MTLS_OFF\x10\x01\x12\x17\n" +
+	"\x13ORIGIN_MTLS_CLUSTER\x10\x02\x12\x1a\n" +
+	"\x16ORIGIN_MTLS_PER_ORIGIN\x10\x03*R\n" +
 	"\x12OriginHTTPProtocol\x12\x14\n" +
 	"\x10ORIGIN_HTTP_AUTO\x10\x00\x12\x13\n" +
 	"\x0fORIGIN_HTTP_1_1\x10\x01\x12\x11\n" +
@@ -13012,386 +13528,400 @@ func file_proto_config_proto_rawDescGZIP() []byte {
 	return file_proto_config_proto_rawDescData
 }
 
-var file_proto_config_proto_enumTypes = make([]protoimpl.EnumInfo, 12)
-var file_proto_config_proto_msgTypes = make([]protoimpl.MessageInfo, 148)
+var file_proto_config_proto_enumTypes = make([]protoimpl.EnumInfo, 13)
+var file_proto_config_proto_msgTypes = make([]protoimpl.MessageInfo, 154)
 var file_proto_config_proto_goTypes = []any{
 	(EntryType)(0),                  // 0: flaron.EntryType
 	(TriState)(0),                   // 1: flaron.TriState
 	(OriginTLSVerifyMode)(0),        // 2: flaron.OriginTLSVerifyMode
 	(OriginCATrustPolicy)(0),        // 3: flaron.OriginCATrustPolicy
-	(OriginHTTPProtocol)(0),         // 4: flaron.OriginHTTPProtocol
-	(EdgeSovereigntyMode)(0),        // 5: flaron.EdgeSovereigntyMode
-	(DNSPoolStrategy)(0),            // 6: flaron.DNSPoolStrategy
-	(DNSRecordType)(0),              // 7: flaron.DNSRecordType
-	(UserRole)(0),                   // 8: flaron.UserRole
-	(APIKeyScope)(0),                // 9: flaron.APIKeyScope
-	(RetentionState)(0),             // 10: flaron.RetentionState
-	(ReplicationLevel)(0),           // 11: flaron.ReplicationLevel
-	(*RaftLogEntry)(nil),            // 12: flaron.RaftLogEntry
-	(*EdgeSovereigntyPolicy)(nil),   // 13: flaron.EdgeSovereigntyPolicy
-	(*SovereigntyPolicyGroup)(nil),  // 14: flaron.SovereigntyPolicyGroup
-	(*SecurityHeadersConfig)(nil),   // 15: flaron.SecurityHeadersConfig
-	(*DomainConfig)(nil),            // 16: flaron.DomainConfig
-	(*ExtraPort)(nil),               // 17: flaron.ExtraPort
-	(*HealthCheckConfig)(nil),       // 18: flaron.HealthCheckConfig
-	(*HaloUser)(nil),                // 19: flaron.HaloUser
-	(*HaloPathRule)(nil),            // 20: flaron.HaloPathRule
-	(*HaloConfig)(nil),              // 21: flaron.HaloConfig
-	(*HaloEmailProvider)(nil),       // 22: flaron.HaloEmailProvider
-	(*HaloSigningKey)(nil),          // 23: flaron.HaloSigningKey
-	(*HaloProfileFieldPolicy)(nil),  // 24: flaron.HaloProfileFieldPolicy
-	(*HaloCustomFieldDef)(nil),      // 25: flaron.HaloCustomFieldDef
-	(*HaloAuthPolicy)(nil),          // 26: flaron.HaloAuthPolicy
-	(*HaloThemeConfig)(nil),         // 27: flaron.HaloThemeConfig
-	(*HaloRealm)(nil),               // 28: flaron.HaloRealm
-	(*HaloAddress)(nil),             // 29: flaron.HaloAddress
-	(*HaloTOTPConfig)(nil),          // 30: flaron.HaloTOTPConfig
-	(*HaloPasskeyCredential)(nil),   // 31: flaron.HaloPasskeyCredential
-	(*HaloUserRecord)(nil),          // 32: flaron.HaloUserRecord
-	(*HaloTokenRecord)(nil),         // 33: flaron.HaloTokenRecord
-	(*ShieldConfig)(nil),            // 34: flaron.ShieldConfig
-	(*ShieldPrivacyPassConfig)(nil), // 35: flaron.ShieldPrivacyPassConfig
-	(*ShieldBehaviouralConfig)(nil), // 36: flaron.ShieldBehaviouralConfig
-	(*ShieldFormGateConfig)(nil),    // 37: flaron.ShieldFormGateConfig
-	(*ShieldPPKey)(nil),             // 38: flaron.ShieldPPKey
-	(*ShieldPrivacyPassIssuer)(nil), // 39: flaron.ShieldPrivacyPassIssuer
-	(*ShieldThemeConfig)(nil),       // 40: flaron.ShieldThemeConfig
-	(*ShieldAsset)(nil),             // 41: flaron.ShieldAsset
-	(*ShieldAuthConfig)(nil),        // 42: flaron.ShieldAuthConfig
-	(*AuthVerifierRule)(nil),        // 43: flaron.AuthVerifierRule
-	(*ShieldRateLimitConfig)(nil),   // 44: flaron.ShieldRateLimitConfig
-	(*RateLimitTier)(nil),           // 45: flaron.RateLimitTier
-	(*ShieldPoWConfig)(nil),         // 46: flaron.ShieldPoWConfig
-	(*MitigationRule)(nil),          // 47: flaron.MitigationRule
-	(*CachePolicyConfig)(nil),       // 48: flaron.CachePolicyConfig
-	(*CachePathRule)(nil),           // 49: flaron.CachePathRule
-	(*OriginServer)(nil),            // 50: flaron.OriginServer
-	(*ZoneConfig)(nil),              // 51: flaron.ZoneConfig
-	(*DNSForwardRule)(nil),          // 52: flaron.DNSForwardRule
-	(*ZoneSecondaryConfig)(nil),     // 53: flaron.ZoneSecondaryConfig
-	(*ZoneTransferConfig)(nil),      // 54: flaron.ZoneTransferConfig
-	(*ZoneDNSSECConfig)(nil),        // 55: flaron.ZoneDNSSECConfig
-	(*DNSRRLConfig)(nil),            // 56: flaron.DNSRRLConfig
-	(*DNSPoolEndpoint)(nil),         // 57: flaron.DNSPoolEndpoint
-	(*DNSPoolHealthCheck)(nil),      // 58: flaron.DNSPoolHealthCheck
-	(*DNSPool)(nil),                 // 59: flaron.DNSPool
-	(*DNSToken)(nil),                // 60: flaron.DNSToken
-	(*DNSZoneSyncPayload)(nil),      // 61: flaron.DNSZoneSyncPayload
-	(*NameserverGroup)(nil),         // 62: flaron.NameserverGroup
-	(*DNSRecord)(nil),               // 63: flaron.DNSRecord
-	(*CAARecord)(nil),               // 64: flaron.CAARecord
-	(*SVCBRecord)(nil),              // 65: flaron.SVCBRecord
-	(*TLSARecord)(nil),              // 66: flaron.TLSARecord
-	(*SSHFPRecord)(nil),             // 67: flaron.SSHFPRecord
-	(*DNSRecordUpdate)(nil),         // 68: flaron.DNSRecordUpdate
-	(*MXRecord)(nil),                // 69: flaron.MXRecord
-	(*SRVRecord)(nil),               // 70: flaron.SRVRecord
-	(*DYNARecord)(nil),              // 71: flaron.DYNARecord
-	(*GeoTarget)(nil),               // 72: flaron.GeoTarget
-	(*EdgeNode)(nil),                // 73: flaron.EdgeNode
-	(*CertMetadata)(nil),            // 74: flaron.CertMetadata
-	(*CertRenewalLock)(nil),         // 75: flaron.CertRenewalLock
-	(*GeoRoutingConfig)(nil),        // 76: flaron.GeoRoutingConfig
-	(*GeoRoutingRule)(nil),          // 77: flaron.GeoRoutingRule
-	(*WAFConfig)(nil),               // 78: flaron.WAFConfig
-	(*WAFExclusion)(nil),            // 79: flaron.WAFExclusion
-	(*User)(nil),                    // 80: flaron.User
-	(*APIKey)(nil),                  // 81: flaron.APIKey
-	(*GlobalSettings)(nil),          // 82: flaron.GlobalSettings
-	(*OnionServiceConfig)(nil),      // 83: flaron.OnionServiceConfig
-	(*AuroraCondition)(nil),         // 84: flaron.AuroraCondition
-	(*AuroraAction)(nil),            // 85: flaron.AuroraAction
-	(*AuroraRule)(nil),              // 86: flaron.AuroraRule
-	(*AuroraRuleSet)(nil),           // 87: flaron.AuroraRuleSet
-	(*AuroraMapEntry)(nil),          // 88: flaron.AuroraMapEntry
-	(*FlareConfig)(nil),             // 89: flaron.FlareConfig
-	(*FlareRoute)(nil),              // 90: flaron.FlareRoute
-	(*FlareResourceLimits)(nil),     // 91: flaron.FlareResourceLimits
-	(*NebulaConfig)(nil),            // 92: flaron.NebulaConfig
-	(*NebulaFile)(nil),              // 93: flaron.NebulaFile
-	(*NebulaDeployment)(nil),        // 94: flaron.NebulaDeployment
-	(*NebulaRetentionEntry)(nil),    // 95: flaron.NebulaRetentionEntry
-	(*NebulaSiteRetention)(nil),     // 96: flaron.NebulaSiteRetention
-	(*ReplicationPolicy)(nil),       // 97: flaron.ReplicationPolicy
-	(*BackendCredential)(nil),       // 98: flaron.BackendCredential
-	(*QuasarInternalBackend)(nil),   // 99: flaron.QuasarInternalBackend
-	(*WebDAVBackend)(nil),           // 100: flaron.WebDAVBackend
-	(*S3CompatBackend)(nil),         // 101: flaron.S3CompatBackend
-	(*BucketConfig)(nil),            // 102: flaron.BucketConfig
-	(*ObjectMetadata)(nil),          // 103: flaron.ObjectMetadata
-	(*QuasarClusterConfig)(nil),     // 104: flaron.QuasarClusterConfig
-	(*QuasarListCursor)(nil),        // 105: flaron.QuasarListCursor
-	(*BucketBinding)(nil),           // 106: flaron.BucketBinding
-	(*BucketCapability)(nil),        // 107: flaron.BucketCapability
-	(*DomainSecret)(nil),            // 108: flaron.DomainSecret
-	(*DomainSecretMap)(nil),         // 109: flaron.DomainSecretMap
-	(*AllowedPeer)(nil),             // 110: flaron.AllowedPeer
-	(*TrustedOriginCA)(nil),         // 111: flaron.TrustedOriginCA
-	(*CometProfile)(nil),            // 112: flaron.CometProfile
-	(*Snapshot)(nil),                // 113: flaron.Snapshot
-	nil,                             // 114: flaron.HaloEmailProvider.CustomHeadersEntry
-	nil,                             // 115: flaron.HaloThemeConfig.PageTemplatesEntry
-	nil,                             // 116: flaron.HaloThemeConfig.EmailTemplatesEntry
-	nil,                             // 117: flaron.HaloThemeConfig.EmailSubjectsEntry
-	nil,                             // 118: flaron.HaloThemeConfig.AssetsEntry
-	nil,                             // 119: flaron.HaloUserRecord.CustomFieldsEntry
-	nil,                             // 120: flaron.ShieldThemeConfig.AssetsEntry
-	nil,                             // 121: flaron.SVCBRecord.ParamsEntry
-	nil,                             // 122: flaron.OnionServiceConfig.DomainAliasesEntry
-	nil,                             // 123: flaron.AuroraAction.HeadersEntry
-	nil,                             // 124: flaron.AuroraAction.ClaimsEntry
-	nil,                             // 125: flaron.AuroraAction.ConfigEntry
-	nil,                             // 126: flaron.AuroraMapEntry.EntriesEntry
-	nil,                             // 127: flaron.FlareConfig.EnvEntry
-	nil,                             // 128: flaron.NebulaConfig.ErrorPagesEntry
-	nil,                             // 129: flaron.NebulaSiteRetention.EntriesEntry
-	nil,                             // 130: flaron.ObjectMetadata.CustomMetadataEntry
-	nil,                             // 131: flaron.DomainSecretMap.SecretsEntry
-	nil,                             // 132: flaron.CometProfile.CustomErrorBodiesEntry
-	nil,                             // 133: flaron.Snapshot.DomainsEntry
-	nil,                             // 134: flaron.Snapshot.OriginsEntry
-	nil,                             // 135: flaron.Snapshot.DnsZonesEntry
-	nil,                             // 136: flaron.Snapshot.EdgeNodesEntry
-	nil,                             // 137: flaron.Snapshot.CertMetadataEntry
-	nil,                             // 138: flaron.Snapshot.UsersEntry
-	nil,                             // 139: flaron.Snapshot.ApiKeysEntry
-	nil,                             // 140: flaron.Snapshot.RenewalLocksEntry
-	nil,                             // 141: flaron.Snapshot.NameserverGroupsEntry
-	nil,                             // 142: flaron.Snapshot.AuroraRuleSetsEntry
-	nil,                             // 143: flaron.Snapshot.FlaresEntry
-	nil,                             // 144: flaron.Snapshot.DomainSecretsEntry
-	nil,                             // 145: flaron.Snapshot.NebulaDeploymentsEntry
-	nil,                             // 146: flaron.Snapshot.NebulaRetentionEntry
-	nil,                             // 147: flaron.Snapshot.QuasarBucketsEntry
-	nil,                             // 148: flaron.Snapshot.AllowedPeersEntry
-	nil,                             // 149: flaron.Snapshot.MitigationsEntry
-	nil,                             // 150: flaron.Snapshot.TrustedOriginCasEntry
-	nil,                             // 151: flaron.Snapshot.CometProfilesEntry
-	nil,                             // 152: flaron.Snapshot.DnsPoolsEntry
-	nil,                             // 153: flaron.Snapshot.DnsTokensEntry
-	nil,                             // 154: flaron.Snapshot.SovereigntyGroupsEntry
-	nil,                             // 155: flaron.Snapshot.OnionServicesEntry
-	nil,                             // 156: flaron.Snapshot.HaloRealmsEntry
-	nil,                             // 157: flaron.Snapshot.HaloUsersEntry
-	nil,                             // 158: flaron.Snapshot.HaloTokensEntry
-	nil,                             // 159: flaron.Snapshot.HaloEmailProvidersEntry
-	(*timestamppb.Timestamp)(nil),   // 160: google.protobuf.Timestamp
+	(OriginMTLSMode)(0),             // 4: flaron.OriginMTLSMode
+	(OriginHTTPProtocol)(0),         // 5: flaron.OriginHTTPProtocol
+	(EdgeSovereigntyMode)(0),        // 6: flaron.EdgeSovereigntyMode
+	(DNSPoolStrategy)(0),            // 7: flaron.DNSPoolStrategy
+	(DNSRecordType)(0),              // 8: flaron.DNSRecordType
+	(UserRole)(0),                   // 9: flaron.UserRole
+	(APIKeyScope)(0),                // 10: flaron.APIKeyScope
+	(RetentionState)(0),             // 11: flaron.RetentionState
+	(ReplicationLevel)(0),           // 12: flaron.ReplicationLevel
+	(*RaftLogEntry)(nil),            // 13: flaron.RaftLogEntry
+	(*EdgeSovereigntyPolicy)(nil),   // 14: flaron.EdgeSovereigntyPolicy
+	(*SovereigntyPolicyGroup)(nil),  // 15: flaron.SovereigntyPolicyGroup
+	(*SecurityHeadersConfig)(nil),   // 16: flaron.SecurityHeadersConfig
+	(*DomainConfig)(nil),            // 17: flaron.DomainConfig
+	(*ExtraPort)(nil),               // 18: flaron.ExtraPort
+	(*HealthCheckConfig)(nil),       // 19: flaron.HealthCheckConfig
+	(*HaloUser)(nil),                // 20: flaron.HaloUser
+	(*HaloPathRule)(nil),            // 21: flaron.HaloPathRule
+	(*HaloConfig)(nil),              // 22: flaron.HaloConfig
+	(*HaloEmailProvider)(nil),       // 23: flaron.HaloEmailProvider
+	(*HaloSigningKey)(nil),          // 24: flaron.HaloSigningKey
+	(*HaloProfileFieldPolicy)(nil),  // 25: flaron.HaloProfileFieldPolicy
+	(*HaloCustomFieldDef)(nil),      // 26: flaron.HaloCustomFieldDef
+	(*HaloAuthPolicy)(nil),          // 27: flaron.HaloAuthPolicy
+	(*HaloThemeConfig)(nil),         // 28: flaron.HaloThemeConfig
+	(*HaloRealm)(nil),               // 29: flaron.HaloRealm
+	(*HaloAddress)(nil),             // 30: flaron.HaloAddress
+	(*HaloTOTPConfig)(nil),          // 31: flaron.HaloTOTPConfig
+	(*HaloPasskeyCredential)(nil),   // 32: flaron.HaloPasskeyCredential
+	(*HaloUserRecord)(nil),          // 33: flaron.HaloUserRecord
+	(*HaloTokenRecord)(nil),         // 34: flaron.HaloTokenRecord
+	(*ShieldConfig)(nil),            // 35: flaron.ShieldConfig
+	(*ShieldPrivacyPassConfig)(nil), // 36: flaron.ShieldPrivacyPassConfig
+	(*ShieldBehaviouralConfig)(nil), // 37: flaron.ShieldBehaviouralConfig
+	(*ShieldFormGateConfig)(nil),    // 38: flaron.ShieldFormGateConfig
+	(*ShieldPPKey)(nil),             // 39: flaron.ShieldPPKey
+	(*ShieldPrivacyPassIssuer)(nil), // 40: flaron.ShieldPrivacyPassIssuer
+	(*ShieldThemeConfig)(nil),       // 41: flaron.ShieldThemeConfig
+	(*ShieldAsset)(nil),             // 42: flaron.ShieldAsset
+	(*ShieldAuthConfig)(nil),        // 43: flaron.ShieldAuthConfig
+	(*AuthVerifierRule)(nil),        // 44: flaron.AuthVerifierRule
+	(*ShieldRateLimitConfig)(nil),   // 45: flaron.ShieldRateLimitConfig
+	(*RateLimitTier)(nil),           // 46: flaron.RateLimitTier
+	(*ShieldPoWConfig)(nil),         // 47: flaron.ShieldPoWConfig
+	(*MitigationRule)(nil),          // 48: flaron.MitigationRule
+	(*CachePolicyConfig)(nil),       // 49: flaron.CachePolicyConfig
+	(*CachePathRule)(nil),           // 50: flaron.CachePathRule
+	(*OriginServer)(nil),            // 51: flaron.OriginServer
+	(*ZoneConfig)(nil),              // 52: flaron.ZoneConfig
+	(*DNSForwardRule)(nil),          // 53: flaron.DNSForwardRule
+	(*ZoneSecondaryConfig)(nil),     // 54: flaron.ZoneSecondaryConfig
+	(*ZoneTransferConfig)(nil),      // 55: flaron.ZoneTransferConfig
+	(*ZoneDNSSECConfig)(nil),        // 56: flaron.ZoneDNSSECConfig
+	(*DNSRRLConfig)(nil),            // 57: flaron.DNSRRLConfig
+	(*DNSPoolEndpoint)(nil),         // 58: flaron.DNSPoolEndpoint
+	(*DNSPoolHealthCheck)(nil),      // 59: flaron.DNSPoolHealthCheck
+	(*DNSPool)(nil),                 // 60: flaron.DNSPool
+	(*DNSToken)(nil),                // 61: flaron.DNSToken
+	(*DNSZoneSyncPayload)(nil),      // 62: flaron.DNSZoneSyncPayload
+	(*NameserverGroup)(nil),         // 63: flaron.NameserverGroup
+	(*DNSRecord)(nil),               // 64: flaron.DNSRecord
+	(*CAARecord)(nil),               // 65: flaron.CAARecord
+	(*SVCBRecord)(nil),              // 66: flaron.SVCBRecord
+	(*TLSARecord)(nil),              // 67: flaron.TLSARecord
+	(*SSHFPRecord)(nil),             // 68: flaron.SSHFPRecord
+	(*DNSRecordUpdate)(nil),         // 69: flaron.DNSRecordUpdate
+	(*MXRecord)(nil),                // 70: flaron.MXRecord
+	(*SRVRecord)(nil),               // 71: flaron.SRVRecord
+	(*DYNARecord)(nil),              // 72: flaron.DYNARecord
+	(*GeoTarget)(nil),               // 73: flaron.GeoTarget
+	(*EdgeNode)(nil),                // 74: flaron.EdgeNode
+	(*CertMetadata)(nil),            // 75: flaron.CertMetadata
+	(*CertRenewalLock)(nil),         // 76: flaron.CertRenewalLock
+	(*GeoRoutingConfig)(nil),        // 77: flaron.GeoRoutingConfig
+	(*GeoRoutingRule)(nil),          // 78: flaron.GeoRoutingRule
+	(*WAFConfig)(nil),               // 79: flaron.WAFConfig
+	(*WAFExclusion)(nil),            // 80: flaron.WAFExclusion
+	(*User)(nil),                    // 81: flaron.User
+	(*APIKey)(nil),                  // 82: flaron.APIKey
+	(*GlobalSettings)(nil),          // 83: flaron.GlobalSettings
+	(*OnionServiceConfig)(nil),      // 84: flaron.OnionServiceConfig
+	(*AuroraCondition)(nil),         // 85: flaron.AuroraCondition
+	(*AuroraAction)(nil),            // 86: flaron.AuroraAction
+	(*AuroraRule)(nil),              // 87: flaron.AuroraRule
+	(*AuroraRuleSet)(nil),           // 88: flaron.AuroraRuleSet
+	(*AuroraMapEntry)(nil),          // 89: flaron.AuroraMapEntry
+	(*FlareConfig)(nil),             // 90: flaron.FlareConfig
+	(*FlareRoute)(nil),              // 91: flaron.FlareRoute
+	(*FlareResourceLimits)(nil),     // 92: flaron.FlareResourceLimits
+	(*NebulaConfig)(nil),            // 93: flaron.NebulaConfig
+	(*NebulaFile)(nil),              // 94: flaron.NebulaFile
+	(*NebulaDeployment)(nil),        // 95: flaron.NebulaDeployment
+	(*NebulaRetentionEntry)(nil),    // 96: flaron.NebulaRetentionEntry
+	(*NebulaSiteRetention)(nil),     // 97: flaron.NebulaSiteRetention
+	(*ReplicationPolicy)(nil),       // 98: flaron.ReplicationPolicy
+	(*BackendCredential)(nil),       // 99: flaron.BackendCredential
+	(*QuasarInternalBackend)(nil),   // 100: flaron.QuasarInternalBackend
+	(*WebDAVBackend)(nil),           // 101: flaron.WebDAVBackend
+	(*S3CompatBackend)(nil),         // 102: flaron.S3CompatBackend
+	(*BucketConfig)(nil),            // 103: flaron.BucketConfig
+	(*ObjectMetadata)(nil),          // 104: flaron.ObjectMetadata
+	(*QuasarClusterConfig)(nil),     // 105: flaron.QuasarClusterConfig
+	(*QuasarListCursor)(nil),        // 106: flaron.QuasarListCursor
+	(*BucketBinding)(nil),           // 107: flaron.BucketBinding
+	(*BucketCapability)(nil),        // 108: flaron.BucketCapability
+	(*DomainSecret)(nil),            // 109: flaron.DomainSecret
+	(*DomainSecretMap)(nil),         // 110: flaron.DomainSecretMap
+	(*AllowedPeer)(nil),             // 111: flaron.AllowedPeer
+	(*TrustedOriginCA)(nil),         // 112: flaron.TrustedOriginCA
+	(*ManagedCA)(nil),               // 113: flaron.ManagedCA
+	(*OriginACMEEAB)(nil),           // 114: flaron.OriginACMEEAB
+	(*OriginTunnelToken)(nil),       // 115: flaron.OriginTunnelToken
+	(*CometProfile)(nil),            // 116: flaron.CometProfile
+	(*Snapshot)(nil),                // 117: flaron.Snapshot
+	nil,                             // 118: flaron.HaloEmailProvider.CustomHeadersEntry
+	nil,                             // 119: flaron.HaloThemeConfig.PageTemplatesEntry
+	nil,                             // 120: flaron.HaloThemeConfig.EmailTemplatesEntry
+	nil,                             // 121: flaron.HaloThemeConfig.EmailSubjectsEntry
+	nil,                             // 122: flaron.HaloThemeConfig.AssetsEntry
+	nil,                             // 123: flaron.HaloUserRecord.CustomFieldsEntry
+	nil,                             // 124: flaron.ShieldThemeConfig.AssetsEntry
+	nil,                             // 125: flaron.SVCBRecord.ParamsEntry
+	nil,                             // 126: flaron.OnionServiceConfig.DomainAliasesEntry
+	nil,                             // 127: flaron.AuroraAction.HeadersEntry
+	nil,                             // 128: flaron.AuroraAction.ClaimsEntry
+	nil,                             // 129: flaron.AuroraAction.ConfigEntry
+	nil,                             // 130: flaron.AuroraMapEntry.EntriesEntry
+	nil,                             // 131: flaron.FlareConfig.EnvEntry
+	nil,                             // 132: flaron.NebulaConfig.ErrorPagesEntry
+	nil,                             // 133: flaron.NebulaSiteRetention.EntriesEntry
+	nil,                             // 134: flaron.ObjectMetadata.CustomMetadataEntry
+	nil,                             // 135: flaron.DomainSecretMap.SecretsEntry
+	nil,                             // 136: flaron.CometProfile.CustomErrorBodiesEntry
+	nil,                             // 137: flaron.Snapshot.DomainsEntry
+	nil,                             // 138: flaron.Snapshot.OriginsEntry
+	nil,                             // 139: flaron.Snapshot.DnsZonesEntry
+	nil,                             // 140: flaron.Snapshot.EdgeNodesEntry
+	nil,                             // 141: flaron.Snapshot.CertMetadataEntry
+	nil,                             // 142: flaron.Snapshot.UsersEntry
+	nil,                             // 143: flaron.Snapshot.ApiKeysEntry
+	nil,                             // 144: flaron.Snapshot.RenewalLocksEntry
+	nil,                             // 145: flaron.Snapshot.NameserverGroupsEntry
+	nil,                             // 146: flaron.Snapshot.AuroraRuleSetsEntry
+	nil,                             // 147: flaron.Snapshot.FlaresEntry
+	nil,                             // 148: flaron.Snapshot.DomainSecretsEntry
+	nil,                             // 149: flaron.Snapshot.NebulaDeploymentsEntry
+	nil,                             // 150: flaron.Snapshot.NebulaRetentionEntry
+	nil,                             // 151: flaron.Snapshot.QuasarBucketsEntry
+	nil,                             // 152: flaron.Snapshot.AllowedPeersEntry
+	nil,                             // 153: flaron.Snapshot.MitigationsEntry
+	nil,                             // 154: flaron.Snapshot.TrustedOriginCasEntry
+	nil,                             // 155: flaron.Snapshot.CometProfilesEntry
+	nil,                             // 156: flaron.Snapshot.DnsPoolsEntry
+	nil,                             // 157: flaron.Snapshot.DnsTokensEntry
+	nil,                             // 158: flaron.Snapshot.SovereigntyGroupsEntry
+	nil,                             // 159: flaron.Snapshot.OnionServicesEntry
+	nil,                             // 160: flaron.Snapshot.HaloRealmsEntry
+	nil,                             // 161: flaron.Snapshot.HaloUsersEntry
+	nil,                             // 162: flaron.Snapshot.HaloTokensEntry
+	nil,                             // 163: flaron.Snapshot.HaloEmailProvidersEntry
+	nil,                             // 164: flaron.Snapshot.ManagedCasEntry
+	nil,                             // 165: flaron.Snapshot.OriginAcmeEabsEntry
+	nil,                             // 166: flaron.Snapshot.OriginTunnelTokensEntry
+	(*timestamppb.Timestamp)(nil),   // 167: google.protobuf.Timestamp
 }
 var file_proto_config_proto_depIdxs = []int32{
 	0,   // 0: flaron.RaftLogEntry.type:type_name -> flaron.EntryType
-	5,   // 1: flaron.EdgeSovereigntyPolicy.mode:type_name -> flaron.EdgeSovereigntyMode
-	13,  // 2: flaron.SovereigntyPolicyGroup.policy:type_name -> flaron.EdgeSovereigntyPolicy
-	160, // 3: flaron.SovereigntyPolicyGroup.created_at:type_name -> google.protobuf.Timestamp
-	160, // 4: flaron.SovereigntyPolicyGroup.updated_at:type_name -> google.protobuf.Timestamp
+	6,   // 1: flaron.EdgeSovereigntyPolicy.mode:type_name -> flaron.EdgeSovereigntyMode
+	14,  // 2: flaron.SovereigntyPolicyGroup.policy:type_name -> flaron.EdgeSovereigntyPolicy
+	167, // 3: flaron.SovereigntyPolicyGroup.created_at:type_name -> google.protobuf.Timestamp
+	167, // 4: flaron.SovereigntyPolicyGroup.updated_at:type_name -> google.protobuf.Timestamp
 	1,   // 5: flaron.SecurityHeadersConfig.enabled:type_name -> flaron.TriState
 	1,   // 6: flaron.SecurityHeadersConfig.hsts_include_subdomains:type_name -> flaron.TriState
 	1,   // 7: flaron.SecurityHeadersConfig.hsts_preload:type_name -> flaron.TriState
 	1,   // 8: flaron.SecurityHeadersConfig.nosniff:type_name -> flaron.TriState
-	17,  // 9: flaron.DomainConfig.extra_ports:type_name -> flaron.ExtraPort
-	18,  // 10: flaron.DomainConfig.health_check:type_name -> flaron.HealthCheckConfig
-	160, // 11: flaron.DomainConfig.created_at:type_name -> google.protobuf.Timestamp
-	160, // 12: flaron.DomainConfig.updated_at:type_name -> google.protobuf.Timestamp
-	21,  // 13: flaron.DomainConfig.halo:type_name -> flaron.HaloConfig
-	92,  // 14: flaron.DomainConfig.nebula:type_name -> flaron.NebulaConfig
-	106, // 15: flaron.DomainConfig.bucket_bindings:type_name -> flaron.BucketBinding
-	34,  // 16: flaron.DomainConfig.shield:type_name -> flaron.ShieldConfig
-	48,  // 17: flaron.DomainConfig.cache_policy:type_name -> flaron.CachePolicyConfig
+	18,  // 9: flaron.DomainConfig.extra_ports:type_name -> flaron.ExtraPort
+	19,  // 10: flaron.DomainConfig.health_check:type_name -> flaron.HealthCheckConfig
+	167, // 11: flaron.DomainConfig.created_at:type_name -> google.protobuf.Timestamp
+	167, // 12: flaron.DomainConfig.updated_at:type_name -> google.protobuf.Timestamp
+	22,  // 13: flaron.DomainConfig.halo:type_name -> flaron.HaloConfig
+	93,  // 14: flaron.DomainConfig.nebula:type_name -> flaron.NebulaConfig
+	107, // 15: flaron.DomainConfig.bucket_bindings:type_name -> flaron.BucketBinding
+	35,  // 16: flaron.DomainConfig.shield:type_name -> flaron.ShieldConfig
+	49,  // 17: flaron.DomainConfig.cache_policy:type_name -> flaron.CachePolicyConfig
 	1,   // 18: flaron.DomainConfig.acme_staging:type_name -> flaron.TriState
-	15,  // 19: flaron.DomainConfig.security_headers:type_name -> flaron.SecurityHeadersConfig
-	13,  // 20: flaron.DomainConfig.sovereignty:type_name -> flaron.EdgeSovereigntyPolicy
-	19,  // 21: flaron.HaloConfig.users:type_name -> flaron.HaloUser
-	20,  // 22: flaron.HaloConfig.protected_rules:type_name -> flaron.HaloPathRule
-	114, // 23: flaron.HaloEmailProvider.custom_headers:type_name -> flaron.HaloEmailProvider.CustomHeadersEntry
-	24,  // 24: flaron.HaloAuthPolicy.field_policies:type_name -> flaron.HaloProfileFieldPolicy
-	25,  // 25: flaron.HaloAuthPolicy.custom_fields:type_name -> flaron.HaloCustomFieldDef
-	115, // 26: flaron.HaloThemeConfig.page_templates:type_name -> flaron.HaloThemeConfig.PageTemplatesEntry
-	116, // 27: flaron.HaloThemeConfig.email_templates:type_name -> flaron.HaloThemeConfig.EmailTemplatesEntry
-	117, // 28: flaron.HaloThemeConfig.email_subjects:type_name -> flaron.HaloThemeConfig.EmailSubjectsEntry
-	118, // 29: flaron.HaloThemeConfig.assets:type_name -> flaron.HaloThemeConfig.AssetsEntry
-	23,  // 30: flaron.HaloRealm.signing_keys:type_name -> flaron.HaloSigningKey
-	26,  // 31: flaron.HaloRealm.auth_policy:type_name -> flaron.HaloAuthPolicy
-	27,  // 32: flaron.HaloRealm.theme:type_name -> flaron.HaloThemeConfig
-	29,  // 33: flaron.HaloUserRecord.address:type_name -> flaron.HaloAddress
-	119, // 34: flaron.HaloUserRecord.custom_fields:type_name -> flaron.HaloUserRecord.CustomFieldsEntry
-	30,  // 35: flaron.HaloUserRecord.totp:type_name -> flaron.HaloTOTPConfig
-	31,  // 36: flaron.HaloUserRecord.passkeys:type_name -> flaron.HaloPasskeyCredential
-	40,  // 37: flaron.ShieldConfig.theme:type_name -> flaron.ShieldThemeConfig
-	42,  // 38: flaron.ShieldConfig.auth:type_name -> flaron.ShieldAuthConfig
-	44,  // 39: flaron.ShieldConfig.rate_limit:type_name -> flaron.ShieldRateLimitConfig
-	46,  // 40: flaron.ShieldConfig.pow:type_name -> flaron.ShieldPoWConfig
-	35,  // 41: flaron.ShieldConfig.privacy_pass:type_name -> flaron.ShieldPrivacyPassConfig
-	36,  // 42: flaron.ShieldConfig.behavioural:type_name -> flaron.ShieldBehaviouralConfig
-	37,  // 43: flaron.ShieldConfig.form_gate:type_name -> flaron.ShieldFormGateConfig
-	38,  // 44: flaron.ShieldPrivacyPassIssuer.retiring_keys:type_name -> flaron.ShieldPPKey
-	120, // 45: flaron.ShieldThemeConfig.assets:type_name -> flaron.ShieldThemeConfig.AssetsEntry
-	43,  // 46: flaron.ShieldAuthConfig.rules:type_name -> flaron.AuthVerifierRule
-	45,  // 47: flaron.ShieldRateLimitConfig.tiers:type_name -> flaron.RateLimitTier
-	49,  // 48: flaron.CachePolicyConfig.path_rules:type_name -> flaron.CachePathRule
+	16,  // 19: flaron.DomainConfig.security_headers:type_name -> flaron.SecurityHeadersConfig
+	14,  // 20: flaron.DomainConfig.sovereignty:type_name -> flaron.EdgeSovereigntyPolicy
+	20,  // 21: flaron.HaloConfig.users:type_name -> flaron.HaloUser
+	21,  // 22: flaron.HaloConfig.protected_rules:type_name -> flaron.HaloPathRule
+	118, // 23: flaron.HaloEmailProvider.custom_headers:type_name -> flaron.HaloEmailProvider.CustomHeadersEntry
+	25,  // 24: flaron.HaloAuthPolicy.field_policies:type_name -> flaron.HaloProfileFieldPolicy
+	26,  // 25: flaron.HaloAuthPolicy.custom_fields:type_name -> flaron.HaloCustomFieldDef
+	119, // 26: flaron.HaloThemeConfig.page_templates:type_name -> flaron.HaloThemeConfig.PageTemplatesEntry
+	120, // 27: flaron.HaloThemeConfig.email_templates:type_name -> flaron.HaloThemeConfig.EmailTemplatesEntry
+	121, // 28: flaron.HaloThemeConfig.email_subjects:type_name -> flaron.HaloThemeConfig.EmailSubjectsEntry
+	122, // 29: flaron.HaloThemeConfig.assets:type_name -> flaron.HaloThemeConfig.AssetsEntry
+	24,  // 30: flaron.HaloRealm.signing_keys:type_name -> flaron.HaloSigningKey
+	27,  // 31: flaron.HaloRealm.auth_policy:type_name -> flaron.HaloAuthPolicy
+	28,  // 32: flaron.HaloRealm.theme:type_name -> flaron.HaloThemeConfig
+	30,  // 33: flaron.HaloUserRecord.address:type_name -> flaron.HaloAddress
+	123, // 34: flaron.HaloUserRecord.custom_fields:type_name -> flaron.HaloUserRecord.CustomFieldsEntry
+	31,  // 35: flaron.HaloUserRecord.totp:type_name -> flaron.HaloTOTPConfig
+	32,  // 36: flaron.HaloUserRecord.passkeys:type_name -> flaron.HaloPasskeyCredential
+	41,  // 37: flaron.ShieldConfig.theme:type_name -> flaron.ShieldThemeConfig
+	43,  // 38: flaron.ShieldConfig.auth:type_name -> flaron.ShieldAuthConfig
+	45,  // 39: flaron.ShieldConfig.rate_limit:type_name -> flaron.ShieldRateLimitConfig
+	47,  // 40: flaron.ShieldConfig.pow:type_name -> flaron.ShieldPoWConfig
+	36,  // 41: flaron.ShieldConfig.privacy_pass:type_name -> flaron.ShieldPrivacyPassConfig
+	37,  // 42: flaron.ShieldConfig.behavioural:type_name -> flaron.ShieldBehaviouralConfig
+	38,  // 43: flaron.ShieldConfig.form_gate:type_name -> flaron.ShieldFormGateConfig
+	39,  // 44: flaron.ShieldPrivacyPassIssuer.retiring_keys:type_name -> flaron.ShieldPPKey
+	124, // 45: flaron.ShieldThemeConfig.assets:type_name -> flaron.ShieldThemeConfig.AssetsEntry
+	44,  // 46: flaron.ShieldAuthConfig.rules:type_name -> flaron.AuthVerifierRule
+	46,  // 47: flaron.ShieldRateLimitConfig.tiers:type_name -> flaron.RateLimitTier
+	50,  // 48: flaron.CachePolicyConfig.path_rules:type_name -> flaron.CachePathRule
 	2,   // 49: flaron.OriginServer.tls_verify_mode:type_name -> flaron.OriginTLSVerifyMode
 	3,   // 50: flaron.OriginServer.ca_trust_policy:type_name -> flaron.OriginCATrustPolicy
-	4,   // 51: flaron.OriginServer.http_protocol:type_name -> flaron.OriginHTTPProtocol
+	5,   // 51: flaron.OriginServer.http_protocol:type_name -> flaron.OriginHTTPProtocol
 	1,   // 52: flaron.OriginServer.ipv6_preferred:type_name -> flaron.TriState
-	18,  // 53: flaron.OriginServer.health_check:type_name -> flaron.HealthCheckConfig
-	76,  // 54: flaron.ZoneConfig.geo_routing_override:type_name -> flaron.GeoRoutingConfig
-	52,  // 55: flaron.ZoneConfig.forward_rules:type_name -> flaron.DNSForwardRule
-	53,  // 56: flaron.ZoneConfig.secondary:type_name -> flaron.ZoneSecondaryConfig
-	54,  // 57: flaron.ZoneConfig.transfer:type_name -> flaron.ZoneTransferConfig
-	55,  // 58: flaron.ZoneConfig.dnssec:type_name -> flaron.ZoneDNSSECConfig
-	56,  // 59: flaron.ZoneConfig.rrl_override:type_name -> flaron.DNSRRLConfig
-	13,  // 60: flaron.ZoneConfig.sovereignty:type_name -> flaron.EdgeSovereigntyPolicy
-	1,   // 61: flaron.DNSRRLConfig.enabled:type_name -> flaron.TriState
-	2,   // 62: flaron.DNSPoolHealthCheck.tls_verify_mode:type_name -> flaron.OriginTLSVerifyMode
-	6,   // 63: flaron.DNSPool.strategy:type_name -> flaron.DNSPoolStrategy
-	57,  // 64: flaron.DNSPool.endpoints:type_name -> flaron.DNSPoolEndpoint
-	58,  // 65: flaron.DNSPool.health_check:type_name -> flaron.DNSPoolHealthCheck
-	63,  // 66: flaron.DNSZoneSyncPayload.records:type_name -> flaron.DNSRecord
-	7,   // 67: flaron.DNSRecord.type:type_name -> flaron.DNSRecordType
-	69,  // 68: flaron.DNSRecord.mx:type_name -> flaron.MXRecord
-	70,  // 69: flaron.DNSRecord.srv:type_name -> flaron.SRVRecord
-	71,  // 70: flaron.DNSRecord.dyna:type_name -> flaron.DYNARecord
-	64,  // 71: flaron.DNSRecord.caa:type_name -> flaron.CAARecord
-	65,  // 72: flaron.DNSRecord.svcb:type_name -> flaron.SVCBRecord
-	66,  // 73: flaron.DNSRecord.tlsa:type_name -> flaron.TLSARecord
-	67,  // 74: flaron.DNSRecord.sshfp:type_name -> flaron.SSHFPRecord
-	121, // 75: flaron.SVCBRecord.params:type_name -> flaron.SVCBRecord.ParamsEntry
-	63,  // 76: flaron.DNSRecordUpdate.old_record:type_name -> flaron.DNSRecord
-	63,  // 77: flaron.DNSRecordUpdate.new_record:type_name -> flaron.DNSRecord
-	72,  // 78: flaron.DYNARecord.targets:type_name -> flaron.GeoTarget
-	160, // 79: flaron.EdgeNode.joined_at:type_name -> google.protobuf.Timestamp
-	1,   // 80: flaron.EdgeNode.cache_enabled:type_name -> flaron.TriState
-	1,   // 81: flaron.EdgeNode.ipv6_egress_capable:type_name -> flaron.TriState
-	1,   // 82: flaron.EdgeNode.speed_probes_enabled:type_name -> flaron.TriState
-	1,   // 83: flaron.EdgeNode.webrtc_probes_enabled:type_name -> flaron.TriState
-	1,   // 84: flaron.EdgeNode.rum_collection_enabled:type_name -> flaron.TriState
-	1,   // 85: flaron.EdgeNode.fetch_proxy_enabled:type_name -> flaron.TriState
-	1,   // 86: flaron.EdgeNode.comet_enabled:type_name -> flaron.TriState
-	1,   // 87: flaron.EdgeNode.comet_shield_eligible:type_name -> flaron.TriState
-	1,   // 88: flaron.EdgeNode.tor_onion_eligible:type_name -> flaron.TriState
-	160, // 89: flaron.CertMetadata.not_before:type_name -> google.protobuf.Timestamp
-	160, // 90: flaron.CertMetadata.not_after:type_name -> google.protobuf.Timestamp
-	160, // 91: flaron.CertRenewalLock.locked_at:type_name -> google.protobuf.Timestamp
-	160, // 92: flaron.CertRenewalLock.expires_at:type_name -> google.protobuf.Timestamp
-	77,  // 93: flaron.GeoRoutingConfig.rules:type_name -> flaron.GeoRoutingRule
-	79,  // 94: flaron.WAFConfig.exclusions:type_name -> flaron.WAFExclusion
-	8,   // 95: flaron.User.role:type_name -> flaron.UserRole
-	160, // 96: flaron.User.created_at:type_name -> google.protobuf.Timestamp
-	160, // 97: flaron.User.last_login:type_name -> google.protobuf.Timestamp
-	9,   // 98: flaron.APIKey.scopes:type_name -> flaron.APIKeyScope
-	160, // 99: flaron.APIKey.created_at:type_name -> google.protobuf.Timestamp
-	160, // 100: flaron.APIKey.last_used:type_name -> google.protobuf.Timestamp
-	2,   // 101: flaron.GlobalSettings.default_origin_tls_verify_mode:type_name -> flaron.OriginTLSVerifyMode
-	1,   // 102: flaron.GlobalSettings.geodns_health_check_enabled:type_name -> flaron.TriState
-	1,   // 103: flaron.GlobalSettings.proxy_cache_enabled:type_name -> flaron.TriState
-	1,   // 104: flaron.GlobalSettings.probe_inject_enabled:type_name -> flaron.TriState
-	56,  // 105: flaron.GlobalSettings.dns_rrl:type_name -> flaron.DNSRRLConfig
-	13,  // 106: flaron.GlobalSettings.default_sovereignty:type_name -> flaron.EdgeSovereigntyPolicy
-	1,   // 107: flaron.GlobalSettings.tor_exit_list_enabled:type_name -> flaron.TriState
-	122, // 108: flaron.OnionServiceConfig.domain_aliases:type_name -> flaron.OnionServiceConfig.DomainAliasesEntry
-	160, // 109: flaron.OnionServiceConfig.created_at:type_name -> google.protobuf.Timestamp
-	160, // 110: flaron.OnionServiceConfig.updated_at:type_name -> google.protobuf.Timestamp
-	13,  // 111: flaron.OnionServiceConfig.sovereignty:type_name -> flaron.EdgeSovereigntyPolicy
-	123, // 112: flaron.AuroraAction.headers:type_name -> flaron.AuroraAction.HeadersEntry
-	124, // 113: flaron.AuroraAction.claims:type_name -> flaron.AuroraAction.ClaimsEntry
-	125, // 114: flaron.AuroraAction.config:type_name -> flaron.AuroraAction.ConfigEntry
-	84,  // 115: flaron.AuroraRule.conditions:type_name -> flaron.AuroraCondition
-	85,  // 116: flaron.AuroraRule.actions:type_name -> flaron.AuroraAction
-	86,  // 117: flaron.AuroraRuleSet.rules:type_name -> flaron.AuroraRule
-	126, // 118: flaron.AuroraMapEntry.entries:type_name -> flaron.AuroraMapEntry.EntriesEntry
-	90,  // 119: flaron.FlareConfig.routes:type_name -> flaron.FlareRoute
-	91,  // 120: flaron.FlareConfig.limits:type_name -> flaron.FlareResourceLimits
-	127, // 121: flaron.FlareConfig.env:type_name -> flaron.FlareConfig.EnvEntry
-	128, // 122: flaron.NebulaConfig.error_pages:type_name -> flaron.NebulaConfig.ErrorPagesEntry
-	93,  // 123: flaron.NebulaDeployment.files:type_name -> flaron.NebulaFile
-	160, // 124: flaron.NebulaDeployment.deployed_at:type_name -> google.protobuf.Timestamp
-	10,  // 125: flaron.NebulaRetentionEntry.state:type_name -> flaron.RetentionState
-	160, // 126: flaron.NebulaRetentionEntry.first_seen_at:type_name -> google.protobuf.Timestamp
-	160, // 127: flaron.NebulaRetentionEntry.deprecated_at:type_name -> google.protobuf.Timestamp
-	129, // 128: flaron.NebulaSiteRetention.entries:type_name -> flaron.NebulaSiteRetention.EntriesEntry
-	11,  // 129: flaron.ReplicationPolicy.level:type_name -> flaron.ReplicationLevel
-	98,  // 130: flaron.WebDAVBackend.credential:type_name -> flaron.BackendCredential
-	98,  // 131: flaron.S3CompatBackend.credential:type_name -> flaron.BackendCredential
-	99,  // 132: flaron.BucketConfig.quasar_internal:type_name -> flaron.QuasarInternalBackend
-	100, // 133: flaron.BucketConfig.webdav:type_name -> flaron.WebDAVBackend
-	101, // 134: flaron.BucketConfig.s3_compat:type_name -> flaron.S3CompatBackend
-	97,  // 135: flaron.BucketConfig.replication:type_name -> flaron.ReplicationPolicy
-	160, // 136: flaron.BucketConfig.created_at:type_name -> google.protobuf.Timestamp
-	160, // 137: flaron.BucketConfig.updated_at:type_name -> google.protobuf.Timestamp
-	160, // 138: flaron.ObjectMetadata.created_at:type_name -> google.protobuf.Timestamp
-	160, // 139: flaron.ObjectMetadata.updated_at:type_name -> google.protobuf.Timestamp
-	130, // 140: flaron.ObjectMetadata.custom_metadata:type_name -> flaron.ObjectMetadata.CustomMetadataEntry
-	11,  // 141: flaron.QuasarClusterConfig.default_replication_level:type_name -> flaron.ReplicationLevel
-	107, // 142: flaron.BucketBinding.capabilities:type_name -> flaron.BucketCapability
-	131, // 143: flaron.DomainSecretMap.secrets:type_name -> flaron.DomainSecretMap.SecretsEntry
-	132, // 144: flaron.CometProfile.custom_error_bodies:type_name -> flaron.CometProfile.CustomErrorBodiesEntry
-	133, // 145: flaron.Snapshot.domains:type_name -> flaron.Snapshot.DomainsEntry
-	134, // 146: flaron.Snapshot.origins:type_name -> flaron.Snapshot.OriginsEntry
-	135, // 147: flaron.Snapshot.dns_zones:type_name -> flaron.Snapshot.DnsZonesEntry
-	63,  // 148: flaron.Snapshot.dns_records:type_name -> flaron.DNSRecord
-	136, // 149: flaron.Snapshot.edge_nodes:type_name -> flaron.Snapshot.EdgeNodesEntry
-	76,  // 150: flaron.Snapshot.geo_routing:type_name -> flaron.GeoRoutingConfig
-	137, // 151: flaron.Snapshot.cert_metadata:type_name -> flaron.Snapshot.CertMetadataEntry
-	78,  // 152: flaron.Snapshot.waf_config:type_name -> flaron.WAFConfig
-	138, // 153: flaron.Snapshot.users:type_name -> flaron.Snapshot.UsersEntry
-	139, // 154: flaron.Snapshot.api_keys:type_name -> flaron.Snapshot.ApiKeysEntry
-	82,  // 155: flaron.Snapshot.global_settings:type_name -> flaron.GlobalSettings
-	140, // 156: flaron.Snapshot.renewal_locks:type_name -> flaron.Snapshot.RenewalLocksEntry
-	141, // 157: flaron.Snapshot.nameserver_groups:type_name -> flaron.Snapshot.NameserverGroupsEntry
-	142, // 158: flaron.Snapshot.aurora_rule_sets:type_name -> flaron.Snapshot.AuroraRuleSetsEntry
-	88,  // 159: flaron.Snapshot.aurora_maps:type_name -> flaron.AuroraMapEntry
-	143, // 160: flaron.Snapshot.flares:type_name -> flaron.Snapshot.FlaresEntry
-	144, // 161: flaron.Snapshot.domain_secrets:type_name -> flaron.Snapshot.DomainSecretsEntry
-	145, // 162: flaron.Snapshot.nebula_deployments:type_name -> flaron.Snapshot.NebulaDeploymentsEntry
-	146, // 163: flaron.Snapshot.nebula_retention:type_name -> flaron.Snapshot.NebulaRetentionEntry
-	147, // 164: flaron.Snapshot.quasar_buckets:type_name -> flaron.Snapshot.QuasarBucketsEntry
-	104, // 165: flaron.Snapshot.quasar_cluster_config:type_name -> flaron.QuasarClusterConfig
-	148, // 166: flaron.Snapshot.allowed_peers:type_name -> flaron.Snapshot.AllowedPeersEntry
-	149, // 167: flaron.Snapshot.mitigations:type_name -> flaron.Snapshot.MitigationsEntry
-	150, // 168: flaron.Snapshot.trusted_origin_cas:type_name -> flaron.Snapshot.TrustedOriginCasEntry
-	151, // 169: flaron.Snapshot.comet_profiles:type_name -> flaron.Snapshot.CometProfilesEntry
-	152, // 170: flaron.Snapshot.dns_pools:type_name -> flaron.Snapshot.DnsPoolsEntry
-	153, // 171: flaron.Snapshot.dns_tokens:type_name -> flaron.Snapshot.DnsTokensEntry
-	154, // 172: flaron.Snapshot.sovereignty_groups:type_name -> flaron.Snapshot.SovereigntyGroupsEntry
-	155, // 173: flaron.Snapshot.onion_services:type_name -> flaron.Snapshot.OnionServicesEntry
-	156, // 174: flaron.Snapshot.halo_realms:type_name -> flaron.Snapshot.HaloRealmsEntry
-	157, // 175: flaron.Snapshot.halo_users:type_name -> flaron.Snapshot.HaloUsersEntry
-	158, // 176: flaron.Snapshot.halo_tokens:type_name -> flaron.Snapshot.HaloTokensEntry
-	159, // 177: flaron.Snapshot.halo_email_providers:type_name -> flaron.Snapshot.HaloEmailProvidersEntry
-	39,  // 178: flaron.Snapshot.shield_pp_issuer:type_name -> flaron.ShieldPrivacyPassIssuer
-	41,  // 179: flaron.HaloThemeConfig.AssetsEntry.value:type_name -> flaron.ShieldAsset
-	41,  // 180: flaron.ShieldThemeConfig.AssetsEntry.value:type_name -> flaron.ShieldAsset
-	95,  // 181: flaron.NebulaSiteRetention.EntriesEntry.value:type_name -> flaron.NebulaRetentionEntry
-	16,  // 182: flaron.Snapshot.DomainsEntry.value:type_name -> flaron.DomainConfig
-	50,  // 183: flaron.Snapshot.OriginsEntry.value:type_name -> flaron.OriginServer
-	51,  // 184: flaron.Snapshot.DnsZonesEntry.value:type_name -> flaron.ZoneConfig
-	73,  // 185: flaron.Snapshot.EdgeNodesEntry.value:type_name -> flaron.EdgeNode
-	74,  // 186: flaron.Snapshot.CertMetadataEntry.value:type_name -> flaron.CertMetadata
-	80,  // 187: flaron.Snapshot.UsersEntry.value:type_name -> flaron.User
-	81,  // 188: flaron.Snapshot.ApiKeysEntry.value:type_name -> flaron.APIKey
-	75,  // 189: flaron.Snapshot.RenewalLocksEntry.value:type_name -> flaron.CertRenewalLock
-	62,  // 190: flaron.Snapshot.NameserverGroupsEntry.value:type_name -> flaron.NameserverGroup
-	87,  // 191: flaron.Snapshot.AuroraRuleSetsEntry.value:type_name -> flaron.AuroraRuleSet
-	89,  // 192: flaron.Snapshot.FlaresEntry.value:type_name -> flaron.FlareConfig
-	109, // 193: flaron.Snapshot.DomainSecretsEntry.value:type_name -> flaron.DomainSecretMap
-	94,  // 194: flaron.Snapshot.NebulaDeploymentsEntry.value:type_name -> flaron.NebulaDeployment
-	96,  // 195: flaron.Snapshot.NebulaRetentionEntry.value:type_name -> flaron.NebulaSiteRetention
-	102, // 196: flaron.Snapshot.QuasarBucketsEntry.value:type_name -> flaron.BucketConfig
-	110, // 197: flaron.Snapshot.AllowedPeersEntry.value:type_name -> flaron.AllowedPeer
-	47,  // 198: flaron.Snapshot.MitigationsEntry.value:type_name -> flaron.MitigationRule
-	111, // 199: flaron.Snapshot.TrustedOriginCasEntry.value:type_name -> flaron.TrustedOriginCA
-	112, // 200: flaron.Snapshot.CometProfilesEntry.value:type_name -> flaron.CometProfile
-	59,  // 201: flaron.Snapshot.DnsPoolsEntry.value:type_name -> flaron.DNSPool
-	60,  // 202: flaron.Snapshot.DnsTokensEntry.value:type_name -> flaron.DNSToken
-	14,  // 203: flaron.Snapshot.SovereigntyGroupsEntry.value:type_name -> flaron.SovereigntyPolicyGroup
-	83,  // 204: flaron.Snapshot.OnionServicesEntry.value:type_name -> flaron.OnionServiceConfig
-	28,  // 205: flaron.Snapshot.HaloRealmsEntry.value:type_name -> flaron.HaloRealm
-	32,  // 206: flaron.Snapshot.HaloUsersEntry.value:type_name -> flaron.HaloUserRecord
-	33,  // 207: flaron.Snapshot.HaloTokensEntry.value:type_name -> flaron.HaloTokenRecord
-	22,  // 208: flaron.Snapshot.HaloEmailProvidersEntry.value:type_name -> flaron.HaloEmailProvider
-	209, // [209:209] is the sub-list for method output_type
-	209, // [209:209] is the sub-list for method input_type
-	209, // [209:209] is the sub-list for extension type_name
-	209, // [209:209] is the sub-list for extension extendee
-	0,   // [0:209] is the sub-list for field type_name
+	19,  // 53: flaron.OriginServer.health_check:type_name -> flaron.HealthCheckConfig
+	4,   // 54: flaron.OriginServer.mtls_mode:type_name -> flaron.OriginMTLSMode
+	77,  // 55: flaron.ZoneConfig.geo_routing_override:type_name -> flaron.GeoRoutingConfig
+	53,  // 56: flaron.ZoneConfig.forward_rules:type_name -> flaron.DNSForwardRule
+	54,  // 57: flaron.ZoneConfig.secondary:type_name -> flaron.ZoneSecondaryConfig
+	55,  // 58: flaron.ZoneConfig.transfer:type_name -> flaron.ZoneTransferConfig
+	56,  // 59: flaron.ZoneConfig.dnssec:type_name -> flaron.ZoneDNSSECConfig
+	57,  // 60: flaron.ZoneConfig.rrl_override:type_name -> flaron.DNSRRLConfig
+	14,  // 61: flaron.ZoneConfig.sovereignty:type_name -> flaron.EdgeSovereigntyPolicy
+	1,   // 62: flaron.DNSRRLConfig.enabled:type_name -> flaron.TriState
+	2,   // 63: flaron.DNSPoolHealthCheck.tls_verify_mode:type_name -> flaron.OriginTLSVerifyMode
+	7,   // 64: flaron.DNSPool.strategy:type_name -> flaron.DNSPoolStrategy
+	58,  // 65: flaron.DNSPool.endpoints:type_name -> flaron.DNSPoolEndpoint
+	59,  // 66: flaron.DNSPool.health_check:type_name -> flaron.DNSPoolHealthCheck
+	64,  // 67: flaron.DNSZoneSyncPayload.records:type_name -> flaron.DNSRecord
+	8,   // 68: flaron.DNSRecord.type:type_name -> flaron.DNSRecordType
+	70,  // 69: flaron.DNSRecord.mx:type_name -> flaron.MXRecord
+	71,  // 70: flaron.DNSRecord.srv:type_name -> flaron.SRVRecord
+	72,  // 71: flaron.DNSRecord.dyna:type_name -> flaron.DYNARecord
+	65,  // 72: flaron.DNSRecord.caa:type_name -> flaron.CAARecord
+	66,  // 73: flaron.DNSRecord.svcb:type_name -> flaron.SVCBRecord
+	67,  // 74: flaron.DNSRecord.tlsa:type_name -> flaron.TLSARecord
+	68,  // 75: flaron.DNSRecord.sshfp:type_name -> flaron.SSHFPRecord
+	125, // 76: flaron.SVCBRecord.params:type_name -> flaron.SVCBRecord.ParamsEntry
+	64,  // 77: flaron.DNSRecordUpdate.old_record:type_name -> flaron.DNSRecord
+	64,  // 78: flaron.DNSRecordUpdate.new_record:type_name -> flaron.DNSRecord
+	73,  // 79: flaron.DYNARecord.targets:type_name -> flaron.GeoTarget
+	167, // 80: flaron.EdgeNode.joined_at:type_name -> google.protobuf.Timestamp
+	1,   // 81: flaron.EdgeNode.cache_enabled:type_name -> flaron.TriState
+	1,   // 82: flaron.EdgeNode.ipv6_egress_capable:type_name -> flaron.TriState
+	1,   // 83: flaron.EdgeNode.speed_probes_enabled:type_name -> flaron.TriState
+	1,   // 84: flaron.EdgeNode.webrtc_probes_enabled:type_name -> flaron.TriState
+	1,   // 85: flaron.EdgeNode.rum_collection_enabled:type_name -> flaron.TriState
+	1,   // 86: flaron.EdgeNode.fetch_proxy_enabled:type_name -> flaron.TriState
+	1,   // 87: flaron.EdgeNode.comet_enabled:type_name -> flaron.TriState
+	1,   // 88: flaron.EdgeNode.comet_shield_eligible:type_name -> flaron.TriState
+	1,   // 89: flaron.EdgeNode.tor_onion_eligible:type_name -> flaron.TriState
+	167, // 90: flaron.CertMetadata.not_before:type_name -> google.protobuf.Timestamp
+	167, // 91: flaron.CertMetadata.not_after:type_name -> google.protobuf.Timestamp
+	167, // 92: flaron.CertRenewalLock.locked_at:type_name -> google.protobuf.Timestamp
+	167, // 93: flaron.CertRenewalLock.expires_at:type_name -> google.protobuf.Timestamp
+	78,  // 94: flaron.GeoRoutingConfig.rules:type_name -> flaron.GeoRoutingRule
+	80,  // 95: flaron.WAFConfig.exclusions:type_name -> flaron.WAFExclusion
+	9,   // 96: flaron.User.role:type_name -> flaron.UserRole
+	167, // 97: flaron.User.created_at:type_name -> google.protobuf.Timestamp
+	167, // 98: flaron.User.last_login:type_name -> google.protobuf.Timestamp
+	10,  // 99: flaron.APIKey.scopes:type_name -> flaron.APIKeyScope
+	167, // 100: flaron.APIKey.created_at:type_name -> google.protobuf.Timestamp
+	167, // 101: flaron.APIKey.last_used:type_name -> google.protobuf.Timestamp
+	2,   // 102: flaron.GlobalSettings.default_origin_tls_verify_mode:type_name -> flaron.OriginTLSVerifyMode
+	1,   // 103: flaron.GlobalSettings.geodns_health_check_enabled:type_name -> flaron.TriState
+	1,   // 104: flaron.GlobalSettings.proxy_cache_enabled:type_name -> flaron.TriState
+	1,   // 105: flaron.GlobalSettings.probe_inject_enabled:type_name -> flaron.TriState
+	57,  // 106: flaron.GlobalSettings.dns_rrl:type_name -> flaron.DNSRRLConfig
+	14,  // 107: flaron.GlobalSettings.default_sovereignty:type_name -> flaron.EdgeSovereigntyPolicy
+	1,   // 108: flaron.GlobalSettings.tor_exit_list_enabled:type_name -> flaron.TriState
+	126, // 109: flaron.OnionServiceConfig.domain_aliases:type_name -> flaron.OnionServiceConfig.DomainAliasesEntry
+	167, // 110: flaron.OnionServiceConfig.created_at:type_name -> google.protobuf.Timestamp
+	167, // 111: flaron.OnionServiceConfig.updated_at:type_name -> google.protobuf.Timestamp
+	14,  // 112: flaron.OnionServiceConfig.sovereignty:type_name -> flaron.EdgeSovereigntyPolicy
+	127, // 113: flaron.AuroraAction.headers:type_name -> flaron.AuroraAction.HeadersEntry
+	128, // 114: flaron.AuroraAction.claims:type_name -> flaron.AuroraAction.ClaimsEntry
+	129, // 115: flaron.AuroraAction.config:type_name -> flaron.AuroraAction.ConfigEntry
+	85,  // 116: flaron.AuroraRule.conditions:type_name -> flaron.AuroraCondition
+	86,  // 117: flaron.AuroraRule.actions:type_name -> flaron.AuroraAction
+	87,  // 118: flaron.AuroraRuleSet.rules:type_name -> flaron.AuroraRule
+	130, // 119: flaron.AuroraMapEntry.entries:type_name -> flaron.AuroraMapEntry.EntriesEntry
+	91,  // 120: flaron.FlareConfig.routes:type_name -> flaron.FlareRoute
+	92,  // 121: flaron.FlareConfig.limits:type_name -> flaron.FlareResourceLimits
+	131, // 122: flaron.FlareConfig.env:type_name -> flaron.FlareConfig.EnvEntry
+	132, // 123: flaron.NebulaConfig.error_pages:type_name -> flaron.NebulaConfig.ErrorPagesEntry
+	94,  // 124: flaron.NebulaDeployment.files:type_name -> flaron.NebulaFile
+	167, // 125: flaron.NebulaDeployment.deployed_at:type_name -> google.protobuf.Timestamp
+	11,  // 126: flaron.NebulaRetentionEntry.state:type_name -> flaron.RetentionState
+	167, // 127: flaron.NebulaRetentionEntry.first_seen_at:type_name -> google.protobuf.Timestamp
+	167, // 128: flaron.NebulaRetentionEntry.deprecated_at:type_name -> google.protobuf.Timestamp
+	133, // 129: flaron.NebulaSiteRetention.entries:type_name -> flaron.NebulaSiteRetention.EntriesEntry
+	12,  // 130: flaron.ReplicationPolicy.level:type_name -> flaron.ReplicationLevel
+	99,  // 131: flaron.WebDAVBackend.credential:type_name -> flaron.BackendCredential
+	99,  // 132: flaron.S3CompatBackend.credential:type_name -> flaron.BackendCredential
+	100, // 133: flaron.BucketConfig.quasar_internal:type_name -> flaron.QuasarInternalBackend
+	101, // 134: flaron.BucketConfig.webdav:type_name -> flaron.WebDAVBackend
+	102, // 135: flaron.BucketConfig.s3_compat:type_name -> flaron.S3CompatBackend
+	98,  // 136: flaron.BucketConfig.replication:type_name -> flaron.ReplicationPolicy
+	167, // 137: flaron.BucketConfig.created_at:type_name -> google.protobuf.Timestamp
+	167, // 138: flaron.BucketConfig.updated_at:type_name -> google.protobuf.Timestamp
+	167, // 139: flaron.ObjectMetadata.created_at:type_name -> google.protobuf.Timestamp
+	167, // 140: flaron.ObjectMetadata.updated_at:type_name -> google.protobuf.Timestamp
+	134, // 141: flaron.ObjectMetadata.custom_metadata:type_name -> flaron.ObjectMetadata.CustomMetadataEntry
+	12,  // 142: flaron.QuasarClusterConfig.default_replication_level:type_name -> flaron.ReplicationLevel
+	108, // 143: flaron.BucketBinding.capabilities:type_name -> flaron.BucketCapability
+	135, // 144: flaron.DomainSecretMap.secrets:type_name -> flaron.DomainSecretMap.SecretsEntry
+	136, // 145: flaron.CometProfile.custom_error_bodies:type_name -> flaron.CometProfile.CustomErrorBodiesEntry
+	137, // 146: flaron.Snapshot.domains:type_name -> flaron.Snapshot.DomainsEntry
+	138, // 147: flaron.Snapshot.origins:type_name -> flaron.Snapshot.OriginsEntry
+	139, // 148: flaron.Snapshot.dns_zones:type_name -> flaron.Snapshot.DnsZonesEntry
+	64,  // 149: flaron.Snapshot.dns_records:type_name -> flaron.DNSRecord
+	140, // 150: flaron.Snapshot.edge_nodes:type_name -> flaron.Snapshot.EdgeNodesEntry
+	77,  // 151: flaron.Snapshot.geo_routing:type_name -> flaron.GeoRoutingConfig
+	141, // 152: flaron.Snapshot.cert_metadata:type_name -> flaron.Snapshot.CertMetadataEntry
+	79,  // 153: flaron.Snapshot.waf_config:type_name -> flaron.WAFConfig
+	142, // 154: flaron.Snapshot.users:type_name -> flaron.Snapshot.UsersEntry
+	143, // 155: flaron.Snapshot.api_keys:type_name -> flaron.Snapshot.ApiKeysEntry
+	83,  // 156: flaron.Snapshot.global_settings:type_name -> flaron.GlobalSettings
+	144, // 157: flaron.Snapshot.renewal_locks:type_name -> flaron.Snapshot.RenewalLocksEntry
+	145, // 158: flaron.Snapshot.nameserver_groups:type_name -> flaron.Snapshot.NameserverGroupsEntry
+	146, // 159: flaron.Snapshot.aurora_rule_sets:type_name -> flaron.Snapshot.AuroraRuleSetsEntry
+	89,  // 160: flaron.Snapshot.aurora_maps:type_name -> flaron.AuroraMapEntry
+	147, // 161: flaron.Snapshot.flares:type_name -> flaron.Snapshot.FlaresEntry
+	148, // 162: flaron.Snapshot.domain_secrets:type_name -> flaron.Snapshot.DomainSecretsEntry
+	149, // 163: flaron.Snapshot.nebula_deployments:type_name -> flaron.Snapshot.NebulaDeploymentsEntry
+	150, // 164: flaron.Snapshot.nebula_retention:type_name -> flaron.Snapshot.NebulaRetentionEntry
+	151, // 165: flaron.Snapshot.quasar_buckets:type_name -> flaron.Snapshot.QuasarBucketsEntry
+	105, // 166: flaron.Snapshot.quasar_cluster_config:type_name -> flaron.QuasarClusterConfig
+	152, // 167: flaron.Snapshot.allowed_peers:type_name -> flaron.Snapshot.AllowedPeersEntry
+	153, // 168: flaron.Snapshot.mitigations:type_name -> flaron.Snapshot.MitigationsEntry
+	154, // 169: flaron.Snapshot.trusted_origin_cas:type_name -> flaron.Snapshot.TrustedOriginCasEntry
+	155, // 170: flaron.Snapshot.comet_profiles:type_name -> flaron.Snapshot.CometProfilesEntry
+	156, // 171: flaron.Snapshot.dns_pools:type_name -> flaron.Snapshot.DnsPoolsEntry
+	157, // 172: flaron.Snapshot.dns_tokens:type_name -> flaron.Snapshot.DnsTokensEntry
+	158, // 173: flaron.Snapshot.sovereignty_groups:type_name -> flaron.Snapshot.SovereigntyGroupsEntry
+	159, // 174: flaron.Snapshot.onion_services:type_name -> flaron.Snapshot.OnionServicesEntry
+	160, // 175: flaron.Snapshot.halo_realms:type_name -> flaron.Snapshot.HaloRealmsEntry
+	161, // 176: flaron.Snapshot.halo_users:type_name -> flaron.Snapshot.HaloUsersEntry
+	162, // 177: flaron.Snapshot.halo_tokens:type_name -> flaron.Snapshot.HaloTokensEntry
+	163, // 178: flaron.Snapshot.halo_email_providers:type_name -> flaron.Snapshot.HaloEmailProvidersEntry
+	40,  // 179: flaron.Snapshot.shield_pp_issuer:type_name -> flaron.ShieldPrivacyPassIssuer
+	164, // 180: flaron.Snapshot.managed_cas:type_name -> flaron.Snapshot.ManagedCasEntry
+	165, // 181: flaron.Snapshot.origin_acme_eabs:type_name -> flaron.Snapshot.OriginAcmeEabsEntry
+	166, // 182: flaron.Snapshot.origin_tunnel_tokens:type_name -> flaron.Snapshot.OriginTunnelTokensEntry
+	42,  // 183: flaron.HaloThemeConfig.AssetsEntry.value:type_name -> flaron.ShieldAsset
+	42,  // 184: flaron.ShieldThemeConfig.AssetsEntry.value:type_name -> flaron.ShieldAsset
+	96,  // 185: flaron.NebulaSiteRetention.EntriesEntry.value:type_name -> flaron.NebulaRetentionEntry
+	17,  // 186: flaron.Snapshot.DomainsEntry.value:type_name -> flaron.DomainConfig
+	51,  // 187: flaron.Snapshot.OriginsEntry.value:type_name -> flaron.OriginServer
+	52,  // 188: flaron.Snapshot.DnsZonesEntry.value:type_name -> flaron.ZoneConfig
+	74,  // 189: flaron.Snapshot.EdgeNodesEntry.value:type_name -> flaron.EdgeNode
+	75,  // 190: flaron.Snapshot.CertMetadataEntry.value:type_name -> flaron.CertMetadata
+	81,  // 191: flaron.Snapshot.UsersEntry.value:type_name -> flaron.User
+	82,  // 192: flaron.Snapshot.ApiKeysEntry.value:type_name -> flaron.APIKey
+	76,  // 193: flaron.Snapshot.RenewalLocksEntry.value:type_name -> flaron.CertRenewalLock
+	63,  // 194: flaron.Snapshot.NameserverGroupsEntry.value:type_name -> flaron.NameserverGroup
+	88,  // 195: flaron.Snapshot.AuroraRuleSetsEntry.value:type_name -> flaron.AuroraRuleSet
+	90,  // 196: flaron.Snapshot.FlaresEntry.value:type_name -> flaron.FlareConfig
+	110, // 197: flaron.Snapshot.DomainSecretsEntry.value:type_name -> flaron.DomainSecretMap
+	95,  // 198: flaron.Snapshot.NebulaDeploymentsEntry.value:type_name -> flaron.NebulaDeployment
+	97,  // 199: flaron.Snapshot.NebulaRetentionEntry.value:type_name -> flaron.NebulaSiteRetention
+	103, // 200: flaron.Snapshot.QuasarBucketsEntry.value:type_name -> flaron.BucketConfig
+	111, // 201: flaron.Snapshot.AllowedPeersEntry.value:type_name -> flaron.AllowedPeer
+	48,  // 202: flaron.Snapshot.MitigationsEntry.value:type_name -> flaron.MitigationRule
+	112, // 203: flaron.Snapshot.TrustedOriginCasEntry.value:type_name -> flaron.TrustedOriginCA
+	116, // 204: flaron.Snapshot.CometProfilesEntry.value:type_name -> flaron.CometProfile
+	60,  // 205: flaron.Snapshot.DnsPoolsEntry.value:type_name -> flaron.DNSPool
+	61,  // 206: flaron.Snapshot.DnsTokensEntry.value:type_name -> flaron.DNSToken
+	15,  // 207: flaron.Snapshot.SovereigntyGroupsEntry.value:type_name -> flaron.SovereigntyPolicyGroup
+	84,  // 208: flaron.Snapshot.OnionServicesEntry.value:type_name -> flaron.OnionServiceConfig
+	29,  // 209: flaron.Snapshot.HaloRealmsEntry.value:type_name -> flaron.HaloRealm
+	33,  // 210: flaron.Snapshot.HaloUsersEntry.value:type_name -> flaron.HaloUserRecord
+	34,  // 211: flaron.Snapshot.HaloTokensEntry.value:type_name -> flaron.HaloTokenRecord
+	23,  // 212: flaron.Snapshot.HaloEmailProvidersEntry.value:type_name -> flaron.HaloEmailProvider
+	113, // 213: flaron.Snapshot.ManagedCasEntry.value:type_name -> flaron.ManagedCA
+	114, // 214: flaron.Snapshot.OriginAcmeEabsEntry.value:type_name -> flaron.OriginACMEEAB
+	115, // 215: flaron.Snapshot.OriginTunnelTokensEntry.value:type_name -> flaron.OriginTunnelToken
+	216, // [216:216] is the sub-list for method output_type
+	216, // [216:216] is the sub-list for method input_type
+	216, // [216:216] is the sub-list for extension type_name
+	216, // [216:216] is the sub-list for extension extendee
+	0,   // [0:216] is the sub-list for field type_name
 }
 
 func init() { file_proto_config_proto_init() }
@@ -13419,8 +13949,8 @@ func file_proto_config_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_config_proto_rawDesc), len(file_proto_config_proto_rawDesc)),
-			NumEnums:      12,
-			NumMessages:   148,
+			NumEnums:      13,
+			NumMessages:   154,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -6922,6 +6922,315 @@ paths:
                 "$ref": "#/components/schemas/ErrorResponse"
         "307":
           description: Temporary Redirect to current Raft leader when called on a follower
+  /api/v1/edges/cidrs:
+    get:
+      operationId: getEdgeCIDRs
+      summary: List edge IP addresses and CIDRs
+      description: Returns deterministic sorted IPv4/IPv6 addresses and CIDRs for active edge PoPs, optionally filtered by domain sovereignty policy. Supports JSON or plain text via ?format=text and conditional ETag/304 responses.
+      tags: ["Cluster, Nodes & Settings"]
+      parameters:
+        - name: domain
+          in: query
+          schema: { type: string }
+        - name: format
+          in: query
+          schema: { type: string, enum: [json, text] }
+      responses:
+        '200':
+          description: Edge IP feed
+        '304':
+          description: Not modified
+        '404':
+          description: Domain not found
+
+  /api/v1/origin-ca/status:
+    get:
+      operationId: getOriginCAStatus
+      summary: Get Flaron Origin Root CA status
+      tags: ["TLS Certificates"]
+      responses:
+        '200':
+          description: Managed Origin Root CA status
+
+  /api/v1/origin-ca/root.pem:
+    get:
+      operationId: getOriginCARootPEM
+      summary: Download Flaron Origin Root CA PEM
+      tags: ["TLS Certificates"]
+      responses:
+        '200':
+          description: PEM certificate bundle
+        '404':
+          description: CA not initialized
+
+  /api/v1/origin-ca/init:
+    post:
+      operationId: initOriginCA
+      summary: Initialize Flaron Origin Root CA
+      tags: ["TLS Certificates"]
+      responses:
+        '200':
+          description: Already initialized
+        '201':
+          description: Origin Root CA created
+
+  /api/v1/origin-ca/rotate:
+    post:
+      operationId: rotateOriginCA
+      summary: Rotate Flaron Origin Root CA
+      tags: ["TLS Certificates"]
+      responses:
+        '200':
+          description: Origin Root CA rotated
+
+  /api/v1/origin-mtls/status:
+    get:
+      operationId: getOriginMTLSStatus
+      summary: Get cluster edge-to-origin mTLS CA status
+      tags: ["TLS Certificates"]
+      responses:
+        '200':
+          description: Cluster mTLS CA status
+
+  /api/v1/origin-mtls/ca.pem:
+    get:
+      operationId: getOriginMTLSClusterCAPEM
+      summary: Download cluster edge-to-origin mTLS CA PEM
+      tags: ["TLS Certificates"]
+      responses:
+        '200':
+          description: PEM certificate bundle
+        '404':
+          description: CA not initialized
+
+  /api/v1/origin-mtls/ca/init:
+    post:
+      operationId: initOriginMTLSCA
+      summary: Initialize cluster edge-to-origin mTLS CA
+      tags: ["TLS Certificates"]
+      responses:
+        '200':
+          description: Already initialized
+        '201':
+          description: Cluster mTLS CA created
+
+  /api/v1/origin-mtls/ca/rotate:
+    post:
+      operationId: rotateOriginMTLSCA
+      summary: Rotate cluster edge-to-origin mTLS CA
+      tags: ["TLS Certificates"]
+      responses:
+        '200':
+          description: Cluster mTLS CA rotated
+
+  /api/v1/origins/{name}/pinned-cas:
+    get:
+      operationId: listOriginPinnedCAs
+      summary: List CAs pinned to an origin
+      tags: ["Origins & Private CAs"]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Pinned CAs list
+    post:
+      operationId: pinOriginCA
+      summary: Pin a CA strictly to one origin
+      tags: ["Origins & Private CAs"]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '201':
+          description: Scoped CA pinned
+
+  /api/v1/origins/{name}/pinned-cas/{id}:
+    delete:
+      operationId: unpinOriginCA
+      summary: Unpin a CA from an origin
+      tags: ["Origins & Private CAs"]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: CA unpinned
+
+  /api/v1/origins/{name}/rejected-cas/{fingerprint}/pin:
+    post:
+      operationId: pinRejectedCAForOrigin
+      summary: Pin an observed rejected CA strictly to one origin
+      tags: ["Origins & Private CAs"]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+        - name: fingerprint
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '201':
+          description: Observed CA pinned to origin
+
+  /api/v1/origins/{name}/origin-cert:
+    post:
+      operationId: mintOriginCert
+      summary: Mint a Flaron Origin CA server certificate
+      tags: ["Origins & Private CAs"]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '201':
+          description: Origin certificate and private key issued
+
+  /api/v1/origins/{name}/mtls-ca.pem:
+    get:
+      operationId: getPerOriginMTLSCAPEM
+      summary: Download per-origin edge-to-origin mTLS CA PEM
+      tags: ["Origins & Private CAs"]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: PEM certificate bundle
+        '404':
+          description: Per-origin mTLS CA not initialized
+
+  /api/v1/origins/{name}/mtls-ca/rotate:
+    post:
+      operationId: rotatePerOriginMTLSCA
+      summary: Initialize or rotate a per-origin mTLS CA
+      tags: ["Origins & Private CAs"]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Per-origin mTLS CA rotated
+
+  /api/v1/origins/{name}/acme-eab:
+    get:
+      operationId: listOriginACMEEABs
+      summary: List internal ACME EAB credentials for an origin
+      tags: ["Origins & Private CAs"]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: EAB credentials list
+    post:
+      operationId: createOriginACMEEAB
+      summary: Create an internal ACME EAB credential for an origin
+      tags: ["Origins & Private CAs"]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '201':
+          description: EAB credential created
+
+  /api/v1/origins/{name}/acme-eab/{kid}:
+    delete:
+      operationId: deleteOriginACMEEAB
+      summary: Revoke an internal ACME EAB credential
+      tags: ["Origins & Private CAs"]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+        - name: kid
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: EAB credential revoked
+
+  /api/v1/origins/{name}/tunnel-tokens:
+    get:
+      operationId: listOriginTunnelTokens
+      summary: List outbound tunnel tokens for an origin
+      tags: ["Origins & Private CAs"]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tunnel tokens list
+    post:
+      operationId: createOriginTunnelToken
+      summary: Mint an outbound tunnel token for an origin
+      tags: ["Origins & Private CAs"]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '201':
+          description: Tunnel token created
+
+  /api/v1/origins/{name}/tunnel-tokens/{id}:
+    delete:
+      operationId: deleteOriginTunnelToken
+      summary: Revoke an outbound tunnel token
+      tags: ["Origins & Private CAs"]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tunnel token revoked
+
+  /api/v1/origins/{name}/tunnel-status:
+    get:
+      operationId: getOriginTunnelStatus
+      summary: Get live outbound tunnel status for an origin
+      tags: ["Origins & Private CAs"]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tunnel connectivity status
+
   /api/v1/edges:
     get:
       tags:

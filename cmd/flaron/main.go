@@ -46,6 +46,8 @@ import (
 	"github.com/flaron-cdn/flaron/internal/nebula"
 	nebuladist "github.com/flaron-cdn/flaron/internal/nebula/dist"
 	nebulastore "github.com/flaron-cdn/flaron/internal/nebula/store"
+	"github.com/flaron-cdn/flaron/internal/originacme"
+	"github.com/flaron-cdn/flaron/internal/originpki"
 	"github.com/flaron-cdn/flaron/internal/pipeline"
 	"github.com/flaron-cdn/flaron/internal/plasma"
 	"github.com/flaron-cdn/flaron/internal/probe"
@@ -58,6 +60,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/shield"
 	"github.com/flaron-cdn/flaron/internal/spark"
 	"github.com/flaron-cdn/flaron/internal/tor"
+	"github.com/flaron-cdn/flaron/internal/tunnel"
 	"github.com/flaron-cdn/flaron/internal/waf"
 	webrtcpkg "github.com/flaron-cdn/flaron/internal/webrtc"
 	"github.com/prometheus/client_golang/prometheus"
@@ -798,6 +801,55 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	syncFlareStore(node, p.coronaRuntime, p.flareStore, logger)
 	syncTrustedOriginCAs(node, p.originCATrust, logger)
 
+	// Wire Flaron Origin CA + Edge->Origin mTLS client cert manager.
+	mtlsMgr := originpki.NewMTLSClientCertManager(nodeID, secret)
+	p.originCATrust.SetMTLSClientCertProvider(mtlsMgr)
+	reloadOriginPKI := func() {
+		cas := node.Store().ListManagedCAs()
+		mtlsMgr.Reload(cas)
+		var flaronCert, flaronRetiring string
+		if ca, ok := node.Store().GetManagedCA(originpki.OriginCAID); ok && ca != nil {
+			flaronCert = ca.CertPem
+			flaronRetiring = ca.RetiringCertPem
+		}
+		p.originCATrust.SetFlaronOriginCA(flaronCert, flaronRetiring)
+		p.proxySrv.ClearTransports()
+	}
+	reloadOriginPKI()
+	node.FSM().SetOriginPKIChangeFunc(reloadOriginPKI)
+
+	// Wire outbound origin tunnel hub (WSS /.edge/tunnel + internal mTLS :4648 fallback).
+	tunnelHub := tunnel.NewHub(tunnel.HubConfig{
+		NodeID:     nodeID,
+		Store:      node.Store(),
+		PeerClient: serveHTTPClient,
+		ListPeers: func() []tunnel.PeerTarget {
+			scheme := "http"
+			if clusterTLS != nil {
+				scheme = "https"
+			}
+			nodes := node.Store().ListEdgeNodes()
+			out := make([]tunnel.PeerTarget, 0, len(nodes))
+			for _, n := range nodes {
+				if n == nil || n.Id == "" || n.RaftAddress == "" {
+					continue
+				}
+				out = append(out, tunnel.PeerTarget{
+					NodeID:  n.Id,
+					BaseURL: scheme + "://" + cluster.InternalAddrFromRaft(n.RaftAddress),
+				})
+			}
+			return out
+		},
+		Logger: logger.With("component", "tunnel"),
+	})
+	p.proxySrv.SetTunnelHub(tunnelHub)
+	node.FSM().SetOriginTunnelChangeFunc(func(deletedTokenID string) {
+		if deletedTokenID != "" {
+			tunnelHub.RevokeToken(deletedTokenID)
+		}
+	})
+
 	envGeoDNSHealth := envOr("ENABLE_GEODNS_HEALTH_CHECK", "true") == "true"
 	geoDNSHealthEnabled := &atomic.Bool{}
 	initialGeoDNSHealth := envGeoDNSHealth
@@ -953,6 +1005,8 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		acmeLocalChallenge: acmeSetup.localChallenge,
 		torMgr:             p.torMgr,
 		torController:      torCtrl,
+		originPKISecret:    secret,
+		tunnelStatus:       tunnelHub,
 		haloMutator:        haloLocalMut,
 		clusterRL:          p.clusterRL,
 		isDraining:         p.proxySrv.IsDraining,
@@ -984,7 +1038,22 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		return err
 	}
 
+	adminSrv.originACME = originacme.NewServer(node.Store(), secret, nil).Handler()
 	adminSrv.finalize()
+	adminSrv.mux.Handle("/internal/tunnel/", tunnelHub.InternalHandler())
+
+	// Wrap served HTTPS domains with flat /.edge/ips, /.edge/tunnel, and opt-in
+	// ACME HTTP-01 passthrough inside SovereigntyMiddleware and outside Shield/Halo/WAF.
+	innerProxy := p.httpsServer.Handler
+	edgeUtilityHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == tunnel.ConnectPath {
+			tunnelHub.HandleConnect(w, r)
+			return
+		}
+		innerProxy.ServeHTTP(w, r)
+	})
+	wrappedProxy := proxy.EdgeIPsMiddleware(node.Store(), p.proxySrv.ACMEHTTP01Middleware(edgeUtilityHandler))
+	wrappedProxy = proxy.SovereigntyMiddleware(node.Store(), nodeID, wrappedProxy)
 
 	initialAdminHost := strings.TrimSpace(os.Getenv("FLARON_ADMIN_HOST"))
 	if gs := node.Store().GetGlobalSettings(); gs != nil && strings.TrimSpace(gs.AdminHost) != "" {
@@ -993,7 +1062,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	hr := &hostRouter{
 		adminHost:    initialAdminHost,
 		adminHandler: adminSrv.publicHandler,
-		proxyHandler: p.httpsServer.Handler,
+		proxyHandler: wrappedProxy,
 	}
 	p.httpsServer.Handler = hr
 	if initialAdminHost != "" {
@@ -2667,6 +2736,7 @@ type adminSetup struct {
 	uiRoutes      http.Handler
 	tlsConfig     *tls.Config
 	publicHandler http.Handler
+	originACME    http.Handler
 	peerFilter    *cluster.PeerFilter
 }
 
@@ -2730,6 +2800,9 @@ func (a *adminSetup) finalize() {
 	// no internal cluster endpoints (join, certs, health, metrics).
 	pubMux := http.NewServeMux()
 	pubMux.Handle("/api/v1/ddns/", ddnsChain)
+	if a.originACME != nil {
+		pubMux.Handle(originacme.BasePath+"/", a.originACME)
+	}
 	pubMux.Handle("/api/", apiChain)
 	pubMux.Handle("/", a.uiRoutes)
 	a.publicHandler = pubMux
@@ -2879,6 +2952,12 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	}
 	if extra.torController != nil {
 		adminOpts = append(adminOpts, admin.WithTorController(extra.torController))
+	}
+	if extra.originPKISecret != "" {
+		adminOpts = append(adminOpts, admin.WithOriginPKISecret(extra.originPKISecret))
+	}
+	if extra.tunnelStatus != nil {
+		adminOpts = append(adminOpts, admin.WithTunnelStatusProvider(extra.tunnelStatus))
 	}
 	adminOpts = append(adminOpts, admin.WithOriginTLSInsecure(extra.originTLSInsecure))
 	if extra.nodeID != "" {

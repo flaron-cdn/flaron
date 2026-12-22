@@ -17,6 +17,10 @@ class AuthStore {
 		return Boolean(this.user?.is_admin || this.user?.role === 'admin');
 	}
 
+	get canManage(): boolean {
+		return Boolean(this.user?.can_manage || this.isAdmin);
+	}
+
 	async load(force = false): Promise<AuthMe | null> {
 		if (this.checked && !force && !this.loadError) return this.user;
 		this.loading = true;

@@ -23,6 +23,13 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, domain *
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		return
 	}
+	if tlsOpts.tunnelEnabled && s.tunnelHub != nil && tlsOpts.originName != "" {
+		if err := s.tunnelHub.ProxyWebSocket(tlsOpts.originName, w, r); err != nil {
+			s.logger.Error("tunneled websocket proxy error", "host", r.Host, "origin", tlsOpts.originName, "err", err)
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
+		}
+		return
+	}
 	transport := s.transportForOrigin(target, tlsOpts)
 
 	wsProxy := &httputil.ReverseProxy{

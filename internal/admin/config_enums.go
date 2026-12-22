@@ -67,6 +67,8 @@ func formatOriginCATrustPolicy(v pb.OriginCATrustPolicy) string {
 		return "pinned_only"
 	case pb.OriginCATrustPolicy_ORIGIN_CA_TRUST_SYSTEM_ONLY:
 		return "system_only"
+	case pb.OriginCATrustPolicy_ORIGIN_CA_TRUST_FLARON_CA_ONLY:
+		return "flaron_ca_only"
 	default:
 		return ""
 	}
@@ -82,8 +84,38 @@ func parseOriginCATrustPolicy(s string) (pb.OriginCATrustPolicy, error) {
 		return pb.OriginCATrustPolicy_ORIGIN_CA_TRUST_PINNED_ONLY, nil
 	case "system_only":
 		return pb.OriginCATrustPolicy_ORIGIN_CA_TRUST_SYSTEM_ONLY, nil
+	case "flaron_ca_only":
+		return pb.OriginCATrustPolicy_ORIGIN_CA_TRUST_FLARON_CA_ONLY, nil
 	default:
-		return pb.OriginCATrustPolicy_ORIGIN_CA_TRUST_UNSPECIFIED, fmt.Errorf("must be '', 'system_and_cluster', 'pinned_only', or 'system_only' (got %q)", s)
+		return pb.OriginCATrustPolicy_ORIGIN_CA_TRUST_UNSPECIFIED, fmt.Errorf("must be '', 'system_and_cluster', 'pinned_only', 'system_only', or 'flaron_ca_only' (got %q)", s)
+	}
+}
+
+func formatOriginMTLSMode(v pb.OriginMTLSMode) string {
+	switch v {
+	case pb.OriginMTLSMode_ORIGIN_MTLS_OFF:
+		return "off"
+	case pb.OriginMTLSMode_ORIGIN_MTLS_CLUSTER:
+		return "cluster"
+	case pb.OriginMTLSMode_ORIGIN_MTLS_PER_ORIGIN:
+		return "per_origin"
+	default:
+		return ""
+	}
+}
+
+func parseOriginMTLSMode(s string) (pb.OriginMTLSMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "unspecified":
+		return pb.OriginMTLSMode_ORIGIN_MTLS_UNSPECIFIED, nil
+	case "off", "disabled", "none":
+		return pb.OriginMTLSMode_ORIGIN_MTLS_OFF, nil
+	case "cluster":
+		return pb.OriginMTLSMode_ORIGIN_MTLS_CLUSTER, nil
+	case "per_origin":
+		return pb.OriginMTLSMode_ORIGIN_MTLS_PER_ORIGIN, nil
+	default:
+		return pb.OriginMTLSMode_ORIGIN_MTLS_UNSPECIFIED, fmt.Errorf("must be '', 'off', 'cluster', or 'per_origin' (got %q)", s)
 	}
 }
 

@@ -29,6 +29,10 @@ type OriginResponse struct {
 	HTTPProtocol                 string               `json:"http_protocol,omitempty"`
 	IPv6Preferred                string               `json:"ipv6_preferred,omitempty"`
 	MaxBodyBytes                 int64                `json:"max_body_bytes,omitempty"`
+	ACMEHTTP01Passthrough        bool                 `json:"acme_http01_passthrough,omitempty"`
+	ACMEHTTP01Port               int32                `json:"acme_http01_port,omitempty"`
+	MTLSMode                     string               `json:"mtls_mode,omitempty"`
+	TunnelEnabled                bool                 `json:"tunnel_enabled,omitempty"`
 	HealthCheck                  *HealthCheckResponse `json:"health_check,omitempty"`
 }
 
@@ -52,6 +56,10 @@ type OriginDetailResponse struct {
 	HTTPProtocol                 string               `json:"http_protocol,omitempty"`
 	IPv6Preferred                string               `json:"ipv6_preferred,omitempty"`
 	MaxBodyBytes                 int64                `json:"max_body_bytes,omitempty"`
+	ACMEHTTP01Passthrough        bool                 `json:"acme_http01_passthrough,omitempty"`
+	ACMEHTTP01Port               int32                `json:"acme_http01_port,omitempty"`
+	MTLSMode                     string               `json:"mtls_mode,omitempty"`
+	TunnelEnabled                bool                 `json:"tunnel_enabled,omitempty"`
 	HealthCheck                  *HealthCheckResponse `json:"health_check,omitempty"`
 	Domains                      []string             `json:"domains"`
 }
@@ -76,6 +84,10 @@ type OriginRequest struct {
 	HTTPProtocol                 string              `json:"http_protocol,omitempty"`
 	IPv6Preferred                string              `json:"ipv6_preferred,omitempty"`
 	MaxBodyBytes                 int64               `json:"max_body_bytes,omitempty"`
+	ACMEHTTP01Passthrough        bool                `json:"acme_http01_passthrough,omitempty"`
+	ACMEHTTP01Port               int32               `json:"acme_http01_port,omitempty"`
+	MTLSMode                     string              `json:"mtls_mode,omitempty"`
+	TunnelEnabled                bool                `json:"tunnel_enabled,omitempty"`
 	HealthCheck                  *HealthCheckRequest `json:"health_check,omitempty"`
 }
 
@@ -99,6 +111,10 @@ func originToResponse(o *pb.OriginServer) OriginResponse {
 		HTTPProtocol:                 formatOriginHTTPProtocol(o.HttpProtocol),
 		IPv6Preferred:                formatTriState(o.Ipv6Preferred),
 		MaxBodyBytes:                 o.MaxBodyBytes,
+		ACMEHTTP01Passthrough:        o.AcmeHttp01Passthrough,
+		ACMEHTTP01Port:               o.AcmeHttp01Port,
+		MTLSMode:                     formatOriginMTLSMode(o.MtlsMode),
+		TunnelEnabled:                o.TunnelEnabled,
 		HealthCheck:                  healthCheckToResponse(o.HealthCheck),
 	}
 }
@@ -118,6 +134,13 @@ func (h *Handler) originFromRequest(name string, req *OriginRequest) (*pb.Origin
 	httpProto, err := parseOriginHTTPProtocol(req.HTTPProtocol)
 	if err != nil {
 		return nil, fmt.Errorf("http_protocol: %w", err)
+	}
+	mtlsMode, err := parseOriginMTLSMode(req.MTLSMode)
+	if err != nil {
+		return nil, fmt.Errorf("mtls_mode: %w", err)
+	}
+	if req.ACMEHTTP01Port < 0 || req.ACMEHTTP01Port > 65535 {
+		return nil, fmt.Errorf("acme_http01_port must be between 0 and 65535")
 	}
 	ipv6Pref, err := parseTriState(req.IPv6Preferred)
 	if err != nil {
@@ -154,8 +177,12 @@ func (h *Handler) originFromRequest(name string, req *OriginRequest) (*pb.Origin
 				continue
 			}
 			if h != nil && h.store != nil {
-				if _, ok := h.store.GetTrustedOriginCA(id); !ok {
+				ca, ok := h.store.GetTrustedOriginCA(id)
+				if !ok {
 					return nil, fmt.Errorf("trusted_ca_ids: unknown CA id %q", id)
+				}
+				if scoped := strings.TrimSpace(ca.GetScopedOrigin()); scoped != "" && scoped != name {
+					return nil, fmt.Errorf("trusted_ca_ids: CA %q is scoped to origin %q", id, scoped)
 				}
 			}
 			seen[id] = struct{}{}
@@ -190,6 +217,10 @@ func (h *Handler) originFromRequest(name string, req *OriginRequest) (*pb.Origin
 		HttpProtocol:                 httpProto,
 		Ipv6Preferred:                ipv6Pref,
 		MaxBodyBytes:                 req.MaxBodyBytes,
+		AcmeHttp01Passthrough:        req.ACMEHTTP01Passthrough,
+		AcmeHttp01Port:               req.ACMEHTTP01Port,
+		MtlsMode:                     mtlsMode,
+		TunnelEnabled:                req.TunnelEnabled,
 		HealthCheck:                  hc,
 	}, nil
 }
@@ -292,6 +323,10 @@ func (h *Handler) handleGetOrigin(w http.ResponseWriter, r *http.Request) {
 		HTTPProtocol:                 base.HTTPProtocol,
 		IPv6Preferred:                base.IPv6Preferred,
 		MaxBodyBytes:                 base.MaxBodyBytes,
+		ACMEHTTP01Passthrough:        base.ACMEHTTP01Passthrough,
+		ACMEHTTP01Port:               base.ACMEHTTP01Port,
+		MTLSMode:                     base.MTLSMode,
+		TunnelEnabled:                base.TunnelEnabled,
 		HealthCheck:                  base.HealthCheck,
 		Domains:                      domains,
 	})

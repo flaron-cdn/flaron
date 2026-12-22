@@ -693,7 +693,7 @@ func TestRBAC_ManageScopeTier(t *testing.T) {
 		{"POST", "/api/v1/settings/rotate-session-key", ""},
 		{"POST", "/api/v1/cluster/transfer-leadership", ""},
 		{"PUT", "/api/v1/waf", `{"global_enabled":true}`},
-		{"GET", "/api/v1/origin-cas", ""},
+		{"POST", "/api/v1/origin-cas", `{}`},
 		{"POST", "/api/v1/shield/privacypass/rotate", ""},
 		{"GET", "/api/v1/domains/example.com/secrets", ""},
 		{"POST", "/api/v1/flares", `{}`},
