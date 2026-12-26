@@ -77,6 +77,8 @@ enum EntryType {
   ORIGIN_ACME_EAB_DELETE = 65;
   ORIGIN_TUNNEL_TOKEN_UPSERT = 66;
   ORIGIN_TUNNEL_TOKEN_DELETE = 67;
+  SHIELD_PROFILE_UPSERT = 68;
+  SHIELD_PROFILE_DELETE = 69;
 }
 
 message RaftLogEntry {
@@ -470,6 +472,27 @@ message ShieldConfig {
   ShieldPrivacyPassConfig privacy_pass = 30;
   ShieldBehaviouralConfig behavioural = 31;
   ShieldFormGateConfig form_gate = 32;
+
+  // Trusted CIDRs, regex path exemptions, opt-in Accept RL bypass, and reusable profiles
+  repeated string allow_cidrs = 33;
+  repeated string allow_path_regexes = 34;
+  bool exempt_accept_from_rate_limit = 35;
+  repeated string profile_ids = 36;
+}
+
+message ShieldProfile {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  repeated string allow_cidrs = 4;
+  repeated string allow_user_agents = 5;
+  repeated string allow_path_prefixes = 6;
+  repeated string allow_path_regexes = 7;
+  repeated string exempt_accept_headers = 8;
+  repeated string extra_drop_user_agents = 9;
+  repeated RateLimitTier rate_limit_tiers = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp updated_at = 12;
 }
 
 message ShieldPrivacyPassConfig {
@@ -588,6 +611,10 @@ message ShieldRateLimitConfig {
   string scope = 8; // "node" | "cluster"
   string key_by = 9; // "ip" | "subnet" | "asn" | "ja4" | "global"
   double strict_factor = 10;
+  double unverified_global_rps = 11;
+  int32 unverified_global_burst = 12;
+  double unverified_per_ip_rps = 13;
+  int32 unverified_per_ip_burst = 14;
 }
 
 message RateLimitTier {
@@ -600,6 +627,13 @@ message RateLimitTier {
   int32 per_ip_burst = 7;
   string scope = 8; // "node" | "cluster"
   string key_by = 9; // "ip" | "subnet" | "asn" | "ja4" | "global"
+  repeated string ua_classes = 10;
+  string pow_verified = 11; // "" | "verified" | "unverified"
+  string user_agent_regex = 12;
+  repeated string asns = 13;
+  repeated string exempt_reasons = 14;
+  bool isolated = 15;
+  bool bypass = 16;
 }
 
 message ShieldPoWConfig {
@@ -1498,4 +1532,5 @@ message Snapshot {
   map<string, ManagedCA> managed_cas = 37;
   map<string, OriginACMEEAB> origin_acme_eabs = 38;
   map<string, OriginTunnelToken> origin_tunnel_tokens = 39;
+  map<string, ShieldProfile> shield_profiles = 40;
 }

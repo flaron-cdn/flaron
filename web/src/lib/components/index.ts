@@ -13,6 +13,7 @@ export { default as FilterableMultiSelect } from './FilterableMultiSelect.svelte
 export { default as FilterableSelect } from './FilterableSelect.svelte';
 export { default as Modal } from './Modal.svelte';
 export { default as PageHeader } from './PageHeader.svelte';
+export { default as RateLimitTierCard } from './RateLimitTierCard.svelte';
 export { default as SectionTabs } from './SectionTabs.svelte';
 export { default as SlideOver } from './SlideOver.svelte';
 export { default as SovereigntyPolicyEditor } from './SovereigntyPolicyEditor.svelte';

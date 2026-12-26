@@ -194,6 +194,7 @@
 		}
 		// Secondary sub-pages accessible directly
 		const subPages: Array<{ label: string; href: string; adminOnly?: boolean }> = [
+			{ label: 'Shield Profiles', href: '/security/profiles' },
 			{ label: 'Global Firewall (WAF)', href: '/waf', adminOnly: true },
 			{ label: 'Tor & Onion Services', href: '/tor' },
 			{ label: 'Identity & Access (Halo)', href: '/halo', adminOnly: true },

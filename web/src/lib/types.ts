@@ -343,6 +343,13 @@ export interface RateLimitTier {
 	per_ip_burst?: number;
 	scope?: 'node' | 'cluster' | string;
 	key_by?: 'ip' | 'subnet' | 'asn' | 'ja4' | 'global' | string;
+	ua_classes?: string[];
+	pow_verified?: '' | 'verified' | 'unverified' | string;
+	user_agent_regex?: string;
+	asns?: string[];
+	exempt_reasons?: string[];
+	isolated?: boolean;
+	bypass?: boolean;
 }
 
 export interface ShieldRateLimitConfig {
@@ -351,11 +358,31 @@ export interface ShieldRateLimitConfig {
 	global_burst?: number;
 	per_ip_rps?: number;
 	per_ip_burst?: number;
+	unverified_global_rps?: number;
+	unverified_global_burst?: number;
+	unverified_per_ip_rps?: number;
+	unverified_per_ip_burst?: number;
 	tiers?: RateLimitTier[];
 	retry_after_seconds?: number;
 	scope?: 'node' | 'cluster' | string;
 	key_by?: 'ip' | 'subnet' | 'asn' | 'ja4' | 'global' | string;
 	strict_factor?: number;
+}
+
+export interface ShieldProfile {
+	id: string;
+	name: string;
+	description?: string;
+	allow_cidrs?: string[];
+	allow_user_agents?: string[];
+	allow_path_prefixes?: string[];
+	allow_path_regexes?: string[];
+	exempt_accept_headers?: string[];
+	extra_drop_user_agents?: string[];
+	rate_limit_tiers?: RateLimitTier[];
+	domains?: string[];
+	created_at?: string;
+	updated_at?: string;
 }
 
 export interface ShieldPoWConfig {
@@ -425,7 +452,9 @@ export interface ShieldConfig {
 	theme?: ShieldThemeConfig;
 	drop_ai_scrapers?: boolean;
 	extra_drop_user_agents?: string[];
+	allow_cidrs?: string[];
 	allow_path_prefixes?: string[];
+	allow_path_regexes?: string[];
 	allow_user_agents?: string[];
 	exempt_api_from_pow?: boolean;
 	exempt_static_assets?: boolean;
@@ -433,6 +462,8 @@ export interface ShieldConfig {
 	exempt_machine_metadata?: boolean;
 	exempt_non_get_from_pow?: boolean;
 	exempt_accept_headers?: string[];
+	exempt_accept_from_rate_limit?: boolean;
+	profile_ids?: string[];
 	auth?: ShieldAuthConfig;
 	rate_limit?: ShieldRateLimitConfig;
 	pow?: ShieldPoWConfig;

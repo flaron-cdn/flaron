@@ -1504,3 +1504,125 @@ proxy_domains:
 		t.Errorf("standalone origin = %q, want raw IP %q", got["standalone.example.com"], "203.0.113.99")
 	}
 }
+
+func TestShieldExtendedFields_ParseValidateToProto(t *testing.T) {
+	yamlData := `
+admin_email: admin@example.com
+origin_servers:
+  web:
+    v4: 198.51.100.10
+proxy_domains:
+  web:
+    - domain: example.com
+      origin: web
+      shield:
+        enabled: true
+        mode: enforce
+        allow_cidrs:
+          - 198.51.100.0/24
+          - 198.51.100.42
+        allow_path_regexes:
+          - "^/feeds/.*/rss$"
+        exempt_accept_from_rate_limit: true
+        profile_ids:
+          - shared-allow
+          - shared-allow
+          - feed-rules
+        rate_limit:
+          enabled: true
+          scope: cluster
+          key_by: subnet
+          strict_factor: 0.5
+          global_rps: 50
+          global_burst: 100
+          per_ip_rps: 5
+          per_ip_burst: 10
+          unverified_global_rps: 10
+          unverified_global_burst: 20
+          unverified_per_ip_rps: 1
+          unverified_per_ip_burst: 3
+          tiers:
+            - name: cli-pool
+              ua_classes: [cli_library, empty]
+              pow_verified: unverified
+              user_agent_regex: "^ExampleRelay/"
+              asns: ["64496", "as64496", "AS64497"]
+              exempt_reasons: [allow_path_regex, accept]
+              isolated: true
+              per_ip_rps: 2
+              per_ip_burst: 4
+            - name: verified-bypass
+              pow_verified: verified
+              bypass: true
+`
+	cfg, err := configimport.Parse([]byte(yamlData))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if errs := configimport.Validate(cfg); len(errs) != 0 {
+		t.Fatalf("unexpected validation errors: %v", errs)
+	}
+	res, err := configimport.ToProto(cfg)
+	if err != nil {
+		t.Fatalf("ToProto: %v", err)
+	}
+	if len(res.Domains) != 1 || res.Domains[0].Shield == nil {
+		t.Fatalf("expected 1 domain with shield config")
+	}
+	sc := res.Domains[0].Shield
+	if len(sc.AllowCidrs) != 2 || len(sc.AllowPathRegexes) != 1 || !sc.ExemptAcceptFromRateLimit {
+		t.Fatalf("unexpected shield fields: %+v", sc)
+	}
+	if len(sc.ProfileIds) != 2 || sc.ProfileIds[0] != "shared-allow" || sc.ProfileIds[1] != "feed-rules" {
+		t.Fatalf("profile_ids = %v, want [shared-allow feed-rules]", sc.ProfileIds)
+	}
+	rl := sc.RateLimit
+	if rl == nil || rl.UnverifiedGlobalRps != 10 || rl.UnverifiedGlobalBurst != 20 || rl.UnverifiedPerIpRps != 1 || rl.UnverifiedPerIpBurst != 3 {
+		t.Fatalf("unexpected unverified rl fields: %+v", rl)
+	}
+	if len(rl.Tiers) != 2 {
+		t.Fatalf("tiers = %d, want 2", len(rl.Tiers))
+	}
+	t0 := rl.Tiers[0]
+	if len(t0.Asns) != 2 || t0.Asns[0] != "AS64496" || t0.Asns[1] != "AS64497" || !t0.Isolated || t0.Bypass {
+		t.Fatalf("unexpected tier 0: %+v", t0)
+	}
+	if !rl.Tiers[1].Bypass {
+		t.Fatalf("expected tier 1 bypass=true")
+	}
+
+	// Invalid values produce validation errors
+	badYAML := `
+admin_email: admin@example.com
+origin_servers:
+  web:
+    v4: 198.51.100.10
+proxy_domains:
+  web:
+    - domain: example.com
+      origin: web
+      shield:
+        enabled: true
+        allow_cidrs: ["bad-cidr", "0.0.0.0/0", "::/0"]
+        allow_path_regexes: ["[unclosed"]
+        rate_limit:
+          enabled: true
+          unverified_global_rps: -1
+          tiers:
+            - name: bad-tier
+              ua_classes: ["unknown"]
+              pow_verified: "maybe"
+              asns: ["ASbad"]
+              exempt_reasons: ["nope"]
+            - name: empty-tier
+              per_ip_rps: 1
+`
+	badCfg, err := configimport.Parse([]byte(badYAML))
+	if err != nil {
+		t.Fatalf("parse badYAML: %v", err)
+	}
+	badErrs := configimport.Validate(badCfg)
+	if len(badErrs) < 8 {
+		t.Fatalf("expected >= 8 validation errors, got %d: %v", len(badErrs), badErrs)
+	}
+}

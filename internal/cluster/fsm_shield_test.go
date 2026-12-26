@@ -116,3 +116,86 @@ func TestFSM_ShieldAndCachePolicyCallbacks(t *testing.T) {
 		t.Fatalf("expected nil cache policy callback on domain delete, calls=%d cfg=%+v", cacheCalls, lastCache)
 	}
 }
+
+func TestFSM_ShieldProfileUpsertRestoreDelete(t *testing.T) {
+	fsm := newTestFSM(t)
+
+	var profileCalls int
+	fsm.SetShieldProfileChangeFunc(func() {
+		profileCalls++
+	})
+
+	applyEntry(t, fsm, pb.EntryType_SHIELD_PROFILE_UPSERT, &pb.ShieldProfile{
+		Id:                  "fediverse-common",
+		Name:                "Fediverse Common",
+		Description:         "Shared allowlists for federated apps",
+		AllowCidrs:          []string{"198.51.100.0/24"},
+		AllowUserAgents:     []string{"ExampleRelay/1.0"},
+		AllowPathRegexes:    []string{`^/feeds/.*/rss$`},
+		ExemptAcceptHeaders: []string{"application/activity+json"},
+		RateLimitTiers: []*pb.RateLimitTier{
+			{
+				Name:          "accept-high",
+				ExemptReasons: []string{"accept"},
+				GlobalRps:     100,
+				GlobalBurst:   200,
+				Isolated:      true,
+			},
+		},
+	}, 1)
+
+	if profileCalls != 1 {
+		t.Fatalf("expected 1 profile callback after upsert, got %d", profileCalls)
+	}
+	created, ok := fsm.Store().GetShieldProfile("fediverse-common")
+	if !ok || created.CreatedAt == nil || created.UpdatedAt == nil {
+		t.Fatalf("expected persisted shield profile with timestamps, ok=%v profile=%+v", ok, created)
+	}
+
+	// Re-upsert preserves CreatedAt and updates UpdatedAt/fields.
+	applyEntry(t, fsm, pb.EntryType_SHIELD_PROFILE_UPSERT, &pb.ShieldProfile{
+		Id:   "fediverse-common",
+		Name: "Fediverse Common v2",
+	}, 2)
+	if profileCalls != 2 {
+		t.Fatalf("expected 2 profile callbacks after update, got %d", profileCalls)
+	}
+	updated, ok := fsm.Store().GetShieldProfile("fediverse-common")
+	if !ok || !updated.CreatedAt.AsTime().Equal(created.CreatedAt.AsTime()) || updated.Name != "Fediverse Common v2" {
+		t.Fatalf("expected preserved CreatedAt and updated name, got %+v (created=%v)", updated, created.CreatedAt)
+	}
+
+	snap, err := fsm.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := snap.Persist(&mockSnapshotSink{buf: &buf}); err != nil {
+		t.Fatalf("persist snapshot: %v", err)
+	}
+
+	fsm2 := newTestFSM(t)
+	var restoredCalls int
+	fsm2.SetShieldProfileChangeFunc(func() {
+		restoredCalls++
+	})
+	if err := fsm2.Restore(io.NopCloser(&buf)); err != nil {
+		t.Fatalf("restore snapshot: %v", err)
+	}
+	if restoredCalls != 1 {
+		t.Fatalf("expected 1 profile callback after restore, got %d", restoredCalls)
+	}
+	if _, ok := fsm2.Store().GetShieldProfile("fediverse-common"); !ok {
+		t.Fatalf("expected restored shield profile in store")
+	}
+
+	applyEntry(t, fsm, pb.EntryType_SHIELD_PROFILE_DELETE, &pb.ShieldProfile{
+		Id: "fediverse-common",
+	}, 3)
+	if profileCalls != 3 {
+		t.Fatalf("expected 3 profile callbacks after delete, got %d", profileCalls)
+	}
+	if _, ok := fsm.Store().GetShieldProfile("fediverse-common"); ok {
+		t.Fatalf("expected shield profile deleted from store")
+	}
+}

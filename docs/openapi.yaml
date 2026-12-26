@@ -1992,6 +1992,56 @@ components:
           type: boolean
         drop_ai_scrapers:
           type: boolean
+        extra_drop_user_agents:
+          type: array
+          items:
+            type: string
+        allow_path_prefixes:
+          type: array
+          items:
+            type: string
+        allow_path_regexes:
+          type: array
+          maxItems: 64
+          description: "RE2 regular expressions matched against the request path (max 256 chars each)."
+          items:
+            type: string
+            example: "^/feeds/.*/rss$"
+        allow_cidrs:
+          type: array
+          maxItems: 256
+          description: "Trusted IP addresses or CIDR prefixes bypassing Shield challenges and rate limits."
+          items:
+            type: string
+            example: "198.51.100.0/24"
+        allow_user_agents:
+          type: array
+          items:
+            type: string
+        exempt_api_from_pow:
+          type: boolean
+        exempt_static_assets:
+          type: boolean
+        exempt_well_known:
+          type: boolean
+        exempt_machine_metadata:
+          type: boolean
+        exempt_non_get_from_pow:
+          type: boolean
+        exempt_accept_headers:
+          type: array
+          items:
+            type: string
+        exempt_accept_from_rate_limit:
+          type: boolean
+          description: "When true, requests matching exempt_accept_headers also bypass rate limiting."
+        profile_ids:
+          type: array
+          maxItems: 16
+          description: "Ordered list of attached reusable Shield profile IDs (deduped)."
+          items:
+            type: string
+            example: "shared-feed-allowlist"
         tor_exit_policy:
           type: string
           enum:
@@ -2091,8 +2141,57 @@ components:
           properties:
             enabled:
               type: boolean
+            global_rps:
+              type: number
+              minimum: 0
+            global_burst:
+              type: integer
+              minimum: 0
             per_ip_rps:
               type: number
+              minimum: 0
+            per_ip_burst:
+              type: integer
+              minimum: 0
+            retry_after_seconds:
+              type: integer
+              minimum: 0
+            scope:
+              type: string
+              enum:
+                - ""
+                - node
+                - cluster
+            key_by:
+              type: string
+              enum:
+                - ""
+                - ip
+                - subnet
+                - asn
+                - ja4
+                - global
+            strict_factor:
+              type: number
+              minimum: 0
+              maximum: 1
+            unverified_global_rps:
+              type: number
+              minimum: 0
+            unverified_global_burst:
+              type: integer
+              minimum: 0
+            unverified_per_ip_rps:
+              type: number
+              minimum: 0
+            unverified_per_ip_burst:
+              type: integer
+              minimum: 0
+            tiers:
+              type: array
+              maxItems: 32
+              items:
+                "$ref": "#/components/schemas/RateLimitTier"
           additionalProperties: true
         auth:
           type: object
@@ -2107,6 +2206,203 @@ components:
               type: string
           additionalProperties: true
       additionalProperties: true
+    RateLimitTier:
+      type: object
+      description: "First-match rate-limit tier. At least one matcher (path_regex, query_regex, ua_classes, pow_verified, user_agent_regex, asns, or exempt_reasons) is required."
+      properties:
+        name:
+          type: string
+          example: "api-cli-pool"
+        path_regex:
+          type: string
+          maxLength: 256
+          example: "^/api/"
+        query_regex:
+          type: string
+          maxLength: 256
+        global_rps:
+          type: number
+          minimum: 0
+        global_burst:
+          type: integer
+          minimum: 0
+        per_ip_rps:
+          type: number
+          minimum: 0
+        per_ip_burst:
+          type: integer
+          minimum: 0
+        scope:
+          type: string
+          enum:
+            - ""
+            - node
+            - cluster
+        key_by:
+          type: string
+          enum:
+            - ""
+            - ip
+            - subnet
+            - asn
+            - ja4
+            - global
+        ua_classes:
+          type: array
+          items:
+            type: string
+            enum:
+              - modern_browser
+              - ancient_browser
+              - spoofed
+              - cli_library
+              - known_bot
+              - empty
+        pow_verified:
+          type: string
+          enum:
+            - ""
+            - verified
+            - unverified
+        user_agent_regex:
+          type: string
+          maxLength: 256
+          example: "^ExampleRelay/"
+        asns:
+          type: array
+          description: "Normalized to AS<digits> format."
+          items:
+            type: string
+            example: "AS64496"
+        exempt_reasons:
+          type: array
+          items:
+            type: string
+            enum:
+              - accept
+              - api
+              - non_get
+              - metadata
+              - allow_path
+              - allow_path_regex
+              - allow_ua
+              - allow_cidr
+              - static
+              - well_known
+              - tor_exit_allow
+              - tor_onion_allow
+        isolated:
+          type: boolean
+          description: "When true, matching requests stay in this tier's bucket and do not consume the site-wide pool."
+        bypass:
+          type: boolean
+          description: "When true, matching requests bypass rate limiting entirely."
+    ShieldProfileRequest:
+      type: object
+      required:
+        - name
+      properties:
+        id:
+          type: string
+          pattern: "^[a-z0-9][a-z0-9-]{0,63}$"
+          description: "Optional slug ID; auto-generated from name when omitted."
+          example: "shared-feed-allowlist"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+          example: "Shared Feed Allowlist"
+        description:
+          type: string
+          maxLength: 256
+        allow_cidrs:
+          type: array
+          maxItems: 256
+          items:
+            type: string
+            example: "198.51.100.0/24"
+        allow_user_agents:
+          type: array
+          items:
+            type: string
+            example: "ExampleRelay/1.0"
+        allow_path_prefixes:
+          type: array
+          items:
+            type: string
+            example: "/feeds/"
+        allow_path_regexes:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            example: "^/feeds/.*/rss$"
+        exempt_accept_headers:
+          type: array
+          items:
+            type: string
+            example: "application/rss+xml"
+        extra_drop_user_agents:
+          type: array
+          items:
+            type: string
+        rate_limit_tiers:
+          type: array
+          maxItems: 32
+          items:
+            "$ref": "#/components/schemas/RateLimitTier"
+    ShieldProfile:
+      type: object
+      properties:
+        id:
+          type: string
+          example: "shared-feed-allowlist"
+        name:
+          type: string
+          example: "Shared Feed Allowlist"
+        description:
+          type: string
+        allow_cidrs:
+          type: array
+          items:
+            type: string
+            example: "198.51.100.0/24"
+        allow_user_agents:
+          type: array
+          items:
+            type: string
+        allow_path_prefixes:
+          type: array
+          items:
+            type: string
+        allow_path_regexes:
+          type: array
+          items:
+            type: string
+        exempt_accept_headers:
+          type: array
+          items:
+            type: string
+        extra_drop_user_agents:
+          type: array
+          items:
+            type: string
+        rate_limit_tiers:
+          type: array
+          items:
+            "$ref": "#/components/schemas/RateLimitTier"
+        domains:
+          type: array
+          description: "Domains currently attaching this profile."
+          items:
+            type: string
+            example: "example.com"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
     CachePolicy:
       type: object
       properties:
@@ -12619,6 +12915,235 @@ paths:
                 "$ref": "#/components/schemas/ErrorResponse"
         "403":
           description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/shield/profiles":
+    get:
+      tags:
+        - "Security & WAF"
+      operationId: get_shield_profiles
+      summary: List reusable Shield profiles
+      x-flaron-rbac: authenticated
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  "$ref": "#/components/schemas/ShieldProfile"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    post:
+      tags:
+        - "Security & WAF"
+      operationId: post_shield_profiles
+      summary: Create a reusable Shield profile
+      x-flaron-rbac: manage
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ShieldProfileRequest"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ShieldProfile"
+        "400":
+          description: Bad request / validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "409":
+          description: Shield profile ID already exists
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/shield/profiles/{id}":
+    get:
+      tags:
+        - "Security & WAF"
+      operationId: get_shield_profiles_id
+      summary: Get reusable Shield profile
+      x-flaron-rbac: authenticated
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Path parameter 'id'"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ShieldProfile"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    put:
+      tags:
+        - "Security & WAF"
+      operationId: put_shield_profiles_id
+      summary: Update reusable Shield profile
+      x-flaron-rbac: manage
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Path parameter 'id'"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ShieldProfileRequest"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ShieldProfile"
+        "400":
+          description: Bad request / validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+    delete:
+      tags:
+        - "Security & WAF"
+      operationId: delete_shield_profiles_id
+      summary: "Delete unreferenced Shield profile (409 if attached to domains)"
+      x-flaron-rbac: manage
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Path parameter 'id'"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/StatusResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "409":
+          description: Profile is attached to one or more domains
           content:
             application/json:
               schema:

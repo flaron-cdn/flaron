@@ -353,3 +353,164 @@ func TestCachePolicy_CRUD_AndPurgeAndDrainCallbacks(t *testing.T) {
 		t.Fatalf("expected CachePolicy=nil after DELETE, got %+v", applied.CachePolicy)
 	}
 }
+
+func TestShieldConfig_ExtendedFieldsAndValidation(t *testing.T) {
+	h, store, proposer := newTestAPIHandler(true)
+	store.SetDomain(&pb.DomainConfig{Domain: "example.com", Origin: "app-origin"})
+	store.SetShieldProfile(&pb.ShieldProfile{Id: "shared-allow", Name: "Shared Allow"})
+	store.SetShieldProfile(&pb.ShieldProfile{Id: "feed-rules", Name: "Feed Rules"})
+	mux := h.Routes()
+
+	payload := `{
+		"enabled": true,
+		"mode": "enforce",
+		"allow_cidrs": ["198.51.100.0/24", "198.51.100.42", "2001:db8::/48"],
+		"allow_path_regexes": ["^/feeds/.*/rss$", "^/healthz$"],
+		"exempt_accept_from_rate_limit": true,
+		"profile_ids": ["shared-allow", "shared-allow", "feed-rules"],
+		"rate_limit": {
+			"enabled": true,
+			"global_rps": 50,
+			"global_burst": 100,
+			"per_ip_rps": 5,
+			"per_ip_burst": 10,
+			"unverified_global_rps": 10,
+			"unverified_global_burst": 20,
+			"unverified_per_ip_rps": 1,
+			"unverified_per_ip_burst": 3,
+			"tiers": [
+				{
+					"name": "cli-pool",
+					"ua_classes": ["cli_library", "empty", "cli_library"],
+					"pow_verified": "unverified",
+					"user_agent_regex": "^ExampleRelay/",
+					"asns": ["64496", "as64496", "AS64497"],
+					"exempt_reasons": ["allow_path_regex", "accept", "accept"],
+					"isolated": true,
+					"bypass": false,
+					"per_ip_rps": 2,
+					"per_ip_burst": 4
+				},
+				{
+					"name": "verified-bypass",
+					"pow_verified": "verified",
+					"bypass": true
+				}
+			]
+		}
+	}`
+	w := doRequest(t, mux, "PUT", "/api/v1/domains/example.com/shield", payload, adminAuth())
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT extended shield: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	var got admin.ShieldConfigResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(got.AllowCIDRs) != 3 {
+		t.Fatalf("allow_cidrs = %v, want 3 entries", got.AllowCIDRs)
+	}
+	if len(got.AllowPathRegexes) != 2 {
+		t.Fatalf("allow_path_regexes = %v, want 2 entries", got.AllowPathRegexes)
+	}
+	if !got.ExemptAcceptFromRateLimit {
+		t.Fatal("expected exempt_accept_from_rate_limit=true")
+	}
+	if len(got.ProfileIDs) != 2 || got.ProfileIDs[0] != "shared-allow" || got.ProfileIDs[1] != "feed-rules" {
+		t.Fatalf("profile_ids = %v, want deduped [shared-allow feed-rules]", got.ProfileIDs)
+	}
+	if got.RateLimit == nil || got.RateLimit.UnverifiedGlobalRPS != 10 || got.RateLimit.UnverifiedGlobalBurst != 20 || got.RateLimit.UnverifiedPerIPRPS != 1 || got.RateLimit.UnverifiedPerIPBurst != 3 {
+		t.Fatalf("unexpected unverified RL fields: %+v", got.RateLimit)
+	}
+	if len(got.RateLimit.Tiers) != 2 {
+		t.Fatalf("tiers = %d, want 2", len(got.RateLimit.Tiers))
+	}
+	t0 := got.RateLimit.Tiers[0]
+	if len(t0.UAClasses) != 2 || t0.PoWVerified != "unverified" || t0.UserAgentRegex != "^ExampleRelay/" {
+		t.Fatalf("unexpected tier 0 matchers: %+v", t0)
+	}
+	if len(t0.ASNs) != 2 || t0.ASNs[0] != "AS64496" || t0.ASNs[1] != "AS64497" {
+		t.Fatalf("tier 0 asns = %v, want [AS64496 AS64497]", t0.ASNs)
+	}
+	if len(t0.ExemptReasons) != 2 || !t0.Isolated || t0.Bypass {
+		t.Fatalf("unexpected tier 0 flags/exemptions: %+v", t0)
+	}
+	if !got.RateLimit.Tiers[1].Bypass {
+		t.Fatalf("expected tier 1 bypass=true, got %+v", got.RateLimit.Tiers[1])
+	}
+
+	var applied pb.DomainConfig
+	if err := proto.Unmarshal(proposer.entries[len(proposer.entries)-1].Payload, &applied); err != nil {
+		t.Fatalf("unmarshal proto: %v", err)
+	}
+	if len(applied.GetShield().GetProfileIds()) != 2 {
+		t.Fatalf("applied profile_ids = %v", applied.GetShield().GetProfileIds())
+	}
+
+	tooManyCIDRs := make([]string, 257)
+	for i := range tooManyCIDRs {
+		tooManyCIDRs[i] = "198.51.100.1"
+	}
+	tooManyCIDRsJSON, _ := json.Marshal(map[string]any{"enabled": true, "allow_cidrs": tooManyCIDRs})
+
+	tooManyRegexes := make([]string, 65)
+	for i := range tooManyRegexes {
+		tooManyRegexes[i] = "^/a$"
+	}
+	tooManyRegexesJSON, _ := json.Marshal(map[string]any{"enabled": true, "allow_path_regexes": tooManyRegexes})
+
+	tooManyProfiles := make([]string, 17)
+	for i := range tooManyProfiles {
+		id := "p" + strings.Repeat("a", i+1)
+		store.SetShieldProfile(&pb.ShieldProfile{Id: id, Name: id})
+		tooManyProfiles[i] = id
+	}
+	tooManyProfilesJSON, _ := json.Marshal(map[string]any{"enabled": true, "profile_ids": tooManyProfiles})
+
+	longRegexJSON, _ := json.Marshal(map[string]any{"enabled": true, "allow_path_regexes": []string{strings.Repeat("a", 257)}})
+	longUARegexJSON, _ := json.Marshal(map[string]any{
+		"enabled": true,
+		"rate_limit": map[string]any{
+			"enabled": true,
+			"tiers":   []map[string]any{{"user_agent_regex": strings.Repeat("b", 257)}},
+		},
+	})
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"invalid cidr", `{"enabled":true,"allow_cidrs":["not-a-cidr"]}`},
+		{"wildcard v4 cidr", `{"enabled":true,"allow_cidrs":["0.0.0.0/0"]}`},
+		{"wildcard v6 cidr", `{"enabled":true,"allow_cidrs":["::/0"]}`},
+		{"too many cidrs", string(tooManyCIDRsJSON)},
+		{"invalid allow_path_regexes", `{"enabled":true,"allow_path_regexes":["[unclosed"]}`},
+		{"too many allow_path_regexes", string(tooManyRegexesJSON)},
+		{"allow_path_regex too long", string(longRegexJSON)},
+		{"missing profile_id", `{"enabled":true,"profile_ids":["does-not-exist"]}`},
+		{"too many profile_ids", string(tooManyProfilesJSON)},
+		{"negative unverified_global_rps", `{"enabled":true,"rate_limit":{"enabled":true,"unverified_global_rps":-1}}`},
+		{"negative unverified_global_burst", `{"enabled":true,"rate_limit":{"enabled":true,"unverified_global_burst":-1}}`},
+		{"negative unverified_per_ip_rps", `{"enabled":true,"rate_limit":{"enabled":true,"unverified_per_ip_rps":-1}}`},
+		{"negative unverified_per_ip_burst", `{"enabled":true,"rate_limit":{"enabled":true,"unverified_per_ip_burst":-1}}`},
+		{"tier without matchers", `{"enabled":true,"rate_limit":{"enabled":true,"tiers":[{"name":"empty","per_ip_rps":1}]}}`},
+		{"isolated tier zero rps", `{"enabled":true,"rate_limit":{"enabled":true,"tiers":[{"name":"silent-bypass","path_regex":"^/api/","isolated":true}]}}`},
+		{"invalid ua_class", `{"enabled":true,"rate_limit":{"enabled":true,"tiers":[{"ua_classes":["alien"]}]}}`},
+		{"invalid pow_verified", `{"enabled":true,"rate_limit":{"enabled":true,"tiers":[{"pow_verified":"maybe"}]}}`},
+		{"invalid user_agent_regex", `{"enabled":true,"rate_limit":{"enabled":true,"tiers":[{"user_agent_regex":"[bad"}]}}`},
+		{"user_agent_regex too long", string(longUARegexJSON)},
+		{"invalid asn", `{"enabled":true,"rate_limit":{"enabled":true,"tiers":[{"asns":["ASxyz"]}]}}`},
+		{"zero asn", `{"enabled":true,"rate_limit":{"enabled":true,"tiers":[{"asns":["AS0"]}]}}`},
+		{"invalid exempt_reason", `{"enabled":true,"rate_limit":{"enabled":true,"tiers":[{"exempt_reasons":["bogus"]}]}}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := doRequest(t, mux, "PUT", "/api/v1/domains/example.com/shield", tc.body, adminAuth())
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("case %q: status=%d want 400 (body=%s)", tc.name, w.Code, w.Body.String())
+			}
+		})
+	}
+}

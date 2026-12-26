@@ -56,6 +56,7 @@ type Store struct {
 	managedCAs          map[string]*pb.ManagedCA
 	originACMEEABs      map[string]*pb.OriginACMEEAB
 	originTunnelTokens  map[string]*pb.OriginTunnelToken
+	shieldProfiles      map[string]*pb.ShieldProfile
 	raftIndex           uint64
 }
 
@@ -95,6 +96,7 @@ func NewStore() *Store {
 		managedCAs:         make(map[string]*pb.ManagedCA),
 		originACMEEABs:     make(map[string]*pb.OriginACMEEAB),
 		originTunnelTokens: make(map[string]*pb.OriginTunnelToken),
+		shieldProfiles:     make(map[string]*pb.ShieldProfile),
 	}
 }
 
@@ -1180,6 +1182,7 @@ func (s *Store) Snapshot() *pb.Snapshot {
 		ManagedCas:          make(map[string]*pb.ManagedCA, len(s.managedCAs)),
 		OriginAcmeEabs:      make(map[string]*pb.OriginACMEEAB, len(s.originACMEEABs)),
 		OriginTunnelTokens:  make(map[string]*pb.OriginTunnelToken, len(s.originTunnelTokens)),
+		ShieldProfiles:      make(map[string]*pb.ShieldProfile, len(s.shieldProfiles)),
 		GlobalSettings:      s.global,
 		RaftIndex:           s.raftIndex,
 		SchemaVersion:       1,
@@ -1280,6 +1283,9 @@ func (s *Store) Snapshot() *pb.Snapshot {
 	}
 	for k, v := range s.originTunnelTokens {
 		snap.OriginTunnelTokens[k] = proto.Clone(v).(*pb.OriginTunnelToken)
+	}
+	for k, v := range s.shieldProfiles {
+		snap.ShieldProfiles[k] = proto.Clone(v).(*pb.ShieldProfile)
 	}
 	if len(s.domainSecrets) > 0 {
 		snap.DomainSecrets = make(map[string]*pb.DomainSecretMap, len(s.domainSecrets))
@@ -1673,6 +1679,21 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 			continue
 		}
 		s.originTunnelTokens[cp.Id] = cp
+	}
+
+	s.shieldProfiles = make(map[string]*pb.ShieldProfile, len(snap.ShieldProfiles))
+	for k, v := range snap.ShieldProfiles {
+		if v == nil {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.ShieldProfile)
+		if cp.Id == "" {
+			cp.Id = k
+		}
+		if cp.Id == "" {
+			continue
+		}
+		s.shieldProfiles[cp.Id] = cp
 	}
 
 	s.global = snap.GlobalSettings
@@ -2713,4 +2734,50 @@ func (s *Store) DeleteOriginTunnelToken(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.originTunnelTokens, id)
+}
+
+// --- ShieldProfile CRUD ---
+
+// GetShieldProfile returns a cloned ShieldProfile by ID.
+func (s *Store) GetShieldProfile(id string) (*pb.ShieldProfile, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.shieldProfiles[id]
+	if !ok || p == nil {
+		return nil, false
+	}
+	return proto.Clone(p).(*pb.ShieldProfile), true
+}
+
+// ListShieldProfiles returns all ShieldProfiles sorted by ID.
+func (s *Store) ListShieldProfiles() []*pb.ShieldProfile {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*pb.ShieldProfile, 0, len(s.shieldProfiles))
+	for _, p := range s.shieldProfiles {
+		if p == nil {
+			continue
+		}
+		out = append(out, proto.Clone(p).(*pb.ShieldProfile))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
+	return out
+}
+
+// SetShieldProfile stores or updates a ShieldProfile.
+func (s *Store) SetShieldProfile(p *pb.ShieldProfile) {
+	if p == nil || p.Id == "" {
+		return
+	}
+	cp := proto.Clone(p).(*pb.ShieldProfile)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.shieldProfiles[cp.Id] = cp
+}
+
+// DeleteShieldProfile removes a ShieldProfile by ID.
+func (s *Store) DeleteShieldProfile(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.shieldProfiles, id)
 }

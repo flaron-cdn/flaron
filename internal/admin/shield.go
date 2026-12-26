@@ -12,11 +12,14 @@ import (
 	"mime"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/shield"
 	"google.golang.org/protobuf/proto"
@@ -60,9 +63,36 @@ var (
 )
 
 const (
-	maxShieldRateLimitTiers = 32
-	maxShieldRegexLength    = 256
+	maxShieldRateLimitTiers   = 32
+	maxShieldRegexLength      = 256
+	maxShieldAllowCIDRs       = 256
+	maxShieldAllowPathRegexes = 64
+	maxShieldProfileIDs       = 16
 )
+
+var validShieldUAClasses = map[string]bool{
+	"modern_browser":  true,
+	"ancient_browser": true,
+	"spoofed":         true,
+	"cli_library":     true,
+	"known_bot":       true,
+	"empty":           true,
+}
+
+var validShieldExemptReasons = map[string]bool{
+	"accept":           true,
+	"api":              true,
+	"non_get":          true,
+	"metadata":         true,
+	"allow_path":       true,
+	"allow_path_regex": true,
+	"allow_ua":         true,
+	"allow_cidr":       true,
+	"static":           true,
+	"well_known":       true,
+	"tor_exit_allow":   true,
+	"tor_onion_allow":  true,
+}
 
 type ShieldAssetMeta struct {
 	ContentType string `json:"content_type"`
@@ -140,28 +170,39 @@ type ShieldAuthDTO struct {
 }
 
 type RateLimitTierDTO struct {
-	Name        string  `json:"name,omitempty"`
-	PathRegex   string  `json:"path_regex,omitempty"`
-	QueryRegex  string  `json:"query_regex,omitempty"`
-	GlobalRPS   float64 `json:"global_rps,omitempty"`
-	GlobalBurst int32   `json:"global_burst,omitempty"`
-	PerIPRPS    float64 `json:"per_ip_rps,omitempty"`
-	PerIPBurst  int32   `json:"per_ip_burst,omitempty"`
-	Scope       string  `json:"scope,omitempty"`
-	KeyBy       string  `json:"key_by,omitempty"`
+	Name           string   `json:"name,omitempty"`
+	PathRegex      string   `json:"path_regex,omitempty"`
+	QueryRegex     string   `json:"query_regex,omitempty"`
+	GlobalRPS      float64  `json:"global_rps,omitempty"`
+	GlobalBurst    int32    `json:"global_burst,omitempty"`
+	PerIPRPS       float64  `json:"per_ip_rps,omitempty"`
+	PerIPBurst     int32    `json:"per_ip_burst,omitempty"`
+	Scope          string   `json:"scope,omitempty"`
+	KeyBy          string   `json:"key_by,omitempty"`
+	UAClasses      []string `json:"ua_classes,omitempty"`
+	PoWVerified    string   `json:"pow_verified,omitempty"`
+	UserAgentRegex string   `json:"user_agent_regex,omitempty"`
+	ASNs           []string `json:"asns,omitempty"`
+	ExemptReasons  []string `json:"exempt_reasons,omitempty"`
+	Isolated       bool     `json:"isolated,omitempty"`
+	Bypass         bool     `json:"bypass,omitempty"`
 }
 
 type ShieldRateLimitDTO struct {
-	Enabled           bool               `json:"enabled"`
-	GlobalRPS         float64            `json:"global_rps,omitempty"`
-	GlobalBurst       int32              `json:"global_burst,omitempty"`
-	PerIPRPS          float64            `json:"per_ip_rps,omitempty"`
-	PerIPBurst        int32              `json:"per_ip_burst,omitempty"`
-	Tiers             []RateLimitTierDTO `json:"tiers,omitempty"`
-	RetryAfterSeconds int32              `json:"retry_after_seconds,omitempty"`
-	Scope             string             `json:"scope,omitempty"`
-	KeyBy             string             `json:"key_by,omitempty"`
-	StrictFactor      float64            `json:"strict_factor,omitempty"`
+	Enabled               bool               `json:"enabled"`
+	GlobalRPS             float64            `json:"global_rps,omitempty"`
+	GlobalBurst           int32              `json:"global_burst,omitempty"`
+	PerIPRPS              float64            `json:"per_ip_rps,omitempty"`
+	PerIPBurst            int32              `json:"per_ip_burst,omitempty"`
+	Tiers                 []RateLimitTierDTO `json:"tiers,omitempty"`
+	RetryAfterSeconds     int32              `json:"retry_after_seconds,omitempty"`
+	Scope                 string             `json:"scope,omitempty"`
+	KeyBy                 string             `json:"key_by,omitempty"`
+	StrictFactor          float64            `json:"strict_factor,omitempty"`
+	UnverifiedGlobalRPS   float64            `json:"unverified_global_rps,omitempty"`
+	UnverifiedGlobalBurst int32              `json:"unverified_global_burst,omitempty"`
+	UnverifiedPerIPRPS    float64            `json:"unverified_per_ip_rps,omitempty"`
+	UnverifiedPerIPBurst  int32              `json:"unverified_per_ip_burst,omitempty"`
 }
 
 type ShieldPoWDTO struct {
@@ -205,63 +246,71 @@ type ShieldFormGateDTO struct {
 }
 
 type ShieldConfigResponse struct {
-	Enabled               bool                  `json:"enabled"`
-	Mode                  string                `json:"mode"`
-	ChallengeMode         string                `json:"challenge_mode,omitempty"`
-	Theme                 *ShieldThemeDTO       `json:"theme,omitempty"`
-	DropAIScrapers        bool                  `json:"drop_ai_scrapers"`
-	ExtraDropUserAgents   []string              `json:"extra_drop_user_agents"`
-	AllowPathPrefixes     []string              `json:"allow_path_prefixes"`
-	AllowUserAgents       []string              `json:"allow_user_agents"`
-	ExemptAPIFromPoW      bool                  `json:"exempt_api_from_pow"`
-	ExemptStaticAssets    bool                  `json:"exempt_static_assets"`
-	ExemptWellKnown       bool                  `json:"exempt_well_known"`
-	ExemptMachineMetadata bool                  `json:"exempt_machine_metadata"`
-	ExemptNonGETFromPoW   bool                  `json:"exempt_non_get_from_pow"`
-	ExemptAcceptHeaders   []string              `json:"exempt_accept_headers"`
-	UnderAttack           bool                  `json:"under_attack"`
-	UnderAttackPoWBonus   int32                 `json:"under_attack_pow_bonus,omitempty"`
-	UnderAttackRPSFactor  float64               `json:"under_attack_rps_factor,omitempty"`
-	TorExitPolicy         string                `json:"tor_exit_policy,omitempty"`
-	TorRFPTolerance       bool                  `json:"tor_rfp_tolerance,omitempty"`
-	TorPoWDifficulty      int32                 `json:"tor_pow_difficulty,omitempty"`
-	TorRateLimitRPM       int32                 `json:"tor_rate_limit_rpm,omitempty"`
-	Auth                  *ShieldAuthDTO        `json:"auth,omitempty"`
-	RateLimit             *ShieldRateLimitDTO   `json:"rate_limit,omitempty"`
-	PoW                   *ShieldPoWDTO         `json:"pow,omitempty"`
-	PrivacyPass           *ShieldPrivacyPassDTO `json:"privacy_pass,omitempty"`
-	Behavioural           *ShieldBehaviouralDTO `json:"behavioural,omitempty"`
-	FormGate              *ShieldFormGateDTO    `json:"form_gate,omitempty"`
+	Enabled                   bool                  `json:"enabled"`
+	Mode                      string                `json:"mode"`
+	ChallengeMode             string                `json:"challenge_mode,omitempty"`
+	Theme                     *ShieldThemeDTO       `json:"theme,omitempty"`
+	DropAIScrapers            bool                  `json:"drop_ai_scrapers"`
+	ExtraDropUserAgents       []string              `json:"extra_drop_user_agents"`
+	AllowPathPrefixes         []string              `json:"allow_path_prefixes"`
+	AllowPathRegexes          []string              `json:"allow_path_regexes"`
+	AllowCIDRs                []string              `json:"allow_cidrs"`
+	AllowUserAgents           []string              `json:"allow_user_agents"`
+	ExemptAPIFromPoW          bool                  `json:"exempt_api_from_pow"`
+	ExemptStaticAssets        bool                  `json:"exempt_static_assets"`
+	ExemptWellKnown           bool                  `json:"exempt_well_known"`
+	ExemptMachineMetadata     bool                  `json:"exempt_machine_metadata"`
+	ExemptNonGETFromPoW       bool                  `json:"exempt_non_get_from_pow"`
+	ExemptAcceptHeaders       []string              `json:"exempt_accept_headers"`
+	ExemptAcceptFromRateLimit bool                  `json:"exempt_accept_from_rate_limit"`
+	ProfileIDs                []string              `json:"profile_ids"`
+	UnderAttack               bool                  `json:"under_attack"`
+	UnderAttackPoWBonus       int32                 `json:"under_attack_pow_bonus,omitempty"`
+	UnderAttackRPSFactor      float64               `json:"under_attack_rps_factor,omitempty"`
+	TorExitPolicy             string                `json:"tor_exit_policy,omitempty"`
+	TorRFPTolerance           bool                  `json:"tor_rfp_tolerance,omitempty"`
+	TorPoWDifficulty          int32                 `json:"tor_pow_difficulty,omitempty"`
+	TorRateLimitRPM           int32                 `json:"tor_rate_limit_rpm,omitempty"`
+	Auth                      *ShieldAuthDTO        `json:"auth,omitempty"`
+	RateLimit                 *ShieldRateLimitDTO   `json:"rate_limit,omitempty"`
+	PoW                       *ShieldPoWDTO         `json:"pow,omitempty"`
+	PrivacyPass               *ShieldPrivacyPassDTO `json:"privacy_pass,omitempty"`
+	Behavioural               *ShieldBehaviouralDTO `json:"behavioural,omitempty"`
+	FormGate                  *ShieldFormGateDTO    `json:"form_gate,omitempty"`
 }
 
 type ShieldConfigUpdateRequest struct {
-	Enabled               bool                  `json:"enabled"`
-	Mode                  string                `json:"mode"`
-	ChallengeMode         string                `json:"challenge_mode,omitempty"`
-	Theme                 *ShieldThemeUpdateDTO `json:"theme,omitempty"`
-	DropAIScrapers        bool                  `json:"drop_ai_scrapers"`
-	ExtraDropUserAgents   []string              `json:"extra_drop_user_agents"`
-	AllowPathPrefixes     []string              `json:"allow_path_prefixes"`
-	AllowUserAgents       []string              `json:"allow_user_agents"`
-	ExemptAPIFromPoW      bool                  `json:"exempt_api_from_pow"`
-	ExemptStaticAssets    bool                  `json:"exempt_static_assets"`
-	ExemptWellKnown       bool                  `json:"exempt_well_known"`
-	ExemptMachineMetadata bool                  `json:"exempt_machine_metadata"`
-	ExemptNonGETFromPoW   bool                  `json:"exempt_non_get_from_pow"`
-	ExemptAcceptHeaders   []string              `json:"exempt_accept_headers"`
-	UnderAttack           bool                  `json:"under_attack"`
-	UnderAttackPoWBonus   int32                 `json:"under_attack_pow_bonus,omitempty"`
-	UnderAttackRPSFactor  float64               `json:"under_attack_rps_factor,omitempty"`
-	TorExitPolicy         string                `json:"tor_exit_policy,omitempty"`
-	TorRFPTolerance       bool                  `json:"tor_rfp_tolerance,omitempty"`
-	TorPoWDifficulty      int32                 `json:"tor_pow_difficulty,omitempty"`
-	TorRateLimitRPM       int32                 `json:"tor_rate_limit_rpm,omitempty"`
-	Auth                  *ShieldAuthDTO        `json:"auth,omitempty"`
-	RateLimit             *ShieldRateLimitDTO   `json:"rate_limit,omitempty"`
-	PoW                   *ShieldPoWDTO         `json:"pow,omitempty"`
-	PrivacyPass           *ShieldPrivacyPassDTO `json:"privacy_pass,omitempty"`
-	Behavioural           *ShieldBehaviouralDTO `json:"behavioural,omitempty"`
-	FormGate              *ShieldFormGateDTO    `json:"form_gate,omitempty"`
+	Enabled                   bool                  `json:"enabled"`
+	Mode                      string                `json:"mode"`
+	ChallengeMode             string                `json:"challenge_mode,omitempty"`
+	Theme                     *ShieldThemeUpdateDTO `json:"theme,omitempty"`
+	DropAIScrapers            bool                  `json:"drop_ai_scrapers"`
+	ExtraDropUserAgents       []string              `json:"extra_drop_user_agents"`
+	AllowPathPrefixes         []string              `json:"allow_path_prefixes"`
+	AllowPathRegexes          []string              `json:"allow_path_regexes"`
+	AllowCIDRs                []string              `json:"allow_cidrs"`
+	AllowUserAgents           []string              `json:"allow_user_agents"`
+	ExemptAPIFromPoW          bool                  `json:"exempt_api_from_pow"`
+	ExemptStaticAssets        bool                  `json:"exempt_static_assets"`
+	ExemptWellKnown           bool                  `json:"exempt_well_known"`
+	ExemptMachineMetadata     bool                  `json:"exempt_machine_metadata"`
+	ExemptNonGETFromPoW       bool                  `json:"exempt_non_get_from_pow"`
+	ExemptAcceptHeaders       []string              `json:"exempt_accept_headers"`
+	ExemptAcceptFromRateLimit bool                  `json:"exempt_accept_from_rate_limit"`
+	ProfileIDs                []string              `json:"profile_ids"`
+	UnderAttack               bool                  `json:"under_attack"`
+	UnderAttackPoWBonus       int32                 `json:"under_attack_pow_bonus,omitempty"`
+	UnderAttackRPSFactor      float64               `json:"under_attack_rps_factor,omitempty"`
+	TorExitPolicy             string                `json:"tor_exit_policy,omitempty"`
+	TorRFPTolerance           bool                  `json:"tor_rfp_tolerance,omitempty"`
+	TorPoWDifficulty          int32                 `json:"tor_pow_difficulty,omitempty"`
+	TorRateLimitRPM           int32                 `json:"tor_rate_limit_rpm,omitempty"`
+	Auth                      *ShieldAuthDTO        `json:"auth,omitempty"`
+	RateLimit                 *ShieldRateLimitDTO   `json:"rate_limit,omitempty"`
+	PoW                       *ShieldPoWDTO         `json:"pow,omitempty"`
+	PrivacyPass               *ShieldPrivacyPassDTO `json:"privacy_pass,omitempty"`
+	Behavioural               *ShieldBehaviouralDTO `json:"behavioural,omitempty"`
+	FormGate                  *ShieldFormGateDTO    `json:"form_gate,omitempty"`
 }
 
 type ShieldUnderAttackRequest struct {
@@ -279,26 +328,30 @@ func shieldConfigToResponse(sc *pb.ShieldConfig) ShieldConfigResponse {
 		mode = "enforce"
 	}
 	resp := ShieldConfigResponse{
-		Enabled:               sc.GetEnabled(),
-		Mode:                  mode,
-		ChallengeMode:         sc.GetChallengeMode(),
-		DropAIScrapers:        sc.GetDropAiScrapers(),
-		ExtraDropUserAgents:   nonNilStrings(sc.GetExtraDropUserAgents()),
-		AllowPathPrefixes:     nonNilStrings(sc.GetAllowPathPrefixes()),
-		AllowUserAgents:       nonNilStrings(sc.GetAllowUserAgents()),
-		ExemptAPIFromPoW:      sc.GetExemptApiFromPow(),
-		ExemptStaticAssets:    sc.GetExemptStaticAssets(),
-		ExemptWellKnown:       sc.GetExemptWellKnown(),
-		ExemptMachineMetadata: sc.GetExemptMachineMetadata(),
-		ExemptNonGETFromPoW:   sc.GetExemptNonGetFromPow(),
-		ExemptAcceptHeaders:   nonNilStrings(sc.GetExemptAcceptHeaders()),
-		UnderAttack:           sc.GetUnderAttack(),
-		UnderAttackPoWBonus:   sc.GetUnderAttackPowBonus(),
-		UnderAttackRPSFactor:  sc.GetUnderAttackRpsFactor(),
-		TorExitPolicy:         sc.GetTorExitPolicy(),
-		TorRFPTolerance:       sc.GetTorRfpTolerance(),
-		TorPoWDifficulty:      sc.GetTorPowDifficulty(),
-		TorRateLimitRPM:       sc.GetTorRateLimitRpm(),
+		Enabled:                   sc.GetEnabled(),
+		Mode:                      mode,
+		ChallengeMode:             sc.GetChallengeMode(),
+		DropAIScrapers:            sc.GetDropAiScrapers(),
+		ExtraDropUserAgents:       nonNilStrings(sc.GetExtraDropUserAgents()),
+		AllowPathPrefixes:         nonNilStrings(sc.GetAllowPathPrefixes()),
+		AllowPathRegexes:          nonNilStrings(sc.GetAllowPathRegexes()),
+		AllowCIDRs:                nonNilStrings(sc.GetAllowCidrs()),
+		AllowUserAgents:           nonNilStrings(sc.GetAllowUserAgents()),
+		ExemptAPIFromPoW:          sc.GetExemptApiFromPow(),
+		ExemptStaticAssets:        sc.GetExemptStaticAssets(),
+		ExemptWellKnown:           sc.GetExemptWellKnown(),
+		ExemptMachineMetadata:     sc.GetExemptMachineMetadata(),
+		ExemptNonGETFromPoW:       sc.GetExemptNonGetFromPow(),
+		ExemptAcceptHeaders:       nonNilStrings(sc.GetExemptAcceptHeaders()),
+		ExemptAcceptFromRateLimit: sc.GetExemptAcceptFromRateLimit(),
+		ProfileIDs:                nonNilStrings(sc.GetProfileIds()),
+		UnderAttack:               sc.GetUnderAttack(),
+		UnderAttackPoWBonus:       sc.GetUnderAttackPowBonus(),
+		UnderAttackRPSFactor:      sc.GetUnderAttackRpsFactor(),
+		TorExitPolicy:             sc.GetTorExitPolicy(),
+		TorRFPTolerance:           sc.GetTorRfpTolerance(),
+		TorPoWDifficulty:          sc.GetTorPowDifficulty(),
+		TorRateLimitRPM:           sc.GetTorRateLimitRpm(),
 	}
 
 	if t := sc.GetTheme(); t != nil {
@@ -363,32 +416,22 @@ func shieldConfigToResponse(sc *pb.ShieldConfig) ShieldConfigResponse {
 	}
 
 	if rl := sc.GetRateLimit(); rl != nil {
-		rld := &ShieldRateLimitDTO{
-			Enabled:           rl.GetEnabled(),
-			GlobalRPS:         rl.GetGlobalRps(),
-			GlobalBurst:       rl.GetGlobalBurst(),
-			PerIPRPS:          rl.GetPerIpRps(),
-			PerIPBurst:        rl.GetPerIpBurst(),
-			RetryAfterSeconds: rl.GetRetryAfterSeconds(),
-			Scope:             rl.GetScope(),
-			KeyBy:             rl.GetKeyBy(),
-			StrictFactor:      rl.GetStrictFactor(),
-			Tiers:             make([]RateLimitTierDTO, 0, len(rl.GetTiers())),
+		resp.RateLimit = &ShieldRateLimitDTO{
+			Enabled:               rl.GetEnabled(),
+			GlobalRPS:             rl.GetGlobalRps(),
+			GlobalBurst:           rl.GetGlobalBurst(),
+			PerIPRPS:              rl.GetPerIpRps(),
+			PerIPBurst:            rl.GetPerIpBurst(),
+			RetryAfterSeconds:     rl.GetRetryAfterSeconds(),
+			Scope:                 rl.GetScope(),
+			KeyBy:                 rl.GetKeyBy(),
+			StrictFactor:          rl.GetStrictFactor(),
+			UnverifiedGlobalRPS:   rl.GetUnverifiedGlobalRps(),
+			UnverifiedGlobalBurst: rl.GetUnverifiedGlobalBurst(),
+			UnverifiedPerIPRPS:    rl.GetUnverifiedPerIpRps(),
+			UnverifiedPerIPBurst:  rl.GetUnverifiedPerIpBurst(),
+			Tiers:                 rateLimitTiersToDTO(rl.GetTiers()),
 		}
-		for _, t := range rl.GetTiers() {
-			rld.Tiers = append(rld.Tiers, RateLimitTierDTO{
-				Name:        t.GetName(),
-				PathRegex:   t.GetPathRegex(),
-				QueryRegex:  t.GetQueryRegex(),
-				GlobalRPS:   t.GetGlobalRps(),
-				GlobalBurst: t.GetGlobalBurst(),
-				PerIPRPS:    t.GetPerIpRps(),
-				PerIPBurst:  t.GetPerIpBurst(),
-				Scope:       t.GetScope(),
-				KeyBy:       t.GetKeyBy(),
-			})
-		}
-		resp.RateLimit = rld
 	}
 
 	if p := sc.GetPow(); p != nil {
@@ -441,7 +484,7 @@ func shieldConfigToResponse(sc *pb.ShieldConfig) ShieldConfigResponse {
 	return resp
 }
 
-func shieldConfigFromRequest(req *ShieldConfigUpdateRequest, existing *pb.ShieldConfig) (*pb.ShieldConfig, error) {
+func shieldConfigFromRequest(store *config.Store, req *ShieldConfigUpdateRequest, existing *pb.ShieldConfig) (*pb.ShieldConfig, error) {
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode == "" {
 		mode = "enforce"
@@ -451,6 +494,18 @@ func shieldConfigFromRequest(req *ShieldConfigUpdateRequest, existing *pb.Shield
 	}
 
 	if err := validatePathPrefixList("allow_path_prefixes", req.AllowPathPrefixes); err != nil {
+		return nil, err
+	}
+	allowCIDRs, err := validateAllowCIDRs(req.AllowCIDRs)
+	if err != nil {
+		return nil, err
+	}
+	allowPathRegexes, err := validateAllowPathRegexes(req.AllowPathRegexes)
+	if err != nil {
+		return nil, err
+	}
+	profileIDs, err := validateShieldProfileIDs(store, req.ProfileIDs)
+	if err != nil {
 		return nil, err
 	}
 
@@ -480,26 +535,30 @@ func shieldConfigFromRequest(req *ShieldConfigUpdateRequest, existing *pb.Shield
 	}
 
 	pbCfg := &pb.ShieldConfig{
-		Enabled:               req.Enabled,
-		Mode:                  mode,
-		ChallengeMode:         challengeMode,
-		DropAiScrapers:        req.DropAIScrapers,
-		ExtraDropUserAgents:   trimStrings(req.ExtraDropUserAgents),
-		AllowPathPrefixes:     trimStrings(req.AllowPathPrefixes),
-		AllowUserAgents:       trimStrings(req.AllowUserAgents),
-		ExemptApiFromPow:      req.ExemptAPIFromPoW,
-		ExemptStaticAssets:    req.ExemptStaticAssets,
-		ExemptWellKnown:       req.ExemptWellKnown,
-		ExemptMachineMetadata: req.ExemptMachineMetadata,
-		ExemptNonGetFromPow:   req.ExemptNonGETFromPoW,
-		ExemptAcceptHeaders:   trimStrings(req.ExemptAcceptHeaders),
-		UnderAttack:           req.UnderAttack,
-		UnderAttackPowBonus:   req.UnderAttackPoWBonus,
-		UnderAttackRpsFactor:  req.UnderAttackRPSFactor,
-		TorExitPolicy:         torPolicy,
-		TorRfpTolerance:       req.TorRFPTolerance,
-		TorPowDifficulty:      req.TorPoWDifficulty,
-		TorRateLimitRpm:       req.TorRateLimitRPM,
+		Enabled:                   req.Enabled,
+		Mode:                      mode,
+		ChallengeMode:             challengeMode,
+		DropAiScrapers:            req.DropAIScrapers,
+		ExtraDropUserAgents:       trimStrings(req.ExtraDropUserAgents),
+		AllowPathPrefixes:         trimStrings(req.AllowPathPrefixes),
+		AllowPathRegexes:          allowPathRegexes,
+		AllowCidrs:                allowCIDRs,
+		AllowUserAgents:           trimStrings(req.AllowUserAgents),
+		ExemptApiFromPow:          req.ExemptAPIFromPoW,
+		ExemptStaticAssets:        req.ExemptStaticAssets,
+		ExemptWellKnown:           req.ExemptWellKnown,
+		ExemptMachineMetadata:     req.ExemptMachineMetadata,
+		ExemptNonGetFromPow:       req.ExemptNonGETFromPoW,
+		ExemptAcceptHeaders:       trimStrings(req.ExemptAcceptHeaders),
+		ExemptAcceptFromRateLimit: req.ExemptAcceptFromRateLimit,
+		ProfileIds:                profileIDs,
+		UnderAttack:               req.UnderAttack,
+		UnderAttackPowBonus:       req.UnderAttackPoWBonus,
+		UnderAttackRpsFactor:      req.UnderAttackRPSFactor,
+		TorExitPolicy:             torPolicy,
+		TorRfpTolerance:           req.TorRFPTolerance,
+		TorPowDifficulty:          req.TorPoWDifficulty,
+		TorRateLimitRpm:           req.TorRateLimitRPM,
 	}
 
 	if req.Theme != nil {
@@ -745,9 +804,252 @@ func validateRateLimitKeyBy(keyBy string) (string, error) {
 	}
 }
 
+func validateAllowCIDRs(cidrs []string) ([]string, error) {
+	out := make([]string, 0, len(cidrs))
+	for _, raw := range cidrs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if len(out) >= maxShieldAllowCIDRs {
+			return nil, fmt.Errorf("allow_cidrs cannot exceed %d entries", maxShieldAllowCIDRs)
+		}
+		if p, err := netip.ParsePrefix(s); err == nil {
+			if p.Bits() == 0 {
+				return nil, fmt.Errorf("invalid allow_cidrs entry %q: wildcard /0 prefix is not allowed", s)
+			}
+		} else if _, addrErr := netip.ParseAddr(s); addrErr != nil {
+			return nil, fmt.Errorf("invalid allow_cidrs entry %q: must be a valid IP or CIDR", s)
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+func validateAllowPathRegexes(regexes []string) ([]string, error) {
+	out := make([]string, 0, len(regexes))
+	for _, raw := range regexes {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if len(out) >= maxShieldAllowPathRegexes {
+			return nil, fmt.Errorf("allow_path_regexes cannot exceed %d entries", maxShieldAllowPathRegexes)
+		}
+		if len(s) > maxShieldRegexLength {
+			return nil, fmt.Errorf("allow_path_regexes entry exceeds %d characters", maxShieldRegexLength)
+		}
+		if _, err := regexp.Compile(s); err != nil {
+			return nil, fmt.Errorf("invalid allow_path_regexes entry %q: %w", s, err)
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+func validateShieldProfileIDs(store *config.Store, ids []string) ([]string, error) {
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		if len(out) >= maxShieldProfileIDs {
+			return nil, fmt.Errorf("profile_ids cannot exceed %d entries", maxShieldProfileIDs)
+		}
+		if store != nil {
+			if _, ok := store.GetShieldProfile(id); !ok {
+				return nil, fmt.Errorf("shield profile %q not found", id)
+			}
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func normalizeTierASN(raw string) (string, error) {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "AS")
+	if s == "" {
+		return "", fmt.Errorf("invalid asn %q: expected AS<digits>", raw)
+	}
+	for _, ch := range s {
+		if ch < '0' || ch > '9' {
+			return "", fmt.Errorf("invalid asn %q: expected AS<digits>", raw)
+		}
+	}
+	n, err := strconv.ParseUint(s, 10, 32)
+	if err != nil || n == 0 {
+		return "", fmt.Errorf("invalid asn %q: expected AS<digits>", raw)
+	}
+	return fmt.Sprintf("AS%d", n), nil
+}
+
+func rateLimitTiersToDTO(tiers []*pb.RateLimitTier) []RateLimitTierDTO {
+	out := make([]RateLimitTierDTO, 0, len(tiers))
+	for _, t := range tiers {
+		if t == nil {
+			continue
+		}
+		out = append(out, RateLimitTierDTO{
+			Name:           t.GetName(),
+			PathRegex:      t.GetPathRegex(),
+			QueryRegex:     t.GetQueryRegex(),
+			GlobalRPS:      t.GetGlobalRps(),
+			GlobalBurst:    t.GetGlobalBurst(),
+			PerIPRPS:       t.GetPerIpRps(),
+			PerIPBurst:     t.GetPerIpBurst(),
+			Scope:          t.GetScope(),
+			KeyBy:          t.GetKeyBy(),
+			UAClasses:      append([]string(nil), t.GetUaClasses()...),
+			PoWVerified:    t.GetPowVerified(),
+			UserAgentRegex: t.GetUserAgentRegex(),
+			ASNs:           append([]string(nil), t.GetAsns()...),
+			ExemptReasons:  append([]string(nil), t.GetExemptReasons()...),
+			Isolated:       t.GetIsolated(),
+			Bypass:         t.GetBypass(),
+		})
+	}
+	return out
+}
+
+func buildRateLimitTiersProto(in []RateLimitTierDTO) ([]*pb.RateLimitTier, error) {
+	if len(in) > maxShieldRateLimitTiers {
+		return nil, fmt.Errorf("rate_limit tiers cannot exceed %d entries", maxShieldRateLimitTiers)
+	}
+	tiers := make([]*pb.RateLimitTier, 0, len(in))
+	for i, t := range in {
+		if len(t.PathRegex) > maxShieldRegexLength {
+			return nil, fmt.Errorf("rate_limit tier %d: path_regex exceeds %d characters", i, maxShieldRegexLength)
+		}
+		if len(t.QueryRegex) > maxShieldRegexLength {
+			return nil, fmt.Errorf("rate_limit tier %d: query_regex exceeds %d characters", i, maxShieldRegexLength)
+		}
+		if len(t.UserAgentRegex) > maxShieldRegexLength {
+			return nil, fmt.Errorf("rate_limit tier %d: user_agent_regex exceeds %d characters", i, maxShieldRegexLength)
+		}
+		if t.PathRegex != "" {
+			if _, err := regexp.Compile(t.PathRegex); err != nil {
+				return nil, fmt.Errorf("rate_limit tier %d: invalid path_regex: %w", i, err)
+			}
+		}
+		if t.QueryRegex != "" {
+			if _, err := regexp.Compile(t.QueryRegex); err != nil {
+				return nil, fmt.Errorf("rate_limit tier %d: invalid query_regex: %w", i, err)
+			}
+		}
+		if t.UserAgentRegex != "" {
+			if _, err := regexp.Compile(t.UserAgentRegex); err != nil {
+				return nil, fmt.Errorf("rate_limit tier %d: invalid user_agent_regex: %w", i, err)
+			}
+		}
+
+		uaSeen := make(map[string]bool, len(t.UAClasses))
+		var uaClasses []string
+		for _, raw := range t.UAClasses {
+			c := strings.ToLower(strings.TrimSpace(raw))
+			if c == "" || uaSeen[c] {
+				continue
+			}
+			if !validShieldUAClasses[c] {
+				return nil, fmt.Errorf("rate_limit tier %d: invalid ua_class %q", i, raw)
+			}
+			uaSeen[c] = true
+			uaClasses = append(uaClasses, c)
+		}
+
+		powVerified := strings.ToLower(strings.TrimSpace(t.PoWVerified))
+		switch powVerified {
+		case "", "verified", "unverified":
+		default:
+			return nil, fmt.Errorf("rate_limit tier %d: invalid pow_verified %q (must be \"\", \"verified\", or \"unverified\")", i, t.PoWVerified)
+		}
+
+		asnSeen := make(map[string]bool, len(t.ASNs))
+		var asns []string
+		for _, raw := range t.ASNs {
+			if strings.TrimSpace(raw) == "" {
+				continue
+			}
+			norm, err := normalizeTierASN(raw)
+			if err != nil {
+				return nil, fmt.Errorf("rate_limit tier %d: %w", i, err)
+			}
+			if !asnSeen[norm] {
+				asnSeen[norm] = true
+				asns = append(asns, norm)
+			}
+		}
+
+		exSeen := make(map[string]bool, len(t.ExemptReasons))
+		var exemptReasons []string
+		for _, raw := range t.ExemptReasons {
+			reason := strings.ToLower(strings.TrimSpace(raw))
+			if reason == "" || exSeen[reason] {
+				continue
+			}
+			if !validShieldExemptReasons[reason] {
+				return nil, fmt.Errorf("rate_limit tier %d: invalid exempt_reason %q", i, raw)
+			}
+			exSeen[reason] = true
+			exemptReasons = append(exemptReasons, reason)
+		}
+
+		hasMatcher := t.PathRegex != "" ||
+			t.QueryRegex != "" ||
+			t.UserAgentRegex != "" ||
+			len(uaClasses) > 0 ||
+			powVerified != "" ||
+			len(asns) > 0 ||
+			len(exemptReasons) > 0
+		if !hasMatcher {
+			return nil, fmt.Errorf("rate_limit tier %d: at least one matcher is required", i)
+		}
+
+		if t.GlobalRPS < 0 || t.PerIPRPS < 0 || t.GlobalBurst < 0 || t.PerIPBurst < 0 {
+			return nil, fmt.Errorf("rate_limit tier %d: rates and bursts must be non-negative", i)
+		}
+		if t.Isolated && !t.Bypass && t.GlobalRPS <= 0 && t.PerIPRPS <= 0 {
+			return nil, fmt.Errorf("rate_limit tier %d: isolated tier requires global_rps or per_ip_rps > 0", i)
+		}
+		tScope, err := validateRateLimitScope(t.Scope)
+		if err != nil {
+			return nil, fmt.Errorf("rate_limit tier %d: %w", i, err)
+		}
+		tKeyBy, err := validateRateLimitKeyBy(t.KeyBy)
+		if err != nil {
+			return nil, fmt.Errorf("rate_limit tier %d: %w", i, err)
+		}
+		tiers = append(tiers, &pb.RateLimitTier{
+			Name:           strings.TrimSpace(t.Name),
+			PathRegex:      t.PathRegex,
+			QueryRegex:     t.QueryRegex,
+			GlobalRps:      t.GlobalRPS,
+			GlobalBurst:    t.GlobalBurst,
+			PerIpRps:       t.PerIPRPS,
+			PerIpBurst:     t.PerIPBurst,
+			Scope:          tScope,
+			KeyBy:          tKeyBy,
+			UaClasses:      uaClasses,
+			PowVerified:    powVerified,
+			UserAgentRegex: t.UserAgentRegex,
+			Asns:           asns,
+			ExemptReasons:  exemptReasons,
+			Isolated:       t.Isolated,
+			Bypass:         t.Bypass,
+		})
+	}
+	return tiers, nil
+}
+
 func buildShieldRateLimitProto(in *ShieldRateLimitDTO) (*pb.ShieldRateLimitConfig, error) {
 	if in.GlobalRPS < 0 || in.PerIPRPS < 0 || in.GlobalBurst < 0 || in.PerIPBurst < 0 || in.RetryAfterSeconds < 0 {
 		return nil, errors.New("rate_limit values must be non-negative")
+	}
+	if in.UnverifiedGlobalRPS < 0 || in.UnverifiedPerIPRPS < 0 || in.UnverifiedGlobalBurst < 0 || in.UnverifiedPerIPBurst < 0 {
+		return nil, errors.New("rate_limit unverified values must be non-negative")
 	}
 	if in.StrictFactor < 0 || in.StrictFactor > 1 {
 		return nil, errors.New("rate_limit strict_factor must be between 0 and 1")
@@ -761,62 +1063,26 @@ func buildShieldRateLimitProto(in *ShieldRateLimitDTO) (*pb.ShieldRateLimitConfi
 		return nil, err
 	}
 
-	if len(in.Tiers) > maxShieldRateLimitTiers {
-		return nil, fmt.Errorf("rate_limit tiers cannot exceed %d entries", maxShieldRateLimitTiers)
-	}
-	tiers := make([]*pb.RateLimitTier, 0, len(in.Tiers))
-	for i, t := range in.Tiers {
-		if len(t.PathRegex) > maxShieldRegexLength {
-			return nil, fmt.Errorf("rate_limit tier %d: path_regex exceeds %d characters", i, maxShieldRegexLength)
-		}
-		if len(t.QueryRegex) > maxShieldRegexLength {
-			return nil, fmt.Errorf("rate_limit tier %d: query_regex exceeds %d characters", i, maxShieldRegexLength)
-		}
-		if t.PathRegex != "" {
-			if _, err := regexp.Compile(t.PathRegex); err != nil {
-				return nil, fmt.Errorf("rate_limit tier %d: invalid path_regex: %w", i, err)
-			}
-		}
-		if t.QueryRegex != "" {
-			if _, err := regexp.Compile(t.QueryRegex); err != nil {
-				return nil, fmt.Errorf("rate_limit tier %d: invalid query_regex: %w", i, err)
-			}
-		}
-		if t.GlobalRPS < 0 || t.PerIPRPS < 0 || t.GlobalBurst < 0 || t.PerIPBurst < 0 {
-			return nil, fmt.Errorf("rate_limit tier %d: rates and bursts must be non-negative", i)
-		}
-		tScope, err := validateRateLimitScope(t.Scope)
-		if err != nil {
-			return nil, fmt.Errorf("rate_limit tier %d: %w", i, err)
-		}
-		tKeyBy, err := validateRateLimitKeyBy(t.KeyBy)
-		if err != nil {
-			return nil, fmt.Errorf("rate_limit tier %d: %w", i, err)
-		}
-		tiers = append(tiers, &pb.RateLimitTier{
-			Name:        strings.TrimSpace(t.Name),
-			PathRegex:   t.PathRegex,
-			QueryRegex:  t.QueryRegex,
-			GlobalRps:   t.GlobalRPS,
-			GlobalBurst: t.GlobalBurst,
-			PerIpRps:    t.PerIPRPS,
-			PerIpBurst:  t.PerIPBurst,
-			Scope:       tScope,
-			KeyBy:       tKeyBy,
-		})
+	tiers, err := buildRateLimitTiersProto(in.Tiers)
+	if err != nil {
+		return nil, err
 	}
 
 	return &pb.ShieldRateLimitConfig{
-		Enabled:           in.Enabled,
-		GlobalRps:         in.GlobalRPS,
-		GlobalBurst:       in.GlobalBurst,
-		PerIpRps:          in.PerIPRPS,
-		PerIpBurst:        in.PerIPBurst,
-		Tiers:             tiers,
-		RetryAfterSeconds: in.RetryAfterSeconds,
-		Scope:             scope,
-		KeyBy:             keyBy,
-		StrictFactor:      in.StrictFactor,
+		Enabled:               in.Enabled,
+		GlobalRps:             in.GlobalRPS,
+		GlobalBurst:           in.GlobalBurst,
+		PerIpRps:              in.PerIPRPS,
+		PerIpBurst:            in.PerIPBurst,
+		Tiers:                 tiers,
+		RetryAfterSeconds:     in.RetryAfterSeconds,
+		Scope:                 scope,
+		KeyBy:                 keyBy,
+		StrictFactor:          in.StrictFactor,
+		UnverifiedGlobalRps:   in.UnverifiedGlobalRPS,
+		UnverifiedGlobalBurst: in.UnverifiedGlobalBurst,
+		UnverifiedPerIpRps:    in.UnverifiedPerIPRPS,
+		UnverifiedPerIpBurst:  in.UnverifiedPerIPBurst,
 	}, nil
 }
 
@@ -968,7 +1234,7 @@ func (h *Handler) handleUpdateShieldConfig(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	shieldPB, err := shieldConfigFromRequest(&req, d.Shield)
+	shieldPB, err := shieldConfigFromRequest(h.store, &req, d.Shield)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

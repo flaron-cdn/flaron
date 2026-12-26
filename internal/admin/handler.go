@@ -544,6 +544,11 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/domains/{domain}/shield/preview", h.requireAuth(h.requireManage(h.handlePreviewShield)))
 	mux.HandleFunc("POST /api/v1/domains/{domain}/shield/under-attack", h.requireAuth(h.requireManage(h.handleToggleShieldUnderAttack)))
 	mux.HandleFunc("POST /api/v1/domains/{domain}/shield/rotate-gate-secret", h.requireAuth(h.requireManage(h.handleRotateShieldGateSecret)))
+	mux.HandleFunc("GET /api/v1/shield/profiles", h.requireAuth(h.handleListShieldProfiles))
+	mux.HandleFunc("POST /api/v1/shield/profiles", h.requireAuth(h.requireManage(h.handleCreateShieldProfile)))
+	mux.HandleFunc("GET /api/v1/shield/profiles/{id}", h.requireAuth(h.handleGetShieldProfile))
+	mux.HandleFunc("PUT /api/v1/shield/profiles/{id}", h.requireAuth(h.requireManage(h.handleUpdateShieldProfile)))
+	mux.HandleFunc("DELETE /api/v1/shield/profiles/{id}", h.requireAuth(h.requireManage(h.handleDeleteShieldProfile)))
 	mux.HandleFunc("GET /api/v1/shield/privacypass", h.requireAuth(h.requireAdmin(h.handleGetShieldPrivacyPassIssuer)))
 	mux.HandleFunc("POST /api/v1/shield/privacypass/rotate", h.requireAuth(h.requireAdmin(h.handleRotateShieldPrivacyPassIssuer)))
 

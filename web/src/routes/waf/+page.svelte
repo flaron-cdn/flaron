@@ -57,6 +57,7 @@
 
 	const SECURITY_TABS: SectionTabItem[] = [
 		{ id: 'security', label: 'Threats & Bot Defense', href: '/security' },
+		{ id: 'profiles', label: 'Shield Profiles', href: '/security/profiles' },
 		{ id: 'waf', label: 'Global Firewall (WAF)', href: '/waf' },
 		{ id: 'tor', label: 'Tor & Onion Services', href: '/tor' }
 	];

@@ -16,7 +16,8 @@
 		RefreshCw,
 		ExternalLink,
 		SlidersHorizontal,
-		Image
+		Image,
+		ChevronRight
 	} from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { toastStore } from '$lib/toast.svelte';
@@ -28,7 +29,9 @@
 		CollapsibleSection,
 		DirtyGuard,
 		DurationInput,
+		FilterableMultiSelect,
 		FilterableSelect,
+		RateLimitTierCard,
 		ToggleSwitch,
 		type SelectOption
 	} from '$lib/components';
@@ -39,6 +42,7 @@
 		ShieldChallengeMode,
 		ShieldConfig,
 		ShieldFormGateMode,
+		ShieldProfile,
 		ShieldThemeConfig,
 		TorExitPolicy
 	} from '$lib/types';
@@ -77,7 +81,9 @@
 	let togglingUnderAttack = $state(false);
 	let dropAiScrapers = $state(true);
 	let extraDropUAs = $state('');
+	let allowCidrs = $state('');
 	let allowPathPrefixes = $state('');
+	let allowPathRegexes = $state('');
 	let allowUserAgents = $state('');
 	let exemptApiFromPow = $state(true);
 	let exemptStaticAssets = $state(true);
@@ -85,6 +91,9 @@
 	let exemptMachineMetadata = $state(true);
 	let exemptNonGetFromPow = $state(true);
 	let exemptAcceptHeaders = $state('');
+	let exemptAcceptFromRateLimit = $state(false);
+	let availableProfiles = $state<ShieldProfile[]>([]);
+	let profileIds = $state<string[]>([]);
 
 	// Rate Limit
 	let rlEnabled = $state(false);
@@ -95,6 +104,11 @@
 	let rlGlobalBurst = $state(50);
 	let rlPerIpRps = $state(5);
 	let rlPerIpBurst = $state(15);
+	let rlUnverifiedGlobalRps = $state(0);
+	let rlUnverifiedGlobalBurst = $state(0);
+	let rlUnverifiedPerIpRps = $state(0);
+	let rlUnverifiedPerIpBurst = $state(0);
+	let unverifiedPoolOpen = $state(false);
 	let rlRetryAfter = $state(15);
 	let rlTiers = $state<RateLimitTier[]>([]);
 
@@ -393,6 +407,61 @@
 		};
 	}
 
+	function splitLinesOnly(raw: string): string[] {
+		return raw
+			.split('\n')
+			.map((s) => s.trim())
+			.filter((s) => s.length > 0);
+	}
+
+	function normalizeSortedList(items: string[] | undefined): string[] {
+		return Array.from(
+			new Set((items ?? []).map((s) => s.trim()).filter((s) => s.length > 0))
+		).sort();
+	}
+
+	function normalizeProfileIds(ids: string[] | undefined): string[] {
+		return normalizeSortedList(ids);
+	}
+
+	function normalizeAsns(items: string[] | undefined): string[] {
+		return Array.from(
+			new Set(
+				(items ?? [])
+					.map((raw) => {
+						const t = raw.trim().toUpperCase();
+						if (!t) return '';
+						const digits = t.startsWith('AS') ? t.slice(2) : t;
+						return /^\d+$/.test(digits) ? `AS${digits}` : t;
+					})
+					.filter((s) => s.length > 0)
+			)
+		).sort();
+	}
+
+	function normalizeTier(t: RateLimitTier, fallbackScope: string, fallbackKeyBy: string): RateLimitTier {
+		const bypass = Boolean(t.bypass);
+		const pv = t.pow_verified === 'verified' || t.pow_verified === 'unverified' ? t.pow_verified : '';
+		return {
+			name: (t.name ?? '').trim(),
+			path_regex: (t.path_regex ?? '').trim(),
+			query_regex: (t.query_regex ?? '').trim(),
+			scope: t.scope || fallbackScope,
+			key_by: t.key_by || fallbackKeyBy,
+			global_rps: Number(t.global_rps) || 0,
+			global_burst: Number(t.global_burst) || 0,
+			per_ip_rps: Number(t.per_ip_rps) || 0,
+			per_ip_burst: Number(t.per_ip_burst) || 0,
+			ua_classes: normalizeSortedList(t.ua_classes),
+			pow_verified: pv,
+			user_agent_regex: (t.user_agent_regex ?? '').trim(),
+			asns: normalizeAsns(t.asns),
+			exempt_reasons: normalizeSortedList(t.exempt_reasons),
+			isolated: Boolean(t.isolated && !bypass),
+			bypass
+		};
+	}
+
 	function buildConfigPayload(): ShieldConfig {
 		return {
 			enabled,
@@ -403,7 +472,9 @@
 			under_attack_rps_factor: Number(underAttackRpsFactor) || 0.25,
 			drop_ai_scrapers: dropAiScrapers,
 			extra_drop_user_agents: splitLinesOrCommas(extraDropUAs),
+			allow_cidrs: splitLinesOrCommas(allowCidrs),
 			allow_path_prefixes: splitLinesOrCommas(allowPathPrefixes),
+			allow_path_regexes: splitLinesOnly(allowPathRegexes),
 			allow_user_agents: splitLinesOrCommas(allowUserAgents),
 			exempt_api_from_pow: exemptApiFromPow,
 			exempt_static_assets: exemptStaticAssets,
@@ -411,6 +482,8 @@
 			exempt_machine_metadata: exemptMachineMetadata,
 			exempt_non_get_from_pow: exemptNonGetFromPow,
 			exempt_accept_headers: splitLinesOrCommas(exemptAcceptHeaders),
+			exempt_accept_from_rate_limit: exemptAcceptFromRateLimit,
+			profile_ids: normalizeProfileIds(profileIds),
 			tor_exit_policy: torExitPolicy,
 			tor_rfp_tolerance: torRfpTolerance,
 			tor_pow_difficulty: Math.min(32, Math.max(0, Number(torPowDifficulty) || 0)),
@@ -424,18 +497,12 @@
 				global_burst: Number(rlGlobalBurst) || 0,
 				per_ip_rps: Number(rlPerIpRps) || 0,
 				per_ip_burst: Number(rlPerIpBurst) || 0,
+				unverified_global_rps: Number(rlUnverifiedGlobalRps) || 0,
+				unverified_global_burst: Number(rlUnverifiedGlobalBurst) || 0,
+				unverified_per_ip_rps: Number(rlUnverifiedPerIpRps) || 0,
+				unverified_per_ip_burst: Number(rlUnverifiedPerIpBurst) || 0,
 				retry_after_seconds: Number(rlRetryAfter) || 0,
-				tiers: rlTiers.map((t) => ({
-					name: (t.name ?? '').trim(),
-					path_regex: (t.path_regex ?? '').trim(),
-					query_regex: (t.query_regex ?? '').trim(),
-					scope: t.scope || rlScope,
-					key_by: t.key_by || rlKeyBy,
-					global_rps: Number(t.global_rps) || 0,
-					global_burst: Number(t.global_burst) || 0,
-					per_ip_rps: Number(t.per_ip_rps) || 0,
-					per_ip_burst: Number(t.per_ip_burst) || 0
-				}))
+				tiers: rlTiers.map((t) => normalizeTier(t, rlScope, rlKeyBy))
 			},
 			pow: {
 				enabled: powEnabled,
@@ -515,7 +582,9 @@
 		underAttackRpsFactor = cfg?.under_attack_rps_factor ?? 0.25;
 		dropAiScrapers = cfg?.drop_ai_scrapers ?? true;
 		extraDropUAs = joinLines(cfg?.extra_drop_user_agents);
+		allowCidrs = joinLines(cfg?.allow_cidrs);
 		allowPathPrefixes = joinLines(cfg?.allow_path_prefixes);
+		allowPathRegexes = joinLines(cfg?.allow_path_regexes);
 		allowUserAgents = joinLines(cfg?.allow_user_agents);
 		exemptApiFromPow = cfg?.exempt_api_from_pow ?? true;
 		exemptStaticAssets = cfg?.exempt_static_assets ?? true;
@@ -523,6 +592,8 @@
 		exemptMachineMetadata = cfg?.exempt_machine_metadata ?? true;
 		exemptNonGetFromPow = cfg?.exempt_non_get_from_pow ?? true;
 		exemptAcceptHeaders = joinLines(cfg?.exempt_accept_headers);
+		exemptAcceptFromRateLimit = Boolean(cfg?.exempt_accept_from_rate_limit);
+		profileIds = normalizeProfileIds(cfg?.profile_ids);
 
 		rlEnabled = Boolean(cfg?.rate_limit?.enabled);
 		rlScope = cfg?.rate_limit?.scope === 'node' ? 'node' : 'cluster';
@@ -534,12 +605,17 @@
 		rlGlobalBurst = cfg?.rate_limit?.global_burst ?? 50;
 		rlPerIpRps = cfg?.rate_limit?.per_ip_rps ?? 5;
 		rlPerIpBurst = cfg?.rate_limit?.per_ip_burst ?? 15;
+		rlUnverifiedGlobalRps = cfg?.rate_limit?.unverified_global_rps ?? 0;
+		rlUnverifiedGlobalBurst = cfg?.rate_limit?.unverified_global_burst ?? 0;
+		rlUnverifiedPerIpRps = cfg?.rate_limit?.unverified_per_ip_rps ?? 0;
+		rlUnverifiedPerIpBurst = cfg?.rate_limit?.unverified_per_ip_burst ?? 0;
+		unverifiedPoolOpen =
+			rlUnverifiedGlobalRps > 0 ||
+			rlUnverifiedGlobalBurst > 0 ||
+			rlUnverifiedPerIpRps > 0 ||
+			rlUnverifiedPerIpBurst > 0;
 		rlRetryAfter = cfg?.rate_limit?.retry_after_seconds ?? 15;
-		rlTiers = (cfg?.rate_limit?.tiers ?? []).map((t) => ({
-			...t,
-			scope: t.scope || rlScope,
-			key_by: t.key_by || rlKeyBy
-		}));
+		rlTiers = (cfg?.rate_limit?.tiers ?? []).map((t) => normalizeTier(t, rlScope, rlKeyBy));
 
 		powEnabled = Boolean(cfg?.pow?.enabled);
 		powDifficulty = cfg?.pow?.difficulty ?? 20;
@@ -635,7 +711,11 @@
 	async function load() {
 		loading = true;
 		try {
-			const data = await api.get<ShieldConfig>(`/api/v1/domains/${enc(domainName)}/shield`);
+			const [profilesRes, data] = await Promise.all([
+				api.get<ShieldProfile[]>('/api/v1/shield/profiles').catch(() => [] as ShieldProfile[]),
+				api.get<ShieldConfig>(`/api/v1/domains/${enc(domainName)}/shield`)
+			]);
+			availableProfiles = Array.isArray(profilesRes) ? profilesRes : [];
 			hydrate(data);
 		} catch (err) {
 			if (err instanceof ApiError && err.status === 404) {
@@ -657,26 +737,83 @@
 		onDirtyChange?.(dirty);
 	});
 
-	// Live summary pills for the 5 collapsible accordion sections
+	let profileOptions = $derived.by<SelectOption[]>(() => {
+		const seen = new Set<string>();
+		const opts: SelectOption[] = [];
+		for (const p of availableProfiles) {
+			seen.add(p.id);
+			const descParts: string[] = [];
+			if (p.description) descParts.push(p.description);
+			const tierLen = p.rate_limit_tiers?.length ?? 0;
+			if (tierLen > 0) descParts.push(`${tierLen} tier${tierLen === 1 ? '' : 's'}`);
+			opts.push({
+				value: p.id,
+				label: p.name,
+				badge: p.id,
+				description: descParts.join(' · ') || undefined
+			});
+		}
+		for (const id of profileIds) {
+			if (!seen.has(id)) {
+				opts.push({ value: id, label: id, description: 'Attached profile' });
+			}
+		}
+		return opts;
+	});
+
+	let attachedProfiles = $derived(availableProfiles.filter((p) => profileIds.includes(p.id)));
+	let attachedProfilesWithTiers = $derived(
+		attachedProfiles.filter((p) => (p.rate_limit_tiers?.length ?? 0) > 0)
+	);
+	let inheritedTierCount = $derived(
+		attachedProfilesWithTiers.reduce((sum, p) => sum + (p.rate_limit_tiers?.length ?? 0), 0)
+	);
+	let hasUnverifiedPool = $derived(
+		Number(rlUnverifiedGlobalRps) > 0 ||
+			Number(rlUnverifiedGlobalBurst) > 0 ||
+			Number(rlUnverifiedPerIpRps) > 0 ||
+			Number(rlUnverifiedPerIpBurst) > 0
+	);
+
+	// Live summary pills for the collapsible accordion sections
 	let botsSummary = $derived.by(() => {
 		const exemptCount = [
 			exemptStaticAssets,
 			exemptWellKnown,
 			exemptMachineMetadata,
 			exemptApiFromPow,
-			exemptNonGetFromPow
+			exemptNonGetFromPow,
+			exemptAcceptFromRateLimit
 		].filter(Boolean).length;
 		const customCount =
 			splitLinesOrCommas(extraDropUAs).length +
+			splitLinesOrCommas(allowCidrs).length +
 			splitLinesOrCommas(allowUserAgents).length +
 			splitLinesOrCommas(allowPathPrefixes).length +
+			splitLinesOnly(allowPathRegexes).length +
 			splitLinesOrCommas(exemptAcceptHeaders).length;
-		return `${dropAiScrapers ? 'AI scrapers blocked' : 'AI scrapers allowed'} · ${exemptCount} exemptions${customCount > 0 ? ` · ${customCount} custom entries` : ''}`;
+		const parts = [dropAiScrapers ? 'AI scrapers blocked' : 'AI scrapers allowed'];
+		if (profileIds.length > 0) {
+			parts.push(`${profileIds.length} profile${profileIds.length === 1 ? '' : 's'}`);
+		}
+		parts.push(`${exemptCount} exemptions`);
+		if (customCount > 0) parts.push(`${customCount} custom entries`);
+		return parts.join(' · ');
 	});
 
 	let rateSummary = $derived.by(() => {
 		if (!rlEnabled) return 'Off';
-		return `ON · ${rlScope === 'cluster' ? 'Cluster' : 'Node'} by ${rlKeyBy} · ${rlPerIpRps} req/s (burst ${rlPerIpBurst})${rlTiers.length > 0 ? ` · ${rlTiers.length} tier${rlTiers.length === 1 ? '' : 's'}` : ''}`;
+		const parts = [
+			'ON',
+			`${rlScope === 'cluster' ? 'Cluster' : 'Node'} by ${rlKeyBy}`,
+			`${rlPerIpRps} req/s (burst ${rlPerIpBurst})`
+		];
+		if (hasUnverifiedPool) parts.push('Unverified pool');
+		if (rlTiers.length > 0) parts.push(`${rlTiers.length} tier${rlTiers.length === 1 ? '' : 's'}`);
+		if (inheritedTierCount > 0) {
+			parts.push(`+${inheritedTierCount} from profile${attachedProfilesWithTiers.length === 1 ? '' : 's'}`);
+		}
+		return parts.join(' · ');
 	});
 
 	let powSummary = $derived.by(() => {
@@ -802,19 +939,37 @@
 		}
 	}
 
+	const tierKeys = new WeakMap<RateLimitTier, number>();
+	let nextTierKey = 1;
+	function tierKey(t: RateLimitTier): number {
+		let k = tierKeys.get(t);
+		if (k === undefined) {
+			k = nextTierKey++;
+			tierKeys.set(t, k);
+		}
+		return k;
+	}
+
 	function addTier() {
 		rlTiers = [
 			...rlTiers,
 			{
-				name: 'deep-pages',
+				name: '',
 				path_regex: '',
-				query_regex: 'page=([2-9]|[1-9][0-9]+)',
+				query_regex: '',
 				scope: rlScope,
 				key_by: rlKeyBy,
-				global_rps: 2,
-				global_burst: 5,
-				per_ip_rps: 0.5,
-				per_ip_burst: 2
+				global_rps: 0,
+				global_burst: 0,
+				per_ip_rps: 0,
+				per_ip_burst: 0,
+				ua_classes: [],
+				pow_verified: '',
+				user_agent_regex: '',
+				asns: [],
+				exempt_reasons: [],
+				isolated: false,
+				bypass: false
 			}
 		];
 	}
@@ -1185,13 +1340,42 @@
 		<!-- Accordion 1: Bot Filtering & Exemptions -->
 		<CollapsibleSection
 			title="1. Bot Filtering & Exemptions"
-			subtitle="AI scraper blocking, safe static/API exemptions, and custom allow/drop lists."
+			subtitle="Shared Shield profiles, AI scraper blocking, safe static/API exemptions, and custom allow/drop lists."
 			summary={botsSummary}
 			summaryTone={dropAiScrapers ? 'success' : 'neutral'}
 			disabled={!enabled}
 			bind:open={secBotsOpen}
 		>
 			<div class="space-y-4">
+				<!-- Attached Shield Profiles sub-panel -->
+				<div
+					class="space-y-2.5 rounded-[5px] border p-3.5"
+					style="background: var(--bg-raised); border-color: var(--border);"
+				>
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<label class="label mb-0! text-xs font-semibold" for="sh-profile-ids">
+							Attached Shield Profiles
+						</label>
+						<a href="/security/profiles" class="btn btn-sm btn-secondary rounded-[3px]!">
+							<span>Manage Profiles</span>
+							<ExternalLink class="h-3.5 w-3.5" />
+						</a>
+					</div>
+					<FilterableMultiSelect
+						id="sh-profile-ids"
+						options={profileOptions}
+						selected={profileIds}
+						placeholder="Attach reusable Shield profiles…"
+						searchPlaceholder="Filter profiles…"
+						emptyOptionsText="No Shield profiles created yet"
+						disabled={!enabled}
+						onchange={(next) => (profileIds = normalizeProfileIds(next))}
+					/>
+					<p class="field-hint mt-0!">
+						Attached profile allowlists and blocked User-Agents are union-merged with this site's rules. Profile rate-limit tiers run after site-specific tiers.
+					</p>
+				</div>
+
 				<div class="grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2 lg:grid-cols-3" style="color: var(--text-primary);">
 					<label class="flex items-center gap-2">
 						<input type="checkbox" bind:checked={dropAiScrapers} />
@@ -1219,24 +1403,26 @@
 					</label>
 				</div>
 
+				<!-- 3 balanced textarea pairs -->
 				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
 					<div>
-						<label class="label" for="sh-drop-uas">Extra Blocked User-Agents (one per line)</label>
+						<label class="label" for="sh-allow-cidrs">Always Allowed CIDRs / IPs (one per line)</label>
 						<textarea
-							id="sh-drop-uas"
+							id="sh-allow-cidrs"
 							rows="2"
-							class="textarea font-mono"
-							placeholder="BadScraper/1.0"
-							bind:value={extraDropUAs}
+							class="textarea rounded-[3px]! font-mono text-xs"
+							placeholder="198.51.100.0/24&#10;2001:db8::/48"
+							bind:value={allowCidrs}
 						></textarea>
+						<p class="field-hint">Bypasses Browser Check and rate limiting for trusted networks.</p>
 					</div>
 					<div>
 						<label class="label" for="sh-allow-uas">Always Allowed User-Agents (one per line)</label>
 						<textarea
 							id="sh-allow-uas"
 							rows="2"
-							class="textarea font-mono"
-							placeholder="UptimeMonitor/2.0"
+							class="textarea rounded-[3px]! font-mono text-xs"
+							placeholder="ExampleRelay/1.0"
 							bind:value={allowUserAgents}
 						></textarea>
 					</div>
@@ -1245,20 +1431,60 @@
 						<textarea
 							id="sh-allow-paths"
 							rows="2"
-							class="textarea font-mono"
+							class="textarea rounded-[3px]! font-mono text-xs"
 							placeholder="/api/health&#10;/webhooks/"
 							bind:value={allowPathPrefixes}
 						></textarea>
 					</div>
 					<div>
-						<label class="label" for="sh-exempt-accept">Exempt Accept Headers (one per line)</label>
+						<label class="label" for="sh-allow-path-regexes">Always Allowed Path Regexes (one per line)</label>
 						<textarea
-							id="sh-exempt-accept"
+							id="sh-allow-path-regexes"
 							rows="2"
-							class="textarea font-mono"
-							placeholder="application/activity+json&#10;application/ld+json"
-							bind:value={exemptAcceptHeaders}
+							class="textarea rounded-[3px]! font-mono text-xs"
+							placeholder="^/feeds/.*/rss$"
+							bind:value={allowPathRegexes}
 						></textarea>
+						<p class="field-hint">RE2 syntax. Evaluated after AI-scraper &amp; blocked User-Agent drops.</p>
+					</div>
+					<div>
+						<label class="label" for="sh-drop-uas">Extra Blocked User-Agents (one per line)</label>
+						<textarea
+							id="sh-drop-uas"
+							rows="2"
+							class="textarea rounded-[3px]! font-mono text-xs"
+							placeholder="BadScraper/1.0"
+							bind:value={extraDropUAs}
+						></textarea>
+					</div>
+					<div class="space-y-2">
+						<div>
+							<label class="label" for="sh-exempt-accept">Exempt Accept Headers (one per line)</label>
+							<textarea
+								id="sh-exempt-accept"
+								rows="2"
+								class="textarea rounded-[3px]! font-mono text-xs"
+								placeholder="application/activity+json&#10;application/ld+json"
+								bind:value={exemptAcceptHeaders}
+							></textarea>
+						</div>
+						<label class="flex items-center gap-2 text-xs" style="color: var(--text-primary);">
+							<input
+								id="sh-exempt-accept-rl"
+								type="checkbox"
+								bind:checked={exemptAcceptFromRateLimit}
+							/>
+							<span>Also bypass rate limiting for matching Accept headers</span>
+						</label>
+						{#if exemptAcceptFromRateLimit}
+							<div
+								class="rounded-[5px] border px-3 py-2 text-xs"
+								style="background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);"
+								role="note"
+							>
+								Any client can send a matching <code class="font-mono">Accept</code> header to skip rate limits. Prefer allowlisted CIDRs or path regexes for untrusted traffic.
+							</div>
+						{/if}
 					</div>
 				</div>
 			</div>
@@ -1274,15 +1500,18 @@
 			bind:open={secRateOpen}
 		>
 			<div class="space-y-4">
-				<div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3.5" style="background: var(--bg-raised); border-color: var(--border);">
+				<div
+					class="flex flex-wrap items-center justify-between gap-3 rounded-[5px] border p-3.5"
+					style="background: var(--bg-raised); border-color: var(--border);"
+				>
 					<ToggleSwitch
 						bind:checked={rlEnabled}
 						tone="success"
 						label="Enable Unauthenticated Rate Limiting"
 						description="Logged-in visitors verified by Auth Bypass are never slowed down."
 					/>
-					<button type="button" class="btn btn-sm btn-secondary" onclick={addTier}>
-						<Plus class="h-3.5 w-3.5" /> Add Path Tier
+					<button type="button" class="btn btn-sm btn-secondary rounded-[3px]!" onclick={addTier}>
+						<Plus class="h-3.5 w-3.5" /> Add Rate-Limit Tier
 					</button>
 				</div>
 
@@ -1317,29 +1546,122 @@
 								min="0.05"
 								max="1"
 								disabled={!rlEnabled}
-								class="input font-mono"
+								class="input rounded-[3px]! font-mono"
 								bind:value={rlStrictFactor}
 							/>
 						</div>
 					</div>
 
-					<div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+					<div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
 						<div>
 							<label class="label text-xs" for="rl-grps">Site-Wide Req/s</label>
-							<input id="rl-grps" type="number" step="0.1" min="0" disabled={!rlEnabled} class="input font-mono" bind:value={rlGlobalRps} />
+							<input id="rl-grps" type="number" step="0.1" min="0" disabled={!rlEnabled} class="input rounded-[3px]! font-mono" bind:value={rlGlobalRps} />
 						</div>
 						<div>
 							<label class="label text-xs" for="rl-gburst">Site-Wide Burst</label>
-							<input id="rl-gburst" type="number" min="0" disabled={!rlEnabled} class="input font-mono" bind:value={rlGlobalBurst} />
+							<input id="rl-gburst" type="number" min="0" disabled={!rlEnabled} class="input rounded-[3px]! font-mono" bind:value={rlGlobalBurst} />
 						</div>
 						<div>
 							<label class="label text-xs" for="rl-iprps">Per-Key Req/s</label>
-							<input id="rl-iprps" type="number" step="0.1" min="0" disabled={!rlEnabled} class="input font-mono" bind:value={rlPerIpRps} />
+							<input id="rl-iprps" type="number" step="0.1" min="0" disabled={!rlEnabled} class="input rounded-[3px]! font-mono" bind:value={rlPerIpRps} />
 						</div>
 						<div>
 							<label class="label text-xs" for="rl-ipburst">Per-Key Burst</label>
-							<input id="rl-ipburst" type="number" min="0" disabled={!rlEnabled} class="input font-mono" bind:value={rlPerIpBurst} />
+							<input id="rl-ipburst" type="number" min="0" disabled={!rlEnabled} class="input rounded-[3px]! font-mono" bind:value={rlPerIpBurst} />
 						</div>
+					</div>
+
+					<!-- Collapsible Dedicated Unverified Traffic Pool -->
+					<div
+						class="rounded-[5px] border"
+						style="background: var(--bg-raised); border-color: var(--border);"
+					>
+						<button
+							type="button"
+							class="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-semibold"
+							style="color: var(--text-primary);"
+							aria-expanded={unverifiedPoolOpen}
+							aria-controls="rl-unverified-pool"
+							onclick={() => (unverifiedPoolOpen = !unverifiedPoolOpen)}
+						>
+							<span class="inline-flex items-center gap-2">
+								<ChevronRight
+									class="h-3.5 w-3.5 shrink-0 transition-transform duration-150 {unverifiedPoolOpen
+										? 'rotate-90'
+										: ''}"
+									style="color: var(--text-muted);"
+								/>
+								<span>Dedicated Unverified Traffic Pool</span>
+							</span>
+							<span
+								class="inline-flex items-center rounded-[3px] border px-1.5 py-0.5 text-[11px] font-medium"
+								style={hasUnverifiedPool
+									? 'background: var(--accent-muted); color: var(--accent-text); border-color: var(--accent-text);'
+									: 'background: var(--bg-surface); color: var(--text-muted); border-color: var(--border-strong);'}
+							>
+								{hasUnverifiedPool ? 'Active' : 'Shared pool'}
+							</span>
+						</button>
+
+						{#if unverifiedPoolOpen}
+							<div
+								id="rl-unverified-pool"
+								class="space-y-3 border-t p-3.5"
+								style="border-color: var(--border);"
+							>
+								<div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+									<div>
+										<label class="label text-xs" for="rl-uv-grps">Unverified Global Req/s</label>
+										<input
+											id="rl-uv-grps"
+											type="number"
+											step="0.1"
+											min="0"
+											disabled={!rlEnabled}
+											class="input rounded-[3px]! font-mono text-xs"
+											bind:value={rlUnverifiedGlobalRps}
+										/>
+									</div>
+									<div>
+										<label class="label text-xs" for="rl-uv-gburst">Unverified Global Burst</label>
+										<input
+											id="rl-uv-gburst"
+											type="number"
+											min="0"
+											disabled={!rlEnabled}
+											class="input rounded-[3px]! font-mono text-xs"
+											bind:value={rlUnverifiedGlobalBurst}
+										/>
+									</div>
+									<div>
+										<label class="label text-xs" for="rl-uv-iprps">Unverified Per-Key Req/s</label>
+										<input
+											id="rl-uv-iprps"
+											type="number"
+											step="0.1"
+											min="0"
+											disabled={!rlEnabled}
+											class="input rounded-[3px]! font-mono text-xs"
+											bind:value={rlUnverifiedPerIpRps}
+										/>
+									</div>
+									<div>
+										<label class="label text-xs" for="rl-uv-ipburst">Unverified Per-Key Burst</label>
+										<input
+											id="rl-uv-ipburst"
+											type="number"
+											min="0"
+											disabled={!rlEnabled}
+											class="input rounded-[3px]! font-mono text-xs"
+											bind:value={rlUnverifiedPerIpBurst}
+										/>
+									</div>
+								</div>
+								<p class="field-hint mt-0!">
+									Isolates unverified visitors so they cannot drain the bucket used by Browser-Check-verified or exempt traffic. Leave at 0 to share the main site bucket.
+								</p>
+							</div>
+						{/if}
 					</div>
 
 					<div class="max-w-xs">
@@ -1351,74 +1673,32 @@
 						/>
 					</div>
 
-					{#each rlTiers as tier, idx}
-						<div class="space-y-3 rounded-xl border p-3.5" style="background: var(--bg-raised); border-color: var(--border);">
-							<div class="flex items-center justify-between gap-2">
-								<span class="text-xs font-semibold" style="color: var(--text-primary);">
-									Path / Query Tier #{idx + 1}
-								</span>
-								<button
-									type="button"
-									class="btn btn-sm btn-danger-ghost"
-									onclick={() => (rlTiers = rlTiers.filter((_, i) => i !== idx))}
-								>
-									<Trash2 class="h-3.5 w-3.5" /> Remove
-								</button>
-							</div>
-							<div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-								<div>
-									<label class="label text-xs" for="tier-name-{idx}">Tier Name</label>
-									<input id="tier-name-{idx}" type="text" class="input font-mono" bind:value={tier.name} />
-								</div>
-								<div>
-									<label class="label text-xs" for="tier-path-{idx}">Path Regex</label>
-									<input id="tier-path-{idx}" type="text" class="input font-mono" placeholder="^/search" bind:value={tier.path_regex} />
-								</div>
-								<div>
-									<label class="label text-xs" for="tier-query-{idx}">Query Regex</label>
-									<input id="tier-query-{idx}" type="text" class="input font-mono" placeholder="page=([2-9]|[1-9][0-9]+)" bind:value={tier.query_regex} />
-								</div>
-							</div>
-							<div class="grid grid-cols-2 gap-2.5 sm:grid-cols-6">
-								<div>
-									<label class="label text-xs" for="tier-scope-{idx}">Scope</label>
-									<FilterableSelect
-										id="tier-scope-{idx}"
-										size="sm"
-										value={tier.scope || rlScope}
-										options={SCOPE_OPTIONS}
-										onchange={(v) => (tier.scope = v || rlScope)}
-									/>
-								</div>
-								<div>
-									<label class="label text-xs" for="tier-keyby-{idx}">Key By</label>
-									<FilterableSelect
-										id="tier-keyby-{idx}"
-										size="sm"
-										mono
-										value={tier.key_by || rlKeyBy}
-										options={KEY_BY_OPTIONS}
-										onchange={(v) => (tier.key_by = v || rlKeyBy)}
-									/>
-								</div>
-								<div>
-									<label class="label text-xs" for="tier-grps-{idx}">Global Req/s</label>
-									<input id="tier-grps-{idx}" type="number" step="0.1" min="0" class="input font-mono" bind:value={tier.global_rps} />
-								</div>
-								<div>
-									<label class="label text-xs" for="tier-gburst-{idx}">Global Burst</label>
-									<input id="tier-gburst-{idx}" type="number" min="0" class="input font-mono" bind:value={tier.global_burst} />
-								</div>
-								<div>
-									<label class="label text-xs" for="tier-iprps-{idx}">Per-Key Req/s</label>
-									<input id="tier-iprps-{idx}" type="number" step="0.1" min="0" class="input font-mono" bind:value={tier.per_ip_rps} />
-								</div>
-								<div>
-									<label class="label text-xs" for="tier-ipburst-{idx}">Per-Key Burst</label>
-									<input id="tier-ipburst-{idx}" type="number" min="0" class="input font-mono" bind:value={tier.per_ip_burst} />
-								</div>
-							</div>
+					{#if inheritedTierCount > 0}
+						<div
+							class="flex flex-wrap items-center justify-between gap-2 rounded-[5px] border px-3 py-2 text-xs"
+							style="background: var(--accent-muted); border-color: var(--accent-text); color: var(--text-primary);"
+							role="note"
+						>
+							<span>
+								Inheriting <strong>{inheritedTierCount}</strong> shared tier{inheritedTierCount === 1 ? '' : 's'} from
+								{attachedProfilesWithTiers.map((p) => p.name).join(', ')}. Site-specific tiers below run first.
+							</span>
+							<a href="/security/profiles" class="font-medium underline" style="color: var(--accent-text);">
+								Manage Profiles
+							</a>
 						</div>
+					{/if}
+
+					{#each rlTiers as tier, idx (tierKey(tier))}
+						<RateLimitTierCard
+							bind:tier={rlTiers[idx]}
+							index={idx}
+							defaultScope={rlScope}
+							defaultKeyBy={rlKeyBy}
+							idPrefix="site-tier"
+							disabled={!rlEnabled}
+							onRemove={() => (rlTiers = rlTiers.filter((_, i) => i !== idx))}
+						/>
 					{/each}
 				</div>
 			</div>

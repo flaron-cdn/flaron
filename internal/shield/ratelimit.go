@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -93,17 +94,24 @@ func (m *ipBucketMap) allowCost(key string, cost int, now time.Time) bool {
 }
 
 type compiledTier struct {
-	name        string
-	pathRegex   *regexp.Regexp
-	queryRegex  *regexp.Regexp
-	global      *rate.Limiter
-	perKey      *ipBucketMap
-	globalRPS   float64
-	globalBurst int
-	perKeyRPS   float64
-	perKeyBurst int
-	scope       string
-	keyBy       string
+	name           string
+	pathRegex      *regexp.Regexp
+	queryRegex     *regexp.Regexp
+	uaClasses      map[string]struct{}
+	powVerified    string // "" | "verified" | "unverified"
+	userAgentRegex *regexp.Regexp
+	asns           map[string]struct{}
+	exemptReasons  map[string]struct{}
+	isolated       bool
+	bypass         bool
+	global         *rate.Limiter
+	perKey         *ipBucketMap
+	globalRPS      float64
+	globalBurst    int
+	perKeyRPS      float64
+	perKeyBurst    int
+	scope          string
+	keyBy          string
 }
 
 func evictOldestIPBuckets(entries map[string]*ipBucketEntry, count int) {
@@ -127,36 +135,92 @@ func evictOldestIPBuckets(entries map[string]*ipBucketEntry, count int) {
 	}
 }
 
-func (t *compiledTier) matches(reqPath, rawQuery string) bool {
-	if t.pathRegex == nil && t.queryRegex == nil {
-		return false
+func normalizeASN(raw string) string {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
 	}
-	if t.pathRegex != nil && !t.pathRegex.MatchString(reqPath) {
+	s = strings.TrimPrefix(s, "AS")
+	if s == "" {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return ""
+		}
+	}
+	n, err := strconv.ParseUint(s, 10, 32)
+	if err != nil || n == 0 {
+		return ""
+	}
+	return "AS" + strconv.FormatUint(n, 10)
+}
+
+func (t *compiledTier) matches(req RateLimitRequest) bool {
+	if t.pathRegex != nil && !t.pathRegex.MatchString(req.Path) {
 		return false
 	}
 	if t.queryRegex != nil {
-		if !t.queryRegex.MatchString(rawQuery) {
-			decoded, err := url.QueryUnescape(rawQuery)
-			if err != nil || decoded == rawQuery || !t.queryRegex.MatchString(decoded) {
+		if !t.queryRegex.MatchString(req.RawQuery) {
+			decoded, err := url.QueryUnescape(req.RawQuery)
+			if err != nil || decoded == req.RawQuery || !t.queryRegex.MatchString(decoded) {
 				return false
 			}
+		}
+	}
+	if len(t.uaClasses) > 0 {
+		if _, ok := t.uaClasses[strings.ToLower(strings.TrimSpace(req.UAClass))]; !ok {
+			return false
+		}
+	}
+	switch t.powVerified {
+	case "verified":
+		if !req.PoWVerified {
+			return false
+		}
+	case "unverified":
+		if req.PoWVerified {
+			return false
+		}
+	}
+	if t.userAgentRegex != nil && !t.userAgentRegex.MatchString(req.UserAgent) {
+		return false
+	}
+	if len(t.asns) > 0 {
+		norm := normalizeASN(req.ASN)
+		if norm == "" {
+			return false
+		}
+		if _, ok := t.asns[norm]; !ok {
+			return false
+		}
+	}
+	if len(t.exemptReasons) > 0 {
+		if _, ok := t.exemptReasons[strings.ToLower(strings.TrimSpace(req.ExemptReason))]; !ok {
+			return false
 		}
 	}
 	return true
 }
 
 type domainLimiter struct {
-	global       *rate.Limiter
-	perKey       *ipBucketMap
-	globalRPS    float64
-	globalBurst  int
-	perKeyRPS    float64
-	perKeyBurst  int
-	scope        string
-	keyBy        string
-	strictFactor float64
-	tiers        []*compiledTier
-	retryAfter   int
+	global                *rate.Limiter
+	perKey                *ipBucketMap
+	globalRPS             float64
+	globalBurst           int
+	perKeyRPS             float64
+	perKeyBurst           int
+	unverifiedGlobal      *rate.Limiter
+	unverifiedPerKey      *ipBucketMap
+	unverifiedGlobalRPS   float64
+	unverifiedGlobalBurst int
+	unverifiedPerKeyRPS   float64
+	unverifiedPerKeyBurst int
+	scope                 string
+	keyBy                 string
+	strictFactor          float64
+	tiers                 []*compiledTier
+	retryAfter            int
 }
 
 // RateLimitRequest carries all request dimensions needed for node or
@@ -169,6 +233,11 @@ type RateLimitRequest struct {
 	JA4               string
 	Path              string
 	RawQuery          string
+	UserAgent         string
+	UAClass           string
+	PoWVerified       bool
+	ExemptReason      string
+	ExemptPoW         bool
 	Strict            bool
 	UnderAttack       bool
 	UnderAttackFactor float64
@@ -246,14 +315,16 @@ func normalizeKeyBy(k string) string {
 func (rl *RateLimiter) buildDomainLimiter(cfg *RateLimitConfig) *domainLimiter {
 	now := rl.now()
 	dl := &domainLimiter{
-		retryAfter:   int(cfg.RetryAfter.Seconds()),
-		globalRPS:    cfg.GlobalRPS,
-		globalBurst:  cfg.GlobalBurst,
-		perKeyRPS:    cfg.PerIPRPS,
-		perKeyBurst:  cfg.PerIPBurst,
-		scope:        normalizeScope(cfg.Scope),
-		keyBy:        normalizeKeyBy(cfg.KeyBy),
-		strictFactor: cfg.StrictFactor,
+		retryAfter:          int(cfg.RetryAfter.Seconds()),
+		globalRPS:           cfg.GlobalRPS,
+		globalBurst:         cfg.GlobalBurst,
+		perKeyRPS:           cfg.PerIPRPS,
+		perKeyBurst:         cfg.PerIPBurst,
+		unverifiedGlobalRPS: cfg.UnverifiedGlobalRPS,
+		unverifiedPerKeyRPS: cfg.UnverifiedPerIPRPS,
+		scope:               normalizeScope(cfg.Scope),
+		keyBy:               normalizeKeyBy(cfg.KeyBy),
+		strictFactor:        cfg.StrictFactor,
 	}
 	if dl.retryAfter <= 0 {
 		dl.retryAfter = int(defaultRetryAfter.Seconds())
@@ -274,8 +345,23 @@ func (rl *RateLimiter) buildDomainLimiter(cfg *RateLimitConfig) *domainLimiter {
 	}
 	dl.perKey = newIPBucketMap(cfg.PerIPRPS, dl.perKeyBurst, now)
 
+	if cfg.UnverifiedGlobalRPS > 0 {
+		burst := cfg.UnverifiedGlobalBurst
+		if burst <= 0 {
+			burst = 1
+		}
+		dl.unverifiedGlobalBurst = burst
+		dl.unverifiedGlobal = rate.NewLimiter(rate.Limit(cfg.UnverifiedGlobalRPS), burst)
+	}
+	unvPerKeyBurst := cfg.UnverifiedPerIPBurst
+	if cfg.UnverifiedPerIPRPS > 0 && unvPerKeyBurst <= 0 {
+		unvPerKeyBurst = 1
+	}
+	dl.unverifiedPerKeyBurst = unvPerKeyBurst
+	dl.unverifiedPerKey = newIPBucketMap(cfg.UnverifiedPerIPRPS, unvPerKeyBurst, now)
+
 	for _, t := range cfg.Tiers {
-		var pr, qr *regexp.Regexp
+		var pr, qr, uar *regexp.Regexp
 		if t.PathRegex != "" {
 			re, err := regexp.Compile(t.PathRegex)
 			if err != nil {
@@ -290,9 +376,70 @@ func (rl *RateLimiter) buildDomainLimiter(cfg *RateLimitConfig) *domainLimiter {
 			}
 			qr = re
 		}
-		if pr == nil && qr == nil {
+		if t.UserAgentRegex != "" {
+			re, err := regexp.Compile(t.UserAgentRegex)
+			if err != nil {
+				continue
+			}
+			uar = re
+		}
+
+		powVerified := strings.ToLower(strings.TrimSpace(t.PoWVerified))
+		if powVerified != "" && powVerified != "verified" && powVerified != "unverified" {
 			continue
 		}
+
+		var uaClasses map[string]struct{}
+		for _, raw := range t.UAClasses {
+			c := strings.ToLower(strings.TrimSpace(raw))
+			if c == "" {
+				continue
+			}
+			if uaClasses == nil {
+				uaClasses = make(map[string]struct{}, len(t.UAClasses))
+			}
+			uaClasses[c] = struct{}{}
+		}
+
+		var asns map[string]struct{}
+		invalidASN := false
+		for _, raw := range t.ASNs {
+			if strings.TrimSpace(raw) == "" {
+				continue
+			}
+			norm := normalizeASN(raw)
+			if norm == "" {
+				invalidASN = true
+				break
+			}
+			if asns == nil {
+				asns = make(map[string]struct{}, len(t.ASNs))
+			}
+			asns[norm] = struct{}{}
+		}
+		if invalidASN {
+			continue
+		}
+
+		var exemptReasons map[string]struct{}
+		for _, raw := range t.ExemptReasons {
+			r := strings.ToLower(strings.TrimSpace(raw))
+			if r == "" {
+				continue
+			}
+			if exemptReasons == nil {
+				exemptReasons = make(map[string]struct{}, len(t.ExemptReasons))
+			}
+			exemptReasons[r] = struct{}{}
+		}
+
+		hasMatcher := pr != nil || qr != nil || uar != nil ||
+			len(uaClasses) > 0 || powVerified != "" ||
+			len(asns) > 0 || len(exemptReasons) > 0
+		if !hasMatcher {
+			continue
+		}
+
 		tierScope := dl.scope
 		if strings.TrimSpace(t.Scope) != "" {
 			tierScope = normalizeScope(t.Scope)
@@ -306,16 +453,23 @@ func (rl *RateLimiter) buildDomainLimiter(cfg *RateLimitConfig) *domainLimiter {
 			perKeyBurst = 1
 		}
 		ct := &compiledTier{
-			name:        t.Name,
-			pathRegex:   pr,
-			queryRegex:  qr,
-			perKey:      newIPBucketMap(t.PerIPRPS, perKeyBurst, now),
-			globalRPS:   t.GlobalRPS,
-			globalBurst: t.GlobalBurst,
-			perKeyRPS:   t.PerIPRPS,
-			perKeyBurst: perKeyBurst,
-			scope:       tierScope,
-			keyBy:       tierKeyBy,
+			name:           t.Name,
+			pathRegex:      pr,
+			queryRegex:     qr,
+			uaClasses:      uaClasses,
+			powVerified:    powVerified,
+			userAgentRegex: uar,
+			asns:           asns,
+			exemptReasons:  exemptReasons,
+			isolated:       t.Isolated,
+			bypass:         t.Bypass,
+			perKey:         newIPBucketMap(t.PerIPRPS, perKeyBurst, now),
+			globalRPS:      t.GlobalRPS,
+			globalBurst:    t.GlobalBurst,
+			perKeyRPS:      t.PerIPRPS,
+			perKeyBurst:    perKeyBurst,
+			scope:          tierScope,
+			keyBy:          tierKeyBy,
 		}
 		if t.GlobalRPS > 0 {
 			burst := t.GlobalBurst
@@ -397,10 +551,13 @@ func (rl *RateLimiter) AllowWithContext(req RateLimitRequest, cfg *RateLimitConf
 		}
 	}
 
-	// 1. Check tighter path/query tiers first (first match wins).
+	// 1. Check tighter/isolated/bypass tiers first (first match wins).
 	for _, tier := range dl.tiers {
-		if !tier.matches(req.Path, req.RawQuery) {
+		if !tier.matches(req) {
 			continue
+		}
+		if tier.bypass {
+			return true, "", 0
 		}
 		entityKey := selectRateKey(tier.keyBy, req)
 		if tier.keyBy != RateLimitKeyGlobal && tier.perKeyRPS > 0 {
@@ -423,25 +580,50 @@ func (rl *RateLimiter) AllowWithContext(req RateLimitRequest, cfg *RateLimitConf
 				return false, "tier_global:" + tier.name, dl.retryAfter
 			}
 		}
+		if tier.isolated {
+			return true, "", 0
+		}
 		break
 	}
+
+	useUnverified := !req.PoWVerified && !req.ExemptPoW
 
 	// 2. Secondary per-entity cap (checked before global so a single abusive entity
 	// does not drain the global pool).
 	entityKey := selectRateKey(dl.keyBy, req)
-	if dl.keyBy != RateLimitKeyGlobal && dl.perKeyRPS > 0 {
-		if dl.scope == RateLimitScopeCluster && coord != nil {
-			k := req.Domain + "|" + dl.keyBy + ":" + entityKey
-			if !coord.Allow(k, dl.perKeyRPS*factor, scaleBurst(dl.perKeyBurst, factor), false, now) {
+	if dl.keyBy != RateLimitKeyGlobal {
+		if useUnverified && dl.unverifiedPerKeyRPS > 0 {
+			if dl.scope == RateLimitScopeCluster && coord != nil {
+				k := req.Domain + "|unverified|" + dl.keyBy + ":" + entityKey
+				if !coord.Allow(k, dl.unverifiedPerKeyRPS*factor, scaleBurst(dl.unverifiedPerKeyBurst, factor), false, now) {
+					return false, "unverified_per_" + dl.keyBy, dl.retryAfter
+				}
+			} else if !dl.unverifiedPerKey.allowCost(entityKey, tokenCost, now) {
+				return false, "unverified_per_" + dl.keyBy, dl.retryAfter
+			}
+		} else if dl.perKeyRPS > 0 {
+			if dl.scope == RateLimitScopeCluster && coord != nil {
+				k := req.Domain + "|" + dl.keyBy + ":" + entityKey
+				if !coord.Allow(k, dl.perKeyRPS*factor, scaleBurst(dl.perKeyBurst, factor), false, now) {
+					return false, "per_" + dl.keyBy, dl.retryAfter
+				}
+			} else if !dl.perKey.allowCost(entityKey, tokenCost, now) {
 				return false, "per_" + dl.keyBy, dl.retryAfter
 			}
-		} else if !dl.perKey.allowCost(entityKey, tokenCost, now) {
-			return false, "per_" + dl.keyBy, dl.retryAfter
 		}
 	}
 
 	// 3. Site-wide global cap across all unauthenticated traffic combined.
-	if dl.globalRPS > 0 {
+	if useUnverified && dl.unverifiedGlobalRPS > 0 {
+		if dl.scope == RateLimitScopeCluster && coord != nil {
+			k := req.Domain + "|unverified|global"
+			if !coord.Allow(k, dl.unverifiedGlobalRPS*factor, scaleBurst(dl.unverifiedGlobalBurst, factor), true, now) {
+				return false, "unverified_global", dl.retryAfter
+			}
+		} else if dl.unverifiedGlobal != nil && !dl.unverifiedGlobal.AllowN(now, min(tokenCost, dl.unverifiedGlobalBurst)) {
+			return false, "unverified_global", dl.retryAfter
+		}
+	} else if dl.globalRPS > 0 {
 		if dl.scope == RateLimitScopeCluster && coord != nil {
 			k := req.Domain + "|global"
 			if !coord.Allow(k, dl.globalRPS*factor, scaleBurst(dl.globalBurst, factor), true, now) {

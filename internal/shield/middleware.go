@@ -19,13 +19,14 @@ import (
 )
 
 const (
-	maxPoWVerifyBodyBytes = 8 * 1024
-	defaultAdaptiveLoad   = 120 // challenges/min threshold for adaptive PoW difficulty
-	defaultUnderAttackAdd = 4
-	edgeEndpointRPS       = 10.0
-	edgeEndpointBurst     = 30
-	ppIssueQuotaRPS       = 5.0 / 60.0 // 5 tokens/min per client/domain
-	ppIssueQuotaBurst     = 2
+	maxPoWVerifyBodyBytes     = 8 * 1024
+	defaultAdaptiveLoad       = 120 // challenges/min threshold for adaptive PoW difficulty
+	defaultUnderAttackAdd     = 4
+	edgeEndpointRPS           = 10.0
+	edgeEndpointBurst         = 30
+	ppIssueQuotaRPS           = 5.0 / 60.0 // 5 tokens/min per client/domain
+	ppIssueQuotaBurst         = 2
+	maxPrivacyPassAuthHeaders = 4
 )
 
 type classCtxKeyType struct{}
@@ -479,6 +480,23 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
+		// Verify PoW clearance and Privacy Pass BEFORE rate limiting so the rate
+		// limiter can isolate unverified traffic from verified clients (and still
+		// stamp upstream provenance headers on exempt/monitor-mode requests).
+		claims, validClearance := s.verifyClearance(r, host, clientIP, meta.ASN, cfg)
+		secState.clearanceChecked = true
+		secState.clearanceValid = validClearance
+		secState.clearanceClaims = claims
+
+		// Privacy Pass (RFC 9578) token redemption on origin requests (capped per request
+		// so unthrottled callers cannot multiply RSA-2048 verifications before rate limiting).
+		if cfg.PrivacyPass.Enabled && s.verifyPrivacyPassHeaders(r, host, cfg.PrivacyPass) {
+			secState.privacyPassValid = true
+			s.recordDecisionWithAnalytics(r, host, "privacypass_pass", "verified", "")
+		}
+
+		verifiedHuman := validClearance || secState.privacyPassValid
+
 		// Dedicated Tor RPM cap when configured (tor_rate_limit_rpm > 0).
 		// Overrides generic per-IP rate limiting so shared exit IPs and loopback
 		// .onion visitors are governed cleanly by the Tor cap instead of stacking.
@@ -512,6 +530,11 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 				JA4:               meta.JA4,
 				Path:              reqPath,
 				RawQuery:          r.URL.RawQuery,
+				UserAgent:         r.UserAgent(),
+				UAClass:           uaClass.Class,
+				PoWVerified:       verifiedHuman,
+				ExemptReason:      class.ExemptReason,
+				ExemptPoW:         class.ExemptPoW,
 				Strict:            secState.strictRL,
 				UnderAttack:       cfg.UnderAttack,
 				UnderAttackFactor: cfg.UnderAttackRPSFactor,
@@ -531,25 +554,6 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		// Always check for a valid PoW clearance cookie — even on PoW-exempt or
-		// monitor-mode requests — so upstream origins (e.g. signup API POSTs)
-		// can distinguish real PoW-verified browsers from unchallenged API bots.
-		claims, validClearance := s.verifyClearance(r, host, clientIP, meta.ASN, cfg)
-		secState.clearanceChecked = true
-		secState.clearanceValid = validClearance
-		secState.clearanceClaims = claims
-
-		// Privacy Pass (RFC 9578) token redemption on origin requests.
-		if cfg.PrivacyPass.Enabled && s.privacyPass != nil && HasPrivateTokenHeader(r) {
-			for _, authHdr := range r.Header.Values("Authorization") {
-				if _, ppErr := s.privacyPass.VerifyAuthorizationHeader(r.Context(), authHdr, host, cfg.PrivacyPass); ppErr == nil {
-					secState.privacyPassValid = true
-					s.recordDecisionWithAnalytics(r, host, "privacypass_pass", "verified", "")
-					break
-				}
-			}
-		}
-
 		// Edge-enforced POST form gating for configured protected_post_paths.
 		if handled, fgPassed := s.checkProtectedFormPOST(w, r, host, clientIP, reqPath, cfg); handled {
 			return
@@ -558,7 +562,7 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 		}
 
 		challengeMode := cfg.EffectiveChallengeMode()
-		verifiedHuman := validClearance || secState.privacyPassValid || secState.formGatePassed
+		verifiedHuman = verifiedHuman || secState.formGatePassed
 
 		// Passive background PoW mode: inject /.edge/passive.js into HTML responses
 		// without an interstitial, escalating to interstitial only under attack or
@@ -674,13 +678,8 @@ func (s *Shield) ChallengeMiddleware(next http.Handler) http.Handler {
 			}
 		} else {
 			claims, validClearance = s.verifyClearance(r, host, clientIP, meta.ASN, cfg)
-			if cfg.PrivacyPass.Enabled && s.privacyPass != nil && HasPrivateTokenHeader(r) {
-				for _, authHdr := range r.Header.Values("Authorization") {
-					if _, ppErr := s.privacyPass.VerifyAuthorizationHeader(r.Context(), authHdr, host, cfg.PrivacyPass); ppErr == nil {
-						privacyPassValid = true
-						break
-					}
-				}
+			if cfg.PrivacyPass.Enabled && s.verifyPrivacyPassHeaders(r, host, cfg.PrivacyPass) {
+				privacyPassValid = true
 			}
 		}
 
@@ -1148,6 +1147,26 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 		"verified":       true,
 		"headless_score": assessment.Score,
 	})
+}
+
+func (s *Shield) verifyPrivacyPassHeaders(r *http.Request, host string, cfg PrivacyPassConfig) bool {
+	if s.privacyPass == nil || !HasPrivateTokenHeader(r) {
+		return false
+	}
+	attempts := 0
+	for _, authHdr := range r.Header.Values("Authorization") {
+		if _, ok := extractPrivateTokenFromHeader(authHdr); !ok {
+			continue
+		}
+		if attempts >= maxPrivacyPassAuthHeaders {
+			break
+		}
+		attempts++
+		if _, err := s.privacyPass.VerifyAuthorizationHeader(r.Context(), authHdr, host, cfg); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Shield) verifyClearance(r *http.Request, host, clientIP, asn string, cfg *DomainShieldConfig) (ClearanceClaims, bool) {

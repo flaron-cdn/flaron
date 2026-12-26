@@ -3,6 +3,8 @@ package shield
 import (
 	"context"
 	"net/http"
+	"net/netip"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -215,29 +217,41 @@ func (a *AuthConfig) LocalStorageExtractors() []LocalStorageExtractor {
 
 // RateLimitConfig configures global, tiered, and per-entity unauthenticated rate limiting.
 type RateLimitConfig struct {
-	Enabled      bool
-	GlobalRPS    float64
-	GlobalBurst  int
-	PerIPRPS     float64
-	PerIPBurst   int
-	Tiers        []RateLimitTierConfig
-	RetryAfter   time.Duration
-	Scope        string  // "node" (default) | "cluster"
-	KeyBy        string  // "ip" (default) | "subnet" | "asn" | "ja4" | "global"
-	StrictFactor float64 // multiplier applied to flagged headless clients (default 0.25)
+	Enabled               bool
+	GlobalRPS             float64
+	GlobalBurst           int
+	PerIPRPS              float64
+	PerIPBurst            int
+	UnverifiedGlobalRPS   float64
+	UnverifiedGlobalBurst int
+	UnverifiedPerIPRPS    float64
+	UnverifiedPerIPBurst  int
+	Tiers                 []RateLimitTierConfig
+	RetryAfter            time.Duration
+	Scope                 string  // "node" (default) | "cluster"
+	KeyBy                 string  // "ip" (default) | "subnet" | "asn" | "ja4" | "global"
+	StrictFactor          float64 // multiplier applied to flagged headless clients (default 0.25)
 }
 
-// RateLimitTierConfig defines a tighter rate-limit bucket for specific path/query patterns.
+// RateLimitTierConfig defines a tighter, isolated, or bypassed rate-limit bucket
+// matching combinations of path, query, UA, PoW verification, ASN, and exemption signals.
 type RateLimitTierConfig struct {
-	Name        string
-	PathRegex   string
-	QueryRegex  string
-	GlobalRPS   float64
-	GlobalBurst int
-	PerIPRPS    float64
-	PerIPBurst  int
-	Scope       string // optional override: "node" | "cluster"
-	KeyBy       string // optional override: "ip" | "subnet" | "asn" | "ja4" | "global"
+	Name           string
+	PathRegex      string
+	QueryRegex     string
+	UAClasses      []string
+	PoWVerified    string // "" | "verified" | "unverified"
+	UserAgentRegex string
+	ASNs           []string
+	ExemptReasons  []string
+	Isolated       bool
+	Bypass         bool
+	GlobalRPS      float64
+	GlobalBurst    int
+	PerIPRPS       float64
+	PerIPBurst     int
+	Scope          string // optional override: "node" | "cluster"
+	KeyBy          string // optional override: "ip" | "subnet" | "asn" | "ja4" | "global"
 }
 
 // DomainPoWConfig configures the JavaScript Proof-of-Work challenge for a domain.
@@ -294,34 +308,41 @@ type FormGateConfig struct {
 // DomainShieldConfig is the runtime configuration for a single domain's Shield
 // protection, converted from pb.ShieldConfig and stored lock-free via atomic.Pointer.
 type DomainShieldConfig struct {
-	Domain                string
-	Enabled               bool
-	Mode                  string // "enforce" (default) | "monitor"
-	ChallengeMode         string // "" | "interstitial" (default) | "passive" | "off"
-	UnderAttack           bool
-	UnderAttackPoWBonus   uint8   // extra PoW bits in under_attack mode (default 4)
-	UnderAttackRPSFactor  float64 // RPS multiplier in under_attack mode (default 0.25)
-	Theme                 *ThemeConfig
-	DropAIScrapers        bool
-	ExtraDropUserAgents   []string
-	AllowPathPrefixes     []string
-	AllowUserAgents       []string
-	ExemptAPIFromPoW      bool
-	ExemptStaticAssets    bool
-	ExemptWellKnown       bool
-	ExemptMachineMetadata bool
-	ExemptNonGetFromPoW   bool
-	ExemptAcceptHeaders   []string
-	Auth                  AuthConfig
-	RateLimit             RateLimitConfig
-	PoW                   DomainPoWConfig
-	PrivacyPass           PrivacyPassConfig
-	Behavioural           BehaviouralConfig
-	FormGate              FormGateConfig
-	TorExitPolicy         string // "" | "allow" | "challenge" | "rate_limit" | "block"
-	TorRFPTolerance       bool
-	TorPoWDifficulty      uint8 // 0 = inherit domain PoW difficulty
-	TorRateLimitRPM       int   // 0 = inherit domain rate limit
+	Domain                    string
+	Enabled                   bool
+	Mode                      string // "enforce" (default) | "monitor"
+	ChallengeMode             string // "" | "interstitial" (default) | "passive" | "off"
+	UnderAttack               bool
+	UnderAttackPoWBonus       uint8   // extra PoW bits in under_attack mode (default 4)
+	UnderAttackRPSFactor      float64 // RPS multiplier in under_attack mode (default 0.25)
+	Theme                     *ThemeConfig
+	DropAIScrapers            bool
+	ExtraDropUserAgents       []string
+	AllowCIDRs                []string
+	AllowPathPrefixes         []string
+	AllowPathRegexes          []string
+	AllowUserAgents           []string
+	ExemptAPIFromPoW          bool
+	ExemptStaticAssets        bool
+	ExemptWellKnown           bool
+	ExemptMachineMetadata     bool
+	ExemptNonGetFromPoW       bool
+	ExemptAcceptHeaders       []string
+	ExemptAcceptFromRateLimit bool
+	ProfileIDs                []string
+	Auth                      AuthConfig
+	RateLimit                 RateLimitConfig
+	PoW                       DomainPoWConfig
+	PrivacyPass               PrivacyPassConfig
+	Behavioural               BehaviouralConfig
+	FormGate                  FormGateConfig
+	TorExitPolicy             string // "" | "allow" | "challenge" | "rate_limit" | "block"
+	TorRFPTolerance           bool
+	TorPoWDifficulty          uint8 // 0 = inherit domain PoW difficulty
+	TorRateLimitRPM           int   // 0 = inherit domain rate limit
+
+	compiledAllowCIDRs       []netip.Prefix
+	compiledAllowPathRegexes []*regexp.Regexp
 }
 
 // RequestMeta supplies optional geo/ASN/JA4 request signals to Shield.

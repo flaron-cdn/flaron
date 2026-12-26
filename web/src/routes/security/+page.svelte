@@ -468,6 +468,7 @@
 
 	let topSectionTabs = $derived<SectionTabItem[]>([
 		{ id: 'security', label: 'Threats & Bot Defense', href: '/security' },
+		{ id: 'profiles', label: 'Shield Profiles', href: '/security/profiles' },
 		...(authStore.isAdmin
 			? [{ id: 'waf', label: 'Global Firewall (WAF)', href: '/waf' }]
 			: []),

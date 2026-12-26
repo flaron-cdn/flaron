@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net"
+	"net/netip"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -118,23 +120,39 @@ type ShieldAuthSpec struct {
 }
 
 type RateLimitTierSpec struct {
-	Name        string  `yaml:"name,omitempty"`
-	PathRegex   string  `yaml:"path_regex,omitempty"`
-	QueryRegex  string  `yaml:"query_regex,omitempty"`
-	GlobalRPS   float64 `yaml:"global_rps,omitempty"`
-	GlobalBurst int32   `yaml:"global_burst,omitempty"`
-	PerIPRPS    float64 `yaml:"per_ip_rps,omitempty"`
-	PerIPBurst  int32   `yaml:"per_ip_burst,omitempty"`
+	Name           string   `yaml:"name,omitempty"`
+	PathRegex      string   `yaml:"path_regex,omitempty"`
+	QueryRegex     string   `yaml:"query_regex,omitempty"`
+	GlobalRPS      float64  `yaml:"global_rps,omitempty"`
+	GlobalBurst    int32    `yaml:"global_burst,omitempty"`
+	PerIPRPS       float64  `yaml:"per_ip_rps,omitempty"`
+	PerIPBurst     int32    `yaml:"per_ip_burst,omitempty"`
+	Scope          string   `yaml:"scope,omitempty"`
+	KeyBy          string   `yaml:"key_by,omitempty"`
+	UAClasses      []string `yaml:"ua_classes,omitempty"`
+	PoWVerified    string   `yaml:"pow_verified,omitempty"`
+	UserAgentRegex string   `yaml:"user_agent_regex,omitempty"`
+	ASNs           []string `yaml:"asns,omitempty"`
+	ExemptReasons  []string `yaml:"exempt_reasons,omitempty"`
+	Isolated       bool     `yaml:"isolated,omitempty"`
+	Bypass         bool     `yaml:"bypass,omitempty"`
 }
 
 type ShieldRateLimitSpec struct {
-	Enabled           bool                `yaml:"enabled"`
-	GlobalRPS         float64             `yaml:"global_rps,omitempty"`
-	GlobalBurst       int32               `yaml:"global_burst,omitempty"`
-	PerIPRPS          float64             `yaml:"per_ip_rps,omitempty"`
-	PerIPBurst        int32               `yaml:"per_ip_burst,omitempty"`
-	Tiers             []RateLimitTierSpec `yaml:"tiers,omitempty"`
-	RetryAfterSeconds int32               `yaml:"retry_after_seconds,omitempty"`
+	Enabled               bool                `yaml:"enabled"`
+	GlobalRPS             float64             `yaml:"global_rps,omitempty"`
+	GlobalBurst           int32               `yaml:"global_burst,omitempty"`
+	PerIPRPS              float64             `yaml:"per_ip_rps,omitempty"`
+	PerIPBurst            int32               `yaml:"per_ip_burst,omitempty"`
+	Tiers                 []RateLimitTierSpec `yaml:"tiers,omitempty"`
+	RetryAfterSeconds     int32               `yaml:"retry_after_seconds,omitempty"`
+	Scope                 string              `yaml:"scope,omitempty"`
+	KeyBy                 string              `yaml:"key_by,omitempty"`
+	StrictFactor          float64             `yaml:"strict_factor,omitempty"`
+	UnverifiedGlobalRPS   float64             `yaml:"unverified_global_rps,omitempty"`
+	UnverifiedGlobalBurst int32               `yaml:"unverified_global_burst,omitempty"`
+	UnverifiedPerIPRPS    float64             `yaml:"unverified_per_ip_rps,omitempty"`
+	UnverifiedPerIPBurst  int32               `yaml:"unverified_per_ip_burst,omitempty"`
 }
 
 type ShieldPoWSpec struct {
@@ -148,22 +166,26 @@ type ShieldPoWSpec struct {
 }
 
 type ShieldSpec struct {
-	Enabled               bool                 `yaml:"enabled"`
-	Mode                  string               `yaml:"mode,omitempty"`
-	Theme                 *ShieldThemeSpec     `yaml:"theme,omitempty"`
-	DropAIScrapers        bool                 `yaml:"drop_ai_scrapers,omitempty"`
-	ExtraDropUserAgents   []string             `yaml:"extra_drop_user_agents,omitempty"`
-	AllowPathPrefixes     []string             `yaml:"allow_path_prefixes,omitempty"`
-	AllowUserAgents       []string             `yaml:"allow_user_agents,omitempty"`
-	ExemptAPIFromPoW      bool                 `yaml:"exempt_api_from_pow,omitempty"`
-	ExemptStaticAssets    bool                 `yaml:"exempt_static_assets,omitempty"`
-	ExemptWellKnown       bool                 `yaml:"exempt_well_known,omitempty"`
-	ExemptMachineMetadata bool                 `yaml:"exempt_machine_metadata,omitempty"`
-	ExemptNonGETFromPoW   bool                 `yaml:"exempt_non_get_from_pow,omitempty"`
-	ExemptAcceptHeaders   []string             `yaml:"exempt_accept_headers,omitempty"`
-	Auth                  *ShieldAuthSpec      `yaml:"auth,omitempty"`
-	RateLimit             *ShieldRateLimitSpec `yaml:"rate_limit,omitempty"`
-	PoW                   *ShieldPoWSpec       `yaml:"pow,omitempty"`
+	Enabled                   bool                 `yaml:"enabled"`
+	Mode                      string               `yaml:"mode,omitempty"`
+	Theme                     *ShieldThemeSpec     `yaml:"theme,omitempty"`
+	DropAIScrapers            bool                 `yaml:"drop_ai_scrapers,omitempty"`
+	ExtraDropUserAgents       []string             `yaml:"extra_drop_user_agents,omitempty"`
+	AllowPathPrefixes         []string             `yaml:"allow_path_prefixes,omitempty"`
+	AllowPathRegexes          []string             `yaml:"allow_path_regexes,omitempty"`
+	AllowCIDRs                []string             `yaml:"allow_cidrs,omitempty"`
+	AllowUserAgents           []string             `yaml:"allow_user_agents,omitempty"`
+	ExemptAPIFromPoW          bool                 `yaml:"exempt_api_from_pow,omitempty"`
+	ExemptStaticAssets        bool                 `yaml:"exempt_static_assets,omitempty"`
+	ExemptWellKnown           bool                 `yaml:"exempt_well_known,omitempty"`
+	ExemptMachineMetadata     bool                 `yaml:"exempt_machine_metadata,omitempty"`
+	ExemptNonGETFromPoW       bool                 `yaml:"exempt_non_get_from_pow,omitempty"`
+	ExemptAcceptHeaders       []string             `yaml:"exempt_accept_headers,omitempty"`
+	ExemptAcceptFromRateLimit bool                 `yaml:"exempt_accept_from_rate_limit,omitempty"`
+	ProfileIDs                []string             `yaml:"profile_ids,omitempty"`
+	Auth                      *ShieldAuthSpec      `yaml:"auth,omitempty"`
+	RateLimit                 *ShieldRateLimitSpec `yaml:"rate_limit,omitempty"`
+	PoW                       *ShieldPoWSpec       `yaml:"pow,omitempty"`
 }
 
 type CachePathRuleSpec struct {
@@ -275,6 +297,7 @@ func Validate(cfg *Config) []string {
 				if d.Shield.Mode != "" && d.Shield.Mode != "enforce" && d.Shield.Mode != "monitor" {
 					errs = append(errs, fmt.Sprintf("proxy_domains.%s[%d] (%s): invalid shield.mode %q", group, i, d.Domain, d.Shield.Mode))
 				}
+				errs = append(errs, validateShieldSpec(fmt.Sprintf("proxy_domains.%s[%d] (%s)", group, i, d.Domain), d.Shield)...)
 				if d.Shield.Theme != nil {
 					for name, asset := range d.Shield.Theme.Assets {
 						if asset.DataBase64 != "" {
@@ -751,20 +774,168 @@ func resolveRedirectStatus(status int32, code string) int32 {
 	}
 }
 
+var validShieldUAClasses = map[string]bool{
+	"modern_browser":  true,
+	"ancient_browser": true,
+	"spoofed":         true,
+	"cli_library":     true,
+	"known_bot":       true,
+	"empty":           true,
+}
+
+var validShieldExemptReasons = map[string]bool{
+	"accept":           true,
+	"api":              true,
+	"non_get":          true,
+	"metadata":         true,
+	"allow_path":       true,
+	"allow_path_regex": true,
+	"allow_ua":         true,
+	"allow_cidr":       true,
+	"static":           true,
+	"well_known":       true,
+	"tor_exit_allow":   true,
+	"tor_onion_allow":  true,
+}
+
+func normalizeASN(raw string) (string, bool) {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "AS")
+	if s == "" {
+		return "", false
+	}
+	for _, ch := range s {
+		if ch < '0' || ch > '9' {
+			return "", false
+		}
+	}
+	n, err := strconv.ParseUint(s, 10, 32)
+	if err != nil || n == 0 {
+		return "", false
+	}
+	return fmt.Sprintf("AS%d", n), true
+}
+
+func dedupeTrimmed(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		s := strings.TrimSpace(raw)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+func validateShieldSpec(prefix string, s *ShieldSpec) []string {
+	var errs []string
+	if len(s.AllowCIDRs) > 256 {
+		errs = append(errs, fmt.Sprintf("%s: shield.allow_cidrs cannot exceed 256 entries", prefix))
+	}
+	for j, raw := range s.AllowCIDRs {
+		c := strings.TrimSpace(raw)
+		if c == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(c); err == nil {
+			if p.Bits() == 0 {
+				errs = append(errs, fmt.Sprintf("%s: shield.allow_cidrs[%d]: wildcard /0 prefix %q is not allowed", prefix, j, c))
+			}
+		} else if _, addrErr := netip.ParseAddr(c); addrErr != nil {
+			errs = append(errs, fmt.Sprintf("%s: shield.allow_cidrs[%d]: invalid IP or CIDR %q", prefix, j, c))
+		}
+	}
+	if len(s.AllowPathRegexes) > 64 {
+		errs = append(errs, fmt.Sprintf("%s: shield.allow_path_regexes cannot exceed 64 entries", prefix))
+	}
+	for j, raw := range s.AllowPathRegexes {
+		re := strings.TrimSpace(raw)
+		if re == "" {
+			continue
+		}
+		if len(re) > 256 {
+			errs = append(errs, fmt.Sprintf("%s: shield.allow_path_regexes[%d]: exceeds 256 characters", prefix, j))
+			continue
+		}
+		if _, err := regexp.Compile(re); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: shield.allow_path_regexes[%d]: invalid regex: %v", prefix, j, err))
+		}
+	}
+	if len(dedupeTrimmed(s.ProfileIDs)) > 16 {
+		errs = append(errs, fmt.Sprintf("%s: shield.profile_ids cannot exceed 16 entries", prefix))
+	}
+	if s.RateLimit != nil {
+		rl := s.RateLimit
+		if rl.UnverifiedGlobalRPS < 0 || rl.UnverifiedGlobalBurst < 0 || rl.UnverifiedPerIPRPS < 0 || rl.UnverifiedPerIPBurst < 0 {
+			errs = append(errs, fmt.Sprintf("%s: shield.rate_limit unverified values must be non-negative", prefix))
+		}
+		for j, t := range rl.Tiers {
+			if len(t.UserAgentRegex) > 256 {
+				errs = append(errs, fmt.Sprintf("%s: shield.rate_limit.tiers[%d].user_agent_regex exceeds 256 characters", prefix, j))
+			} else if t.UserAgentRegex != "" {
+				if _, err := regexp.Compile(t.UserAgentRegex); err != nil {
+					errs = append(errs, fmt.Sprintf("%s: shield.rate_limit.tiers[%d].user_agent_regex invalid: %v", prefix, j, err))
+				}
+			}
+			for _, raw := range t.UAClasses {
+				c := strings.ToLower(strings.TrimSpace(raw))
+				if c != "" && !validShieldUAClasses[c] {
+					errs = append(errs, fmt.Sprintf("%s: shield.rate_limit.tiers[%d]: invalid ua_class %q", prefix, j, raw))
+				}
+			}
+			pv := strings.ToLower(strings.TrimSpace(t.PoWVerified))
+			if pv != "" && pv != "verified" && pv != "unverified" {
+				errs = append(errs, fmt.Sprintf("%s: shield.rate_limit.tiers[%d]: invalid pow_verified %q", prefix, j, t.PoWVerified))
+			}
+			for _, raw := range t.ASNs {
+				if strings.TrimSpace(raw) == "" {
+					continue
+				}
+				if _, ok := normalizeASN(raw); !ok {
+					errs = append(errs, fmt.Sprintf("%s: shield.rate_limit.tiers[%d]: invalid asn %q", prefix, j, raw))
+				}
+			}
+			for _, raw := range t.ExemptReasons {
+				er := strings.ToLower(strings.TrimSpace(raw))
+				if er != "" && !validShieldExemptReasons[er] {
+					errs = append(errs, fmt.Sprintf("%s: shield.rate_limit.tiers[%d]: invalid exempt_reason %q", prefix, j, raw))
+				}
+			}
+			hasMatcher := t.PathRegex != "" || t.QueryRegex != "" || t.UserAgentRegex != "" ||
+				len(dedupeTrimmed(t.UAClasses)) > 0 || pv != "" ||
+				len(dedupeTrimmed(t.ASNs)) > 0 || len(dedupeTrimmed(t.ExemptReasons)) > 0
+			if !hasMatcher {
+				errs = append(errs, fmt.Sprintf("%s: shield.rate_limit.tiers[%d]: at least one matcher is required", prefix, j))
+			}
+		}
+	}
+	return errs
+}
+
 func shieldSpecToProto(domain string, s *ShieldSpec) (*pb.ShieldConfig, error) {
 	sc := &pb.ShieldConfig{
-		Enabled:               s.Enabled,
-		Mode:                  s.Mode,
-		DropAiScrapers:        s.DropAIScrapers,
-		ExtraDropUserAgents:   append([]string(nil), s.ExtraDropUserAgents...),
-		AllowPathPrefixes:     append([]string(nil), s.AllowPathPrefixes...),
-		AllowUserAgents:       append([]string(nil), s.AllowUserAgents...),
-		ExemptApiFromPow:      s.ExemptAPIFromPoW,
-		ExemptStaticAssets:    s.ExemptStaticAssets,
-		ExemptWellKnown:       s.ExemptWellKnown,
-		ExemptMachineMetadata: s.ExemptMachineMetadata,
-		ExemptNonGetFromPow:   s.ExemptNonGETFromPoW,
-		ExemptAcceptHeaders:   append([]string(nil), s.ExemptAcceptHeaders...),
+		Enabled:                   s.Enabled,
+		Mode:                      s.Mode,
+		DropAiScrapers:            s.DropAIScrapers,
+		ExtraDropUserAgents:       append([]string(nil), s.ExtraDropUserAgents...),
+		AllowPathPrefixes:         append([]string(nil), s.AllowPathPrefixes...),
+		AllowPathRegexes:          append([]string(nil), s.AllowPathRegexes...),
+		AllowCidrs:                append([]string(nil), s.AllowCIDRs...),
+		AllowUserAgents:           append([]string(nil), s.AllowUserAgents...),
+		ExemptApiFromPow:          s.ExemptAPIFromPoW,
+		ExemptStaticAssets:        s.ExemptStaticAssets,
+		ExemptWellKnown:           s.ExemptWellKnown,
+		ExemptMachineMetadata:     s.ExemptMachineMetadata,
+		ExemptNonGetFromPow:       s.ExemptNonGETFromPoW,
+		ExemptAcceptHeaders:       append([]string(nil), s.ExemptAcceptHeaders...),
+		ExemptAcceptFromRateLimit: s.ExemptAcceptFromRateLimit,
+		ProfileIds:                dedupeTrimmed(s.ProfileIDs),
 	}
 
 	if s.Theme != nil {
@@ -835,22 +1006,64 @@ func shieldSpecToProto(domain string, s *ShieldSpec) (*pb.ShieldConfig, error) {
 
 	if s.RateLimit != nil {
 		rl := &pb.ShieldRateLimitConfig{
-			Enabled:           s.RateLimit.Enabled,
-			GlobalRps:         s.RateLimit.GlobalRPS,
-			GlobalBurst:       s.RateLimit.GlobalBurst,
-			PerIpRps:          s.RateLimit.PerIPRPS,
-			PerIpBurst:        s.RateLimit.PerIPBurst,
-			RetryAfterSeconds: s.RateLimit.RetryAfterSeconds,
+			Enabled:               s.RateLimit.Enabled,
+			GlobalRps:             s.RateLimit.GlobalRPS,
+			GlobalBurst:           s.RateLimit.GlobalBurst,
+			PerIpRps:              s.RateLimit.PerIPRPS,
+			PerIpBurst:            s.RateLimit.PerIPBurst,
+			RetryAfterSeconds:     s.RateLimit.RetryAfterSeconds,
+			Scope:                 strings.ToLower(strings.TrimSpace(s.RateLimit.Scope)),
+			KeyBy:                 strings.ToLower(strings.TrimSpace(s.RateLimit.KeyBy)),
+			StrictFactor:          s.RateLimit.StrictFactor,
+			UnverifiedGlobalRps:   s.RateLimit.UnverifiedGlobalRPS,
+			UnverifiedGlobalBurst: s.RateLimit.UnverifiedGlobalBurst,
+			UnverifiedPerIpRps:    s.RateLimit.UnverifiedPerIPRPS,
+			UnverifiedPerIpBurst:  s.RateLimit.UnverifiedPerIPBurst,
 		}
 		for _, t := range s.RateLimit.Tiers {
+			var asns []string
+			asnSeen := make(map[string]bool, len(t.ASNs))
+			for _, raw := range t.ASNs {
+				if norm, ok := normalizeASN(raw); ok && !asnSeen[norm] {
+					asnSeen[norm] = true
+					asns = append(asns, norm)
+				}
+			}
+			var uaClasses []string
+			uaSeen := make(map[string]bool, len(t.UAClasses))
+			for _, raw := range t.UAClasses {
+				c := strings.ToLower(strings.TrimSpace(raw))
+				if c != "" && !uaSeen[c] {
+					uaSeen[c] = true
+					uaClasses = append(uaClasses, c)
+				}
+			}
+			var exemptReasons []string
+			exSeen := make(map[string]bool, len(t.ExemptReasons))
+			for _, raw := range t.ExemptReasons {
+				er := strings.ToLower(strings.TrimSpace(raw))
+				if er != "" && !exSeen[er] {
+					exSeen[er] = true
+					exemptReasons = append(exemptReasons, er)
+				}
+			}
 			rl.Tiers = append(rl.Tiers, &pb.RateLimitTier{
-				Name:        t.Name,
-				PathRegex:   t.PathRegex,
-				QueryRegex:  t.QueryRegex,
-				GlobalRps:   t.GlobalRPS,
-				GlobalBurst: t.GlobalBurst,
-				PerIpRps:    t.PerIPRPS,
-				PerIpBurst:  t.PerIPBurst,
+				Name:           t.Name,
+				PathRegex:      t.PathRegex,
+				QueryRegex:     t.QueryRegex,
+				GlobalRps:      t.GlobalRPS,
+				GlobalBurst:    t.GlobalBurst,
+				PerIpRps:       t.PerIPRPS,
+				PerIpBurst:     t.PerIPBurst,
+				Scope:          strings.ToLower(strings.TrimSpace(t.Scope)),
+				KeyBy:          strings.ToLower(strings.TrimSpace(t.KeyBy)),
+				UaClasses:      uaClasses,
+				PowVerified:    strings.ToLower(strings.TrimSpace(t.PoWVerified)),
+				UserAgentRegex: t.UserAgentRegex,
+				Asns:           asns,
+				ExemptReasons:  exemptReasons,
+				Isolated:       t.Isolated,
+				Bypass:         t.Bypass,
 			})
 		}
 		sc.RateLimit = rl

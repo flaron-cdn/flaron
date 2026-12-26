@@ -2557,10 +2557,25 @@ func syncHaloStore(node *cluster.Node, hStore *halo.Store, logger *slog.Logger) 
 }
 
 func syncShieldStore(node *cluster.Node, sStore *shield.Store, shieldMW *shield.Shield, cpStore *cache.PolicyStore, logger *slog.Logger) {
+	buildProfileMap := func() map[string]*pb.ShieldProfile {
+		list := node.Store().ListShieldProfiles()
+		if len(list) == 0 {
+			return nil
+		}
+		m := make(map[string]*pb.ShieldProfile, len(list))
+		for _, p := range list {
+			if p != nil && p.Id != "" {
+				m[p.Id] = p
+			}
+		}
+		return m
+	}
+
+	profiles := buildProfileMap()
 	var count int
 	for _, dc := range node.Store().ListDomains() {
 		if dc.Shield != nil {
-			sStore.Sync(dc.Domain, dc.Shield)
+			sStore.SyncWithProfiles(dc.Domain, dc.Shield, profiles)
 			count++
 		}
 	}
@@ -2575,7 +2590,7 @@ func syncShieldStore(node *cluster.Node, sStore *shield.Store, shieldMW *shield.
 	syncPP()
 
 	node.FSM().SetShieldChangeFunc(func(domain string, shieldCfg *pb.ShieldConfig) {
-		sStore.Sync(domain, shieldCfg)
+		sStore.SyncWithProfiles(domain, shieldCfg, buildProfileMap())
 		if cpStore != nil {
 			var cp *pb.CachePolicyConfig
 			if dc, ok := node.Store().GetDomain(domain); ok {
@@ -2584,9 +2599,17 @@ func syncShieldStore(node *cluster.Node, sStore *shield.Store, shieldMW *shield.
 			cpStore.Sync(domain, cachePolicyFromProto(cp, shieldCfg))
 		}
 	})
+	node.FSM().SetShieldProfileChangeFunc(func() {
+		profs := buildProfileMap()
+		for _, dc := range node.Store().ListDomains() {
+			if dc.Shield != nil {
+				sStore.SyncWithProfiles(dc.Domain, dc.Shield, profs)
+			}
+		}
+	})
 	node.FSM().SetShieldPPIssuerChangeFunc(syncPP)
 
-	logger.Info("shield store synced", "domains", count)
+	logger.Info("shield store synced", "domains", count, "profiles", len(profiles))
 }
 
 func syncCachePolicyStore(node *cluster.Node, cpStore *cache.PolicyStore, logger *slog.Logger) {

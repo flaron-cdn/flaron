@@ -131,6 +131,9 @@ type HaloEmailProviderChangeFunc func()
 // ShieldPPIssuerChangeFunc is called by the FSM whenever the Shield Privacy Pass issuer changes or restores.
 type ShieldPPIssuerChangeFunc func()
 
+// ShieldProfileChangeFunc is called by the FSM whenever reusable Shield profiles change or restore.
+type ShieldProfileChangeFunc func()
+
 // OriginPKIChangeFunc is called by the FSM whenever managed origin PKI CAs change or restore.
 type OriginPKIChangeFunc func()
 
@@ -169,6 +172,7 @@ type fsmCallbacks struct {
 	onHaloTokenChange           HaloTokenChangeFunc
 	onHaloEmailProviderChange   HaloEmailProviderChangeFunc
 	onShieldPPIssuerChange      ShieldPPIssuerChangeFunc
+	onShieldProfileChange       ShieldProfileChangeFunc
 	onOriginPKIChange           OriginPKIChangeFunc
 	onOriginTunnelChange        OriginTunnelChangeFunc
 }
@@ -417,6 +421,13 @@ func (f *FSM) SetShieldPPIssuerChangeFunc(fn ShieldPPIssuerChangeFunc) {
 	f.cbMu.Unlock()
 }
 
+// SetShieldProfileChangeFunc sets a callback invoked whenever reusable Shield profiles change or restore.
+func (f *FSM) SetShieldProfileChangeFunc(fn ShieldProfileChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onShieldProfileChange = fn
+	f.cbMu.Unlock()
+}
+
 // SetOriginPKIChangeFunc sets a callback invoked whenever managed origin PKI CAs change or restore.
 func (f *FSM) SetOriginPKIChangeFunc(fn OriginPKIChangeFunc) {
 	f.cbMu.Lock()
@@ -574,6 +585,10 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 		err = f.applyOriginTunnelTokenUpsert(entry.Payload)
 	case pb.EntryType_ORIGIN_TUNNEL_TOKEN_DELETE:
 		err = f.applyOriginTunnelTokenDelete(entry.Payload)
+	case pb.EntryType_SHIELD_PROFILE_UPSERT:
+		err = f.applyShieldProfileUpsert(entry.Payload)
+	case pb.EntryType_SHIELD_PROFILE_DELETE:
+		err = f.applyShieldProfileDelete(entry.Payload)
 	default:
 		// Rolling upgrade safety: an old binary must skip entry types introduced
 		// in a newer binary rather than wedge the FSM.
@@ -735,6 +750,9 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	}
 	if cbs.onShieldPPIssuerChange != nil {
 		cbs.onShieldPPIssuerChange()
+	}
+	if cbs.onShieldProfileChange != nil {
+		cbs.onShieldProfileChange()
 	}
 	if cbs.onOriginPKIChange != nil {
 		cbs.onOriginPKIChange()
@@ -2323,6 +2341,48 @@ func (f *FSM) applyOriginTunnelTokenDelete(payload []byte) error {
 		cbs.onOriginTunnelChange(tok.Id)
 	}
 	f.logger.Info("origin tunnel token deleted", "id", tok.Id)
+	return nil
+}
+
+func (f *FSM) applyShieldProfileUpsert(payload []byte) error {
+	cbs := f.callbacks()
+	var p pb.ShieldProfile
+	if err := proto.Unmarshal(payload, &p); err != nil {
+		return fmt.Errorf("unmarshal shield profile upsert: %w", err)
+	}
+	if p.Id == "" {
+		return fmt.Errorf("shield profile upsert missing id")
+	}
+	now := timestamppb.Now()
+	if existing, ok := f.store.GetShieldProfile(p.Id); ok && existing.CreatedAt != nil {
+		p.CreatedAt = existing.CreatedAt
+	}
+	if p.CreatedAt == nil {
+		p.CreatedAt = now
+	}
+	p.UpdatedAt = now
+	f.store.SetShieldProfile(&p)
+	if cbs.onShieldProfileChange != nil {
+		cbs.onShieldProfileChange()
+	}
+	f.logger.Info("shield profile updated", "id", p.Id, "name", p.Name)
+	return nil
+}
+
+func (f *FSM) applyShieldProfileDelete(payload []byte) error {
+	cbs := f.callbacks()
+	var p pb.ShieldProfile
+	if err := proto.Unmarshal(payload, &p); err != nil {
+		return fmt.Errorf("unmarshal shield profile delete: %w", err)
+	}
+	if p.Id == "" {
+		return fmt.Errorf("shield profile delete missing id")
+	}
+	f.store.DeleteShieldProfile(p.Id)
+	if cbs.onShieldProfileChange != nil {
+		cbs.onShieldProfileChange()
+	}
+	f.logger.Info("shield profile deleted", "id", p.Id)
 	return nil
 }
 

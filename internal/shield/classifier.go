@@ -2,6 +2,7 @@ package shield
 
 import (
 	"net/http"
+	"net/netip"
 	"path"
 	"strconv"
 	"strings"
@@ -65,16 +66,31 @@ type Classification struct {
 }
 
 // Classify evaluates generic bot/scraper drop rules and per-domain exemptions in strict priority order:
+//  0. Per-domain AllowCIDRs (trusted client IPs/CIDRs bypass drops, rate limits, and PoW)
 //  1. Well-known paths (/.well-known/*)
-//  2. Static assets
-//  3. Per-domain AllowPathPrefixes, ExemptAcceptHeaders, AllowUserAgents
-//  4. Hard Bot / AI scraper drops (evaluated BEFORE machine metadata so scrapers can't harvest feeds/sitemaps)
-//  5. Machine metadata (/robots.txt, /sitemap.xml, /nodeinfo/*, *.rss, *.atom)
-//  6. API paths (/api/*, /v1/*, /v2/*) -> exempt from PoW, NOT exempt from unauth rate limiting
-//  7. Non-GET/HEAD methods -> exempt from PoW
+//  2. Per-domain AllowUserAgents
+//  3. Hard Bot / AI scraper & ExtraDropUserAgents drops (BEFORE static/allow paths/Accept/metadata)
+//  4. Static assets (GET/HEAD)
+//  5. Per-domain AllowPathPrefixes and (5b) AllowPathRegexes
+//  6. Machine metadata (/robots.txt, /sitemap.xml, /nodeinfo/*, *.rss, *.atom)
+//  7. Per-domain ExemptAcceptHeaders -> exempt from PoW (and rate limit if ExemptAcceptFromRateLimit)
+//  8. API paths (/api/*, /v1/*, /v2/*) -> exempt from PoW, NOT exempt from unauth rate limiting
+//  9. Non-GET/HEAD methods -> exempt from PoW
 func Classify(r *http.Request, cfg *DomainShieldConfig) Classification {
 	if cfg == nil {
 		return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "disabled"}
+	}
+
+	// 0. Trusted client IPs / CIDRs (unmap IPv4-mapped IPv6 before matching).
+	if len(cfg.compiledAllowCIDRs) > 0 {
+		if addr, err := netip.ParseAddr(extractClientIP(r)); err == nil {
+			addr = addr.Unmap()
+			for _, pfx := range cfg.compiledAllowCIDRs {
+				if pfx.Contains(addr) {
+					return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "allow_cidr"}
+				}
+			}
+		}
 	}
 
 	reqPath := cleanPath(r.URL.Path)
@@ -123,6 +139,13 @@ func Classify(r *http.Request, cfg *DomainShieldConfig) Classification {
 		}
 	}
 
+	// 5b. Per-domain allowed path regexes (evaluated AFTER hard scraper drops).
+	for _, re := range cfg.compiledAllowPathRegexes {
+		if re != nil && re.MatchString(reqPath) {
+			return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "allow_path_regex"}
+		}
+	}
+
 	// 6. Generic machine metadata & syndication feeds
 	if cfg.ExemptMachineMetadata && isMachineMetadataPath(reqPath) {
 		return Classification{ExemptRateLimit: true, ExemptPoW: true, ExemptReason: "metadata"}
@@ -131,10 +154,13 @@ func Classify(r *http.Request, cfg *DomainShieldConfig) Classification {
 	var c Classification
 
 	// 7. Per-domain exempt Accept media types (e.g. content-negotiated server-to-server protocols).
-	// Strictly parsed with quality values (q>0) and restricted to ExemptPoW only (never bypasses rate limits).
+	// Strictly parsed with quality values (q>0); bypasses rate limiting only when ExemptAcceptFromRateLimit is enabled.
 	if len(cfg.ExemptAcceptHeaders) > 0 && matchesExemptAccept(r.Header.Get("Accept"), cfg.ExemptAcceptHeaders) {
 		c.ExemptPoW = true
 		c.ExemptReason = "accept"
+		if cfg.ExemptAcceptFromRateLimit {
+			c.ExemptRateLimit = true
+		}
 	}
 
 	// 8. API paths: exempt from HTML PoW, still eligible for unauth global rate limits
