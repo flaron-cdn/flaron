@@ -112,10 +112,11 @@ func TestVerifyChallenge_RejectsBotsAndSpoofedClients(t *testing.T) {
 	makeServer := func(mode string, headlessAction string, ja4 string) http.Handler {
 		store := NewStore()
 		store.SyncConfig(&DomainShieldConfig{
-			Domain:         "example.com",
-			Enabled:        true,
-			Mode:           mode,
-			DropAIScrapers: false, // isolate verify-challenge UA-class enforcement
+			Domain:              "example.com",
+			Enabled:             true,
+			Mode:                mode,
+			DropAIScrapers:      false, // isolate verify-challenge UA-class enforcement
+			ExemptNonGetFromPoW: true,  // ensure POST non_get exemption does NOT bypass bot rejection at /.edge/*
 			PoW: DomainPoWConfig{
 				Enabled:           true,
 				Difficulty:        8,

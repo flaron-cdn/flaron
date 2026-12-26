@@ -977,7 +977,7 @@ func (s *Shield) handleMakeChallenge(w http.ResponseWriter, r *http.Request, hos
 			return
 		}
 	}
-	if !class.ExemptPoW {
+	if class.ExemptReason != "allow_cidr" && class.ExemptReason != "allow_ua" {
 		uaClass := analytics.ClassifyUA(r.UserAgent(), r.Header, r.Proto, meta.JA4)
 		if uaClass.Class == analytics.UAClassKnownBot || uaClass.Class == analytics.UAClassCLILibrary || uaClass.Class == analytics.UAClassEmpty {
 			s.recordDecisionWithAnalytics(r, host, "drop", "pow_reject:"+uaClass.Class, "")
@@ -1083,7 +1083,7 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 	// Reject known bots, CLI/headless libraries, and empty UAs outright from
 	// receiving a clearance cookie even when pow.headless_action is left at
 	// default "log" (unless explicitly exempted by allow_cidrs / allow_ua).
-	if !class.ExemptPoW {
+	if class.ExemptReason != "allow_cidr" && class.ExemptReason != "allow_ua" {
 		if uaClass.Class == analytics.UAClassKnownBot || uaClass.Class == analytics.UAClassCLILibrary || uaClass.Class == analytics.UAClassEmpty {
 			reason := "pow_reject:" + uaClass.Class
 			s.recordDecision(host, "drop", reason)
