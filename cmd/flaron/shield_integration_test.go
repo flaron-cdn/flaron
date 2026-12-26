@@ -286,7 +286,9 @@ func TestEdgePipelineShieldCacheAndProxyIntegration(t *testing.T) {
 		"challenge_token": ch.ChallengeToken,
 	})
 	reqVer := httptest.NewRequest("POST", "https://"+testDomain+shield.EndpointVerifyChallenge, bytes.NewReader(verifyBody))
+	reqVer.Proto = "HTTP/2.0"
 	reqVer.Header.Set("User-Agent", "Mozilla/5.0 Chrome/125.0")
+	reqVer.Header.Set("Sec-CH-UA", `"Chromium";v="125"`)
 	reqVer.RemoteAddr = "198.51.100.2:1234"
 	recVer := httptest.NewRecorder()
 	handler.ServeHTTP(recVer, reqVer)
