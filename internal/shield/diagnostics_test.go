@@ -170,8 +170,10 @@ func TestHeadlessActions_DropAndBumpPoW_AndCookieBinding(t *testing.T) {
 	})
 	vReq2 := httptest.NewRequest(http.MethodPost, "https://example.com/.edge/verify-challenge", bytes.NewReader(vBody2))
 	vReq2.Host = "example.com"
+	vReq2.Proto = "HTTP/2.0"
 	vReq2.RemoteAddr = "198.51.100.10:1234"
 	vReq2.Header.Set("User-Agent", "Mozilla/5.0 Chrome/128.0.0.0 Safari/537.36")
+	vReq2.Header.Set("Sec-CH-UA", `"Chromium";v="128"`)
 	vReq2.Header.Set("X-Geo-ASN", "AS64500")
 	vRec2 := httptest.NewRecorder()
 	handler.ServeHTTP(vRec2, vReq2)
@@ -195,8 +197,10 @@ func TestHeadlessActions_DropAndBumpPoW_AndCookieBinding(t *testing.T) {
 	})
 	vReq3 := httptest.NewRequest(http.MethodPost, "https://example.com/.edge/verify-challenge", bytes.NewReader(vBody3))
 	vReq3.Host = "example.com"
+	vReq3.Proto = "HTTP/2.0"
 	vReq3.RemoteAddr = "198.51.100.10:1234"
 	vReq3.Header.Set("User-Agent", "Mozilla/5.0 Chrome/128.0.0.0 Safari/537.36")
+	vReq3.Header.Set("Sec-CH-UA", `"Chromium";v="128"`)
 	vReq3.Header.Set("X-Geo-ASN", "AS64500")
 	vRec3 := httptest.NewRecorder()
 	handler.ServeHTTP(vRec3, vReq3)

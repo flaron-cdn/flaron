@@ -86,7 +86,7 @@ func EvaluateHeadlessSignalsWithOptions(sig *ClientPoWSignals, ua string, solved
 	}
 
 	if sig.Webdriver {
-		add(55, "webdriver")
+		add(65, "webdriver")
 	}
 
 	if !torRFPTolerance {

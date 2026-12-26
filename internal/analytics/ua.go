@@ -38,8 +38,10 @@ type UAClassification struct {
 
 var knownBotTokens = []string{
 	"googlebot", "bingbot", "duckduckbot", "applebot", "yandexbot", "baiduspider",
-	"gptbot", "chatgpt-user", "oai-searchbot", "claudebot", "claude-web", "anthropic-ai",
-	"bytespider", "amazonbot", "ccbot", "perplexitybot", "meta-externalagent",
+	"gptbot", "chatgpt-user", "oai-searchbot", "claudebot", "claude-web", "claude-searchbot", "claude-user", "anthropic-ai",
+	"bytespider", "tiktokspider", "amazonbot", "ccbot", "perplexitybot", "perplexity-user",
+	"meta-externalagent", "meta-webindexer", "meta-externalfetcher", "mistralai-user",
+	"deepseekbot", "duckassistbot", "timpibot", "webzio-extended", "ai2bot",
 	"facebookexternalhit", "twitterbot", "slackbot", "discordbot", "telegrambot",
 	"linkedinbot", "whatsapp", "mastodon", "pleroma", "misskey", "akkoma", "activitypub",
 	"ahrefsbot", "semrushbot", "dotbot", "mj12bot", "petalbot", "uptimerobot",

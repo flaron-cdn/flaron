@@ -738,7 +738,9 @@ func TestShieldFullPipelineEndToEnd(t *testing.T) {
 		"challenge_token": payload.ChallengeToken,
 	})
 	reqVerify := httptest.NewRequest("POST", "https://app.example.com/.edge/verify-challenge", bytes.NewReader(verifyBody))
+	reqVerify.Proto = "HTTP/2.0"
 	reqVerify.Header.Set("User-Agent", "Mozilla/5.0 Chrome/125.0")
+	reqVerify.Header.Set("Sec-CH-UA", `"Chromium";v="125"`)
 	reqVerify.RemoteAddr = "198.51.100.22:1234"
 	recVerify := httptest.NewRecorder()
 	handler.ServeHTTP(recVerify, reqVerify)

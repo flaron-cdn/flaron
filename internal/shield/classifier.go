@@ -8,6 +8,10 @@ import (
 	"strings"
 )
 
+// metaCrawlerIPv6Prefix matches Meta's public crawler IPv6 netblock so stealth
+// Meta crawlers spoofing mainstream browser UAs are still caught under DropAIScrapers.
+var metaCrawlerIPv6Prefix = netip.MustParsePrefix("2a03:2880::/29")
+
 // defaultAIScraperUAs contains generic, well-known AI training/scraping crawler tokens
 // matched case-insensitively when DropAIScrapers is enabled.
 var defaultAIScraperUAs = []string{
@@ -16,14 +20,32 @@ var defaultAIScraperUAs = []string{
 	"oai-searchbot",
 	"claudebot",
 	"claude-web",
+	"claude-searchbot",
+	"claude-user",
 	"anthropic-ai",
 	"bytespider",
 	"bytedance",
+	"tiktokspider",
 	"ccbot",
 	"cohere-ai",
 	"google-extended",
+	"applebot-extended",
 	"meta-externalagent",
+	"meta-webindexer",
+	"meta-externalfetcher",
 	"facebookbot",
+	"perplexitybot",
+	"perplexity-user",
+	"mistralai-user",
+	"deepseekbot",
+	"duckassistbot",
+	"timpibot",
+	"webzio-extended",
+	"img2dataset",
+	"omgili",
+	"petalbot",
+	"youbot",
+	"ai2bot",
 	"diffbot",
 	"pangubot",
 	"amazonbot",
@@ -117,6 +139,18 @@ func Classify(r *http.Request, cfg *DomainShieldConfig) Classification {
 		for _, bot := range defaultAIScraperUAs {
 			if strings.Contains(uaLower, bot) {
 				return Classification{Drop: true, DropReason: "ai_scraper:" + bot}
+			}
+		}
+		// Drop stealth Meta crawlers spoofing mainstream browser UAs from Meta's
+		// IPv6 crawler netblock while preserving link previews (facebookexternalhit,
+		// WhatsApp). AllowCIDRs and AllowUserAgents above still take precedence.
+		if ipStr := extractClientIP(r); ipStr != "" {
+			if addr, err := netip.ParseAddr(ipStr); err == nil {
+				if metaCrawlerIPv6Prefix.Contains(addr.Unmap()) &&
+					!strings.HasPrefix(uaLower, "facebookexternalhit/") &&
+					!strings.HasPrefix(uaLower, "whatsapp/") {
+					return Classification{Drop: true, DropReason: "ai_scraper:meta-stealth"}
+				}
 			}
 		}
 	}

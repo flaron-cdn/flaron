@@ -724,7 +724,9 @@ func TestShieldSecretCrossNodeCookiePortability(t *testing.T) {
 	sol := solveIntegrationPoW(t, ch.Challenge, ch.Difficulty)
 	verBody, _ := json.Marshal(map[string]string{"token": sol, "challenge_token": ch.ChallengeToken})
 	reqVerB := httptest.NewRequest("POST", "https://"+testDomain+shield.EndpointVerifyChallenge, bytes.NewReader(verBody))
+	reqVerB.Proto = "HTTP/2.0"
 	reqVerB.Header.Set("User-Agent", "Mozilla/5.0 Chrome/125.0")
+	reqVerB.Header.Set("Sec-CH-UA", `"Chromium";v="125"`)
 	recVerB := httptest.NewRecorder()
 	nodeB.ServeHTTP(recVerB, reqVerB)
 	if recVerB.Code != http.StatusOK {

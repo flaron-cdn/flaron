@@ -186,8 +186,10 @@ func TestSecurity_HeadlessMissingSignalsAndDualChallengeRaceAndUnderAttack(t *te
 		})
 		req := httptest.NewRequest(http.MethodPost, "https://example.com/.edge/verify-challenge", bytes.NewReader(body))
 		req.Host = "example.com"
+		req.Proto = "HTTP/2.0"
 		req.RemoteAddr = "198.51.100.20:1111"
 		req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/128.0.0.0 Safari/537.36")
+		req.Header.Set("Sec-CH-UA", `"Chromium";v="128"`)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		return rec
@@ -236,7 +238,10 @@ func TestSecurity_EdgeEndpointThrottleAndSingleIPAdaptiveAntiAmplification(t *te
 	for i := 0; i < 40; i++ {
 		req := httptest.NewRequest(http.MethodPost, "https://example.com/.edge/challenge", nil)
 		req.Host = "example.com"
+		req.Proto = "HTTP/2.0"
 		req.RemoteAddr = "198.51.100.77:9999"
+		req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/128.0.0.0 Safari/537.36")
+		req.Header.Set("Sec-CH-UA", `"Chromium";v="128"`)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code == http.StatusTooManyRequests {

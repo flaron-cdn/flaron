@@ -969,6 +969,25 @@ func (s *Shield) handleMakeChallenge(w http.ResponseWriter, r *http.Request, hos
 		return
 	}
 
+	class := Classify(r, cfg)
+	if class.Drop {
+		s.recordDecisionWithAnalytics(r, host, "drop", class.DropReason, "")
+		if cfg.EffectiveMode() == ModeEnforce {
+			writeShieldJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return
+		}
+	}
+	if !class.ExemptPoW {
+		uaClass := analytics.ClassifyUA(r.UserAgent(), r.Header, r.Proto, meta.JA4)
+		if uaClass.Class == analytics.UAClassKnownBot || uaClass.Class == analytics.UAClassCLILibrary || uaClass.Class == analytics.UAClassEmpty {
+			s.recordDecisionWithAnalytics(r, host, "drop", "pow_reject:"+uaClass.Class, "")
+			if cfg.EffectiveMode() == ModeEnforce {
+				writeShieldJSON(w, http.StatusForbidden, map[string]string{"error": "bot_challenge_rejected"})
+				return
+			}
+		}
+	}
+
 	diff := s.effectivePoWDifficulty(r, host, cfgDomain, clientIP, meta, cfg)
 	bindMode := ResolveCookieBinding(cfg.PoW.CookieBinding, cfg.PoW.BindIPPrefix)
 	bindKey := CookieBindingKey(bindMode, clientIP, meta.ASN)
@@ -1000,6 +1019,17 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 	if !cfg.PoW.Enabled || s.pow == nil {
 		writeShieldJSON(w, http.StatusNotFound, map[string]string{"error": "pow_disabled"})
 		return
+	}
+
+	monitorWouldReject := false
+	class := Classify(r, cfg)
+	if class.Drop {
+		s.recordDecisionWithAnalytics(r, host, "drop", class.DropReason, "")
+		if cfg.EffectiveMode() == ModeEnforce {
+			writeShieldJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return
+		}
+		monitorWouldReject = true
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxPoWVerifyBodyBytes)
@@ -1047,7 +1077,63 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 	}
 
 	isTor, _, _ := torProvenance(r)
+	uaClass := analytics.ClassifyUA(r.UserAgent(), r.Header, r.Proto, meta.JA4)
 	assessment := EvaluateHeadlessSignalsWithOptions(req.Signals, r.UserAgent(), solvedDiff, serverElapsedMs, isTor && cfg.TorRFPTolerance)
+
+	// Reject known bots, CLI/headless libraries, and empty UAs outright from
+	// receiving a clearance cookie even when pow.headless_action is left at
+	// default "log" (unless explicitly exempted by allow_cidrs / allow_ua).
+	if !class.ExemptPoW {
+		if uaClass.Class == analytics.UAClassKnownBot || uaClass.Class == analytics.UAClassCLILibrary || uaClass.Class == analytics.UAClassEmpty {
+			reason := "pow_reject:" + uaClass.Class
+			s.recordDecision(host, "drop", reason)
+			analytics.RecordShield(r, analytics.ShieldSignal{
+				Action:          "drop",
+				Reason:          reason,
+				HeadlessScore:   assessment.Score,
+				HeadlessSignals: assessment.Signals,
+				PoWSolveMs:      solveMs,
+			})
+			if cfg.EffectiveMode() == ModeEnforce {
+				writeShieldJSON(w, http.StatusForbidden, map[string]any{
+					"error":          "bot_challenge_rejected",
+					"ua_class":       uaClass.Class,
+					"headless_score": assessment.Score,
+				})
+				return
+			}
+			monitorWouldReject = true
+		} else if uaClass.Class == analytics.UAClassSpoofed && !isTor {
+			spoofedWithHeadless := assessment.Score >= 20
+			spoofedHeaderContradiction := hasUAMismatchFlag(uaClass.MismatchFlags, analytics.FlagSecCHOnFirefox) ||
+				(hasUAMismatchFlag(uaClass.MismatchFlags, analytics.FlagMissingSecCHUA) &&
+					hasUAMismatchFlag(uaClass.MismatchFlags, analytics.FlagJA4UAMismatch))
+			if spoofedWithHeadless || spoofedHeaderContradiction {
+				reason := "pow_reject:spoofed"
+				if spoofedWithHeadless {
+					reason = "pow_reject:spoofed_headless"
+				}
+				s.recordDecision(host, "drop", reason)
+				analytics.RecordShield(r, analytics.ShieldSignal{
+					Action:          "drop",
+					Reason:          reason,
+					HeadlessScore:   assessment.Score,
+					HeadlessSignals: assessment.Signals,
+					PoWSolveMs:      solveMs,
+				})
+				if cfg.EffectiveMode() == ModeEnforce {
+					writeShieldJSON(w, http.StatusForbidden, map[string]any{
+						"error":          "spoofed_challenge_rejected",
+						"reason":         reason,
+						"headless_score": assessment.Score,
+					})
+					return
+				}
+				monitorWouldReject = true
+			}
+		}
+	}
+
 	threshold := cfg.PoW.HeadlessThreshold
 	if threshold <= 0 {
 		threshold = defaultHeadlessThreshold
@@ -1136,17 +1222,28 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 	SetSignedCookie(w, DefaultClearanceCookieName, signed, int(ttl.Seconds()))
 
 	s.recordDecision(host, "pow_verify", "passed")
-	analytics.RecordShield(r, analytics.ShieldSignal{
-		Action:          "pow_passed",
-		Reason:          "verified",
-		HeadlessScore:   assessment.Score,
-		HeadlessSignals: assessment.Signals,
-		PoWSolveMs:      solveMs,
-	})
+	if !monitorWouldReject {
+		analytics.RecordShield(r, analytics.ShieldSignal{
+			Action:          "pow_passed",
+			Reason:          "verified",
+			HeadlessScore:   assessment.Score,
+			HeadlessSignals: assessment.Signals,
+			PoWSolveMs:      solveMs,
+		})
+	}
 	writeShieldJSON(w, http.StatusOK, map[string]any{
 		"verified":       true,
 		"headless_score": assessment.Score,
 	})
+}
+
+func hasUAMismatchFlag(flags []string, target string) bool {
+	for _, f := range flags {
+		if f == target {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Shield) verifyPrivacyPassHeaders(r *http.Request, host string, cfg PrivacyPassConfig) bool {
