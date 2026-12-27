@@ -148,6 +148,22 @@ func (s *Store) Get(domain string) (*pb.HaloConfig, bool) {
 	return nil, false
 }
 
+// ListDomainsForRealm returns sorted domain hostnames bound to realmID.
+func (s *Store) ListDomainsForRealm(realmID string) []string {
+	if realmID == "" {
+		return nil
+	}
+	m := s.configs.Load()
+	var out []string
+	for domain, cfg := range *m {
+		if cfg != nil && cfg.Enabled && cfg.RealmId == realmID {
+			out = append(out, domain)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // Sync updates or removes a domain's HaloConfig. Called from FSM change callback.
 // A nil halo removes the domain entry.
 func (s *Store) Sync(domain string, halo *pb.HaloConfig) {

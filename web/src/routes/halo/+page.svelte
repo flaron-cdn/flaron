@@ -17,6 +17,7 @@
 	} from './haloTypes';
 	import RealmsTab from './tabs/RealmsTab.svelte';
 	import UsersTab from './tabs/UsersTab.svelte';
+	import RolesGroupsTab from './tabs/RolesGroupsTab.svelte';
 	import OIDCAppsTab from './tabs/OIDCAppsTab.svelte';
 	import WebhooksTab from './tabs/WebhooksTab.svelte';
 	import EmailProvidersTab from './tabs/EmailProvidersTab.svelte';
@@ -27,6 +28,7 @@
 	type HaloTabId =
 		| 'realms'
 		| 'users'
+		| 'roles'
 		| 'oidc'
 		| 'webhooks'
 		| 'email'
@@ -37,6 +39,7 @@
 	const VALID_TABS: HaloTabId[] = [
 		'realms',
 		'users',
+		'roles',
 		'oidc',
 		'webhooks',
 		'email',
@@ -82,6 +85,7 @@
 	let tabs = $derived<SectionTabItem[]>([
 		{ id: 'realms', label: 'Realms', badge: realms.length },
 		{ id: 'users', label: 'Users & Invites' },
+		{ id: 'roles', label: 'Roles & Groups' },
 		{ id: 'oidc', label: 'OIDC Apps' },
 		{ id: 'webhooks', label: 'Webhooks' },
 		{ id: 'email', label: 'Email Providers', badge: emailProviders.length },
@@ -255,8 +259,17 @@
 			<UsersTab
 				{realms}
 				{selectedRealmId}
+				boundDomains={boundDomainsByRealm[selectedRealmId] ?? []}
 				createSignal={createUserSignal}
 				onSelectRealm={(id) => (selectedRealmId = id)}
+				onRefresh={loadAll}
+			/>
+		{:else if activeTab === 'roles'}
+			<RolesGroupsTab
+				{realms}
+				{selectedRealmId}
+				onSelectRealm={(id) => (selectedRealmId = id)}
+				onRefresh={loadAll}
 			/>
 		{:else if activeTab === 'oidc'}
 			<OIDCAppsTab

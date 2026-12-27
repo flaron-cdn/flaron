@@ -17,6 +17,7 @@
 		Badge,
 		CollapsibleSection,
 		DataTable,
+		FilterableMultiSelect,
 		FilterableSelect,
 		SlideOver,
 		ToggleSwitch
@@ -176,7 +177,12 @@
 	let formEncryptUsersAtRest = $state(false);
 	let rotatingDek = $state(false);
 
-	// Collapsed 4: Sessions, Tokens & JWT
+	// Collapsed 4: Delegated Administration
+	let delegatedSectionOpen = $state(false);
+	let formRealmAdminRoles = $state<string[]>([]);
+	let formRealmOwnerRoles = $state<string[]>([]);
+
+	// Collapsed 5: Sessions, Tokens & JWT
 	let sessionsSectionOpen = $state(false);
 	let formCookieName = $state('');
 	let formSessionTtlDays = $state(14);
@@ -206,6 +212,21 @@
 			description: `${p.provider_type.toUpperCase()} · ${p.from_address}`
 		}))
 	]);
+
+	let delegatedRoleOptions = $derived<SelectOption[]>(
+		(editingRealm?.role_definitions ?? []).map((r) => ({
+			value: r.name,
+			label: r.label ? `${r.label} (${r.name})` : r.name,
+			description: r.description || undefined
+		}))
+	);
+
+	let delegatedSummary = $derived.by(() => {
+		const a = formRealmAdminRoles.length;
+		const o = formRealmOwnerRoles.length;
+		if (a === 0 && o === 0) return 'Per-user tier only';
+		return `${a} admin · ${o} owner role(s)`;
+	});
 
 	let sovereigntyGroupOptions = $derived<SelectOption[]>([
 		{ value: '', label: 'None — All Edge PoPs', description: 'Allow all healthy PoPs to authenticate users' },
@@ -407,9 +428,12 @@
 		formVerifyTtlHours = def.verify_token_ttl_hours;
 		formSovereigntyGroupId = '';
 		formEncryptUsersAtRest = false;
+		formRealmAdminRoles = [];
+		formRealmOwnerRoles = [];
 		fieldsSectionOpen = false;
 		securitySectionOpen = false;
 		residencySectionOpen = false;
+		delegatedSectionOpen = false;
 		sessionsSectionOpen = false;
 		slideOpen = true;
 	}
@@ -462,12 +486,17 @@
 		formVerifyTtlHours = pol.verify_token_ttl_hours || 24;
 		formSovereigntyGroupId = realm.sovereignty_group_id || '';
 		formEncryptUsersAtRest = Boolean(realm.encrypt_users_at_rest);
+		formRealmAdminRoles = [...(realm.realm_admin_roles ?? [])];
+		formRealmOwnerRoles = [...(realm.realm_owner_roles ?? [])];
 		fieldsSectionOpen = formCustomFields.length > 0;
 		securitySectionOpen = false;
 		residencySectionOpen = Boolean(
 			realm.sovereignty_group_id ||
 				(realm.sovereignty?.mode && realm.sovereignty.mode !== 'unrestricted') ||
 				realm.encrypt_users_at_rest
+		);
+		delegatedSectionOpen = Boolean(
+			(realm.realm_admin_roles?.length ?? 0) > 0 || (realm.realm_owner_roles?.length ?? 0) > 0
 		);
 		sessionsSectionOpen = false;
 		slideOpen = true;
@@ -565,6 +594,8 @@
 			email_provider_id: formEmailProviderId,
 			sovereignty_group_id: formSovereigntyGroupId,
 			encrypt_users_at_rest: formEncryptUsersAtRest,
+			realm_admin_roles: [...formRealmAdminRoles],
+			realm_owner_roles: [...formRealmOwnerRoles],
 			auth_policy: {
 				registration_mode: formRegistrationMode,
 				email_mode: formEmailMode,
@@ -587,6 +618,8 @@
 		} else {
 			if (editingRealm.theme) payload.theme = editingRealm.theme;
 			if (editingRealm.sovereignty) payload.sovereignty = editingRealm.sovereignty;
+			if (editingRealm.role_definitions) payload.role_definitions = editingRealm.role_definitions;
+			if (editingRealm.group_definitions) payload.group_definitions = editingRealm.group_definitions;
 		}
 
 		saving = true;
@@ -727,7 +760,7 @@
 					RP: {row.rp_id}
 				</div>
 			{/if}
-			{#if sovLabel || row.encrypt_users_at_rest}
+			{#if sovLabel || row.encrypt_users_at_rest || (row.realm_admin_roles?.length ?? 0) > 0 || (row.realm_owner_roles?.length ?? 0) > 0}
 				<div class="mt-1 flex flex-wrap gap-1">
 					{#if sovLabel}
 						<span
@@ -743,6 +776,14 @@
 							style="background: var(--success-bg); border-color: var(--success-text); color: var(--success-text);"
 						>
 							Encrypted · DEK v{row.dek_version || 1}
+						</span>
+					{/if}
+					{#if (row.realm_admin_roles?.length ?? 0) > 0 || (row.realm_owner_roles?.length ?? 0) > 0}
+						<span
+							class="inline-flex items-center rounded-[3px] border px-1.5 py-0.5 text-[10px] font-medium"
+							style="background: var(--bg-raised); border-color: var(--border); color: var(--text-secondary);"
+						>
+							Delegated
 						</span>
 					{/if}
 				</div>
@@ -1296,7 +1337,56 @@
 			</div>
 		</CollapsibleSection>
 
-		<!-- Collapsed 4: Sessions, Tokens & JWT -->
+		<!-- Collapsed 4: Delegated Administration -->
+		<CollapsibleSection
+			title="Delegated Administration"
+			subtitle="Grant realm users self-service user/invite management at /.edge/admin by role or per-user tier."
+			summary={delegatedSummary}
+			bind:open={delegatedSectionOpen}
+		>
+			<div class="space-y-4">
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+					<div>
+						<label class="label" for="realm-admin-roles">Realm Admin Roles</label>
+						<FilterableMultiSelect
+							id="realm-admin-roles"
+							mono
+							allowCustom
+							placeholder="Select or type role slug…"
+							options={delegatedRoleOptions}
+							bind:selected={formRealmAdminRoles}
+						/>
+						<p class="field-hint">
+							Users with any of these roles (or group-inherited) gain Admin access at /.edge/admin (manage members &amp; invites).
+						</p>
+					</div>
+					<div>
+						<label class="label" for="realm-owner-roles">Realm Owner Roles</label>
+						<FilterableMultiSelect
+							id="realm-owner-roles"
+							mono
+							allowCustom
+							placeholder="Select or type role slug…"
+							options={delegatedRoleOptions}
+							bind:selected={formRealmOwnerRoles}
+						/>
+						<p class="field-hint">
+							Users with any of these roles gain Owner access (can also promote/demote Admins &amp; manage other Owners).
+						</p>
+					</div>
+				</div>
+
+				<div
+					class="rounded-[5px] border p-2.5 text-xs"
+					style="background: var(--bg-raised); border-color: var(--border); color: var(--text-secondary);"
+					role="note"
+				>
+					Hierarchy: <strong style="color: var(--text-primary);">member &lt; admin &lt; owner</strong>. Owners can manage all users including themselves — no lockout guard is enforced because a Flaron CDN administrator can always restore ownership here.
+				</div>
+			</div>
+		</CollapsibleSection>
+
+		<!-- Collapsed 5: Sessions, Tokens & JWT -->
 		<CollapsibleSection
 			title="Sessions, Tokens & JWT"
 			subtitle="Session cookie lifetime, signed identity header settings, and token expirations."

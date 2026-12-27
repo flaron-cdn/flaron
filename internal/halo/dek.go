@@ -1022,9 +1022,14 @@ func SealTokenRecord(tok *pb.HaloTokenRecord, dek []byte, dekVersion uint32) (*p
 		return nil, errors.New("halo dek: dek version must be >= 1")
 	}
 	inner := &pb.HaloTokenRecord{
-		Email:  tok.Email,
-		Roles:  append([]string(nil), tok.Roles...),
-		Groups: append([]string(nil), tok.Groups...),
+		Email:        tok.Email,
+		Roles:        append([]string(nil), tok.Roles...),
+		Groups:       append([]string(nil), tok.Groups...),
+		Username:     tok.Username,
+		DisplayName:  tok.DisplayName,
+		RealmRole:    tok.RealmRole,
+		CreatedBy:    tok.CreatedBy,
+		LockUsername: tok.LockUsername,
 	}
 	plain, err := proto.Marshal(inner)
 	if err != nil {
@@ -1038,6 +1043,11 @@ func SealTokenRecord(tok *pb.HaloTokenRecord, dek []byte, dekVersion uint32) (*p
 	env.Email = ""
 	env.Roles = nil
 	env.Groups = nil
+	env.Username = ""
+	env.DisplayName = ""
+	env.RealmRole = ""
+	env.CreatedBy = ""
+	env.LockUsername = false
 	env.EncryptedPayload = ct
 	env.DekVersion = dekVersion
 	return env, nil
@@ -1070,6 +1080,11 @@ func OpenTokenRecord(sealed *pb.HaloTokenRecord, getDEK func(realmID string, ver
 	out.Email = inner.Email
 	out.Roles = inner.Roles
 	out.Groups = inner.Groups
+	out.Username = inner.Username
+	out.DisplayName = inner.DisplayName
+	out.RealmRole = inner.RealmRole
+	out.CreatedBy = inner.CreatedBy
+	out.LockUsername = inner.LockUsername
 	out.EncryptedPayload = nil
 	out.DekVersion = sealed.DekVersion
 	return out, nil

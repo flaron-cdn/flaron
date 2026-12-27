@@ -436,3 +436,107 @@ func TestStore_HaloWebhooksAndPhase2Fields_CRUDAndSnapshotCascade(t *testing.T) 
 		t.Fatal("r2/wh-other should remain intact after deleting r1")
 	}
 }
+
+func TestStore_HaloPhase3DelegationAndDefinitions_SnapshotRoundTripAndClone(t *testing.T) {
+	s := config.NewStore()
+	s.SetHaloRealm(&pb.HaloRealm{
+		Id:              "team",
+		DisplayName:     "Team Realm",
+		RealmAdminRoles: []string{"realm-admin"},
+		RealmOwnerRoles: []string{"realm-owner"},
+		RoleDefinitions: []*pb.HaloRoleDef{
+			{Name: "editor", Label: "Editor", Description: "Edit content"},
+			{Name: "viewer", Label: "Viewer", Description: "Read content"},
+		},
+		GroupDefinitions: []*pb.HaloGroupDef{
+			{
+				Name:           "editorial",
+				Label:          "Editorial",
+				Description:    "Editorial staff",
+				Roles:          []string{"editor"},
+				IncludedGroups: []string{"readers"},
+			},
+			{
+				Name:  "readers",
+				Label: "Readers",
+				Roles: []string{"viewer"},
+			},
+		},
+	})
+	s.SetHaloUserRecord(&pb.HaloUserRecord{
+		Id:        "u-owner",
+		RealmId:   "team",
+		Username:  "alice",
+		RealmRole: "owner",
+		Roles:     []string{"editor"},
+		Groups:    []string{"editorial"},
+	})
+	s.SetHaloToken(&pb.HaloTokenRecord{
+		RealmId:       "team",
+		TokenHash:     "inv-1",
+		Purpose:       "invite",
+		Username:      "bob",
+		DisplayName:   "Bob Example",
+		RealmRole:     "admin",
+		CreatedBy:     "alice",
+		LockUsername:  true,
+		Roles:         []string{"viewer"},
+		Groups:        []string{"readers"},
+		ExpiresAtUnix: 1900000000,
+	})
+
+	// Clone isolation on nested repeated messages
+	gotRealm, ok := s.GetHaloRealm("team")
+	if !ok {
+		t.Fatal("missing team realm")
+	}
+	gotRealm.RoleDefinitions[0].Label = "Mutated"
+	gotRealm.GroupDefinitions[0].Roles[0] = "mutated"
+	gotRealm.RealmAdminRoles[0] = "mutated"
+	checkRealm, _ := s.GetHaloRealm("team")
+	if checkRealm.RoleDefinitions[0].Label != "Editor" ||
+		checkRealm.GroupDefinitions[0].Roles[0] != "editor" ||
+		checkRealm.RealmAdminRoles[0] != "realm-admin" {
+		t.Fatal("GetHaloRealm leaked mutable nested slice/message references")
+	}
+
+	// Full protobuf marshal -> unmarshal -> Restore round-trip
+	raw, err := proto.Marshal(s.Snapshot())
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	var snap pb.Snapshot
+	if err := proto.Unmarshal(raw, &snap); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	s2 := config.NewStore()
+	s2.Restore(&snap)
+
+	r2, ok := s2.GetHaloRealm("team")
+	if !ok {
+		t.Fatal("restored store missing team realm")
+	}
+	if len(r2.RealmAdminRoles) != 1 || r2.RealmAdminRoles[0] != "realm-admin" ||
+		len(r2.RealmOwnerRoles) != 1 || r2.RealmOwnerRoles[0] != "realm-owner" {
+		t.Fatalf("restored realm admin/owner roles mismatch: %+v", r2)
+	}
+	if len(r2.RoleDefinitions) != 2 || r2.RoleDefinitions[0].Name != "editor" || r2.RoleDefinitions[0].Label != "Editor" || r2.RoleDefinitions[0].Description != "Edit content" {
+		t.Fatalf("restored role_definitions mismatch: %+v", r2.RoleDefinitions)
+	}
+	if len(r2.GroupDefinitions) != 2 || r2.GroupDefinitions[0].Name != "editorial" ||
+		len(r2.GroupDefinitions[0].Roles) != 1 || r2.GroupDefinitions[0].Roles[0] != "editor" ||
+		len(r2.GroupDefinitions[0].IncludedGroups) != 1 || r2.GroupDefinitions[0].IncludedGroups[0] != "readers" {
+		t.Fatalf("restored group_definitions mismatch: %+v", r2.GroupDefinitions)
+	}
+
+	u2, ok := s2.GetHaloUserRecord("team", "u-owner")
+	if !ok || u2.RealmRole != "owner" {
+		t.Fatalf("restored user realm_role mismatch: ok=%v u=%+v", ok, u2)
+	}
+
+	t2, ok := s2.GetHaloToken("team", "inv-1")
+	if !ok || t2.Username != "bob" || t2.DisplayName != "Bob Example" ||
+		t2.RealmRole != "admin" || t2.CreatedBy != "alice" || !t2.LockUsername {
+		t.Fatalf("restored token phase 3 fields mismatch: ok=%v t=%+v", ok, t2)
+	}
+}

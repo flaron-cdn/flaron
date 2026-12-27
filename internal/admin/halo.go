@@ -609,6 +609,20 @@ type HaloEffectiveSovereigntyDTO struct {
 	ExcludedNodes  []string `json:"excluded_nodes,omitempty"`
 }
 
+type HaloRoleDefDTO struct {
+	Name        string `json:"name"`
+	Label       string `json:"label,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+type HaloGroupDefDTO struct {
+	Name           string   `json:"name"`
+	Label          string   `json:"label,omitempty"`
+	Description    string   `json:"description,omitempty"`
+	Roles          []string `json:"roles,omitempty"`
+	IncludedGroups []string `json:"included_groups,omitempty"`
+}
+
 type HaloRealmDTO struct {
 	ID                   string                       `json:"id"`
 	DisplayName          string                       `json:"display_name,omitempty"`
@@ -632,6 +646,10 @@ type HaloRealmDTO struct {
 	EncryptUsersAtRest   bool                         `json:"encrypt_users_at_rest,omitempty"`
 	DEKVersion           uint32                       `json:"dek_version,omitempty"`
 	EffectiveSovereignty *HaloEffectiveSovereigntyDTO `json:"effective_sovereignty,omitempty"`
+	RealmAdminRoles      []string                     `json:"realm_admin_roles,omitempty"`
+	RealmOwnerRoles      []string                     `json:"realm_owner_roles,omitempty"`
+	RoleDefinitions      []HaloRoleDefDTO             `json:"role_definitions,omitempty"`
+	GroupDefinitions     []HaloGroupDefDTO            `json:"group_definitions,omitempty"`
 	CreatedAtUnix        int64                        `json:"created_at_unix,omitempty"`
 	UpdatedAtUnix        int64                        `json:"updated_at_unix,omitempty"`
 }
@@ -655,6 +673,10 @@ type HaloRealmRequest struct {
 	SovereigntyGroupID *string                   `json:"sovereignty_group_id,omitempty"`
 	Sovereignty        *EdgeSovereigntyPolicyDTO `json:"sovereignty,omitempty"`
 	EncryptUsersAtRest *bool                     `json:"encrypt_users_at_rest,omitempty"`
+	RealmAdminRoles    []string                  `json:"realm_admin_roles,omitempty"`
+	RealmOwnerRoles    []string                  `json:"realm_owner_roles,omitempty"`
+	RoleDefinitions    []HaloRoleDefDTO          `json:"role_definitions,omitempty"`
+	GroupDefinitions   []HaloGroupDefDTO         `json:"group_definitions,omitempty"`
 }
 
 type HaloKeyRotateRequest struct {
@@ -709,6 +731,9 @@ type HaloUserRecordDTO struct {
 	Disabled            bool                    `json:"disabled"`
 	Roles               []string                `json:"roles"`
 	Groups              []string                `json:"groups"`
+	EffectiveRoles      []string                `json:"effective_roles,omitempty"`
+	EffectiveGroups     []string                `json:"effective_groups,omitempty"`
+	RealmRole           string                  `json:"realm_role,omitempty"`
 	SessionEpoch        uint64                  `json:"session_epoch"`
 	TOTPEnabled         bool                    `json:"totp_enabled"`
 	PasskeyCount        int                     `json:"passkey_count"`
@@ -722,6 +747,8 @@ type HaloRealmUserCreateRequest struct {
 	Invite              bool              `json:"invite,omitempty"`
 	InviteBaseURL       string            `json:"invite_base_url,omitempty"`
 	InviteTTLHours      int               `json:"invite_ttl_hours,omitempty"`
+	LockUsername        bool              `json:"lock_username,omitempty"`
+	SendEmail           *bool             `json:"send_email,omitempty"`
 	Username            string            `json:"username,omitempty"`
 	Email               string            `json:"email,omitempty"`
 	EmailVerified       bool              `json:"email_verified,omitempty"`
@@ -739,6 +766,7 @@ type HaloRealmUserCreateRequest struct {
 	Disabled            bool              `json:"disabled,omitempty"`
 	Roles               []string          `json:"roles,omitempty"`
 	Groups              []string          `json:"groups,omitempty"`
+	RealmRole           string            `json:"realm_role,omitempty"`
 }
 
 type HaloRealmUserUpdateRequest struct {
@@ -759,6 +787,7 @@ type HaloRealmUserUpdateRequest struct {
 	Disabled            *bool             `json:"disabled,omitempty"`
 	Roles               []string          `json:"roles,omitempty"`
 	Groups              []string          `json:"groups,omitempty"`
+	RealmRole           *string           `json:"realm_role,omitempty"`
 }
 
 type HaloTokenRecordDTO struct {
@@ -877,6 +906,10 @@ func (h *Handler) haloRealmToDTO(r *pb.HaloRealm) HaloRealmDTO {
 		EncryptUsersAtRest:   r.EncryptUsersAtRest,
 		DEKVersion:           r.DekVersion,
 		EffectiveSovereignty: h.haloEffectiveSovereigntyDTO(r),
+		RealmAdminRoles:      nonNilStrings(r.RealmAdminRoles),
+		RealmOwnerRoles:      nonNilStrings(r.RealmOwnerRoles),
+		RoleDefinitions:      haloRoleDefsToDTO(r.RoleDefinitions),
+		GroupDefinitions:     haloGroupDefsToDTO(r.GroupDefinitions),
 		CreatedAtUnix:        r.CreatedAtUnix,
 		UpdatedAtUnix:        r.UpdatedAtUnix,
 	}
@@ -1553,6 +1586,27 @@ func (h *Handler) handleCreateHaloRealm(w http.ResponseWriter, r *http.Request) 
 		dekVersion = 1
 	}
 
+	adminRoles, err := normalizeRBACSlugList(req.RealmAdminRoles)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "realm_admin_roles: "+err.Error())
+		return
+	}
+	ownerRoles, err := normalizeRBACSlugList(req.RealmOwnerRoles)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "realm_owner_roles: "+err.Error())
+		return
+	}
+	roleDefs, err := haloRoleDefsFromDTO(req.RoleDefinitions)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	groupDefs, err := haloGroupDefsFromDTO(req.GroupDefinitions)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	now := time.Now().Unix()
 	realm := &pb.HaloRealm{
 		Id:                 id,
@@ -1576,6 +1630,10 @@ func (h *Handler) handleCreateHaloRealm(w http.ResponseWriter, r *http.Request) 
 		Sovereignty:        sovPolicy,
 		EncryptUsersAtRest: encryptAtRest,
 		DekVersion:         dekVersion,
+		RealmAdminRoles:    adminRoles,
+		RealmOwnerRoles:    ownerRoles,
+		RoleDefinitions:    roleDefs,
+		GroupDefinitions:   groupDefs,
 		CreatedAtUnix:      now,
 		UpdatedAtUnix:      now,
 	}
@@ -1698,6 +1756,41 @@ func (h *Handler) handleUpdateHaloRealm(w http.ResponseWriter, r *http.Request) 
 		}
 		updated.EncryptUsersAtRest = *req.EncryptUsersAtRest
 	}
+	if req.RealmAdminRoles != nil {
+		adminRoles, err := normalizeRBACSlugList(req.RealmAdminRoles)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "realm_admin_roles: "+err.Error())
+			return
+		}
+		updated.RealmAdminRoles = adminRoles
+	}
+	if req.RealmOwnerRoles != nil {
+		ownerRoles, err := normalizeRBACSlugList(req.RealmOwnerRoles)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "realm_owner_roles: "+err.Error())
+			return
+		}
+		updated.RealmOwnerRoles = ownerRoles
+	}
+	defsChanged := false
+	if req.RoleDefinitions != nil {
+		roleDefs, err := haloRoleDefsFromDTO(req.RoleDefinitions)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		updated.RoleDefinitions = roleDefs
+		defsChanged = true
+	}
+	if req.GroupDefinitions != nil {
+		groupDefs, err := haloGroupDefsFromDTO(req.GroupDefinitions)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		updated.GroupDefinitions = groupDefs
+		defsChanged = true
+	}
 	if err := h.validateHaloRealmSovereignty(updated); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1738,6 +1831,9 @@ func (h *Handler) handleUpdateHaloRealm(w http.ResponseWriter, r *http.Request) 
 				h.haloDEKMgr.PurgeRealm(updated.Id)
 			}
 		}
+	}
+	if defsChanged {
+		h.fanoutEffectiveRolesChanged(existing, updated)
 	}
 	writeJSON(w, http.StatusOK, h.haloRealmToDTO(updated))
 }
@@ -1968,7 +2064,8 @@ func (h *Handler) handlePreviewHaloTemplates(w http.ResponseWriter, r *http.Requ
 	}
 }
 
-func haloUserRecordToDTO(u *pb.HaloUserRecord) HaloUserRecordDTO {
+func haloUserRecordToDTO(realm *pb.HaloRealm, u *pb.HaloUserRecord) HaloUserRecordDTO {
+	effRoles, effGroups := halo.ResolveEffectiveRolesAndGroups(realm, u.Roles, u.Groups)
 	dto := HaloUserRecordDTO{
 		ID:                  u.Id,
 		RealmID:             u.RealmId,
@@ -1989,6 +2086,9 @@ func haloUserRecordToDTO(u *pb.HaloUserRecord) HaloUserRecordDTO {
 		Disabled:            u.Disabled,
 		Roles:               nonNilStrings(u.Roles),
 		Groups:              nonNilStrings(u.Groups),
+		EffectiveRoles:      nonNilStrings(effRoles),
+		EffectiveGroups:     nonNilStrings(effGroups),
+		RealmRole:           u.RealmRole,
 		SessionEpoch:        u.SessionEpoch,
 		TOTPEnabled:         u.Totp != nil && u.Totp.Enabled,
 		PasskeyCount:        len(u.Passkeys),
@@ -2037,7 +2137,7 @@ func (h *Handler) handleListHaloRealmUsers(w http.ResponseWriter, r *http.Reques
 	users := h.listDecryptedHaloUsers(realm)
 	out := make([]HaloUserRecordDTO, 0, len(users))
 	for _, u := range users {
-		out = append(out, haloUserRecordToDTO(u))
+		out = append(out, haloUserRecordToDTO(realm, u))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -2105,6 +2205,14 @@ func (h *Handler) handleCreateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
+	realmRole, err := halo.ValidateRealmRole(req.RealmRole)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	userRoles := trimStrings(req.Roles)
+	userGroups := trimStrings(req.Groups)
+
 	now := time.Now().Unix()
 	user := &pb.HaloUserRecord{
 		Id:                  ulid.Make().String(),
@@ -2123,8 +2231,9 @@ func (h *Handler) handleCreateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 		PasswordDisabled:    req.PasswordDisabled,
 		EnabledLoginMethods: trimStrings(req.EnabledLoginMethods),
 		Disabled:            req.Disabled,
-		Roles:               trimStrings(req.Roles),
-		Groups:              trimStrings(req.Groups),
+		Roles:               userRoles,
+		Groups:              userGroups,
+		RealmRole:           realmRole,
 		SessionEpoch:        1,
 		CreatedAtUnix:       now,
 		UpdatedAtUnix:       now,
@@ -2140,26 +2249,56 @@ func (h *Handler) handleCreateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
+	if changed, updatedRealm, err := halo.EnsureAdHocDefinitions(realm, user.Roles, user.Groups); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	} else if changed {
+		updatedRealm.UpdatedAtUnix = now
+		if err := h.writeHaloRealm(r.Context(), updatedRealm); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		realm = updatedRealm
+	}
 	if err := h.writeHaloUserRecord(r.Context(), realm, user); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	h.emitHaloUserWebhook(realmID, halo.WebhookEventUserCreated, user, nil)
-	writeJSON(w, http.StatusCreated, haloUserRecordToDTO(user))
+	writeJSON(w, http.StatusCreated, haloUserRecordToDTO(realm, user))
 }
 
 func (h *Handler) handleCreateHaloInvite(w http.ResponseWriter, r *http.Request, realm *pb.HaloRealm, req *HaloRealmUserCreateRequest) {
 	emailAddr := strings.TrimSpace(req.Email)
-	if emailAddr == "" {
-		writeError(w, http.StatusBadRequest, "email is required for invite")
+	username := strings.TrimSpace(req.Username)
+	if emailAddr == "" && username == "" {
+		writeError(w, http.StatusBadRequest, "email or username is required for invite")
 		return
 	}
-	if _, err := mail.ParseAddress(emailAddr); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid email address")
+	if emailAddr != "" {
+		if _, err := mail.ParseAddress(emailAddr); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid email address")
+			return
+		}
+		if _, dup := h.findDecryptedHaloUserByEmail(realm, emailAddr); dup {
+			writeError(w, http.StatusConflict, "user with this email already exists in realm")
+			return
+		}
+	}
+	if username != "" {
+		if _, dup := h.findDecryptedHaloUserByUsername(realm, username); dup {
+			writeError(w, http.StatusConflict, "username already exists in realm")
+			return
+		}
+	}
+	baseURL, err := h.validateHaloActionBaseURL(req.InviteBaseURL, realm)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if _, dup := h.findDecryptedHaloUserByEmail(realm, emailAddr); dup {
-		writeError(w, http.StatusConflict, "user with this email already exists in realm")
+	realmRole, err := halo.ValidateRealmRole(req.RealmRole)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -2182,13 +2321,33 @@ func (h *Handler) handleCreateHaloInvite(w http.ResponseWriter, r *http.Request,
 	now := time.Now()
 	exp := now.Add(time.Duration(ttlHours) * time.Hour)
 
+	info, _ := GetAuthInfoFromRequest(r)
+	roles := trimStrings(req.Roles)
+	groups := trimStrings(req.Groups)
+	if changed, updatedRealm, err := halo.EnsureAdHocDefinitions(realm, roles, groups); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	} else if changed {
+		updatedRealm.UpdatedAtUnix = now.Unix()
+		if err := h.writeHaloRealm(r.Context(), updatedRealm); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		realm = updatedRealm
+	}
+
 	tok := &pb.HaloTokenRecord{
 		RealmId:       realm.Id,
 		TokenHash:     tokHash,
 		Purpose:       "invite",
 		Email:         emailAddr,
-		Roles:         trimStrings(req.Roles),
-		Groups:        trimStrings(req.Groups),
+		Username:      username,
+		DisplayName:   strings.TrimSpace(req.DisplayName),
+		RealmRole:     realmRole,
+		CreatedBy:     info.Username,
+		LockUsername:  req.LockUsername,
+		Roles:         roles,
+		Groups:        groups,
 		ExpiresAtUnix: exp.Unix(),
 		CreatedAtUnix: now.Unix(),
 	}
@@ -2197,27 +2356,27 @@ func (h *Handler) handleCreateHaloInvite(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	baseURL := strings.TrimRight(strings.TrimSpace(req.InviteBaseURL), "/")
-	if baseURL == "" {
-		if bound := h.boundDomainsForRealm(realm.Id); len(bound) > 0 {
-			baseURL = "https://" + bound[0]
-		} else {
-			baseURL = "https://example.com"
-		}
-	}
 	inviteURL := baseURL + halo.EndpointRegister + "?invite=" + plainToken
 
 	resp := map[string]any{
 		"invited":         true,
 		"realm_id":        realm.Id,
 		"email":           emailAddr,
+		"username":        username,
+		"lock_username":   req.LockUsername,
+		"display_name":    tok.DisplayName,
+		"realm_role":      realmRole,
+		"roles":           nonNilStrings(roles),
+		"groups":          nonNilStrings(groups),
+		"created_by":      info.Username,
 		"token_hash":      tokHash,
 		"expires_at_unix": exp.Unix(),
 		"invite_url":      inviteURL,
 		"email_sent":      false,
 	}
 
-	if realm.EmailProviderId != "" {
+	shouldSendEmail := emailAddr != "" && (req.SendEmail == nil || *req.SendEmail)
+	if shouldSendEmail && realm.EmailProviderId != "" {
 		if prov, ok := h.store.GetHaloEmailProvider(realm.EmailProviderId); ok {
 			sender, err := haloemail.NewSender(haloEmailProviderToConfig(prov), h.haloEmailSenderOpts...)
 			if err == nil {
@@ -2367,8 +2526,28 @@ func (h *Handler) handleUpdateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 	if req.Groups != nil {
 		updated.Groups = trimStrings(req.Groups)
 	}
+	if req.RealmRole != nil {
+		rr, err := halo.ValidateRealmRole(*req.RealmRole)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		updated.RealmRole = rr
+	}
 	updated.UpdatedAtUnix = time.Now().Unix()
 
+	origRealm := realm
+	if changed, updatedRealm, err := halo.EnsureAdHocDefinitions(realm, updated.Roles, updated.Groups); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	} else if changed {
+		updatedRealm.UpdatedAtUnix = updated.UpdatedAtUnix
+		if err := h.writeHaloRealm(r.Context(), updatedRealm); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		realm = updatedRealm
+	}
 	if err := h.writeHaloUserRecord(r.Context(), realm, updated); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -2377,10 +2556,17 @@ func (h *Handler) handleUpdateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 	if !existing.Disabled && updated.Disabled {
 		h.emitHaloUserWebhook(realmID, halo.WebhookEventUserDisabled, updated, nil)
 	}
-	if !stringSlicesEqualUnordered(existing.Roles, updated.Roles) || !stringSlicesEqualUnordered(existing.Groups, updated.Groups) {
+	oldEffRoles, oldEffGroups := halo.ResolveEffectiveRolesAndGroups(origRealm, existing.Roles, existing.Groups)
+	newEffRoles, newEffGroups := halo.ResolveEffectiveRolesAndGroups(realm, updated.Roles, updated.Groups)
+	if !stringSlicesEqualUnordered(existing.Roles, updated.Roles) ||
+		!stringSlicesEqualUnordered(existing.Groups, updated.Groups) ||
+		!stringSlicesEqualUnordered(oldEffRoles, newEffRoles) ||
+		!stringSlicesEqualUnordered(oldEffGroups, newEffGroups) {
 		h.emitHaloUserWebhook(realmID, halo.WebhookEventUserRolesChanged, updated, map[string]any{
-			"previous_roles":  nonNilStrings(existing.Roles),
-			"previous_groups": nonNilStrings(existing.Groups),
+			"previous_roles":   nonNilStrings(existing.Roles),
+			"previous_groups":  nonNilStrings(existing.Groups),
+			"effective_roles":  nonNilStrings(newEffRoles),
+			"effective_groups": nonNilStrings(newEffGroups),
 		})
 	}
 	if passwordChanged {
@@ -2388,7 +2574,7 @@ func (h *Handler) handleUpdateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 			"reason": "password_changed",
 		})
 	}
-	writeJSON(w, http.StatusOK, haloUserRecordToDTO(updated))
+	writeJSON(w, http.StatusOK, haloUserRecordToDTO(realm, updated))
 }
 
 func (h *Handler) handleDeleteHaloRealmUser(w http.ResponseWriter, r *http.Request) {

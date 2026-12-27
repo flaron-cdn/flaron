@@ -37,7 +37,7 @@ type oidcTestEnv struct {
 
 func newOIDCTestEnv(t *testing.T, alg string) *oidcTestEnv {
 	t.Helper()
-	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	k, err := GenerateSigningKey(alg)
 	if err != nil {
 		t.Fatalf("GenerateSigningKey(%s): %v", alg, err)
@@ -1124,7 +1124,7 @@ func TestOIDC_SecurityAuditFixes(t *testing.T) {
 
 func TestOIDC_EmailScopeOmitsEmailVerifiedWhenEmailEmpty(t *testing.T) {
 	claims := jwt.MapClaims{}
-	applyOIDCScopedClaims(claims, &pb.HaloUserRecord{
+	applyOIDCScopedClaims(claims, nil, &pb.HaloUserRecord{
 		Id:            "u-no-email",
 		Username:      "noemail",
 		Email:         "",
@@ -1138,7 +1138,7 @@ func TestOIDC_EmailScopeOmitsEmailVerifiedWhenEmailEmpty(t *testing.T) {
 	}
 
 	withEmail := jwt.MapClaims{}
-	applyOIDCScopedClaims(withEmail, &pb.HaloUserRecord{
+	applyOIDCScopedClaims(withEmail, nil, &pb.HaloUserRecord{
 		Id:            "u-with-email",
 		Username:      "alice",
 		Email:         "alice@example.com",

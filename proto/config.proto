@@ -336,6 +336,20 @@ message HaloThemeConfig {
   string terms_url = 12;
 }
 
+message HaloRoleDef {
+  string name = 1;
+  string label = 2;
+  string description = 3;
+}
+
+message HaloGroupDef {
+  string name = 1;
+  string label = 2;
+  string description = 3;
+  repeated string roles = 4;
+  repeated string included_groups = 5;
+}
+
 message HaloRealm {
   string id = 1;
   string display_name = 2;
@@ -360,6 +374,10 @@ message HaloRealm {
   EdgeSovereigntyPolicy sovereignty = 21;
   bool encrypt_users_at_rest = 22;
   uint32 dek_version = 23;
+  repeated string realm_admin_roles = 24;
+  repeated string realm_owner_roles = 25;
+  repeated HaloRoleDef role_definitions = 26;
+  repeated HaloGroupDef group_definitions = 27;
 }
 
 message HaloAddress {
@@ -422,6 +440,7 @@ message HaloUserRecord {
   int64 last_login_at_unix = 26;
   bytes encrypted_payload = 27;
   uint32 dek_version = 28;
+  string realm_role = 29; // "" | "admin" | "owner"
 }
 
 message HaloTokenRecord {
@@ -436,6 +455,11 @@ message HaloTokenRecord {
   int64 created_at_unix = 9;
   bytes encrypted_payload = 10;
   uint32 dek_version = 11;
+  string username = 12;
+  string display_name = 13;
+  string realm_role = 14;
+  string created_by = 15;
+  bool lock_username = 16;
 }
 
 message HaloWebhook {

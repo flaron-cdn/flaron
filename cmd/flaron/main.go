@@ -1024,6 +1024,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		p.haloMW.SetTemplateRenderer(haloRenderer)
 		p.haloMW.SetFlowHandler(haloFlowH.ServeRoute)
 		p.haloMW.SetAccountHandler(haloAccountSvc.HandleAccount)
+		p.haloMW.SetAdminPortalHandler(haloAccountSvc.HandleAdminPortal)
 		p.haloMW.SetWebAuthnHandler(haloWebAuthnSvc.HandleWebAuthn)
 		p.haloMW.SetTOTPHandler(haloWebAuthnSvc.HandleMFA)
 		p.haloMW.SetAuditRecorder(halo.NewSanitizingAuditRecorder(func(ev halo.AuditEvent) {

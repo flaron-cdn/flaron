@@ -309,15 +309,12 @@ func MintJWT(store *Store, realm *pb.HaloRealm, user *pb.HaloUserRecord, amr []s
 	if user.Email != "" {
 		claims["email"] = user.Email
 	}
-	if len(user.Roles) > 0 {
-		roles := make([]string, len(user.Roles))
-		copy(roles, user.Roles)
-		claims["roles"] = roles
+	effRoles, effGroups := ResolveEffectiveRolesAndGroups(realm, user.Roles, user.Groups)
+	if len(effRoles) > 0 {
+		claims["roles"] = effRoles
 	}
-	if len(user.Groups) > 0 {
-		groups := make([]string, len(user.Groups))
-		copy(groups, user.Groups)
-		claims["groups"] = groups
+	if len(effGroups) > 0 {
+		claims["groups"] = effGroups
 	}
 	if len(cleanAMR) > 0 {
 		claims["amr"] = cleanAMR

@@ -407,7 +407,7 @@ func (m *Middleware) handleOIDCAuthorize(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	if !isUserAllowedForOIDCClient(rc.User, client) {
+	if !isUserAllowedForOIDCClient(rc.Realm, rc.User, client) {
 		m.RecordAudit(AuditEvent{
 			Event:     "oidc_access_denied",
 			RealmID:   rc.Realm.Id,
@@ -516,7 +516,7 @@ func (m *Middleware) handleOIDCAuthorizePost(w http.ResponseWriter, r *http.Requ
 
 	SetCSRFCookie(w, r, rc.Config, "", -1)
 
-	if !isUserAllowedForOIDCClient(rc.User, client) {
+	if !isUserAllowedForOIDCClient(rc.Realm, rc.User, client) {
 		m.renderOIDCErrorPage(w, r, rc, http.StatusForbidden, "Your account does not have permission to access this application.", rc.User, "")
 		return
 	}
@@ -701,7 +701,7 @@ func (m *Middleware) handleOIDCAuthCodeGrant(w http.ResponseWriter, r *http.Requ
 		writeOIDCError(w, http.StatusBadRequest, "invalid_grant", "user session is no longer valid")
 		return
 	}
-	if !isUserAllowedForOIDCClient(user, client) {
+	if !isUserAllowedForOIDCClient(rc.Realm, user, client) {
 		writeOIDCError(w, http.StatusBadRequest, "invalid_grant", "user is no longer authorized for this client")
 		return
 	}
@@ -774,7 +774,7 @@ func (m *Middleware) handleOIDCRefreshGrant(w http.ResponseWriter, r *http.Reque
 		writeOIDCError(w, http.StatusBadRequest, "invalid_grant", "user session is no longer valid")
 		return
 	}
-	if !isUserAllowedForOIDCClient(user, client) {
+	if !isUserAllowedForOIDCClient(rc.Realm, user, client) {
 		writeOIDCError(w, http.StatusBadRequest, "invalid_grant", "user is no longer authorized for this client")
 		return
 	}
@@ -858,7 +858,7 @@ func (m *Middleware) mintAndWriteOIDCTokens(
 		if nonce != "" {
 			idClaims["nonce"] = nonce
 		}
-		applyOIDCScopedClaims(idClaims, user, scopes)
+		applyOIDCScopedClaims(idClaims, rc.Realm, user, scopes)
 
 		idTok := jwt.NewWithClaims(method, idClaims)
 		idTok.Header["kid"] = key.Kid
@@ -911,7 +911,7 @@ func computeATHash(accessToken, alg string) string {
 	}
 }
 
-func applyOIDCScopedClaims(claims jwt.MapClaims, user *pb.HaloUserRecord, scopes []string) {
+func applyOIDCScopedClaims(claims jwt.MapClaims, realm *pb.HaloRealm, user *pb.HaloUserRecord, scopes []string) {
 	if slices.Contains(scopes, "email") && user.Email != "" {
 		claims["email"] = user.Email
 		claims["email_verified"] = user.EmailVerified
@@ -936,15 +936,18 @@ func applyOIDCScopedClaims(claims jwt.MapClaims, user *pb.HaloUserRecord, scopes
 			claims["zoneinfo"] = user.Timezone
 		}
 	}
+	effRoles, effGroups := ResolveEffectiveRolesAndGroups(realm, user.Roles, user.Groups)
 	if slices.Contains(scopes, "groups") {
-		groups := make([]string, len(user.Groups))
-		copy(groups, user.Groups)
-		claims["groups"] = groups
+		if effGroups == nil {
+			effGroups = []string{}
+		}
+		claims["groups"] = effGroups
 	}
 	if slices.Contains(scopes, "roles") {
-		roles := make([]string, len(user.Roles))
-		copy(roles, user.Roles)
-		claims["roles"] = roles
+		if effRoles == nil {
+			effRoles = []string{}
+		}
+		claims["roles"] = effRoles
 	}
 }
 
@@ -1040,7 +1043,7 @@ func (m *Middleware) handleOIDCUserInfo(w http.ResponseWriter, r *http.Request, 
 		writeOIDCError(w, http.StatusUnauthorized, "invalid_token", "user session invalid")
 		return
 	}
-	if !isUserAllowedForOIDCClient(user, client) {
+	if !isUserAllowedForOIDCClient(rc.Realm, user, client) {
 		w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_scope"`)
 		writeOIDCError(w, http.StatusForbidden, "insufficient_scope", "user is no longer authorized for this client")
 		return
@@ -1051,7 +1054,7 @@ func (m *Middleware) handleOIDCUserInfo(w http.ResponseWriter, r *http.Request, 
 	out := jwt.MapClaims{
 		"sub": user.Id,
 	}
-	applyOIDCScopedClaims(out, user, scopes)
+	applyOIDCScopedClaims(out, rc.Realm, user, scopes)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -1581,14 +1584,15 @@ func parseOIDCPrompt(raw string) (login, none bool, err error) {
 	return login, none, nil
 }
 
-func isUserAllowedForOIDCClient(user *pb.HaloUserRecord, client *pb.HaloOIDCClient) bool {
+func isUserAllowedForOIDCClient(realm *pb.HaloRealm, user *pb.HaloUserRecord, client *pb.HaloOIDCClient) bool {
 	if user == nil || user.Disabled || client == nil || !client.Enabled {
 		return false
 	}
-	if len(client.RequiredRoles) > 0 && !hasAnyFold(user.Roles, client.RequiredRoles) {
+	effRoles, effGroups := ResolveEffectiveRolesAndGroups(realm, user.Roles, user.Groups)
+	if len(client.RequiredRoles) > 0 && !hasAnyFold(effRoles, client.RequiredRoles) {
 		return false
 	}
-	if len(client.RequiredGroups) > 0 && !hasAnyFold(user.Groups, client.RequiredGroups) {
+	if len(client.RequiredGroups) > 0 && !hasAnyFold(effGroups, client.RequiredGroups) {
 		return false
 	}
 	return true

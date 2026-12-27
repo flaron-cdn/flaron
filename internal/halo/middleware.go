@@ -44,6 +44,7 @@ const (
 	EndpointMagic                  = "/.edge/magic"
 	EndpointMFA                    = "/.edge/mfa"
 	EndpointAccount                = "/.edge/account"
+	EndpointAdmin                  = "/.edge/admin"
 	EndpointWebAuthnLoginBegin     = "/.edge/webauthn/login/begin"
 	EndpointWebAuthnLoginFinish    = "/.edge/webauthn/login/finish"
 	EndpointWebAuthnRegisterBegin  = "/.edge/webauthn/register/begin"
@@ -110,6 +111,7 @@ type Middleware struct {
 	mutator             Mutator
 	flowHandler         RouteHandler
 	accountHandler      RouteHandler
+	adminPortalHandler  RouteHandler
 	webAuthnHandler     RouteHandler
 	totpHandler         RouteHandler
 	templateRenderer    any
@@ -182,6 +184,13 @@ func (m *Middleware) SetFlowHandler(h RouteHandler) {
 func (m *Middleware) SetAccountHandler(h RouteHandler) {
 	m.hookMu.Lock()
 	m.accountHandler = h
+	m.hookMu.Unlock()
+}
+
+// SetAdminPortalHandler plugs in the delegated realm admin portal handler (/.edge/admin).
+func (m *Middleware) SetAdminPortalHandler(h RouteHandler) {
+	m.hookMu.Lock()
+	m.adminPortalHandler = h
 	m.hookMu.Unlock()
 }
 
@@ -432,7 +441,7 @@ func (m *Middleware) Wrap(next http.Handler) http.Handler {
 		// required_roles + require_mfa must be satisfied so broader rules never
 		// shadow narrower/stricter rules).
 		for _, rule := range matchedRules {
-			if reason := checkRuleAuthorization(rule, auth); reason != "" {
+			if reason := checkRuleAuthorization(rule, realm, auth); reason != "" {
 				markGenerator(r)
 				m.RecordAudit(AuditEvent{
 					Event:     "rbac_denied",
@@ -578,11 +587,12 @@ func (m *Middleware) stampAuthHeaders(r *http.Request, realm *pb.HaloRealm, auth
 	if u.Email != "" {
 		r.Header.Set(haloEmailHeader, u.Email)
 	}
-	if len(u.Roles) > 0 {
-		r.Header.Set(haloRolesHeader, strings.Join(u.Roles, ","))
+	effRoles, effGroups := ResolveEffectiveRolesAndGroups(realm, u.Roles, u.Groups)
+	if len(effRoles) > 0 {
+		r.Header.Set(haloRolesHeader, strings.Join(effRoles, ","))
 	}
-	if len(u.Groups) > 0 {
-		r.Header.Set(haloGroupsHeader, strings.Join(u.Groups, ","))
+	if len(effGroups) > 0 {
+		r.Header.Set(haloGroupsHeader, strings.Join(effGroups, ","))
 	}
 	if realm != nil {
 		r.Header.Set(haloRealmHeader, realm.Id)
@@ -606,6 +616,7 @@ func (m *Middleware) dispatchHaloEndpoint(w http.ResponseWriter, r *http.Request
 	m.hookMu.RLock()
 	flowH := m.flowHandler
 	acctH := m.accountHandler
+	adminH := m.adminPortalHandler
 	waH := m.webAuthnHandler
 	totpH := m.totpHandler
 	m.hookMu.RUnlock()
@@ -662,6 +673,13 @@ func (m *Middleware) dispatchHaloEndpoint(w http.ResponseWriter, r *http.Request
 		}
 		writeHaloJSON(w, http.StatusNotFound, map[string]string{"error": "account endpoint not enabled"})
 
+	case EndpointAdmin:
+		if adminH != nil {
+			adminH(w, r, rc)
+			return
+		}
+		writeHaloJSON(w, http.StatusNotFound, map[string]string{"error": "delegated admin portal not enabled"})
+
 	case EndpointWebAuthnLoginBegin, EndpointWebAuthnLoginFinish,
 		EndpointWebAuthnRegisterBegin, EndpointWebAuthnRegisterFinish:
 		if waH != nil {
@@ -714,6 +732,7 @@ func resolveHaloEndpoint(cleanPath string, cfg *pb.HaloConfig) (string, bool) {
 	switch cleanPath {
 	case EndpointLogin, EndpointLogout, EndpointRegister, EndpointForgot,
 		EndpointReset, EndpointVerify, EndpointMagic, EndpointMFA, EndpointAccount,
+		EndpointAdmin,
 		EndpointWebAuthnLoginBegin, EndpointWebAuthnLoginFinish,
 		EndpointWebAuthnRegisterBegin, EndpointWebAuthnRegisterFinish,
 		EndpointOIDCAuthorize, EndpointOIDCToken, EndpointOIDCUserInfo,
@@ -778,7 +797,7 @@ func matchProtectedRules(cleanPath, method string, rules []*pb.HaloPathRule) []*
 	return matched
 }
 
-func checkRuleAuthorization(rule *pb.HaloPathRule, auth authResult) string {
+func checkRuleAuthorization(rule *pb.HaloPathRule, realm *pb.HaloRealm, auth authResult) string {
 	if rule == nil {
 		return ""
 	}
@@ -786,8 +805,9 @@ func checkRuleAuthorization(rule *pb.HaloPathRule, auth authResult) string {
 		if auth.user == nil {
 			return "required role missing"
 		}
-		roleSet := make(map[string]struct{}, len(auth.user.Roles))
-		for _, r := range auth.user.Roles {
+		effRoles, _ := ResolveEffectiveRolesAndGroups(realm, auth.user.Roles, auth.user.Groups)
+		roleSet := make(map[string]struct{}, len(effRoles))
+		for _, r := range effRoles {
 			roleSet[strings.ToLower(strings.TrimSpace(r))] = struct{}{}
 		}
 		hasAny := false

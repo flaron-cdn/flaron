@@ -66,14 +66,34 @@ func (h *FlowHandler) handleRegister(w http.ResponseWriter, r *http.Request, rc 
 	nextURL := sanitizeFlowNextURL(r.URL.Query().Get("next"))
 	fields := BuildProfileFieldDescriptors(policy, nil, false)
 	prefillEmail := ""
-	if inviteRec != nil && inviteRec.Email != "" {
-		prefillEmail = inviteRec.Email
+	prefillUsername := ""
+	lockUsername := false
+	emailLocked := false
+	if inviteRec != nil {
+		if inviteRec.Email != "" {
+			prefillEmail = inviteRec.Email
+			emailLocked = true
+		}
+		if inviteRec.Username != "" {
+			prefillUsername = inviteRec.Username
+			lockUsername = inviteRec.LockUsername
+		}
+		if inviteRec.DisplayName != "" {
+			for i := range fields {
+				if fields[i].Key == "display_name" && fields[i].Value == "" {
+					fields[i].Value = inviteRec.DisplayName
+				}
+			}
+		}
 	}
 
 	if r.Method == http.MethodGet {
 		h.renderPage(w, r, rc, http.StatusOK, "register", PageData{
 			NextURL:       nextURL,
+			Username:      prefillUsername,
+			LockUsername:  lockUsername,
 			Email:         prefillEmail,
+			EmailLocked:   emailLocked,
 			ActionURL:     registerActionURL(rc.Config, inviteToken),
 			ProfileFields: fields,
 		})
@@ -115,7 +135,9 @@ func (h *FlowHandler) handleRegister(w http.ResponseWriter, r *http.Request, rc 
 		h.renderPage(w, r, rc, status, "register", PageData{
 			NextURL:       nextURL,
 			Username:      username,
+			LockUsername:  lockUsername,
 			Email:         emailVal,
+			EmailLocked:   emailLocked,
 			ActionURL:     registerActionURL(rc.Config, inviteToken),
 			ProfileFields: fields,
 			Error:         msg,
@@ -137,9 +159,14 @@ func (h *FlowHandler) handleRegister(w http.ResponseWriter, r *http.Request, rc 
 	rawEmail := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
 	password := r.FormValue("password")
 
-	if inviteRec != nil && inviteRec.Email != "" {
-		// Invited email is locked to the invitation recipient.
-		rawEmail = strings.ToLower(strings.TrimSpace(inviteRec.Email))
+	if inviteRec != nil {
+		if inviteRec.Email != "" {
+			// Invited email is locked to the invitation recipient.
+			rawEmail = strings.ToLower(strings.TrimSpace(inviteRec.Email))
+		}
+		if inviteRec.LockUsername && inviteRec.Username != "" {
+			username = strings.TrimSpace(inviteRec.Username)
+		}
 	}
 
 	if err := validateUsername(username); err != nil {
@@ -208,11 +235,20 @@ func (h *FlowHandler) handleRegister(w http.ResponseWriter, r *http.Request, rc 
 	if inviteRec != nil {
 		user.Roles = append([]string(nil), inviteRec.Roles...)
 		user.Groups = append([]string(nil), inviteRec.Groups...)
+		if rr, err := ValidateRealmRole(inviteRec.RealmRole); err == nil {
+			user.RealmRole = rr
+		}
+		if user.DisplayName == "" && inviteRec.DisplayName != "" {
+			user.DisplayName = inviteRec.DisplayName
+		}
 	}
 
 	if err := ApplyAndValidateProfileForm(r, policy, user, false); err != nil {
 		renderErr(http.StatusBadRequest, username, rawEmail, err.Error())
 		return
+	}
+	if inviteRec != nil && user.DisplayName == "" && inviteRec.DisplayName != "" {
+		user.DisplayName = inviteRec.DisplayName
 	}
 
 	pwHash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptMinCost)
@@ -287,6 +323,9 @@ func (h *FlowHandler) handleRegister(w http.ResponseWriter, r *http.Request, rc 
 		return
 	}
 
+	if inviteRec != nil && nextURL == "/" {
+		nextURL = EndpointAccount + "?setup=1"
+	}
 	h.completeFirstFactorSignIn(w, r, rc, user, "pwd", nextURL, parseRememberMe(r.FormValue("remember_me")))
 }
 

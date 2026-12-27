@@ -2730,11 +2730,171 @@ components:
           type: integer
         effective_sovereignty:
           "$ref": "#/components/schemas/HaloEffectiveSovereignty"
+        realm_admin_roles:
+          type: array
+          items:
+            type: string
+        realm_owner_roles:
+          type: array
+          items:
+            type: string
+        role_definitions:
+          type: array
+          items:
+            "$ref": "#/components/schemas/HaloRoleDef"
+        group_definitions:
+          type: array
+          items:
+            "$ref": "#/components/schemas/HaloGroupDef"
         created_at_unix:
           type: integer
         updated_at_unix:
           type: integer
       additionalProperties: true
+    HaloRoleDef:
+      type: object
+      properties:
+        name:
+          type: string
+          example: editor
+        label:
+          type: string
+          example: Editor
+        description:
+          type: string
+      required:
+        - name
+    HaloGroupDef:
+      type: object
+      properties:
+        name:
+          type: string
+          example: staff
+        label:
+          type: string
+          example: Staff
+        description:
+          type: string
+        roles:
+          type: array
+          items:
+            type: string
+        included_groups:
+          type: array
+          items:
+            type: string
+      required:
+        - name
+    HaloInviteRequest:
+      type: object
+      properties:
+        username:
+          type: string
+          example: alice
+        lock_username:
+          type: boolean
+        display_name:
+          type: string
+          example: Alice Example
+        email:
+          type: string
+          example: alice@example.com
+        roles:
+          type: array
+          items:
+            type: string
+        groups:
+          type: array
+          items:
+            type: string
+        realm_role:
+          type: string
+          enum:
+            - ""
+            - member
+            - admin
+            - owner
+        ttl_hours:
+          type: integer
+          minimum: 1
+          maximum: 168
+          default: 72
+        base_url:
+          type: string
+        send_email:
+          type: boolean
+    HaloInviteResponse:
+      type: object
+      properties:
+        token_hash:
+          type: string
+        username:
+          type: string
+        lock_username:
+          type: boolean
+        display_name:
+          type: string
+        email:
+          type: string
+        roles:
+          type: array
+          items:
+            type: string
+        groups:
+          type: array
+          items:
+            type: string
+        realm_role:
+          type: string
+        created_by:
+          type: string
+        created_at_unix:
+          type: integer
+          format: int64
+        expires_at_unix:
+          type: integer
+          format: int64
+        invite_url:
+          type: string
+        email_sent:
+          type: boolean
+        email_error:
+          type: string
+      required:
+        - token_hash
+        - roles
+        - groups
+        - created_at_unix
+        - expires_at_unix
+    HaloResetLinkRequest:
+      type: object
+      properties:
+        ttl_minutes:
+          type: integer
+          minimum: 5
+          maximum: 1440
+          default: 30
+        clear_mfa:
+          type: boolean
+        base_url:
+          type: string
+    HaloResetLinkResponse:
+      type: object
+      properties:
+        token_hash:
+          type: string
+        reset_url:
+          type: string
+        expires_at_unix:
+          type: integer
+          format: int64
+        mfa_cleared:
+          type: boolean
+      required:
+        - token_hash
+        - reset_url
+        - expires_at_unix
+        - mfa_cleared
     HaloEffectiveSovereignty:
       type: object
       properties:
@@ -2892,6 +3052,20 @@ components:
           type: array
           items:
             type: string
+        effective_roles:
+          type: array
+          items:
+            type: string
+        effective_groups:
+          type: array
+          items:
+            type: string
+        realm_role:
+          type: string
+          enum:
+            - ""
+            - admin
+            - owner
         session_epoch:
           type: integer
         totp_enabled:
@@ -14059,6 +14233,454 @@ paths:
                 "$ref": "#/components/schemas/HaloUserRecord"
         "307":
           description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/halo/realms/{id}/users/{userId}/reset-link":
+    post:
+      tags:
+        - "Halo Identity & Access"
+      operationId: post_halo_realm_user_reset_link
+      summary: Mint a one-time password reset link for a Halo user (email-optional)
+      x-flaron-rbac: halo_write
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: userId
+          in: path
+          required: true
+          description: "User ULID identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/HaloResetLinkRequest"
+      responses:
+        "201":
+          description: Reset link minted
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloResetLinkResponse"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Halo realm or user not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "409":
+          description: User is disabled
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "451":
+          description: Node excluded by realm sovereignty policy
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/halo/realms/{id}/invites":
+    get:
+      tags:
+        - "Halo Identity & Access"
+      operationId: list_halo_invites
+      summary: List unexpired pending invites in a Halo realm (never returns plaintext tokens)
+      x-flaron-rbac: halo_read
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  "$ref": "#/components/schemas/HaloInviteResponse"
+        "404":
+          description: Halo realm not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "451":
+          description: Node excluded by realm sovereignty policy
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    post:
+      tags:
+        - "Halo Identity & Access"
+      operationId: create_halo_invite
+      summary: Create an email-optional single-use invite link in a Halo realm
+      x-flaron-rbac: halo_write
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/HaloInviteRequest"
+      responses:
+        "201":
+          description: Invite created
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloInviteResponse"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Halo realm not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "409":
+          description: Username or email already exists in realm
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "451":
+          description: Node excluded by realm sovereignty policy
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/halo/realms/{id}/invites/{tokenHash}":
+    delete:
+      tags:
+        - "Halo Identity & Access"
+      operationId: delete_halo_invite
+      summary: Revoke a pending Halo invite by SHA-256 hash
+      x-flaron-rbac: halo_write
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: tokenHash
+          in: path
+          required: true
+          description: "SHA-256 hex token hash"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Invite revoked
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/StatusResponse"
+        "404":
+          description: Halo realm or invite not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "451":
+          description: Node excluded by realm sovereignty policy
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/halo/realms/{id}/roles":
+    get:
+      tags:
+        - "Halo Identity & Access"
+      operationId: list_halo_roles
+      summary: List structured role definitions in a Halo realm
+      x-flaron-rbac: halo_read
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  "$ref": "#/components/schemas/HaloRoleDef"
+        "404":
+          description: Halo realm not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/halo/realms/{id}/roles/{name}":
+    put:
+      tags:
+        - "Halo Identity & Access"
+      operationId: upsert_halo_role
+      summary: Create or update a structured role definition in a Halo realm
+      x-flaron-rbac: halo_write
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: name
+          in: path
+          required: true
+          description: "Role slug"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label:
+                  type: string
+                description:
+                  type: string
+      responses:
+        "200":
+          description: Role saved
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloRoleDef"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Halo realm not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    delete:
+      tags:
+        - "Halo Identity & Access"
+      operationId: delete_halo_role
+      summary: Delete a structured role definition and strip it from all groups
+      x-flaron-rbac: halo_write
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: name
+          in: path
+          required: true
+          description: "Role slug"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Role deleted
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/StatusResponse"
+        "404":
+          description: Halo realm or role definition not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/halo/realms/{id}/groups":
+    get:
+      tags:
+        - "Halo Identity & Access"
+      operationId: list_halo_groups
+      summary: List structured group definitions in a Halo realm
+      x-flaron-rbac: halo_read
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  "$ref": "#/components/schemas/HaloGroupDef"
+        "404":
+          description: Halo realm not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/halo/realms/{id}/groups/{name}":
+    put:
+      tags:
+        - "Halo Identity & Access"
+      operationId: upsert_halo_group
+      summary: Create or update a structured group definition (rejects inheritance cycles)
+      x-flaron-rbac: halo_write
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: name
+          in: path
+          required: true
+          description: "Group slug"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label:
+                  type: string
+                description:
+                  type: string
+                roles:
+                  type: array
+                  items:
+                    type: string
+                included_groups:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        "200":
+          description: Group saved
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloGroupDef"
+        "400":
+          description: Validation or inheritance cycle error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Halo realm not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    delete:
+      tags:
+        - "Halo Identity & Access"
+      operationId: delete_halo_group
+      summary: Delete a structured group definition and strip it from included_groups
+      x-flaron-rbac: halo_write
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: name
+          in: path
+          required: true
+          description: "Group slug"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Group deleted
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/StatusResponse"
+        "404":
+          description: Halo realm or group definition not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
   "/api/v1/halo/realms/{id}/tokens":
     get:
       tags:

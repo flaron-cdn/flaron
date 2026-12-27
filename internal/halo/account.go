@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	htmltmpl "html/template"
+	"net"
 	"net/http"
 	"net/mail"
 	"net/url"
@@ -89,7 +90,11 @@ func (a *AccountService) HandleAccount(w http.ResponseWriter, r *http.Request, r
 		if wantsHTML(r) {
 			loginTarget := resolveLoginActionPath(rc.Config)
 			acctPath := waResolveRoutePath(rc.Config, EndpointAccount, "/account", func(c *pb.HaloConfig) string { return c.AccountPath })
-			http.Redirect(w, r, loginTarget+"?next="+url.QueryEscape(acctPath), http.StatusSeeOther)
+			nextTarget := acctPath
+			if rt := ValidateAccountReturnTo(r.URL.Query().Get("return_to"), rc.Realm, rc.Middleware.Store(), rc.Host); rt != "" {
+				nextTarget = acctPath + "?return_to=" + url.QueryEscape(rt)
+			}
+			http.Redirect(w, r, loginTarget+"?next="+url.QueryEscape(nextTarget), http.StatusSeeOther)
 			return
 		}
 		writeHaloJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
@@ -99,7 +104,7 @@ func (a *AccountService) HandleAccount(w http.ResponseWriter, r *http.Request, r
 	switch r.Method {
 	case http.MethodGet:
 		if !wantsHTML(r) && strings.Contains(r.Header.Get("Accept"), "application/json") {
-			writeHaloJSON(w, http.StatusOK, acctBuildJSONProfile(rc.User))
+			writeHaloJSON(w, http.StatusOK, acctBuildJSONProfile(rc.Realm, rc.User))
 			return
 		}
 		a.renderAccountPage(w, r, rc, rc.User, http.StatusOK, acctRenderExtras{})
@@ -801,6 +806,18 @@ func (a *AccountService) renderAccountPage(w http.ResponseWriter, r *http.Reques
 	nonce := GenerateCSPNonce()
 	SetCSRFCookie(w, r, rc.Config, csrf, 600)
 
+	rawReturnTo := r.URL.Query().Get("return_to")
+	if rawReturnTo == "" && r.Method == http.MethodPost {
+		rawReturnTo = r.FormValue("return_to")
+	}
+	returnTo := ValidateAccountReturnTo(rawReturnTo, rc.Realm, rc.Middleware.Store(), rc.Host)
+	returnToHost := ""
+	if returnTo != "" {
+		if u, err := url.Parse(returnTo); err == nil {
+			returnToHost = u.Host
+		}
+	}
+
 	acctPath := waResolveRoutePath(rc.Config, EndpointAccount, "/account", func(c *pb.HaloConfig) string { return c.AccountPath })
 	data := waBuildBasePageData(rc, r, nonce, csrf)
 	data.ActionURL = acctPath
@@ -812,7 +829,17 @@ func (a *AccountService) renderAccountPage(w http.ResponseWriter, r *http.Reques
 	data.RecoveryCodes = ex.recoveryCodes
 	data.ProfileFields = BuildProfileFieldDescriptors(rc.Realm.AuthPolicy, user, true)
 	data.Passkeys = acctBuildPasskeyViews(user)
-	data.UserProfile = acctBuildUserProfileView(user)
+	data.UserProfile = acctBuildUserProfileView(rc.Realm, user)
+	data.ReturnTo = returnTo
+	data.ReturnToHost = returnToHost
+	data.SetupMode = r.URL.Query().Get("setup") == "1"
+	if EffectiveRealmRole(rc.Realm, user) != RealmRoleMember {
+		adminURL := EndpointAdmin
+		if returnTo != "" {
+			adminURL += "?return_to=" + url.QueryEscape(returnTo)
+		}
+		data.Links.AdminURL = adminURL
+	}
 
 	renderer := waResolveRenderer(rc.Middleware, a.renderer)
 	body, err := renderer.RenderPage("account", rc.Realm.Theme, data)
@@ -839,7 +866,7 @@ func (a *AccountService) respondSuccess(w http.ResponseWriter, r *http.Request, 
 	writeHaloJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"message": msg,
-		"profile": acctBuildJSONProfile(user),
+		"profile": acctBuildJSONProfile(rc.Realm, user),
 	})
 }
 
@@ -1053,7 +1080,103 @@ func acctBuildPasskeyViews(u *pb.HaloUserRecord) []PagePasskeyView {
 	return out
 }
 
-func acctBuildUserProfileView(u *pb.HaloUserRecord) *PageUserProfile {
+// ValidateAccountReturnTo validates an optional return_to URL for /.edge/account
+// and /.edge/admin strictly against enabled OIDC client origins in realm, domains
+// bound to realm in store, or currentHost. Returns "" when invalid or disallowed.
+func ValidateAccountReturnTo(raw string, realm *pb.HaloRealm, store *Store, currentHost string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 2048 || realm == nil || strings.Contains(s, "\\") {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return ""
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.User != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return ""
+	}
+	host := strings.ToLower(u.Host)
+	origin := scheme + "://" + host
+
+	hostname := strings.ToLower(u.Hostname())
+	isOnion := strings.HasSuffix(hostname, ".onion")
+
+	// Check enabled OIDC client origins first (loopback HTTP is permitted only here).
+	oidcAllowed := false
+	if store != nil {
+		for _, client := range store.ListOIDCClients(realm.Id) {
+			if client == nil || !client.Enabled {
+				continue
+			}
+			for _, candidate := range append(append([]string(nil), client.RedirectUris...), client.PostLogoutRedirectUris...) {
+				cu, cerr := url.Parse(candidate)
+				if cerr != nil || cu.Host == "" {
+					continue
+				}
+				cs := strings.ToLower(cu.Scheme)
+				if cs != "https" && cs != "http" {
+					continue
+				}
+				if cs+"://"+strings.ToLower(cu.Host) == origin {
+					oidcAllowed = true
+					break
+				}
+			}
+			if oidcAllowed {
+				break
+			}
+		}
+	}
+	if oidcAllowed {
+		return s
+	}
+
+	// Non-OIDC http:// is permitted only on .onion services.
+	if scheme == "http" && !isOnion {
+		return ""
+	}
+
+	// Match exact host (only allowing default :443 on https or :80 on http .onion when allowlist omits port).
+	if hostMatchesAllowlist(scheme, host, currentHost) {
+		return s
+	}
+	if store != nil {
+		for _, d := range store.ListDomainsForRealm(realm.Id) {
+			if hostMatchesAllowlist(scheme, host, d) {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func hostMatchesAllowlist(urlScheme, urlHost, allowHost string) bool {
+	urlHost = strings.ToLower(strings.TrimSpace(urlHost))
+	allowHost = strings.ToLower(strings.TrimSpace(allowHost))
+	if urlHost == "" || allowHost == "" {
+		return false
+	}
+	if urlHost == allowHost {
+		return true
+	}
+	if h, p, err := net.SplitHostPort(urlHost); err == nil {
+		if urlScheme == "https" && p == "443" && h == allowHost {
+			return true
+		}
+		if urlScheme == "http" && p == "80" && strings.HasSuffix(h, ".onion") && h == allowHost {
+			return true
+		}
+	}
+	return false
+}
+
+func acctBuildUserProfileView(realm *pb.HaloRealm, u *pb.HaloUserRecord) *PageUserProfile {
 	if u == nil {
 		return nil
 	}
@@ -1061,43 +1184,57 @@ func acctBuildUserProfileView(u *pb.HaloUserRecord) *PageUserProfile {
 	for k, v := range u.CustomFields {
 		custom[k] = v
 	}
+	effRoles, effGroups := ResolveEffectiveRolesAndGroups(realm, u.Roles, u.Groups)
 	return &PageUserProfile{
-		ID:               u.Id,
-		Username:         u.Username,
-		Email:            u.Email,
-		EmailVerified:    u.EmailVerified,
-		PendingEmail:     u.PendingEmail,
-		DisplayName:      u.DisplayName,
-		GivenName:        u.GivenName,
-		FamilyName:       u.FamilyName,
-		PhoneNumber:      u.PhoneNumber,
-		Locale:           u.Locale,
-		Timezone:         u.Timezone,
-		TOTPEnabled:      u.Totp != nil && u.Totp.Enabled,
-		PasswordDisabled: u.PasswordDisabled,
-		Roles:            append([]string(nil), u.Roles...),
-		Groups:           append([]string(nil), u.Groups...),
-		CustomFields:     custom,
+		ID:                 u.Id,
+		Username:           u.Username,
+		Email:              u.Email,
+		EmailVerified:      u.EmailVerified,
+		PendingEmail:       u.PendingEmail,
+		DisplayName:        u.DisplayName,
+		GivenName:          u.GivenName,
+		FamilyName:         u.FamilyName,
+		PhoneNumber:        u.PhoneNumber,
+		Locale:             u.Locale,
+		Timezone:           u.Timezone,
+		TOTPEnabled:        u.Totp != nil && u.Totp.Enabled,
+		PasswordDisabled:   u.PasswordDisabled,
+		Roles:              append([]string(nil), u.Roles...),
+		Groups:             append([]string(nil), u.Groups...),
+		EffectiveRoles:     effRoles,
+		EffectiveGroups:    effGroups,
+		InheritedRoles:     diffInherited(u.Roles, effRoles),
+		InheritedGroups:    diffInherited(u.Groups, effGroups),
+		RealmRole:          u.RealmRole,
+		EffectiveRealmRole: EffectiveRealmRole(realm, u),
+		CustomFields:       custom,
 	}
 }
 
-func acctBuildJSONProfile(u *pb.HaloUserRecord) map[string]any {
+func acctBuildJSONProfile(realm *pb.HaloRealm, u *pb.HaloUserRecord) map[string]any {
+	effRoles, effGroups := ResolveEffectiveRolesAndGroups(realm, u.Roles, u.Groups)
 	return map[string]any{
-		"id":                u.Id,
-		"username":          u.Username,
-		"email":             u.Email,
-		"email_verified":    u.EmailVerified,
-		"pending_email":     u.PendingEmail,
-		"display_name":      u.DisplayName,
-		"given_name":        u.GivenName,
-		"family_name":       u.FamilyName,
-		"phone_number":      u.PhoneNumber,
-		"locale":            u.Locale,
-		"timezone":          u.Timezone,
-		"totp_enabled":      u.Totp != nil && u.Totp.Enabled,
-		"password_disabled": u.PasswordDisabled,
-		"passkeys":          acctBuildPasskeyViews(u),
-		"custom_fields":     u.CustomFields,
+		"id":                   u.Id,
+		"username":             u.Username,
+		"email":                u.Email,
+		"email_verified":       u.EmailVerified,
+		"pending_email":        u.PendingEmail,
+		"display_name":         u.DisplayName,
+		"given_name":           u.GivenName,
+		"family_name":          u.FamilyName,
+		"phone_number":         u.PhoneNumber,
+		"locale":               u.Locale,
+		"timezone":             u.Timezone,
+		"totp_enabled":         u.Totp != nil && u.Totp.Enabled,
+		"password_disabled":    u.PasswordDisabled,
+		"roles":                append([]string(nil), u.Roles...),
+		"groups":               append([]string(nil), u.Groups...),
+		"effective_roles":      effRoles,
+		"effective_groups":     effGroups,
+		"realm_role":           u.RealmRole,
+		"effective_realm_role": EffectiveRealmRole(realm, u),
+		"passkeys":             acctBuildPasskeyViews(u),
+		"custom_fields":        u.CustomFields,
 	}
 }
 

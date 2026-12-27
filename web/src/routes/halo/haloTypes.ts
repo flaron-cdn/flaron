@@ -13,6 +13,21 @@ export type HaloJWTAlgorithm = 'ES256' | 'RS256' | 'EdDSA';
 export type HaloColorMode = 'auto' | 'light' | 'dark';
 export type HaloEmailProviderType = 'ses' | 'mailgun' | 'resend' | 'custom';
 export type HaloDomainMode = 'gate' | 'passthrough';
+export type HaloRealmRole = '' | 'admin' | 'owner';
+
+export interface HaloRoleDefDTO {
+	name: string;
+	label?: string;
+	description?: string;
+}
+
+export interface HaloGroupDefDTO {
+	name: string;
+	label?: string;
+	description?: string;
+	roles?: string[];
+	included_groups?: string[];
+}
 
 export interface HaloProfileFieldPolicyDTO {
 	field_name: string;
@@ -112,6 +127,10 @@ export interface HaloRealmDTO {
 	encrypt_users_at_rest?: boolean;
 	dek_version?: number;
 	effective_sovereignty?: HaloEffectiveSovereigntyDTO;
+	realm_admin_roles?: string[];
+	realm_owner_roles?: string[];
+	role_definitions?: HaloRoleDefDTO[];
+	group_definitions?: HaloGroupDefDTO[];
 	created_at_unix?: number;
 	updated_at_unix?: number;
 }
@@ -135,6 +154,10 @@ export interface HaloRealmRequest {
 	sovereignty_group_id?: string;
 	sovereignty?: EdgeSovereigntyPolicy;
 	encrypt_users_at_rest?: boolean;
+	realm_admin_roles?: string[];
+	realm_owner_roles?: string[];
+	role_definitions?: HaloRoleDefDTO[];
+	group_definitions?: HaloGroupDefDTO[];
 }
 
 export interface HaloPasskeySummaryDTO {
@@ -164,6 +187,9 @@ export interface HaloUserRecordDTO {
 	disabled?: boolean;
 	roles?: string[];
 	groups?: string[];
+	realm_role?: HaloRealmRole;
+	effective_roles?: string[];
+	effective_groups?: string[];
 	session_epoch?: number;
 	totp_enabled?: boolean;
 	passkey_count?: number;
@@ -171,6 +197,52 @@ export interface HaloUserRecordDTO {
 	created_at_unix?: number;
 	updated_at_unix?: number;
 	last_login_at_unix?: number;
+}
+
+export interface HaloInviteDTO {
+	token_hash: string;
+	username?: string;
+	lock_username?: boolean;
+	display_name?: string;
+	email?: string;
+	roles?: string[];
+	groups?: string[];
+	realm_role?: HaloRealmRole;
+	created_by?: string;
+	created_at_unix?: number;
+	expires_at_unix?: number;
+}
+
+export interface HaloInviteCreateRequest {
+	username?: string;
+	lock_username?: boolean;
+	display_name?: string;
+	email?: string;
+	roles?: string[];
+	groups?: string[];
+	realm_role?: HaloRealmRole;
+	ttl_hours?: number;
+	base_url?: string;
+	send_email?: boolean;
+}
+
+export interface HaloInviteCreateResponse extends HaloInviteDTO {
+	invite_url?: string;
+	email_sent?: boolean;
+	email_error?: string;
+}
+
+export interface HaloResetLinkRequest {
+	ttl_minutes?: number;
+	clear_mfa?: boolean;
+	base_url?: string;
+}
+
+export interface HaloResetLinkResponse {
+	token_hash: string;
+	reset_url: string;
+	expires_at_unix: number;
+	mfa_cleared?: boolean;
 }
 
 export interface HaloTokenRecordDTO {

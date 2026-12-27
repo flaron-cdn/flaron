@@ -191,7 +191,8 @@ func TestHaloAAA_Realms_Keys_Users_Invites_EmailProviders_Templates_Audit(t *tes
 		t.Fatalf("unexpected realm user DTO: %+v", userDTO)
 	}
 	var pbUser pb.HaloUserRecord
-	_ = proto.Unmarshal(proposer.appliedEntries()[5].Payload, &pbUser)
+	entries := proposer.appliedEntries()
+	_ = proto.Unmarshal(entries[len(entries)-1].Payload, &pbUser)
 	store.SetHaloUserRecord(&pbUser)
 
 	wRevoke := doRequest(t, routes, "POST", "/api/v1/halo/realms/main/users/"+userDTO.ID+"/revoke", "", adminAuth())

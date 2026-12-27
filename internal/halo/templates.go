@@ -40,6 +40,7 @@ var (
 		"consent":     {},
 		"oidc_denied": {},
 		"oidc_logout": {},
+		"admin":       {},
 	}
 	validEmailTemplateNames = map[string]struct{}{
 		"invite":              {},
@@ -59,6 +60,7 @@ type PageLinks struct {
 	MagicURL    string
 	LogoutURL   string
 	AccountURL  string
+	AdminURL    string
 }
 
 // PageAllowedMethods controls which sign-in methods are offered in the UI.
@@ -100,22 +102,110 @@ type PagePasskeyView struct {
 
 // PageUserProfile carries non-secret user profile fields for the account page.
 type PageUserProfile struct {
-	ID               string
-	Username         string
-	Email            string
-	EmailVerified    bool
-	PendingEmail     string
-	DisplayName      string
-	GivenName        string
-	FamilyName       string
-	PhoneNumber      string
-	Locale           string
-	Timezone         string
-	TOTPEnabled      bool
-	PasswordDisabled bool
-	Roles            []string
-	Groups           []string
-	CustomFields     map[string]string
+	ID                 string
+	Username           string
+	Email              string
+	EmailVerified      bool
+	PendingEmail       string
+	DisplayName        string
+	GivenName          string
+	FamilyName         string
+	PhoneNumber        string
+	Locale             string
+	Timezone           string
+	TOTPEnabled        bool
+	PasswordDisabled   bool
+	Roles              []string
+	Groups             []string
+	EffectiveRoles     []string
+	EffectiveGroups    []string
+	InheritedRoles     []string
+	InheritedGroups    []string
+	RealmRole          string
+	EffectiveRealmRole string
+	CustomFields       map[string]string
+}
+
+// PageAdminUserRow represents one user row inside /.edge/admin.
+type PageAdminUserRow struct {
+	ID                 string
+	Username           string
+	DisplayName        string
+	Email              string
+	EmailVerified      bool
+	Disabled           bool
+	TOTPEnabled        bool
+	PasskeyCount       int
+	RealmRole          string
+	EffectiveRealmRole string
+	Roles              []string
+	Groups             []string
+	InheritedRoles     []string
+	InheritedGroups    []string
+	ReadOnly           bool
+	IsSelf             bool
+}
+
+// PageAdminInviteRow represents one pending invite row inside /.edge/admin.
+type PageAdminInviteRow struct {
+	TokenHash    string
+	Username     string
+	LockUsername bool
+	DisplayName  string
+	Email        string
+	RealmRole    string
+	Roles        []string
+	Groups       []string
+	CreatedBy    string
+	ExpiresAt    string
+	ReadOnly     bool
+}
+
+// PageAdminRoleRow represents one role definition row inside /.edge/admin.
+type PageAdminRoleRow struct {
+	Name        string
+	Label       string
+	Description string
+	MemberCount int
+	Delegation  string // "", "admin", "owner"
+	ReadOnly    bool
+}
+
+// PageAdminGroupRow represents one group definition row inside /.edge/admin.
+type PageAdminGroupRow struct {
+	Name           string
+	Label          string
+	Description    string
+	Roles          []string
+	IncludedGroups []string
+	EffectiveRoles []string
+	MemberCount    int
+	GrantsOwner    bool
+	ReadOnly       bool
+}
+
+// PageAdminView holds safe view data for the delegated /.edge/admin portal.
+type PageAdminView struct {
+	RealmName        string
+	View             string // "users" | "invites" | "roles"
+	Query            string
+	CallerRole       string
+	CallerIsOwner    bool
+	HasEmailProvider bool
+	OneTimeLabel     string
+	OneTimeLink      string
+	OneTimeExpires   string
+	Users            []PageAdminUserRow
+	EditUser         *PageAdminUserRow
+	Invites          []PageAdminInviteRow
+	Roles            []PageAdminRoleRow
+	Groups           []PageAdminGroupRow
+	EditRole         *PageAdminRoleRow
+	EditGroup        *PageAdminGroupRow
+	AllRoleNames     []string
+	AllGroupNames    []string
+	Forbidden        bool
+	ReturnToQuery    string
 }
 
 // PageOIDCScopeView describes a single OAuth/OIDC scope in plain language.
@@ -157,7 +247,12 @@ type PageData struct {
 	Success        string
 	Notice         string
 	Username       string
+	LockUsername   bool
 	Email          string
+	EmailLocked    bool
+	ReturnTo       string
+	ReturnToHost   string
+	SetupMode      bool
 	ActionURL      string
 	Links          PageLinks
 	AllowedMethods PageAllowedMethods
@@ -168,6 +263,7 @@ type PageData struct {
 	RecoveryCodes  []string
 	Passkeys       []PagePasskeyView
 	UserProfile    *PageUserProfile
+	Admin          *PageAdminView
 	OIDC           *PageOIDCView
 	IsOnion        bool
 }
@@ -646,7 +742,7 @@ h2 { margin: 1.5rem 0 0.75rem; font-size: 1.05rem; font-weight: 600; }
 .alert-info { background: var(--info-bg); color: var(--info-text); border-color: var(--info-border); }
 .field { margin-bottom: 1rem; }
 label { display: block; font-size: 0.85rem; font-weight: 500; margin-bottom: 0.35rem; }
-input[type="text"], input[type="email"], input[type="password"], input[type="tel"], input[type="url"], select {
+input[type="text"], input[type="email"], input[type="password"], input[type="tel"], input[type="url"], input[type="number"], select {
   width: 100%;
   padding: 0.6rem 0.75rem;
   border: 1px solid var(--border);
@@ -778,6 +874,42 @@ a:hover { text-decoration: underline; }
 }
 .oidc-btn-secondary:hover { text-decoration: none; background: var(--bg); }
 .oidc-note { margin: 1rem 0 0; font-size: 0.78rem; color: var(--muted); text-align: center; }
+.admin-card { max-width: 960px; border-radius: 5px; padding: 1.5rem; }
+.admin-card input, .admin-card select { border-radius: 3px; }
+.admin-card .alert { border-radius: 5px; }
+.top-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1rem; }
+.back-link { font-size: 0.85rem; color: var(--accent); text-decoration: none; }
+.back-link:hover { text-decoration: underline; }
+.btn-inline { display: inline-flex; align-items: center; justify-content: center; width: auto; padding: 0.4rem 0.75rem; border-radius: 3px; font-size: 0.82rem; font-weight: 500; cursor: pointer; text-decoration: none; font-family: inherit; border: 1px solid var(--border); background: transparent; color: var(--text); }
+.btn-inline.btn-primary-sm { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+.btn-inline.btn-danger-sm { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger-text); }
+.btn-inline:hover { text-decoration: none; }
+.subnav { display: flex; flex-wrap: wrap; gap: 0.35rem; margin: 1rem 0 1.25rem; border-bottom: 1px solid var(--border); padding-bottom: 0.5rem; }
+.subnav a { padding: 0.35rem 0.75rem; border-radius: 3px; font-size: 0.85rem; font-weight: 500; color: var(--muted); text-decoration: none; border: 1px solid transparent; }
+.subnav a[aria-current="page"] { background: var(--accent); color: #ffffff; }
+.subnav a:hover:not([aria-current="page"]) { background: var(--bg); color: var(--text); border-color: var(--border); }
+.pill { display: inline-block; padding: 0.12rem 0.45rem; border-radius: 3px; font-size: 0.75rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px solid var(--border); background: var(--bg); color: var(--text); margin: 0.1rem 0.2rem 0.1rem 0; }
+.pill-muted { color: var(--muted); }
+.pill-owner { background: var(--info-bg); border-color: var(--info-border); color: var(--info-text); font-family: inherit; font-weight: 600; }
+.pill-admin { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); font-family: inherit; font-weight: 600; }
+.pill-danger { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger-text); font-family: inherit; }
+.table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--border); border-radius: 5px; margin-bottom: 1rem; }
+table.adm-tbl { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+table.adm-tbl th, table.adm-tbl td { padding: 0.6rem 0.75rem; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+table.adm-tbl tr:last-child td { border-bottom: none; }
+table.adm-tbl th { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); background: var(--bg); font-weight: 600; }
+.panel { border: 1px solid var(--border); border-radius: 5px; padding: 1rem; margin: 1rem 0; background: var(--bg); }
+.check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 0.4rem; margin: 0.4rem 0 0.75rem; }
+.check-item { display: flex; align-items: center; gap: 0.4rem; font-size: 0.82rem; font-weight: 400; margin: 0; }
+.check-item input[type="checkbox"] { width: auto; }
+.mono-input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; width: 100%; padding: 0.45rem 0.6rem; border: 1px solid var(--border); border-radius: 3px; background: var(--input-bg); color: var(--text); }
+.grid-2 { display: grid; grid-template-columns: 1fr; gap: 0.75rem; }
+@media (min-width: 600px) { .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.actions-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+.muted { color: var(--muted); font-size: 0.8rem; }
+.search-bar { display: flex; gap: 0.5rem; margin-bottom: 0.75rem; }
+.search-bar input { flex: 1; padding: 0.45rem 0.65rem; border-radius: 3px; font-size: 0.85rem; }
+details.adm-details summary { cursor: pointer; font-weight: 600; font-size: 0.9rem; margin-bottom: 0.5rem; }
 `
 
 const pageShellStart = `<!DOCTYPE html>
@@ -985,11 +1117,11 @@ var defaultPageTemplates = map[string]string{
   {{if .NextURL}}<input type="hidden" name="next" value="{{.NextURL}}">{{end}}
   <div class="field">
     <label for="username">Username</label>
-    <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username" required autofocus>
+    <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username"{{if .LockUsername}} readonly{{end}} required autofocus>
   </div>
   <div class="field">
     <label for="email">Email address</label>
-    <input id="email" name="email" type="email" value="{{.Email}}" autocomplete="email">
+    <input id="email" name="email" type="email" value="{{.Email}}" autocomplete="email"{{if .EmailLocked}} readonly{{end}}>
   </div>
   <div class="field">
     <label for="password">Password</label>
@@ -1097,9 +1229,26 @@ var defaultPageTemplates = map[string]string{
 
 	"account": pageShellStart + `<main class="card wide">
 ` + pageHeaderHTML + `
+{{if or .ReturnTo .Links.AdminURL}}
+<div class="top-bar">
+  {{if .ReturnTo}}<a class="back-link" href="{{.ReturnTo}}">&larr; Back to {{if .ReturnToHost}}{{.ReturnToHost}}{{else}}application{{end}}</a>{{else}}<span></span>{{end}}
+  {{if .Links.AdminURL}}<a class="btn-inline" href="{{.Links.AdminURL}}">Manage Realm Users</a>{{end}}
+</div>
+{{end}}
 <h1>Account</h1>
 {{if .UserProfile}}
-<p class="sub">Signed in as <strong>{{.UserProfile.Username}}</strong>{{if .UserProfile.Email}} ({{.UserProfile.Email}}){{end}}</p>
+<p class="sub">Signed in as <strong>{{.UserProfile.Username}}</strong>{{if .UserProfile.Email}} ({{.UserProfile.Email}}){{end}}{{if eq .UserProfile.EffectiveRealmRole "owner"}} <span class="pill pill-owner">Owner</span>{{else if eq .UserProfile.EffectiveRealmRole "admin"}} <span class="pill pill-admin">Admin</span>{{end}}</p>
+{{end}}
+{{if .SetupMode}}
+<div class="alert alert-info" role="status">Welcome! Your account is ready. Finish securing it by adding a Passkey or Authenticator App below.{{if .AllowedMethods.Passkey}} Once a passkey is added, you can optionally disable password sign-in.{{end}}</div>
+{{end}}
+{{if and .UserProfile (or .UserProfile.Roles .UserProfile.Groups .UserProfile.InheritedRoles .UserProfile.InheritedGroups)}}
+<section class="panel" aria-label="Roles and groups">
+  {{if .UserProfile.Roles}}<div><span class="muted">Direct roles:</span> {{range .UserProfile.Roles}}<span class="pill">{{.}}</span>{{end}}</div>{{end}}
+  {{if .UserProfile.InheritedRoles}}<div><span class="muted">Inherited roles:</span> {{range .UserProfile.InheritedRoles}}<span class="pill pill-muted">{{.}}</span>{{end}}</div>{{end}}
+  {{if .UserProfile.Groups}}<div><span class="muted">Direct groups:</span> {{range .UserProfile.Groups}}<span class="pill">@{{.}}</span>{{end}}</div>{{end}}
+  {{if .UserProfile.InheritedGroups}}<div><span class="muted">Inherited groups:</span> {{range .UserProfile.InheritedGroups}}<span class="pill pill-muted">@{{.}}</span>{{end}}</div>{{end}}
+</section>
 {{end}}
 
 {{if .QRSVG}}
@@ -1111,6 +1260,7 @@ var defaultPageTemplates = map[string]string{
   <form method="post" action="{{.ActionURL}}" style="margin-top:1rem;">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <input type="hidden" name="action" value="confirm_totp">
+    {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
     <div class="field">
       <label for="totp_code">6-digit code</label>
       <input id="totp_code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
@@ -1136,6 +1286,7 @@ var defaultPageTemplates = map[string]string{
   <form method="post" action="{{.ActionURL}}">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <input type="hidden" name="action" value="update_profile">
+    {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
     {{range .ProfileFields}}
     {{$val := .Value}}
     <div class="field">
@@ -1166,6 +1317,7 @@ var defaultPageTemplates = map[string]string{
         <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
         <input type="hidden" name="action" value="delete_passkey">
         <input type="hidden" name="passkey_id" value="{{.ID}}">
+        {{if $.ReturnTo}}<input type="hidden" name="return_to" value="{{$.ReturnTo}}">{{end}}
         <button class="btn btn-secondary" type="submit">Remove</button>
       </form>
     </div>
@@ -1251,6 +1403,424 @@ var defaultPageTemplates = map[string]string{
 {{if .Links.LoginURL}}<a class="oidc-btn-primary" href="{{.Links.LoginURL}}">Sign in again</a>{{end}}
 </main>
 ` + oidcPageShellEnd,
+
+	"admin": pageShellStart + `{{if and .Admin .Admin.Forbidden}}<main class="oidc-card">
+` + pageHeaderHTML + `
+<h1>Access denied</h1>
+<div class="oidc-alert" role="alert">Your account does not have delegated admin permissions for this realm.</div>
+<a class="oidc-btn-secondary" href="{{.Links.AccountURL}}">Back to Account</a>
+</main>
+{{else if .Admin}}<main class="card admin-card">
+` + pageHeaderHTML + `
+<div class="top-bar">
+  <div class="actions-row">
+    <a class="back-link" href="{{.Links.AccountURL}}">&larr; Back to Account</a>
+    {{if .ReturnTo}}<a class="back-link" href="{{.ReturnTo}}">&larr; Back to {{if .ReturnToHost}}{{.ReturnToHost}}{{else}}application{{end}}</a>{{end}}
+  </div>
+  {{if .Admin.CallerIsOwner}}<span class="pill pill-owner">Owner</span>{{else}}<span class="pill pill-admin">Admin</span>{{end}}
+</div>
+<h1>{{.Admin.RealmName}}</h1>
+<p class="sub">Delegated realm administration</p>
+
+{{if .Admin.OneTimeLink}}
+<div class="alert alert-ok" role="status">
+  <strong>{{.Admin.OneTimeLabel}}</strong>
+  <div class="actions-row" style="margin-top:0.5rem;">
+    <input id="onetime-link" type="text" readonly class="mono-input" value="{{.Admin.OneTimeLink}}" aria-label="One-time link" style="flex:1;">
+    <button type="button" class="btn-inline" data-copy-target="onetime-link" hidden>Copy</button>
+  </div>
+  {{if .Admin.OneTimeExpires}}<p class="muted" style="margin:0.35rem 0 0;">Expires: {{.Admin.OneTimeExpires}}</p>{{end}}
+</div>
+{{end}}
+
+<nav class="subnav" aria-label="Realm management">
+  <a href="{{.ActionURL}}?view=users{{.Admin.ReturnToQuery}}"{{if eq .Admin.View "users"}} aria-current="page"{{end}}>Users</a>
+  <a href="{{.ActionURL}}?view=invites{{.Admin.ReturnToQuery}}"{{if eq .Admin.View "invites"}} aria-current="page"{{end}}>Invites</a>
+  <a href="{{.ActionURL}}?view=roles{{.Admin.ReturnToQuery}}"{{if eq .Admin.View "roles"}} aria-current="page"{{end}}>Roles &amp; Groups</a>
+</nav>
+
+{{if eq .Admin.View "users"}}
+  {{if .Admin.EditUser}}
+  <section class="panel" aria-label="Edit user">
+    <div class="top-bar">
+      <h2>Edit {{.Admin.EditUser.Username}}</h2>
+      <a class="btn-inline" href="{{.ActionURL}}?view=users{{.Admin.ReturnToQuery}}">Close</a>
+    </div>
+    {{if .Admin.EditUser.IsSelf}}
+    <div class="alert alert-info" role="note">You are editing your own account. Disabling yourself or lowering your tier will immediately end your access to this portal.</div>
+    {{end}}
+    <form method="post" action="{{.ActionURL}}?view=users{{.Admin.ReturnToQuery}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="update_user">
+      <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
+      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      <div class="grid-2">
+        <div class="field">
+          <label for="ed_display_name">Display name</label>
+          <input id="ed_display_name" name="display_name" type="text" value="{{.Admin.EditUser.DisplayName}}">
+        </div>
+        <div class="field">
+          <label for="ed_email">Email address</label>
+          <input id="ed_email" name="email" type="email" value="{{.Admin.EditUser.Email}}">
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="ed_realm_role">Realm tier</label>
+          <select id="ed_realm_role" name="realm_role">
+            <option value=""{{if eq .Admin.EditUser.RealmRole ""}} selected{{end}}>Member</option>
+            <option value="admin"{{if eq .Admin.EditUser.RealmRole "admin"}} selected{{end}}>Admin</option>
+            {{if .Admin.CallerIsOwner}}<option value="owner"{{if eq .Admin.EditUser.RealmRole "owner"}} selected{{end}}>Owner</option>{{end}}
+          </select>
+        </div>
+        <div class="field" style="display:flex;align-items:flex-end;">
+          <label class="check-item"><input type="checkbox" name="disabled" value="1"{{if .Admin.EditUser.Disabled}} checked{{end}}> Account disabled</label>
+        </div>
+      </div>
+      <div class="field">
+        <label>Direct roles</label>
+        <div class="check-grid">
+          {{$eu := .Admin.EditUser}}
+          {{range .Admin.AllRoleNames}}
+          {{$rn := .}}
+          <label class="check-item"><input type="checkbox" name="roles" value="{{$rn}}"{{range $eu.Roles}}{{if eq . $rn}} checked{{end}}{{end}}> <span class="pill">{{$rn}}</span></label>
+          {{end}}
+        </div>
+        <input type="text" name="new_role" placeholder="Add new role(s): slug1, slug2" class="mono-input">
+      </div>
+      <div class="field">
+        <label>Direct groups</label>
+        <div class="check-grid">
+          {{$eu := .Admin.EditUser}}
+          {{range .Admin.AllGroupNames}}
+          {{$gn := .}}
+          <label class="check-item"><input type="checkbox" name="groups" value="{{$gn}}"{{range $eu.Groups}}{{if eq . $gn}} checked{{end}}{{end}}> <span class="pill">@{{$gn}}</span></label>
+          {{end}}
+        </div>
+        <input type="text" name="new_group" placeholder="Add new group(s): slug1, slug2" class="mono-input">
+      </div>
+      {{if or .Admin.EditUser.InheritedRoles .Admin.EditUser.InheritedGroups}}
+      <p class="muted">Inherited: {{range .Admin.EditUser.InheritedRoles}}<span class="pill pill-muted">{{.}}</span>{{end}}{{range .Admin.EditUser.InheritedGroups}}<span class="pill pill-muted">@{{.}}</span>{{end}}</p>
+      {{end}}
+      <button type="submit" class="btn-inline btn-primary-sm">Save changes</button>
+    </form>
+    <div class="section">
+      <h3>Account actions</h3>
+      <div class="actions-row" style="margin-bottom:0.75rem;">
+        <form method="post" action="{{.ActionURL}}?view=users{{.Admin.ReturnToQuery}}">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="action" value="revoke_sessions">
+          <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
+          {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+          <button type="submit" class="btn-inline">Revoke sessions</button>
+        </form>
+        <form method="post" action="{{.ActionURL}}?view=users{{.Admin.ReturnToQuery}}">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="action" value="reset_mfa">
+          <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
+          {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+          <button type="submit" class="btn-inline">Reset MFA &amp; passkeys</button>
+        </form>
+      </div>
+      <form method="post" action="{{.ActionURL}}?view=users{{.Admin.ReturnToQuery}}" class="panel">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="action" value="mint_reset_link">
+        <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
+        {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+        <div class="actions-row">
+          <label for="rst_ttl" class="muted">Reset link TTL (min):</label>
+          <input id="rst_ttl" name="ttl_minutes" type="number" min="5" max="1440" value="30" style="width:90px;padding:0.3rem 0.5rem;border-radius:3px;">
+          <label class="check-item"><input type="checkbox" name="clear_mfa" value="1"> Clear MFA &amp; passkeys</label>
+          <button type="submit" class="btn-inline btn-primary-sm">Mint reset link</button>
+        </div>
+      </form>
+      <form method="post" action="{{.ActionURL}}?view=users{{.Admin.ReturnToQuery}}" class="panel">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="action" value="delete_user">
+        <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
+        {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+        <div class="actions-row">
+          <label class="check-item"><input type="checkbox" name="confirm_delete" value="1" required> Confirm permanent deletion</label>
+          <button type="submit" class="btn-inline btn-danger-sm">Delete user</button>
+        </div>
+      </form>
+    </div>
+  </section>
+  {{end}}
+
+  <form method="get" action="{{.ActionURL}}" class="search-bar">
+    <input type="hidden" name="view" value="users">
+    {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+    <input type="text" name="q" value="{{.Admin.Query}}" placeholder="Filter by username, name, or email">
+    <button type="submit" class="btn-inline">Filter</button>
+  </form>
+  <div class="table-wrap">
+    <table class="adm-tbl">
+      <thead><tr><th>User</th><th>Roles &amp; Groups</th><th>Status</th><th>Actions</th></tr></thead>
+      <tbody>
+      {{range .Admin.Users}}
+      <tr>
+        <td>
+          <strong>{{.Username}}</strong>{{if eq .EffectiveRealmRole "owner"}} <span class="pill pill-owner">Owner</span>{{else if eq .EffectiveRealmRole "admin"}} <span class="pill pill-admin">Admin</span>{{end}}
+          {{if .DisplayName}}<div class="muted">{{.DisplayName}}</div>{{end}}
+          {{if .Email}}<div class="muted">{{.Email}}{{if .EmailVerified}} (verified){{end}}</div>{{end}}
+        </td>
+        <td>
+          {{range .Roles}}<span class="pill">{{.}}</span>{{end}}
+          {{range .InheritedRoles}}<span class="pill pill-muted">{{.}}</span>{{end}}
+          {{range .Groups}}<span class="pill">@{{.}}</span>{{end}}
+          {{range .InheritedGroups}}<span class="pill pill-muted">@{{.}}</span>{{end}}
+        </td>
+        <td>{{if .Disabled}}<span class="pill pill-danger">Disabled</span>{{else}}<span class="pill pill-admin">Active</span>{{end}}</td>
+        <td>
+          {{if .ReadOnly}}<span class="muted">Owner (read-only)</span>{{else}}
+          <div class="actions-row">
+            <a class="btn-inline" href="{{$.ActionURL}}?view=users&amp;edit={{.ID}}{{$.Admin.ReturnToQuery}}">Edit</a>
+            <form method="post" action="{{$.ActionURL}}?view=users{{$.Admin.ReturnToQuery}}">
+              <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+              <input type="hidden" name="action" value="revoke_sessions">
+              <input type="hidden" name="user_id" value="{{.ID}}">
+              {{if $.ReturnTo}}<input type="hidden" name="return_to" value="{{$.ReturnTo}}">{{end}}
+              <button type="submit" class="btn-inline">Revoke</button>
+            </form>
+          </div>
+          {{end}}
+        </td>
+      </tr>
+      {{else}}
+      <tr><td colspan="4" class="muted">No matching users.</td></tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+
+{{else if eq .Admin.View "invites"}}
+  <details class="panel adm-details"{{if not .Admin.Invites}} open{{end}}>
+    <summary>Create invite link</summary>
+    <form method="post" action="{{.ActionURL}}?view=invites{{.Admin.ReturnToQuery}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="create_invite">
+      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      <div class="grid-2">
+        <div class="field">
+          <label for="inv_username">Username (optional)</label>
+          <input id="inv_username" name="username" type="text" placeholder="alice">
+        </div>
+        <div class="field" style="display:flex;align-items:flex-end;">
+          <label class="check-item"><input type="checkbox" name="lock_username" value="1"> Lock username</label>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="inv_display_name">Display name (optional)</label>
+          <input id="inv_display_name" name="display_name" type="text">
+        </div>
+        <div class="field">
+          <label for="inv_email">Email (optional)</label>
+          <input id="inv_email" name="email" type="email" placeholder="alice@example.com">
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="inv_realm_role">Realm tier</label>
+          <select id="inv_realm_role" name="realm_role">
+            <option value="">Member</option>
+            <option value="admin">Admin</option>
+            {{if .Admin.CallerIsOwner}}<option value="owner">Owner</option>{{end}}
+          </select>
+        </div>
+        <div class="field">
+          <label for="inv_ttl">Expires in (hours)</label>
+          <input id="inv_ttl" name="ttl_hours" type="number" min="1" max="168" value="72" style="width:100%;padding:0.45rem 0.6rem;border:1px solid var(--border);border-radius:3px;">
+        </div>
+      </div>
+      {{if .Admin.HasEmailProvider}}
+      <div class="field"><label class="check-item"><input type="checkbox" name="send_email" value="1"> Send invite email (when email is provided)</label></div>
+      {{end}}
+      <div class="field">
+        <label>Roles</label>
+        <div class="check-grid">
+          {{range .Admin.AllRoleNames}}<label class="check-item"><input type="checkbox" name="roles" value="{{.}}"> <span class="pill">{{.}}</span></label>{{end}}
+        </div>
+        <input type="text" name="new_role" placeholder="Add new role(s): slug1, slug2" class="mono-input">
+      </div>
+      <div class="field">
+        <label>Groups</label>
+        <div class="check-grid">
+          {{range .Admin.AllGroupNames}}<label class="check-item"><input type="checkbox" name="groups" value="{{.}}"> <span class="pill">@{{.}}</span></label>{{end}}
+        </div>
+        <input type="text" name="new_group" placeholder="Add new group(s): slug1, slug2" class="mono-input">
+      </div>
+      <button type="submit" class="btn-inline btn-primary-sm">Create invite link</button>
+    </form>
+  </details>
+  <div class="table-wrap">
+    <table class="adm-tbl">
+      <thead><tr><th>Recipient</th><th>Tier &amp; Roles</th><th>Created by</th><th>Expires</th><th>Actions</th></tr></thead>
+      <tbody>
+      {{range .Admin.Invites}}
+      <tr>
+        <td>
+          <strong>{{if .Username}}{{.Username}}{{if .LockUsername}} (locked){{end}}{{else if .Email}}{{.Email}}{{else}}Open invite{{end}}</strong>
+          {{if .DisplayName}}<div class="muted">{{.DisplayName}}</div>{{end}}
+          {{if and .Username .Email}}<div class="muted">{{.Email}}</div>{{end}}
+        </td>
+        <td>
+          {{if eq .RealmRole "owner"}}<span class="pill pill-owner">Owner</span>{{else if eq .RealmRole "admin"}}<span class="pill pill-admin">Admin</span>{{end}}
+          {{range .Roles}}<span class="pill">{{.}}</span>{{end}}
+          {{range .Groups}}<span class="pill">@{{.}}</span>{{end}}
+        </td>
+        <td class="muted">{{if .CreatedBy}}{{.CreatedBy}}{{else}}CDN Admin{{end}}</td>
+        <td class="muted">{{.ExpiresAt}}</td>
+        <td>
+          {{if .ReadOnly}}<span class="muted">Owner (read-only)</span>{{else}}
+          <form method="post" action="{{$.ActionURL}}?view=invites{{$.Admin.ReturnToQuery}}">
+            <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+            <input type="hidden" name="action" value="revoke_invite">
+            <input type="hidden" name="token_hash" value="{{.TokenHash}}">
+            {{if $.ReturnTo}}<input type="hidden" name="return_to" value="{{$.ReturnTo}}">{{end}}
+            <button type="submit" class="btn-inline btn-danger-sm">Revoke</button>
+          </form>
+          {{end}}
+        </td>
+      </tr>
+      {{else}}
+      <tr><td colspan="5" class="muted">No pending invites.</td></tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+
+{{else if eq .Admin.View "roles"}}
+  <h2>Roles</h2>
+  <div class="table-wrap">
+    <table class="adm-tbl">
+      <thead><tr><th>Role</th><th>Description</th><th>Members</th><th>Actions</th></tr></thead>
+      <tbody>
+      {{range .Admin.Roles}}
+      <tr>
+        <td><span class="pill">{{.Name}}</span>{{if .Label}} {{.Label}}{{end}}{{if eq .Delegation "owner"}} <span class="pill pill-owner">Owner</span>{{else if eq .Delegation "admin"}} <span class="pill pill-admin">Admin</span>{{end}}</td>
+        <td class="muted">{{.Description}}</td>
+        <td>{{.MemberCount}}</td>
+        <td>
+          {{if .ReadOnly}}<span class="muted">Owner (read-only)</span>{{else}}
+          <a class="btn-inline" href="{{$.ActionURL}}?view=roles&amp;edit_role={{.Name}}{{$.Admin.ReturnToQuery}}">Edit</a>
+          {{end}}
+        </td>
+      </tr>
+      {{else}}
+      <tr><td colspan="4" class="muted">No roles defined yet.</td></tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  <section class="panel">
+    <h3>{{if .Admin.EditRole}}Edit role {{.Admin.EditRole.Name}}{{else}}Add role{{end}}</h3>
+    <form method="post" action="{{.ActionURL}}?view=roles{{.Admin.ReturnToQuery}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="upsert_role">
+      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      <div class="grid-2">
+        <div class="field"><label for="rl_name">Slug</label><input id="rl_name" name="name" type="text" value="{{if .Admin.EditRole}}{{.Admin.EditRole.Name}}{{end}}"{{if .Admin.EditRole}} readonly{{end}} required placeholder="editor"></div>
+        <div class="field"><label for="rl_label">Label</label><input id="rl_label" name="label" type="text" value="{{if .Admin.EditRole}}{{.Admin.EditRole.Label}}{{end}}" placeholder="Content Editor"></div>
+      </div>
+      <div class="field"><label for="rl_desc">Description</label><input id="rl_desc" name="description" type="text" value="{{if .Admin.EditRole}}{{.Admin.EditRole.Description}}{{end}}"></div>
+      <button type="submit" class="btn-inline btn-primary-sm">Save role</button>
+    </form>
+    {{if and .Admin.EditRole (not .Admin.EditRole.ReadOnly)}}
+    <form method="post" action="{{.ActionURL}}?view=roles{{.Admin.ReturnToQuery}}" style="margin-top:0.75rem;">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="delete_role">
+      <input type="hidden" name="name" value="{{.Admin.EditRole.Name}}">
+      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      <div class="actions-row">
+        <label class="check-item"><input type="checkbox" name="confirm_delete" value="1" required> Confirm delete</label>
+        <button type="submit" class="btn-inline btn-danger-sm">Delete role</button>
+      </div>
+    </form>
+    {{end}}
+  </section>
+
+  <h2>Groups</h2>
+  <div class="table-wrap">
+    <table class="adm-tbl">
+      <thead><tr><th>Group</th><th>Direct roles</th><th>Inherits</th><th>Effective roles</th><th>Members</th><th>Actions</th></tr></thead>
+      <tbody>
+      {{range .Admin.Groups}}
+      <tr>
+        <td><span class="pill">@{{.Name}}</span>{{if .Label}} {{.Label}}{{end}}{{if .GrantsOwner}} <span class="pill pill-owner">Owner</span>{{end}}</td>
+        <td>{{range .Roles}}<span class="pill">{{.}}</span>{{end}}</td>
+        <td>{{range .IncludedGroups}}<span class="pill pill-muted">@{{.}}</span>{{end}}</td>
+        <td>{{range .EffectiveRoles}}<span class="pill pill-muted">{{.}}</span>{{end}}</td>
+        <td>{{.MemberCount}}</td>
+        <td>
+          {{if .ReadOnly}}<span class="muted">Owner (read-only)</span>{{else}}
+          <a class="btn-inline" href="{{$.ActionURL}}?view=roles&amp;edit_group={{.Name}}{{$.Admin.ReturnToQuery}}">Edit</a>
+          {{end}}
+        </td>
+      </tr>
+      {{else}}
+      <tr><td colspan="6" class="muted">No groups defined yet.</td></tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  <section class="panel">
+    <h3>{{if .Admin.EditGroup}}Edit group @{{.Admin.EditGroup.Name}}{{else}}Add group{{end}}</h3>
+    <form method="post" action="{{.ActionURL}}?view=roles{{.Admin.ReturnToQuery}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="upsert_group">
+      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      <div class="grid-2">
+        <div class="field"><label for="gr_name">Slug</label><input id="gr_name" name="name" type="text" value="{{if .Admin.EditGroup}}{{.Admin.EditGroup.Name}}{{end}}"{{if .Admin.EditGroup}} readonly{{end}} required placeholder="engineering"></div>
+        <div class="field"><label for="gr_label">Label</label><input id="gr_label" name="label" type="text" value="{{if .Admin.EditGroup}}{{.Admin.EditGroup.Label}}{{end}}" placeholder="Engineering"></div>
+      </div>
+      <div class="field"><label for="gr_desc">Description</label><input id="gr_desc" name="description" type="text" value="{{if .Admin.EditGroup}}{{.Admin.EditGroup.Description}}{{end}}"></div>
+      <div class="field">
+        <label>Direct roles</label>
+        <div class="check-grid">
+          {{$eg := .Admin.EditGroup}}
+          {{range .Admin.AllRoleNames}}
+          {{$rn := .}}
+          <label class="check-item"><input type="checkbox" name="roles" value="{{$rn}}"{{if $eg}}{{range $eg.Roles}}{{if eq . $rn}} checked{{end}}{{end}}{{end}}> <span class="pill">{{$rn}}</span></label>
+          {{end}}
+        </div>
+      </div>
+      <div class="field">
+        <label>Included groups</label>
+        <div class="check-grid">
+          {{$eg := .Admin.EditGroup}}
+          {{range .Admin.AllGroupNames}}
+          {{$gn := .}}
+          {{if or (not $eg) (ne $eg.Name $gn)}}
+          <label class="check-item"><input type="checkbox" name="included_groups" value="{{$gn}}"{{if $eg}}{{range $eg.IncludedGroups}}{{if eq . $gn}} checked{{end}}{{end}}{{end}}> <span class="pill">@{{$gn}}</span></label>
+          {{end}}
+          {{end}}
+        </div>
+      </div>
+      <button type="submit" class="btn-inline btn-primary-sm">Save group</button>
+    </form>
+    {{if and .Admin.EditGroup (not .Admin.EditGroup.ReadOnly)}}
+    <form method="post" action="{{.ActionURL}}?view=roles{{.Admin.ReturnToQuery}}" style="margin-top:0.75rem;">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="delete_group">
+      <input type="hidden" name="name" value="{{.Admin.EditGroup.Name}}">
+      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      <div class="actions-row">
+        <label class="check-item"><input type="checkbox" name="confirm_delete" value="1" required> Confirm delete</label>
+        <button type="submit" class="btn-inline btn-danger-sm">Delete group</button>
+      </div>
+    </form>
+    {{end}}
+  </section>
+{{end}}
+</main>
+{{if .Admin.OneTimeLink}}
+<script nonce="{{.CSPNonce}}">
+(function(){var b=document.querySelector('[data-copy-target]');if(b&&navigator.clipboard){b.hidden=false;b.addEventListener('click',function(){var el=document.getElementById(b.dataset.copyTarget);if(el){navigator.clipboard.writeText(el.value).then(function(){b.textContent='Copied';});}});}})();
+</script>
+{{end}}
+{{end}}` + oidcPageShellEnd,
 }
 
 const emailShellStart = `<!DOCTYPE html>

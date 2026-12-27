@@ -184,6 +184,7 @@ func TestDEK_EnvelopeCrypto_UserTokenAndWebhookSecret(t *testing.T) {
 		PasswordHash: []byte("bcrypt-secret"),
 		Roles:        []string{"admin"},
 		Groups:       []string{"secops"},
+		RealmRole:    "owner",
 		SessionEpoch: 2,
 		Totp:         &pb.HaloTOTPConfig{Secret: []byte("totp-sec"), Enabled: true, LastUsedStep: 10},
 		Passkeys:     []*pb.HaloPasskeyCredential{{Id: "pk-1", SignCount: 4}},
@@ -193,7 +194,7 @@ func TestDEK_EnvelopeCrypto_UserTokenAndWebhookSecret(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SealUserRecord: %v", err)
 	}
-	if sealed.Username != "" || sealed.Email != "" || len(sealed.PasswordHash) != 0 || len(sealed.Roles) != 0 || sealed.Totp != nil || len(sealed.Passkeys) != 0 {
+	if sealed.Username != "" || sealed.Email != "" || sealed.RealmRole != "" || len(sealed.PasswordHash) != 0 || len(sealed.Roles) != 0 || sealed.Totp != nil || len(sealed.Passkeys) != 0 {
 		t.Fatalf("sealed user leaked PII/credentials: %+v", sealed)
 	}
 	if len(sealed.EncryptedPayload) == 0 || sealed.DekVersion != 1 || sealed.SessionEpoch != 2 {
@@ -214,7 +215,7 @@ func TestDEK_EnvelopeCrypto_UserTokenAndWebhookSecret(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenUserRecord: %v", err)
 	}
-	if opened.Username != "alice" || opened.Email != "alice@example.com" || !bytes.Equal(opened.PasswordHash, []byte("bcrypt-secret")) {
+	if opened.Username != "alice" || opened.Email != "alice@example.com" || opened.RealmRole != "owner" || !bytes.Equal(opened.PasswordHash, []byte("bcrypt-secret")) {
 		t.Fatalf("decrypted PII mismatch: %+v", opened)
 	}
 	if opened.SessionEpoch != 5 || !opened.Disabled || opened.LastLoginAtUnix != 1700000999 {
@@ -236,6 +237,11 @@ func TestDEK_EnvelopeCrypto_UserTokenAndWebhookSecret(t *testing.T) {
 		RealmId:       "realm-eu",
 		TokenHash:     "tok-hash-1",
 		Purpose:       "invite",
+		Username:      "bob",
+		DisplayName:   "Bob Example",
+		RealmRole:     "admin",
+		CreatedBy:     "alice",
+		LockUsername:  true,
 		Email:         "bob@example.com",
 		Roles:         []string{"editor"},
 		Groups:        []string{"docs"},
@@ -245,11 +251,11 @@ func TestDEK_EnvelopeCrypto_UserTokenAndWebhookSecret(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SealTokenRecord: %v", err)
 	}
-	if sealedTok.Email != "" || len(sealedTok.Roles) != 0 || len(sealedTok.Groups) != 0 || len(sealedTok.EncryptedPayload) == 0 {
+	if sealedTok.Email != "" || sealedTok.Username != "" || sealedTok.DisplayName != "" || sealedTok.RealmRole != "" || sealedTok.CreatedBy != "" || sealedTok.LockUsername || len(sealedTok.Roles) != 0 || len(sealedTok.Groups) != 0 || len(sealedTok.EncryptedPayload) == 0 {
 		t.Fatalf("sealed token leaked fields: %+v", sealedTok)
 	}
 	openedTok, err := OpenTokenRecord(sealedTok, func(string, uint32) ([]byte, bool) { return dek, true })
-	if err != nil || openedTok.Email != "bob@example.com" || len(openedTok.Roles) != 1 || openedTok.Roles[0] != "editor" {
+	if err != nil || openedTok.Email != "bob@example.com" || openedTok.Username != "bob" || openedTok.DisplayName != "Bob Example" || openedTok.RealmRole != "admin" || openedTok.CreatedBy != "alice" || !openedTok.LockUsername || len(openedTok.Roles) != 1 || openedTok.Roles[0] != "editor" {
 		t.Fatalf("OpenTokenRecord mismatch: %+v err=%v", openedTok, err)
 	}
 
