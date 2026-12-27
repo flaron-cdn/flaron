@@ -456,7 +456,9 @@ func (dm *DEKManager) GenerateAndDistribute(ctx context.Context, realm *pb.HaloR
 		if err != nil {
 			return err
 		}
-		dm.pushVersionsToCompliant(ctx, realm, vers)
+		if err := dm.pushVersionsToCompliant(ctx, realm, vers); err != nil && dm.logger != nil {
+			dm.logger.Warn("halo dek distribution incomplete", "realm_id", realm.Id, "version", version, "error", err)
+		}
 		dm.PurgeFromExcludedPeers(ctx, realm)
 		return nil
 	}
@@ -792,7 +794,9 @@ func (dm *DEKManager) ServeInternalKey(w http.ResponseWriter, r *http.Request) {
 			writeDEKJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to generate realm dek"})
 			return
 		}
-		dm.pushVersionsToCompliant(r.Context(), realm, vers)
+		if err := dm.pushVersionsToCompliant(r.Context(), realm, vers); err != nil && dm.logger != nil {
+			dm.logger.Warn("halo dek distribution incomplete", "realm_id", realmID, "version", req.Version, "error", err)
+		}
 		dm.PurgeFromExcludedPeers(r.Context(), realm)
 		writeDEKJSON(w, http.StatusOK, dekGenerateResponse{RealmID: realmID, DEKVersion: req.Version})
 		return
