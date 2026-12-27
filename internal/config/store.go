@@ -52,6 +52,7 @@ type Store struct {
 	haloUsers           map[string]*pb.HaloUserRecord  // keyed by "realm_id/user_id"
 	haloTokens          map[string]*pb.HaloTokenRecord // keyed by "realm_id/token_hash"
 	haloEmailProviders  map[string]*pb.HaloEmailProvider
+	haloOIDCClients     map[string]*pb.HaloOIDCClient // keyed by "realm_id/client_id"
 	shieldPPIssuer      *pb.ShieldPrivacyPassIssuer
 	managedCAs          map[string]*pb.ManagedCA
 	originACMEEABs      map[string]*pb.OriginACMEEAB
@@ -93,6 +94,7 @@ func NewStore() *Store {
 		haloUsers:          make(map[string]*pb.HaloUserRecord),
 		haloTokens:         make(map[string]*pb.HaloTokenRecord),
 		haloEmailProviders: make(map[string]*pb.HaloEmailProvider),
+		haloOIDCClients:    make(map[string]*pb.HaloOIDCClient),
 		managedCAs:         make(map[string]*pb.ManagedCA),
 		originACMEEABs:     make(map[string]*pb.OriginACMEEAB),
 		originTunnelTokens: make(map[string]*pb.OriginTunnelToken),
@@ -1179,6 +1181,7 @@ func (s *Store) Snapshot() *pb.Snapshot {
 		HaloUsers:           make(map[string]*pb.HaloUserRecord, len(s.haloUsers)),
 		HaloTokens:          make(map[string]*pb.HaloTokenRecord, len(s.haloTokens)),
 		HaloEmailProviders:  make(map[string]*pb.HaloEmailProvider, len(s.haloEmailProviders)),
+		HaloOidcClients:     make(map[string]*pb.HaloOIDCClient, len(s.haloOIDCClients)),
 		ManagedCas:          make(map[string]*pb.ManagedCA, len(s.managedCAs)),
 		OriginAcmeEabs:      make(map[string]*pb.OriginACMEEAB, len(s.originACMEEABs)),
 		OriginTunnelTokens:  make(map[string]*pb.OriginTunnelToken, len(s.originTunnelTokens)),
@@ -1271,6 +1274,9 @@ func (s *Store) Snapshot() *pb.Snapshot {
 	}
 	for k, v := range s.haloEmailProviders {
 		snap.HaloEmailProviders[k] = proto.Clone(v).(*pb.HaloEmailProvider)
+	}
+	for k, v := range s.haloOIDCClients {
+		snap.HaloOidcClients[k] = proto.Clone(v).(*pb.HaloOIDCClient)
 	}
 	if s.shieldPPIssuer != nil {
 		snap.ShieldPpIssuer = proto.Clone(s.shieldPPIssuer).(*pb.ShieldPrivacyPassIssuer)
@@ -1628,6 +1634,28 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 			continue
 		}
 		s.haloEmailProviders[cp.Id] = cp
+	}
+
+	s.haloOIDCClients = make(map[string]*pb.HaloOIDCClient, len(snap.HaloOidcClients))
+	for k, v := range snap.HaloOidcClients {
+		if v == nil {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.HaloOIDCClient)
+		if cp.RealmId == "" || cp.ClientId == "" {
+			if rID, cID, ok := strings.Cut(k, "/"); ok {
+				if cp.RealmId == "" {
+					cp.RealmId = rID
+				}
+				if cp.ClientId == "" {
+					cp.ClientId = cID
+				}
+			}
+		}
+		if cp.RealmId == "" || cp.ClientId == "" {
+			continue
+		}
+		s.haloOIDCClients[haloOIDCClientKey(cp.RealmId, cp.ClientId)] = cp
 	}
 
 	if snap.ShieldPpIssuer != nil {
@@ -2297,6 +2325,10 @@ func haloTokenKey(realmID, tokenHash string) string {
 	return realmID + "/" + tokenHash
 }
 
+func haloOIDCClientKey(realmID, clientID string) string {
+	return realmID + "/" + clientID
+}
+
 // --- HaloRealm CRUD ---
 
 // GetHaloRealm returns a cloned HaloRealm by ID.
@@ -2337,11 +2369,85 @@ func (s *Store) SetHaloRealm(realm *pb.HaloRealm) {
 	s.haloRealms[cp.Id] = cp
 }
 
-// DeleteHaloRealm removes a HaloRealm by ID.
+// DeleteHaloRealm removes a HaloRealm by ID and cascades deletion of its OIDC clients.
 func (s *Store) DeleteHaloRealm(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.haloRealms, id)
+	s.deleteHaloOIDCClientsForRealmLocked(id)
+}
+
+// --- HaloOIDCClient CRUD ---
+
+// GetHaloOIDCClient returns a cloned HaloOIDCClient by (realmID, clientID).
+func (s *Store) GetHaloOIDCClient(realmID, clientID string) (*pb.HaloOIDCClient, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c, ok := s.haloOIDCClients[haloOIDCClientKey(realmID, clientID)]
+	if !ok || c == nil {
+		return nil, false
+	}
+	return proto.Clone(c).(*pb.HaloOIDCClient), true
+}
+
+// ListHaloOIDCClients returns cloned HaloOIDCClients for realmID (or all realms if realmID is empty),
+// sorted by RealmId then ClientId.
+func (s *Store) ListHaloOIDCClients(realmID string) []*pb.HaloOIDCClient {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.HaloOIDCClient, 0, len(s.haloOIDCClients))
+	for _, c := range s.haloOIDCClients {
+		if c == nil {
+			continue
+		}
+		if realmID != "" && c.RealmId != realmID {
+			continue
+		}
+		result = append(result, proto.Clone(c).(*pb.HaloOIDCClient))
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].RealmId != result[j].RealmId {
+			return result[i].RealmId < result[j].RealmId
+		}
+		return result[i].ClientId < result[j].ClientId
+	})
+	return result
+}
+
+// SetHaloOIDCClient stores or updates a HaloOIDCClient keyed by realm_id/client_id.
+func (s *Store) SetHaloOIDCClient(c *pb.HaloOIDCClient) {
+	if c == nil || c.RealmId == "" || c.ClientId == "" {
+		return
+	}
+	cp := proto.Clone(c).(*pb.HaloOIDCClient)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.haloOIDCClients[haloOIDCClientKey(cp.RealmId, cp.ClientId)] = cp
+}
+
+// DeleteHaloOIDCClient removes a HaloOIDCClient by (realmID, clientID).
+func (s *Store) DeleteHaloOIDCClient(realmID, clientID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.haloOIDCClients, haloOIDCClientKey(realmID, clientID))
+}
+
+// DeleteHaloOIDCClientsForRealm removes all HaloOIDCClients belonging to realmID.
+func (s *Store) DeleteHaloOIDCClientsForRealm(realmID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deleteHaloOIDCClientsForRealmLocked(realmID)
+}
+
+func (s *Store) deleteHaloOIDCClientsForRealmLocked(realmID string) {
+	if realmID == "" {
+		return
+	}
+	for k, c := range s.haloOIDCClients {
+		if c == nil || c.RealmId == realmID {
+			delete(s.haloOIDCClients, k)
+		}
+	}
 }
 
 // --- HaloUserRecord CRUD ---

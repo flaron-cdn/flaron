@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -45,7 +46,12 @@ const (
 	MutateOpUpdatePasskeySignCount MutateOp = "update_passkey_sign_count"
 	MutateOpUpdateTOTPUsedStep     MutateOp = "update_totp_used_step"
 	MutateOpUpdateLastLogin        MutateOp = "update_last_login"
+	MutateOpConsumeOIDCCode        MutateOp = "consume_oidc_code"
+	MutateOpRevokeOIDCToken        MutateOp = "revoke_oidc_token"
+	MutateOpCheckOIDCRevoked       MutateOp = "check_oidc_revoked"
 )
+
+const maxOIDCEphemeralEntries = 100000
 
 // MutateRequest is the JSON wire payload for POST /internal/halo/mutate.
 type MutateRequest struct {
@@ -64,6 +70,7 @@ type MutateRequest struct {
 // MutateResponse is the JSON wire response for POST /internal/halo/mutate.
 type MutateResponse struct {
 	OK           bool   `json:"ok"`
+	Revoked      bool   `json:"revoked,omitempty"`
 	SessionEpoch uint64 `json:"session_epoch,omitempty"`
 	Payload      []byte `json:"payload,omitempty"`
 	Error        string `json:"error,omitempty"`
@@ -83,6 +90,9 @@ type Mutator interface {
 	UpdatePasskeySignCount(ctx context.Context, realmID, userID, credID string, signCount uint32, lastUsedUnix int64) error
 	UpdateTOTPUsedStep(ctx context.Context, realmID, userID string, step int64) error
 	UpdateLastLogin(ctx context.Context, realmID, userID string, lastLoginUnix int64) error
+	ConsumeOIDCCode(ctx context.Context, realmID, jti string, expiresAtUnix int64) error
+	RevokeOIDCToken(ctx context.Context, realmID, jti string, expiresAtUnix int64) error
+	IsOIDCTokenRevoked(ctx context.Context, realmID, jti string) (bool, error)
 }
 
 // Proposer submits a Raft log entry on the local leader node.
@@ -98,15 +108,24 @@ type LocalMutator struct {
 	proposer Proposer
 	isLeader func() bool
 	mu       sync.Mutex
+
+	oidcMu           sync.Mutex
+	consumedCodes    map[string]int64
+	consumedRefresh  map[string]int64
+	revokedTokens    map[string]int64
+	oidcLastSweepSec int64
 }
 
 // NewLocalMutator creates a LocalMutator backed by store and a Raft proposer.
 // If isLeader is nil, the node is assumed to be leader (useful for tests).
 func NewLocalMutator(store *Store, proposer Proposer, isLeader func() bool) *LocalMutator {
 	return &LocalMutator{
-		store:    store,
-		proposer: proposer,
-		isLeader: isLeader,
+		store:           store,
+		proposer:        proposer,
+		isLeader:        isLeader,
+		consumedCodes:   make(map[string]int64),
+		consumedRefresh: make(map[string]int64),
+		revokedTokens:   make(map[string]int64),
 	}
 }
 
@@ -414,6 +433,127 @@ func (m *LocalMutator) UpdateLastLogin(_ context.Context, realmID, userID string
 	return nil
 }
 
+func sweepOIDCTTLMap(entries map[string]int64, nowUnix int64) {
+	for k, exp := range entries {
+		if exp > 0 && exp <= nowUnix {
+			delete(entries, k)
+		}
+	}
+}
+
+func insertOIDCTTLMap(entries map[string]int64, key string, expiresAtUnix, nowUnix int64) {
+	if len(entries) >= maxOIDCEphemeralEntries {
+		sweepOIDCTTLMap(entries, nowUnix)
+		if len(entries) >= maxOIDCEphemeralEntries {
+			// Deterministically evict the earliest-expiring quarter so freshly
+			// revoked or long-lived refresh JTIs are preserved.
+			type expEntry struct {
+				key string
+				exp int64
+			}
+			all := make([]expEntry, 0, len(entries))
+			for k, exp := range entries {
+				all = append(all, expEntry{key: k, exp: exp})
+			}
+			sort.Slice(all, func(i, j int) bool {
+				if all[i].exp != all[j].exp {
+					return all[i].exp < all[j].exp
+				}
+				return all[i].key < all[j].key
+			})
+			evict := maxOIDCEphemeralEntries / 4
+			if evict > len(all) {
+				evict = len(all)
+			}
+			for i := 0; i < evict; i++ {
+				delete(entries, all[i].key)
+			}
+		}
+	}
+	entries[key] = expiresAtUnix
+}
+
+func (m *LocalMutator) ConsumeOIDCCode(_ context.Context, realmID, jti string, expiresAtUnix int64) error {
+	if realmID == "" || jti == "" {
+		return fmt.Errorf("halo mutator: realm_id and jti required")
+	}
+	if m.isLeader != nil && !m.isLeader() {
+		return ErrMutatorNotLeader
+	}
+	nowUnix := time.Now().Unix()
+	key := realmID + "|" + jti
+
+	m.oidcMu.Lock()
+	defer m.oidcMu.Unlock()
+	if nowUnix-m.oidcLastSweepSec >= 60 {
+		sweepOIDCTTLMap(m.consumedCodes, nowUnix)
+		sweepOIDCTTLMap(m.consumedRefresh, nowUnix)
+		sweepOIDCTTLMap(m.revokedTokens, nowUnix)
+		m.oidcLastSweepSec = nowUnix
+	}
+	target := m.consumedCodes
+	if strings.HasPrefix(jti, "rt:") {
+		target = m.consumedRefresh
+	}
+	if exp, exists := target[key]; exists && (exp == 0 || exp > nowUnix) {
+		return fmt.Errorf("%w: oidc authorization code already consumed", ErrMutatorConflict)
+	}
+	if expiresAtUnix <= nowUnix {
+		expiresAtUnix = nowUnix + 120
+	}
+	insertOIDCTTLMap(target, key, expiresAtUnix, nowUnix)
+	return nil
+}
+
+func (m *LocalMutator) RevokeOIDCToken(_ context.Context, realmID, jti string, expiresAtUnix int64) error {
+	if realmID == "" || jti == "" {
+		return fmt.Errorf("halo mutator: realm_id and jti required")
+	}
+	if m.isLeader != nil && !m.isLeader() {
+		return ErrMutatorNotLeader
+	}
+	nowUnix := time.Now().Unix()
+	key := realmID + "|" + jti
+
+	m.oidcMu.Lock()
+	defer m.oidcMu.Unlock()
+	if nowUnix-m.oidcLastSweepSec >= 60 {
+		sweepOIDCTTLMap(m.consumedCodes, nowUnix)
+		sweepOIDCTTLMap(m.consumedRefresh, nowUnix)
+		sweepOIDCTTLMap(m.revokedTokens, nowUnix)
+		m.oidcLastSweepSec = nowUnix
+	}
+	if expiresAtUnix <= nowUnix {
+		// Already expired; nothing to keep in memory.
+		return nil
+	}
+	insertOIDCTTLMap(m.revokedTokens, key, expiresAtUnix, nowUnix)
+	return nil
+}
+
+func (m *LocalMutator) IsOIDCTokenRevoked(_ context.Context, realmID, jti string) (bool, error) {
+	if realmID == "" || jti == "" {
+		return false, fmt.Errorf("halo mutator: realm_id and jti required")
+	}
+	if m.isLeader != nil && !m.isLeader() {
+		return false, ErrMutatorNotLeader
+	}
+	nowUnix := time.Now().Unix()
+	key := realmID + "|" + jti
+
+	m.oidcMu.Lock()
+	defer m.oidcMu.Unlock()
+	exp, exists := m.revokedTokens[key]
+	if !exists {
+		return false, nil
+	}
+	if exp > 0 && exp <= nowUnix {
+		delete(m.revokedTokens, key)
+		return false, nil
+	}
+	return true, nil
+}
+
 // RemoteMutator forwards Halo AAA mutations over cluster mTLS to the Raft leader's
 // /internal/halo/mutate endpoint.
 type RemoteMutator struct {
@@ -586,6 +726,35 @@ func (r *RemoteMutator) UpdateLastLogin(ctx context.Context, realmID, userID str
 	return err
 }
 
+func (r *RemoteMutator) ConsumeOIDCCode(ctx context.Context, realmID, jti string, expiresAtUnix int64) error {
+	_, err := r.send(ctx, MutateRequest{
+		Op:            MutateOpConsumeOIDCCode,
+		RealmID:       realmID,
+		TokenHash:     jti,
+		TimestampUnix: expiresAtUnix,
+	})
+	return err
+}
+
+func (r *RemoteMutator) RevokeOIDCToken(ctx context.Context, realmID, jti string, expiresAtUnix int64) error {
+	_, err := r.send(ctx, MutateRequest{
+		Op:            MutateOpRevokeOIDCToken,
+		RealmID:       realmID,
+		TokenHash:     jti,
+		TimestampUnix: expiresAtUnix,
+	})
+	return err
+}
+
+func (r *RemoteMutator) IsOIDCTokenRevoked(ctx context.Context, realmID, jti string) (bool, error) {
+	resp, err := r.send(ctx, MutateRequest{
+		Op:        MutateOpCheckOIDCRevoked,
+		RealmID:   realmID,
+		TokenHash: jti,
+	})
+	return resp.Revoked, err
+}
+
 // RoutingMutator dispatches mutations locally when this node is Raft leader and
 // transparently forwards to RemoteMutator when this node is a follower.
 type RoutingMutator struct {
@@ -638,6 +807,15 @@ func (rm *RoutingMutator) UpdateTOTPUsedStep(ctx context.Context, realmID, userI
 func (rm *RoutingMutator) UpdateLastLogin(ctx context.Context, realmID, userID string, lastLoginUnix int64) error {
 	return rm.pick().UpdateLastLogin(ctx, realmID, userID, lastLoginUnix)
 }
+func (rm *RoutingMutator) ConsumeOIDCCode(ctx context.Context, realmID, jti string, expiresAtUnix int64) error {
+	return rm.pick().ConsumeOIDCCode(ctx, realmID, jti, expiresAtUnix)
+}
+func (rm *RoutingMutator) RevokeOIDCToken(ctx context.Context, realmID, jti string, expiresAtUnix int64) error {
+	return rm.pick().RevokeOIDCToken(ctx, realmID, jti, expiresAtUnix)
+}
+func (rm *RoutingMutator) IsOIDCTokenRevoked(ctx context.Context, realmID, jti string) (bool, error) {
+	return rm.pick().IsOIDCTokenRevoked(ctx, realmID, jti)
+}
 
 // NewInternalMutateHandler serves POST /internal/halo/mutate on the cluster-internal
 // mTLS port (:4648) so follower edge nodes can apply Halo AAA writes through the leader.
@@ -659,6 +837,7 @@ func NewInternalMutateHandler(mut Mutator) http.Handler {
 		}
 
 		var (
+			revoked     bool
 			epoch       uint64
 			respPayload []byte
 			err         error
@@ -697,6 +876,12 @@ func NewInternalMutateHandler(mut Mutator) http.Handler {
 			err = mut.UpdateTOTPUsedStep(r.Context(), req.RealmID, req.UserID, req.Step)
 		case MutateOpUpdateLastLogin:
 			err = mut.UpdateLastLogin(r.Context(), req.RealmID, req.UserID, req.TimestampUnix)
+		case MutateOpConsumeOIDCCode:
+			err = mut.ConsumeOIDCCode(r.Context(), req.RealmID, req.TokenHash, req.TimestampUnix)
+		case MutateOpRevokeOIDCToken:
+			err = mut.RevokeOIDCToken(r.Context(), req.RealmID, req.TokenHash, req.TimestampUnix)
+		case MutateOpCheckOIDCRevoked:
+			revoked, err = mut.IsOIDCTokenRevoked(r.Context(), req.RealmID, req.TokenHash)
 		default:
 			writeMutateJSON(w, http.StatusBadRequest, MutateResponse{Error: fmt.Sprintf("unknown op %q", req.Op), Code: "bad_request"})
 			return
@@ -719,7 +904,7 @@ func NewInternalMutateHandler(mut Mutator) http.Handler {
 			writeMutateJSON(w, status, MutateResponse{Error: err.Error(), Code: code})
 			return
 		}
-		writeMutateJSON(w, http.StatusOK, MutateResponse{OK: true, SessionEpoch: epoch, Payload: respPayload})
+		writeMutateJSON(w, http.StatusOK, MutateResponse{OK: true, Revoked: revoked, SessionEpoch: epoch, Payload: respPayload})
 	})
 }
 

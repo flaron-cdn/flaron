@@ -125,7 +125,7 @@
 {#if realms.length === 0}
 	<EmptyState
 		title="Create a realm first"
-		description="Each realm automatically generates an ES256 or EdDSA signing keypair for X-Halo-JWT verification."
+		description="Each realm automatically generates an ES256, RS256, or EdDSA signing keypair for X-Halo-JWT verification."
 	/>
 {:else}
 	<div class="space-y-4">
@@ -143,7 +143,7 @@
 			<div class="flex items-center gap-2">
 				<button
 					type="button"
-					class="btn btn-sm btn-secondary"
+					class="btn btn-sm btn-secondary rounded-[3px]!"
 					disabled={jwksLoading}
 					onclick={() => loadJwks(selectedRealmId)}
 				>
@@ -155,7 +155,7 @@
 
 		<!-- Copyable JWKS Endpoint Bar -->
 		<div
-			class="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3"
+			class="flex flex-wrap items-center justify-between gap-3 rounded-[5px] border px-4 py-3"
 			style="background: var(--bg-surface); border-color: var(--border);"
 		>
 			<div class="min-w-0">
@@ -171,7 +171,7 @@
 			</div>
 			<button
 				type="button"
-				class="btn btn-sm btn-secondary shrink-0"
+				class="btn btn-sm btn-secondary rounded-[3px]! shrink-0"
 				onclick={() => copyText(jwksUrl, 'url')}
 			>
 				{#if copiedUrl}
@@ -185,12 +185,16 @@
 		</div>
 
 		<!-- Signing Keys Table -->
-		<div class="card overflow-hidden">
+		<div class="card rounded-[5px]! overflow-hidden">
 			<div class="card-header">
 				<h2 class="flex items-center gap-2 text-sm font-semibold" style="color: var(--text-primary);">
 					<KeyRound class="h-4 w-4" />
 					Signing Keys ({realm?.signing_keys?.length ?? 0})
 				</h2>
+				<div class="flex items-center gap-2 text-xs" style="color: var(--text-muted);">
+					<span>Default algorithm:</span>
+					<Badge variant="primary" mono>{realm?.jwt_algorithm || 'ES256'}</Badge>
+				</div>
 			</div>
 			{#if !realm?.signing_keys?.length}
 				<div class="p-6 text-center text-sm" style="color: var(--text-muted);">
@@ -250,13 +254,13 @@
 		>
 			<div class="relative">
 				<pre
-					class="max-h-80 overflow-auto rounded-lg border p-3 font-mono text-xs"
+					class="max-h-80 overflow-auto rounded-[3px] border p-3 font-mono text-xs"
 					style="background: var(--bg-surface); border-color: var(--border); color: var(--text-primary);">{jwksJson ||
 						'{ "keys": [] }'}</pre>
 				{#if jwksJson}
 					<button
 						type="button"
-						class="btn btn-xs btn-secondary absolute right-2 top-2"
+						class="btn btn-sm btn-secondary rounded-[3px]! px-2! py-1! text-xs absolute right-2 top-2"
 						onclick={() => copyText(jwksJson, 'jwks')}
 					>
 						{#if copiedJwks}

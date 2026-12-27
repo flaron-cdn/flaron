@@ -17,14 +17,15 @@
 	} from './haloTypes';
 	import RealmsTab from './tabs/RealmsTab.svelte';
 	import UsersTab from './tabs/UsersTab.svelte';
+	import OIDCAppsTab from './tabs/OIDCAppsTab.svelte';
 	import EmailProvidersTab from './tabs/EmailProvidersTab.svelte';
 	import TemplatesTab from './tabs/TemplatesTab.svelte';
 	import SigningKeysTab from './tabs/SigningKeysTab.svelte';
 	import AuditTab from './tabs/AuditTab.svelte';
 
-	type HaloTabId = 'realms' | 'users' | 'email' | 'templates' | 'keys' | 'audit';
+	type HaloTabId = 'realms' | 'users' | 'oidc' | 'email' | 'templates' | 'keys' | 'audit';
 
-	const VALID_TABS: HaloTabId[] = ['realms', 'users', 'email', 'templates', 'keys', 'audit'];
+	const VALID_TABS: HaloTabId[] = ['realms', 'users', 'oidc', 'email', 'templates', 'keys', 'audit'];
 
 	let activeTab = $state<HaloTabId>('realms');
 	let loading = $state(true);
@@ -36,6 +37,7 @@
 	// Action trigger signals for contextual header CTA
 	let createRealmSignal = $state(0);
 	let createUserSignal = $state(0);
+	let createOidcAppSignal = $state(0);
 	let createEmailSignal = $state(0);
 	let rotateKeySignal = $state(0);
 
@@ -59,6 +61,7 @@
 	let tabs = $derived<SectionTabItem[]>([
 		{ id: 'realms', label: 'Realms', badge: realms.length },
 		{ id: 'users', label: 'Users & Invites' },
+		{ id: 'oidc', label: 'OIDC Apps' },
 		{ id: 'email', label: 'Email Providers', badge: emailProviders.length },
 		{ id: 'templates', label: 'Templates & Branding' },
 		{ id: 'keys', label: 'Signing Keys & JWKS' },
@@ -125,14 +128,14 @@
 	>
 		{#snippet actions()}
 			{#if authStore.isAdmin}
-				<button type="button" class="btn btn-secondary" disabled={loading} onclick={loadAll}>
+				<button type="button" class="btn btn-secondary rounded-[3px]!" disabled={loading} onclick={loadAll}>
 					<RefreshCw class="h-4 w-4 {loading ? 'animate-spin' : ''}" />
 					Refresh
 				</button>
 				{#if activeTab === 'realms'}
 					<button
 						type="button"
-						class="btn btn-primary"
+						class="btn btn-primary rounded-[3px]!"
 						onclick={() => (createRealmSignal += 1)}
 					>
 						<Plus class="h-4 w-4" />
@@ -141,17 +144,27 @@
 				{:else if activeTab === 'users'}
 					<button
 						type="button"
-						class="btn btn-primary"
+						class="btn btn-primary rounded-[3px]!"
 						disabled={!selectedRealmId}
 						onclick={() => (createUserSignal += 1)}
 					>
 						<Plus class="h-4 w-4" />
 						Invite / Add User
 					</button>
+				{:else if activeTab === 'oidc'}
+					<button
+						type="button"
+						class="btn btn-primary rounded-[3px]!"
+						disabled={!selectedRealmId}
+						onclick={() => (createOidcAppSignal += 1)}
+					>
+						<Plus class="h-4 w-4" />
+						New OIDC App
+					</button>
 				{:else if activeTab === 'email'}
 					<button
 						type="button"
-						class="btn btn-primary"
+						class="btn btn-primary rounded-[3px]!"
 						onclick={() => (createEmailSignal += 1)}
 					>
 						<Plus class="h-4 w-4" />
@@ -160,7 +173,7 @@
 				{:else if activeTab === 'keys'}
 					<button
 						type="button"
-						class="btn btn-primary"
+						class="btn btn-primary rounded-[3px]!"
 						disabled={!selectedRealmId}
 						onclick={() => (rotateKeySignal += 1)}
 					>
@@ -173,7 +186,7 @@
 	</PageHeader>
 
 	{#if !authStore.isAdmin}
-		<div class="card p-6">
+		<div class="card rounded-[5px]! p-6">
 			<EmptyState
 				title="Admin access required"
 				description="Managing Halo realms, users, email providers, and signing keys requires an administrator account."
@@ -205,6 +218,14 @@
 				{realms}
 				{selectedRealmId}
 				createSignal={createUserSignal}
+				onSelectRealm={(id) => (selectedRealmId = id)}
+			/>
+		{:else if activeTab === 'oidc'}
+			<OIDCAppsTab
+				{realms}
+				{selectedRealmId}
+				{boundDomainsByRealm}
+				createSignal={createOidcAppSignal}
 				onSelectRealm={(id) => (selectedRealmId = id)}
 			/>
 		{:else if activeTab === 'email'}

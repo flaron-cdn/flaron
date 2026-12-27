@@ -50,6 +50,12 @@ const (
 	EndpointWebAuthnRegisterFinish = "/.edge/webauthn/register/finish"
 	EndpointJWKS                   = "/.edge/jwks.json"
 	EndpointWellKnownJWKS          = "/.well-known/jwks.json"
+	EndpointWellKnownOIDC          = "/.well-known/openid-configuration"
+	EndpointOIDCAuthorize          = "/.edge/oidc-authorize"
+	EndpointOIDCToken              = "/.edge/oidc-token"
+	EndpointOIDCUserInfo           = "/.edge/oidc-userinfo"
+	EndpointOIDCRevoke             = "/.edge/oidc-revoke"
+	EndpointOIDCLogout             = "/.edge/oidc-logout"
 	EndpointAssetsPrefix           = "/.edge/halo-assets/"
 )
 
@@ -300,10 +306,15 @@ func (m *Middleware) Wrap(next http.Handler) http.Handler {
 
 		cleanPath := cleanRequestPath(r.URL.Path)
 
-		// 1. Public JWKS endpoints (never gated).
+		// 1. Public JWKS and OIDC discovery endpoints (never gated).
 		if realm != nil && (cleanPath == EndpointJWKS || cleanPath == EndpointWellKnownJWKS) {
 			markGenerator(r)
 			ServeJWKS(w, r, realm, m.timeFn())
+			return
+		}
+		if realm != nil && cleanPath == EndpointWellKnownOIDC {
+			markGenerator(r)
+			m.serveOIDCDiscovery(w, r, host, cfg, realm)
 			return
 		}
 
@@ -603,6 +614,21 @@ func (m *Middleware) dispatchHaloEndpoint(w http.ResponseWriter, r *http.Request
 		}
 		writeHaloJSON(w, http.StatusNotFound, map[string]string{"error": "webauthn endpoint not enabled"})
 
+	case EndpointOIDCAuthorize:
+		m.handleOIDCAuthorize(w, r, rc)
+
+	case EndpointOIDCToken:
+		m.handleOIDCToken(w, r, rc)
+
+	case EndpointOIDCUserInfo:
+		m.handleOIDCUserInfo(w, r, rc)
+
+	case EndpointOIDCRevoke:
+		m.handleOIDCRevoke(w, r, rc)
+
+	case EndpointOIDCLogout:
+		m.handleOIDCLogout(w, r, rc)
+
 	default:
 		http.NotFound(w, r)
 	}
@@ -633,7 +659,9 @@ func resolveHaloEndpoint(cleanPath string, cfg *pb.HaloConfig) (string, bool) {
 	case EndpointLogin, EndpointLogout, EndpointRegister, EndpointForgot,
 		EndpointReset, EndpointVerify, EndpointMagic, EndpointMFA, EndpointAccount,
 		EndpointWebAuthnLoginBegin, EndpointWebAuthnLoginFinish,
-		EndpointWebAuthnRegisterBegin, EndpointWebAuthnRegisterFinish:
+		EndpointWebAuthnRegisterBegin, EndpointWebAuthnRegisterFinish,
+		EndpointOIDCAuthorize, EndpointOIDCToken, EndpointOIDCUserInfo,
+		EndpointOIDCRevoke, EndpointOIDCLogout:
 		return cleanPath, true
 	}
 	if cfg != nil && cfg.ExposeRootRoutes {

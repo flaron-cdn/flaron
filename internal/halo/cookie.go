@@ -3,6 +3,7 @@ package halo
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
 	"net/http"
@@ -22,12 +23,17 @@ const (
 	onionMFACookie    = "halo_mfa"
 	waCookieName      = "__Host-halo-wa"
 	onionWACookie     = "halo_wa"
+	oidcReauthReqName = "__Host-halo-oidc-rr"
+	onionOIDCReauthR  = "halo_oidc_rr"
+	oidcReauthOKName  = "__Host-halo-oidc-ro"
+	onionOIDCReauthOK = "halo_oidc_ro"
 
 	payloadParts   = 4 // v1: domain|username|hash_derivative|issued_at
 	payloadV2Parts = 8 // v2: v2|realm_id|host|user_id|session_epoch|amr_csv|issued_at|hash_deriv
 	signedParts    = 2 // payload.signature
 
 	pendingCookieTTL = 5 * time.Minute
+	oidcReauthOKTTL  = 2 * time.Minute
 )
 
 // SessionClaimsV2 holds the verified fields extracted from a Halo AAA v2 session cookie.
@@ -127,6 +133,16 @@ func resolveCookieParams(r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloReal
 			return onionWACookie, "", false
 		}
 		return waCookieName, "", true
+	case "oidc_reauth_req":
+		if onion {
+			return onionOIDCReauthR, "", false
+		}
+		return oidcReauthReqName, "", true
+	case "oidc_reauth_ok":
+		if onion {
+			return onionOIDCReauthOK, "", false
+		}
+		return oidcReauthOKName, "", true
 	default: // "session"
 		base := ""
 		if realm != nil && realm.CookieName != "" {
@@ -355,6 +371,12 @@ func computeMAC(key, data []byte) []byte {
 // SetSessionCookie writes the Halo session cookie honoring HTTPS __Host-, cross-subdomain
 // cookie_domain SSO, and automatic .onion HTTP relaxation.
 func SetSessionCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm, value string, maxAge int) {
+	SetSessionCookieAt(w, r, cfg, realm, value, maxAge, time.Now())
+}
+
+// SetSessionCookieAt writes the Halo session cookie using an explicit timestamp for
+// OIDC prompt=login re-authentication tracking (honoring injected test clocks).
+func SetSessionCookieAt(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm, value string, maxAge int, now time.Time) {
 	name, domain, secure := resolveCookieParams(r, cfg, realm, "session")
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
@@ -366,6 +388,107 @@ func SetSessionCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig
 		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 	})
+	if value != "" && r != nil {
+		if key := effectiveSigningKey(cfg, realm); len(key) >= 16 && hasValidOIDCReauthReqCookie(r, cfg, realm, key, now) {
+			clearOIDCReauthReqCookie(w, r, cfg)
+			setOIDCReauthOKCookie(w, r, cfg, value, key, now)
+		}
+	}
+}
+
+func sessionValueDigest(val string) string {
+	sum := sha256.Sum256([]byte(val))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func setOIDCReauthReqCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, signingKey []byte, now time.Time) {
+	name, _, secure := resolveCookieParams(r, cfg, nil, "oidc_reauth_req")
+	val := SignPendingCookie("oidc_reauth_req", []byte("1"), signingKey, now, pendingCookieTTL)
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    val,
+		Path:     "/",
+		MaxAge:   int(pendingCookieTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func hasValidOIDCReauthReqCookie(r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm, signingKey []byte, now time.Time) bool {
+	if r == nil {
+		return false
+	}
+	name, _, _ := resolveCookieParams(r, cfg, realm, "oidc_reauth_req")
+	c, err := r.Cookie(name)
+	if err != nil || c.Value == "" {
+		return false
+	}
+	_, err = ValidatePendingCookie("oidc_reauth_req", c.Value, signingKey, now)
+	return err == nil
+}
+
+func clearOIDCReauthReqCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig) {
+	name, _, secure := resolveCookieParams(r, cfg, nil, "oidc_reauth_req")
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func setOIDCReauthOKCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, sessionValue string, signingKey []byte, now time.Time) {
+	name, _, secure := resolveCookieParams(r, cfg, nil, "oidc_reauth_ok")
+	val := SignPendingCookie("oidc_reauth_ok", []byte(sessionValueDigest(sessionValue)), signingKey, now, oidcReauthOKTTL)
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    val,
+		Path:     "/",
+		MaxAge:   int(oidcReauthOKTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func clearOIDCReauthOKCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig) {
+	okName, _, secure := resolveCookieParams(r, cfg, nil, "oidc_reauth_ok")
+	http.SetCookie(w, &http.Cookie{
+		Name:     okName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func consumeOIDCReauthOKCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm, signingKey []byte, now time.Time) bool {
+	if r == nil {
+		return false
+	}
+	okName, _, _ := resolveCookieParams(r, cfg, realm, "oidc_reauth_ok")
+	okCookie, err := r.Cookie(okName)
+	if err != nil || okCookie.Value == "" {
+		return false
+	}
+	// Always clear after inspection so the marker is strictly single-use.
+	clearOIDCReauthOKCookie(w, r, cfg)
+	payload, err := ValidatePendingCookie("oidc_reauth_ok", okCookie.Value, signingKey, now)
+	if err != nil {
+		return false
+	}
+	sessName, _, _ := resolveCookieParams(r, cfg, realm, "session")
+	sessCookie, err := r.Cookie(sessName)
+	if err != nil || sessCookie.Value == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(sessionValueDigest(sessCookie.Value)), payload) == 1
 }
 
 // ClearSessionCookie expires the active Halo session cookie.

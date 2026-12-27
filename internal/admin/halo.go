@@ -1116,8 +1116,8 @@ func (h *Handler) handleCreateHaloRealm(w http.ResponseWriter, r *http.Request) 
 	if alg == "" {
 		alg = halo.JWTAlgES256
 	}
-	if alg != halo.JWTAlgES256 && alg != halo.JWTAlgEdDSA {
-		writeError(w, http.StatusBadRequest, "jwt_algorithm must be 'ES256' or 'EdDSA'")
+	if alg != halo.JWTAlgES256 && alg != halo.JWTAlgRS256 && alg != halo.JWTAlgEdDSA {
+		writeError(w, http.StatusBadRequest, "jwt_algorithm must be 'ES256', 'RS256', or 'EdDSA'")
 		return
 	}
 
@@ -1215,8 +1215,8 @@ func (h *Handler) handleUpdateHaloRealm(w http.ResponseWriter, r *http.Request) 
 	if alg == "" {
 		alg = halo.JWTAlgES256
 	}
-	if alg != halo.JWTAlgES256 && alg != halo.JWTAlgEdDSA {
-		writeError(w, http.StatusBadRequest, "jwt_algorithm must be 'ES256' or 'EdDSA'")
+	if alg != halo.JWTAlgES256 && alg != halo.JWTAlgRS256 && alg != halo.JWTAlgEdDSA {
+		writeError(w, http.StatusBadRequest, "jwt_algorithm must be 'ES256', 'RS256', or 'EdDSA'")
 		return
 	}
 

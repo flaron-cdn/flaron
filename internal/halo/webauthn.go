@@ -1072,7 +1072,7 @@ func waIssueV2Session(w http.ResponseWriter, r *http.Request, rc *RouteContext, 
 		AMR:          sanitizeAMR(amr),
 		IssuedAt:     now,
 	}, user.PasswordHash, signingKey)
-	SetSessionCookie(w, r, rc.Config, rc.Realm, val, sessionCookieMaxAge(rc.Config, rc.Realm, rememberMe))
+	SetSessionCookieAt(w, r, rc.Config, rc.Realm, val, sessionCookieMaxAge(rc.Config, rc.Realm, rememberMe), now)
 }
 
 func waVerifyCSRF(r *http.Request, cfg *pb.HaloConfig) bool {

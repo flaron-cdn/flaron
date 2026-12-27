@@ -7,7 +7,7 @@ export type HaloRegistrationMode = 'closed' | 'invite_only' | 'open';
 export type HaloEmailMode = 'required_verified' | 'required_unverified' | 'optional' | 'none';
 export type HaloLoginMethod = 'password' | 'passkey' | 'magic_link' | 'totp';
 export type HaloMFAPolicy = 'off' | 'optional' | 'required';
-export type HaloJWTAlgorithm = 'ES256' | 'EdDSA';
+export type HaloJWTAlgorithm = 'ES256' | 'RS256' | 'EdDSA';
 export type HaloColorMode = 'auto' | 'light' | 'dark';
 export type HaloEmailProviderType = 'ses' | 'mailgun' | 'resend' | 'custom';
 export type HaloDomainMode = 'gate' | 'passthrough';
@@ -252,6 +252,49 @@ export interface HaloDomainConfigDTO {
 	account_path?: string;
 	protected_rules?: HaloPathRuleDTO[];
 	allow_onion_http?: boolean;
+}
+
+export interface HaloOIDCClientDTO {
+	client_id: string;
+	realm_id: string;
+	name: string;
+	enabled: boolean;
+	public: boolean;
+	has_client_secret: boolean;
+	redirect_uris: string[];
+	post_logout_redirect_uris?: string[];
+	allowed_scopes: string[];
+	required_roles?: string[];
+	required_groups?: string[];
+	require_pkce: boolean;
+	skip_consent: boolean;
+	id_token_alg?: string;
+	access_token_ttl_seconds: number;
+	refresh_token_ttl_days: number;
+	revoked_before_unix?: number;
+	created_at_unix?: number;
+	updated_at_unix?: number;
+}
+
+export interface HaloOIDCClientRequest {
+	client_id?: string;
+	name: string;
+	enabled: boolean;
+	public: boolean;
+	redirect_uris: string[];
+	post_logout_redirect_uris?: string[];
+	allowed_scopes: string[];
+	required_roles?: string[];
+	required_groups?: string[];
+	require_pkce: boolean;
+	skip_consent: boolean;
+	id_token_alg?: string;
+	access_token_ttl_seconds: number;
+	refresh_token_ttl_days: number;
+}
+
+export interface HaloOIDCClientSecretResponse extends HaloOIDCClientDTO {
+	client_secret?: string;
 }
 
 export const BUILTIN_PROFILE_FIELDS: Array<{ name: string; label: string }> = [

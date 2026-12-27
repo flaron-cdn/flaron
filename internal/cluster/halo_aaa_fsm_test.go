@@ -201,3 +201,170 @@ func TestFSM_HaloAAAAndShieldPPIssuer_ApplyCallbacksAndSnapshot(t *testing.T) {
 		t.Fatal("expected error for shield pp issuer missing key_id")
 	}
 }
+
+func TestFSM_HaloOIDCClient_ApplyCallbacksSnapshotDeleteAndRealmCascade(t *testing.T) {
+	store := config.NewStore()
+	fsm := cluster.NewFSM(store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	var oidcCalls int
+	fsm.SetHaloOIDCClientChangeFunc(func() { oidcCalls++ })
+
+	// Upsert realms and OIDC clients across two realms
+	if err := applyTestEntry(t, fsm, 1, pb.EntryType_HALO_REALM_UPSERT, &pb.HaloRealm{Id: "main", DisplayName: "Main"}); err != nil {
+		t.Fatalf("HALO_REALM_UPSERT main: %v", err)
+	}
+	if err := applyTestEntry(t, fsm, 2, pb.EntryType_HALO_REALM_UPSERT, &pb.HaloRealm{Id: "other", DisplayName: "Other"}); err != nil {
+		t.Fatalf("HALO_REALM_UPSERT other: %v", err)
+	}
+	if err := applyTestEntry(t, fsm, 3, pb.EntryType_HALO_OIDC_CLIENT_UPSERT, &pb.HaloOIDCClient{
+		ClientId:               "web-app",
+		RealmId:                "main",
+		Name:                   "Web App",
+		Enabled:                true,
+		Public:                 true,
+		RedirectUris:           []string{"https://app.example.com/callback"},
+		PostLogoutRedirectUris: []string{"https://app.example.com/"},
+		AllowedScopes:          []string{"openid", "profile", "email"},
+		RequirePkce:            true,
+		IdTokenAlg:             "RS256",
+		AccessTokenTtlSeconds:  900,
+		RefreshTokenTtlDays:    30,
+	}); err != nil {
+		t.Fatalf("HALO_OIDC_CLIENT_UPSERT web-app: %v", err)
+	}
+	if err := applyTestEntry(t, fsm, 4, pb.EntryType_HALO_OIDC_CLIENT_UPSERT, &pb.HaloOIDCClient{
+		ClientId:     "cli-app",
+		RealmId:      "main",
+		Name:         "CLI App",
+		Enabled:      true,
+		RedirectUris: []string{"http://127.0.0.1:8080/cb"},
+	}); err != nil {
+		t.Fatalf("HALO_OIDC_CLIENT_UPSERT cli-app: %v", err)
+	}
+	if err := applyTestEntry(t, fsm, 5, pb.EntryType_HALO_OIDC_CLIENT_UPSERT, &pb.HaloOIDCClient{
+		ClientId:     "other-app",
+		RealmId:      "other",
+		Name:         "Other App",
+		Enabled:      true,
+		RedirectUris: []string{"https://other.example.com/cb"},
+	}); err != nil {
+		t.Fatalf("HALO_OIDC_CLIENT_UPSERT other-app: %v", err)
+	}
+	if oidcCalls != 3 {
+		t.Fatalf("oidcCalls after 3 upserts = %d, want 3", oidcCalls)
+	}
+
+	// Verify ListHaloOIDCClients sorting and realm filtering
+	all := store.ListHaloOIDCClients("")
+	if len(all) != 3 {
+		t.Fatalf("ListHaloOIDCClients(\"\") len = %d, want 3", len(all))
+	}
+	if all[0].RealmId != "main" || all[0].ClientId != "cli-app" ||
+		all[1].RealmId != "main" || all[1].ClientId != "web-app" ||
+		all[2].RealmId != "other" || all[2].ClientId != "other-app" {
+		t.Fatalf("unexpected sort order: %+v", all)
+	}
+	mainOnly := store.ListHaloOIDCClients("main")
+	if len(mainOnly) != 2 {
+		t.Fatalf("ListHaloOIDCClients(\"main\") len = %d, want 2", len(mainOnly))
+	}
+
+	// Verify CreatedAtUnix preserved on subsequent update even if payload sets a different value
+	origClient, ok := store.GetHaloOIDCClient("main", "web-app")
+	if !ok || origClient.CreatedAtUnix == 0 || origClient.UpdatedAtUnix == 0 {
+		t.Fatalf("expected non-zero timestamps on client: %+v", origClient)
+	}
+	if err := applyTestEntry(t, fsm, 6, pb.EntryType_HALO_OIDC_CLIENT_UPSERT, &pb.HaloOIDCClient{
+		ClientId:      "web-app",
+		RealmId:       "main",
+		Name:          "Web App v2",
+		Enabled:       true,
+		CreatedAtUnix: origClient.CreatedAtUnix + 100,
+	}); err != nil {
+		t.Fatalf("HALO_OIDC_CLIENT_UPSERT v2: %v", err)
+	}
+	updClient, ok := store.GetHaloOIDCClient("main", "web-app")
+	if !ok {
+		t.Fatal("missing updated client")
+	}
+	if updClient.CreatedAtUnix != origClient.CreatedAtUnix || updClient.Name != "Web App v2" {
+		t.Fatalf("expected CreatedAtUnix preserved (%d vs %d), name=%q",
+			updClient.CreatedAtUnix, origClient.CreatedAtUnix, updClient.Name)
+	}
+	if updClient.UpdatedAtUnix < origClient.UpdatedAtUnix {
+		t.Fatalf("expected UpdatedAtUnix >= %d, got %d", origClient.UpdatedAtUnix, updClient.UpdatedAtUnix)
+	}
+
+	// Snapshot -> Restore into fresh FSM & verify callback fires
+	snapObj, err := fsm.Snapshot()
+	if err != nil {
+		t.Fatalf("FSM Snapshot: %v", err)
+	}
+	sink := &memSnapshotSink{}
+	if err := snapObj.Persist(sink); err != nil {
+		t.Fatalf("Snapshot Persist: %v", err)
+	}
+
+	store2 := config.NewStore()
+	fsm2 := cluster.NewFSM(store2, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	var restoredCalls int
+	fsm2.SetHaloOIDCClientChangeFunc(func() { restoredCalls++ })
+
+	if err := fsm2.Restore(io.NopCloser(bytes.NewReader(sink.Bytes()))); err != nil {
+		t.Fatalf("FSM Restore: %v", err)
+	}
+	if restoredCalls != 1 {
+		t.Fatalf("restore oidc callback count = %d, want 1", restoredCalls)
+	}
+	if got, ok := store2.GetHaloOIDCClient("main", "web-app"); !ok || got.Name != "Web App v2" {
+		t.Fatalf("restored FSM missing/mismatch web-app: ok=%v got=%+v", ok, got)
+	}
+	if len(store2.ListHaloOIDCClients("")) != 3 {
+		t.Fatalf("restored FSM client count = %d, want 3", len(store2.ListHaloOIDCClients("")))
+	}
+
+	// Explicit client delete
+	if err := applyTestEntry(t, fsm2, 7, pb.EntryType_HALO_OIDC_CLIENT_DELETE, &pb.HaloOIDCClient{
+		RealmId:  "main",
+		ClientId: "cli-app",
+	}); err != nil {
+		t.Fatalf("HALO_OIDC_CLIENT_DELETE: %v", err)
+	}
+	if restoredCalls != 2 {
+		t.Fatalf("oidc callback count after delete = %d, want 2", restoredCalls)
+	}
+	if _, ok := store2.GetHaloOIDCClient("main", "cli-app"); ok {
+		t.Fatal("cli-app should be deleted")
+	}
+
+	// Realm delete cascades to its remaining OIDC clients and fires callback
+	if err := applyTestEntry(t, fsm2, 8, pb.EntryType_HALO_REALM_DELETE, &pb.HaloRealm{Id: "main"}); err != nil {
+		t.Fatalf("HALO_REALM_DELETE main: %v", err)
+	}
+	if restoredCalls != 3 {
+		t.Fatalf("oidc callback count after realm delete = %d, want 3", restoredCalls)
+	}
+	if _, ok := store2.GetHaloOIDCClient("main", "web-app"); ok {
+		t.Fatal("web-app should be cascade-deleted with realm main")
+	}
+	if len(store2.ListHaloOIDCClients("main")) != 0 {
+		t.Fatalf("expected 0 clients in deleted realm main, got %d", len(store2.ListHaloOIDCClients("main")))
+	}
+	if _, ok := store2.GetHaloOIDCClient("other", "other-app"); !ok {
+		t.Fatal("other/other-app should remain intact after deleting realm main")
+	}
+
+	// Validation errors on missing keys
+	if err := applyTestEntry(t, fsm2, 9, pb.EntryType_HALO_OIDC_CLIENT_UPSERT, &pb.HaloOIDCClient{ClientId: "x"}); err == nil {
+		t.Fatal("expected error for oidc client upsert missing realm_id")
+	}
+	if err := applyTestEntry(t, fsm2, 10, pb.EntryType_HALO_OIDC_CLIENT_UPSERT, &pb.HaloOIDCClient{RealmId: "other"}); err == nil {
+		t.Fatal("expected error for oidc client upsert missing client_id")
+	}
+	if err := applyTestEntry(t, fsm2, 11, pb.EntryType_HALO_OIDC_CLIENT_DELETE, &pb.HaloOIDCClient{ClientId: "x"}); err == nil {
+		t.Fatal("expected error for oidc client delete missing realm_id")
+	}
+	if err := applyTestEntry(t, fsm2, 12, pb.EntryType_HALO_OIDC_CLIENT_DELETE, &pb.HaloOIDCClient{RealmId: "other"}); err == nil {
+		t.Fatal("expected error for oidc client delete missing client_id")
+	}
+}

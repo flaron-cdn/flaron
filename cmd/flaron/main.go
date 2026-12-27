@@ -2536,6 +2536,7 @@ func syncHaloStore(node *cluster.Node, hStore *halo.Store, logger *slog.Logger) 
 	hStore.ReplaceUsers(node.Store().ListHaloUserRecords(""))
 	hStore.ReplaceTokens(node.Store().ListHaloTokens(""))
 	hStore.ReplaceEmailProviders(node.Store().ListHaloEmailProviders())
+	hStore.SyncOIDCClients(node.Store().ListHaloOIDCClients(""))
 
 	node.FSM().SetHaloChangeFunc(func(domain string, haloCfg *pb.HaloConfig) {
 		hStore.Sync(domain, haloCfg)
@@ -2551,6 +2552,9 @@ func syncHaloStore(node *cluster.Node, hStore *halo.Store, logger *slog.Logger) 
 	})
 	node.FSM().SetHaloEmailProviderChangeFunc(func() {
 		hStore.ReplaceEmailProviders(node.Store().ListHaloEmailProviders())
+	})
+	node.FSM().SetHaloOIDCClientChangeFunc(func() {
+		hStore.SyncOIDCClients(node.Store().ListHaloOIDCClients(""))
 	})
 
 	logger.Info("halo store synced", "domains", count, "realms", len(node.Store().ListHaloRealms()))

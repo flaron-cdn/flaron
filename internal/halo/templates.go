@@ -30,13 +30,16 @@ const (
 // Supported page and email template identifiers.
 var (
 	validPageTemplateNames = map[string]struct{}{
-		"login":    {},
-		"register": {},
-		"mfa":      {},
-		"forgot":   {},
-		"reset":    {},
-		"magic":    {},
-		"account":  {},
+		"login":       {},
+		"register":    {},
+		"mfa":         {},
+		"forgot":      {},
+		"reset":       {},
+		"magic":       {},
+		"account":     {},
+		"consent":     {},
+		"oidc_denied": {},
+		"oidc_logout": {},
 	}
 	validEmailTemplateNames = map[string]struct{}{
 		"invite":              {},
@@ -115,6 +118,26 @@ type PageUserProfile struct {
 	CustomFields     map[string]string
 }
 
+// PageOIDCScopeView describes a single OAuth/OIDC scope in plain language.
+type PageOIDCScopeView struct {
+	Name        string
+	Description string
+}
+
+// PageOIDCView carries safe view-only data for OIDC consent, denied, and logged-out pages.
+type PageOIDCView struct {
+	AppName         string
+	RedirectOrigin  string
+	UserDisplay     string
+	UserEmail       string
+	SwitchURL       string
+	ConsentToken    string
+	Scopes          []PageOIDCScopeView
+	DeniedMessage   string
+	ReturnURL       string
+	LoggedOutNotice string
+}
+
 // PageData is the strict value-only view model passed to Halo HTML page
 // templates. It intentionally excludes *http.Request, secrets, and raw configs.
 type PageData struct {
@@ -145,6 +168,7 @@ type PageData struct {
 	RecoveryCodes  []string
 	Passkeys       []PagePasskeyView
 	UserProfile    *PageUserProfile
+	OIDC           *PageOIDCView
 	IsOnion        bool
 }
 
@@ -666,6 +690,94 @@ a:hover { text-decoration: underline; }
 .codes-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.5rem; margin: 0.75rem 0; }
 .section { padding-top: 1.25rem; margin-top: 1.25rem; border-top: 1px solid var(--border); }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.5rem 0; }
+.oidc-card {
+  width: 100%;
+  max-width: 440px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 1.75rem;
+}
+.oidc-user-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.55rem 0.75rem;
+  margin-bottom: 1.25rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  font-size: 0.85rem;
+}
+.oidc-user-id { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.oidc-user-email { color: var(--muted); font-size: 0.8rem; display: block; overflow: hidden; text-overflow: ellipsis; }
+.oidc-switch { flex-shrink: 0; font-size: 0.8rem; font-weight: 500; color: var(--accent); text-decoration: none; white-space: nowrap; }
+.oidc-switch:hover { text-decoration: underline; }
+.oidc-scopes {
+  list-style: none;
+  margin: 0 0 1.15rem;
+  padding: 0.25rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+}
+.oidc-scopes li { padding: 0.6rem 0; font-size: 0.875rem; border-bottom: 1px solid var(--border); }
+.oidc-scopes li:last-child { border-bottom: none; }
+.oidc-scope-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; color: var(--muted); display: block; margin-top: 0.1rem; }
+.oidc-redirect {
+  margin: 0 0 1.25rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  font-size: 0.8rem;
+  color: var(--muted);
+  word-break: break-all;
+}
+.oidc-redirect strong { color: var(--text); font-weight: 500; }
+.oidc-alert {
+  padding: 0.75rem 0.9rem;
+  margin-bottom: 1rem;
+  border: 1px solid var(--danger-border);
+  border-radius: 5px;
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  font-size: 0.875rem;
+}
+.oidc-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+@media (min-width: 420px) {
+  .oidc-actions { flex-direction: row-reverse; }
+  .oidc-actions > button { flex: 1 1 0; }
+}
+.oidc-btn-primary, .oidc-btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 0.6rem 1rem;
+  border-radius: 3px;
+  font-size: 0.9rem;
+  font-weight: 500;
+  cursor: pointer;
+  text-decoration: none;
+  font-family: inherit;
+}
+.oidc-btn-primary {
+  background: var(--accent);
+  color: #ffffff;
+  border: 1px solid var(--accent);
+}
+.oidc-btn-secondary {
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+.oidc-btn-secondary:hover { text-decoration: none; background: var(--bg); }
+.oidc-note { margin: 1rem 0 0; font-size: 0.78rem; color: var(--muted); text-align: center; }
 `
 
 const pageShellStart = `<!DOCTYPE html>
@@ -700,6 +812,16 @@ const pageFormGateHTML = `{{if .FormGate.HoneypotField}}
   <div class="flaron-gate" data-sitekey="{{.FormGate.SiteKey}}" data-mode="{{.FormGate.Mode}}"></div>
 </div>
 {{end}}`
+
+const oidcPageShellEnd = `{{if or .SupportURL .PrivacyURL .TermsURL}}
+<footer class="footer">
+  {{if .SupportURL}}<a href="{{.SupportURL}}" rel="noopener noreferrer">Support</a>{{end}}
+  {{if .PrivacyURL}}<a href="{{.PrivacyURL}}" rel="noopener noreferrer">Privacy</a>{{end}}
+  {{if .TermsURL}}<a href="{{.TermsURL}}" rel="noopener noreferrer">Terms</a>{{end}}
+</footer>
+{{end}}
+</body>
+</html>`
 
 const pageShellEnd = `{{if or .SupportURL .PrivacyURL .TermsURL}}
 <footer class="footer">
@@ -1064,6 +1186,71 @@ var defaultPageTemplates = map[string]string{
 </section>
 </main>
 ` + pageShellEnd,
+
+	"consent": pageShellStart + `<main class="oidc-card">
+` + pageHeaderHTML + `
+{{if .OIDC}}
+<h1>Authorize {{.OIDC.AppName}}</h1>
+<p class="sub">Review what this application is requesting before continuing.</p>
+<div class="oidc-user-pill">
+  <div class="oidc-user-id">
+    <strong>{{.OIDC.UserDisplay}}</strong>
+    {{if .OIDC.UserEmail}}<span class="oidc-user-email">{{.OIDC.UserEmail}}</span>{{end}}
+  </div>
+  {{if .OIDC.SwitchURL}}<a class="oidc-switch" href="{{.OIDC.SwitchURL}}">Switch account</a>{{end}}
+</div>
+{{if .OIDC.Scopes}}
+<ul class="oidc-scopes" aria-label="Requested permissions">
+  {{range .OIDC.Scopes}}
+  <li>
+    <span>{{.Description}}</span>
+    <span class="oidc-scope-name">{{.Name}}</span>
+  </li>
+  {{end}}
+</ul>
+{{end}}
+{{if .OIDC.RedirectOrigin}}
+<p class="oidc-redirect">After your decision, you will be redirected to <strong>{{.OIDC.RedirectOrigin}}</strong>.</p>
+{{end}}
+<form method="post" action="{{.ActionURL}}">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  <input type="hidden" name="consent_token" value="{{.OIDC.ConsentToken}}">
+  <div class="oidc-actions">
+    <button class="oidc-btn-primary" type="submit" name="decision" value="allow">Allow</button>
+    <button class="oidc-btn-secondary" type="submit" name="decision" value="deny">Deny</button>
+  </div>
+</form>
+<p class="oidc-note">This page works without JavaScript.</p>
+{{end}}
+</main>
+` + oidcPageShellEnd,
+
+	"oidc_denied": pageShellStart + `<main class="oidc-card">
+` + pageHeaderHTML + `
+<h1>Access denied</h1>
+<div class="oidc-alert" role="alert">{{if and .OIDC .OIDC.DeniedMessage}}{{.OIDC.DeniedMessage}}{{else}}Your account does not have permission to access this application.{{end}}</div>
+{{if and .OIDC .OIDC.UserDisplay}}
+<div class="oidc-user-pill">
+  <div class="oidc-user-id">
+    <strong>{{.OIDC.UserDisplay}}</strong>
+    {{if .OIDC.UserEmail}}<span class="oidc-user-email">{{.OIDC.UserEmail}}</span>{{end}}
+  </div>
+  {{if .OIDC.SwitchURL}}<a class="oidc-switch" href="{{.OIDC.SwitchURL}}">Switch account</a>{{end}}
+</div>
+{{end}}
+{{if and .OIDC .OIDC.ReturnURL}}
+<a class="oidc-btn-secondary" href="{{.OIDC.ReturnURL}}">Return to application</a>
+{{end}}
+</main>
+` + oidcPageShellEnd,
+
+	"oidc_logout": pageShellStart + `<main class="oidc-card">
+` + pageHeaderHTML + `
+<h1>Signed out</h1>
+<p class="sub">{{if and .OIDC .OIDC.LoggedOutNotice}}{{.OIDC.LoggedOutNotice}}{{else}}You have been signed out of your session.{{end}}</p>
+{{if .Links.LoginURL}}<a class="oidc-btn-primary" href="{{.Links.LoginURL}}">Sign in again</a>{{end}}
+</main>
+` + oidcPageShellEnd,
 }
 
 const emailShellStart = `<!DOCTYPE html>

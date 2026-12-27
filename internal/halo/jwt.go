@@ -6,11 +6,13 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"strings"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 
 const (
 	JWTAlgES256         = "ES256"
+	JWTAlgRS256         = "RS256"
 	JWTAlgEdDSA         = "EdDSA"
 	defaultJWTTTLSec    = 300
 	defaultJWTHeader    = "X-Halo-JWT"
@@ -29,8 +32,8 @@ const (
 	maxJWTCacheDuration = 60 * time.Second
 )
 
-// GenerateSigningKey generates a new ES256 (P-256) or EdDSA (Ed25519) signing key
-// with PKCS#8 private key DER, RFC 7638 thumbprint kid, and public JWK JSON.
+// GenerateSigningKey generates a new ES256 (P-256), RS256 (RSA-2048), or EdDSA (Ed25519)
+// signing key with PKCS#8 private key DER, RFC 7638 thumbprint kid, and public JWK JSON.
 func GenerateSigningKey(algorithm string) (*pb.HaloSigningKey, error) {
 	alg := strings.TrimSpace(algorithm)
 	if alg == "" {
@@ -68,6 +71,26 @@ func GenerateSigningKey(algorithm string) (*pb.HaloSigningKey, error) {
 			"alg": JWTAlgES256,
 			"kid": thumb,
 		}
+	case JWTAlgRS256:
+		rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			return nil, fmt.Errorf("generate RS256 key: %w", err)
+		}
+		privKey = rsaKey
+		nB64 := base64.RawURLEncoding.EncodeToString(rsaKey.N.Bytes())
+		eB64 := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rsaKey.E)).Bytes())
+		// RFC 7638 canonical JSON order for RSA keys: e, kty, n
+		canon := fmt.Sprintf(`{"e":"%s","kty":"RSA","n":"%s"}`, eB64, nB64)
+		sum := sha256.Sum256([]byte(canon))
+		thumb = "halo_" + base64.RawURLEncoding.EncodeToString(sum[:12])
+		jwk = map[string]string{
+			"kty": "RSA",
+			"n":   nB64,
+			"e":   eB64,
+			"use": "sig",
+			"alg": JWTAlgRS256,
+			"kid": thumb,
+		}
 	case JWTAlgEdDSA:
 		pub, priv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
@@ -88,7 +111,7 @@ func GenerateSigningKey(algorithm string) (*pb.HaloSigningKey, error) {
 			"kid": thumb,
 		}
 	default:
-		return nil, fmt.Errorf("unsupported halo jwt algorithm %q (want ES256 or EdDSA)", alg)
+		return nil, fmt.Errorf("unsupported halo jwt algorithm %q (want ES256, RS256, or EdDSA)", alg)
 	}
 
 	der, err := x509.MarshalPKCS8PrivateKey(privKey)
@@ -160,15 +183,31 @@ func RotateSigningKey(realm *pb.HaloRealm, algorithm string, graceDuration time.
 }
 
 func selectActiveSigningKey(realm *pb.HaloRealm, nowUnix int64) (*pb.HaloSigningKey, error) {
+	return selectActiveSigningKeyByAlg(realm, "", nowUnix)
+}
+
+// selectActiveSigningKeyByAlg selects an active non-expired signing key for realm.
+// When preferredAlg is empty, it prefers the primary key (falling back to the first
+// active key). When preferredAlg is explicit, it requires an active key matching that
+// algorithm (preferring primary if multiple exist) and returns an error if none exists.
+func selectActiveSigningKeyByAlg(realm *pb.HaloRealm, preferredAlg string, nowUnix int64) (*pb.HaloSigningKey, error) {
 	if realm == nil || len(realm.SigningKeys) == 0 {
 		return nil, fmt.Errorf("realm has no signing keys")
 	}
+	wantAlg := strings.TrimSpace(preferredAlg)
 	var fallback *pb.HaloSigningKey
 	for _, k := range realm.SigningKeys {
 		if k == nil || len(k.PrivateKeyDer) == 0 {
 			continue
 		}
 		if k.RetireAtUnix > 0 && k.RetireAtUnix <= nowUnix {
+			continue
+		}
+		kAlg := strings.TrimSpace(k.Algorithm)
+		if kAlg == "" {
+			kAlg = JWTAlgES256
+		}
+		if wantAlg != "" && kAlg != wantAlg {
 			continue
 		}
 		if k.Primary {
@@ -180,6 +219,9 @@ func selectActiveSigningKey(realm *pb.HaloRealm, nowUnix int64) (*pb.HaloSigning
 	}
 	if fallback != nil {
 		return fallback, nil
+	}
+	if wantAlg != "" {
+		return nil, fmt.Errorf("realm has no active signing key for algorithm %q", wantAlg)
 	}
 	return nil, fmt.Errorf("realm has no active signing key")
 }
@@ -196,6 +238,12 @@ func parseSigningKey(k *pb.HaloSigningKey) (jwt.SigningMethod, crypto.Signer, er
 			return nil, nil, fmt.Errorf("key %s is not ECDSA", k.Kid)
 		}
 		return jwt.SigningMethodES256, ecKey, nil
+	case JWTAlgRS256:
+		rsaKey, ok := priv.(*rsa.PrivateKey)
+		if !ok {
+			return nil, nil, fmt.Errorf("key %s is not RSA", k.Kid)
+		}
+		return jwt.SigningMethodRS256, rsaKey, nil
 	case JWTAlgEdDSA:
 		edKey, ok := priv.(ed25519.PrivateKey)
 		if !ok {
@@ -401,7 +449,7 @@ func VerifyJWT(tokenStr string, realm *pb.HaloRealm, now time.Time) (jwt.MapClai
 	}
 	opts := []jwt.ParserOption{
 		jwt.WithTimeFunc(func() time.Time { return now }),
-		jwt.WithValidMethods([]string{JWTAlgES256, JWTAlgEdDSA}),
+		jwt.WithValidMethods([]string{JWTAlgES256, JWTAlgRS256, JWTAlgEdDSA}),
 		jwt.WithExpirationRequired(),
 		jwt.WithIssuer(expectedIssuer),
 	}
@@ -409,6 +457,9 @@ func VerifyJWT(tokenStr string, realm *pb.HaloRealm, now time.Time) (jwt.MapClai
 		opts = append(opts, jwt.WithAudience(expectedAud))
 	}
 	parsed, err := jwt.Parse(tokenStr, func(tok *jwt.Token) (any, error) {
+		if typ, _ := tok.Header["typ"].(string); strings.EqualFold(typ, "at+jwt") {
+			return nil, fmt.Errorf("oidc access token cannot be used as halo identity jwt")
+		}
 		kid, _ := tok.Header["kid"].(string)
 		kid = strings.TrimSpace(kid)
 		if kid == "" {

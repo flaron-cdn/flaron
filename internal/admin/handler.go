@@ -525,6 +525,13 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users/{userId}/reset-mfa", h.requireAuth(h.requireManage(h.handleResetHaloRealmUserMFA)))
 	mux.HandleFunc("GET /api/v1/halo/realms/{id}/tokens", h.requireAuth(h.requireManage(h.handleListHaloRealmTokens)))
 	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}/tokens/{tokenHash}", h.requireAuth(h.requireManage(h.handleDeleteHaloRealmToken)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}/oidc-clients", h.requireAuth(h.requireManage(h.handleListHaloOIDCClients)))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/oidc-clients", h.requireAuth(h.requireAdmin(h.handleCreateHaloOIDCClient)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}/oidc-clients/{clientId}", h.requireAuth(h.requireManage(h.handleGetHaloOIDCClient)))
+	mux.HandleFunc("PUT /api/v1/halo/realms/{id}/oidc-clients/{clientId}", h.requireAuth(h.requireAdmin(h.handleUpdateHaloOIDCClient)))
+	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}/oidc-clients/{clientId}", h.requireAuth(h.requireAdmin(h.handleDeleteHaloOIDCClient)))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/oidc-clients/{clientId}/rotate-secret", h.requireAuth(h.requireAdmin(h.handleRotateHaloOIDCClientSecret)))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/oidc-clients/{clientId}/revoke", h.requireAuth(h.requireAdmin(h.handleRevokeHaloOIDCClient)))
 
 	mux.HandleFunc("GET /api/v1/halo/email-providers", h.requireAuth(h.requireAdmin(h.handleListHaloEmailProviders)))
 	mux.HandleFunc("POST /api/v1/halo/email-providers", h.requireAuth(h.requireAdmin(h.handleCreateHaloEmailProvider)))

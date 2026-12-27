@@ -80,6 +80,7 @@ type Store struct {
 	users          atomic.Pointer[map[string]*userRealmBucket]
 	tokens         atomic.Pointer[map[string]*pb.HaloTokenRecord]
 	emailProviders atomic.Pointer[map[string]*pb.HaloEmailProvider]
+	oidcClients    atomic.Pointer[map[string]*pb.HaloOIDCClient]
 
 	jwtMu    sync.RWMutex
 	jwtCache map[string]jwtCacheEntry
@@ -94,11 +95,13 @@ func NewStore() *Store {
 	emptyUsers := make(map[string]*userRealmBucket)
 	emptyTokens := make(map[string]*pb.HaloTokenRecord)
 	emptyProviders := make(map[string]*pb.HaloEmailProvider)
+	emptyOIDCClients := make(map[string]*pb.HaloOIDCClient)
 	s.configs.Store(&emptyConfigs)
 	s.realms.Store(&emptyRealms)
 	s.users.Store(&emptyUsers)
 	s.tokens.Store(&emptyTokens)
 	s.emailProviders.Store(&emptyProviders)
+	s.oidcClients.Store(&emptyOIDCClients)
 	return s
 }
 
@@ -532,6 +535,52 @@ func (s *Store) ListEmailProviders() []*pb.HaloEmailProvider {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
+	return out
+}
+
+// --- OIDC Clients ---
+
+func storeOIDCClientKey(realmID, clientID string) string {
+	return realmID + "/" + clientID
+}
+
+// SyncOIDCClients atomically replaces the in-memory snapshot of Halo OIDC clients.
+func (s *Store) SyncOIDCClients(clients []*pb.HaloOIDCClient) {
+	next := make(map[string]*pb.HaloOIDCClient, len(clients))
+	for _, c := range clients {
+		if c != nil && c.RealmId != "" && c.ClientId != "" {
+			cp := proto.Clone(c).(*pb.HaloOIDCClient)
+			next[storeOIDCClientKey(cp.RealmId, cp.ClientId)] = cp
+		}
+	}
+	s.oidcClients.Store(&next)
+}
+
+// GetOIDCClient returns the OIDC client for (realmID, clientID). Zero-lock read.
+func (s *Store) GetOIDCClient(realmID, clientID string) (*pb.HaloOIDCClient, bool) {
+	if realmID == "" || clientID == "" {
+		return nil, false
+	}
+	m := s.oidcClients.Load()
+	c, ok := (*m)[storeOIDCClientKey(realmID, clientID)]
+	return c, ok && c != nil
+}
+
+// ListOIDCClients returns OIDC clients for realmID (or all realms if empty), sorted by (realm_id, client_id).
+func (s *Store) ListOIDCClients(realmID string) []*pb.HaloOIDCClient {
+	m := s.oidcClients.Load()
+	var out []*pb.HaloOIDCClient
+	for _, c := range *m {
+		if c != nil && (realmID == "" || c.RealmId == realmID) {
+			out = append(out, c)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RealmId != out[j].RealmId {
+			return out[i].RealmId < out[j].RealmId
+		}
+		return out[i].ClientId < out[j].ClientId
+	})
 	return out
 }
 

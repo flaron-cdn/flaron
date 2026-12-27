@@ -79,6 +79,8 @@ enum EntryType {
   ORIGIN_TUNNEL_TOKEN_DELETE = 67;
   SHIELD_PROFILE_UPSERT = 68;
   SHIELD_PROFILE_DELETE = 69;
+  HALO_OIDC_CLIENT_UPSERT = 70;
+  HALO_OIDC_CLIENT_DELETE = 71;
 }
 
 message RaftLogEntry {
@@ -276,7 +278,7 @@ message HaloEmailProvider {
 
 message HaloSigningKey {
   string kid = 1;
-  string algorithm = 2; // "ES256" | "EdDSA"
+  string algorithm = 2; // "ES256" | "RS256" | "EdDSA"
   bytes private_key_der = 3;
   string public_jwk_json = 4;
   int64 created_at_unix = 5;
@@ -424,6 +426,28 @@ message HaloTokenRecord {
   repeated string groups = 7;
   int64 expires_at_unix = 8;
   int64 created_at_unix = 9;
+}
+
+message HaloOIDCClient {
+  string client_id = 1;
+  string realm_id = 2;
+  string name = 3;
+  bool enabled = 4;
+  bool public = 5;
+  bytes client_secret_hash = 6;
+  repeated string redirect_uris = 7;
+  repeated string post_logout_redirect_uris = 8;
+  repeated string allowed_scopes = 9;
+  repeated string required_roles = 10;
+  repeated string required_groups = 11;
+  bool require_pkce = 12;
+  bool skip_consent = 13;
+  string id_token_alg = 14;
+  int32 access_token_ttl_seconds = 15;
+  int32 refresh_token_ttl_days = 16;
+  int64 revoked_before_unix = 17;
+  int64 created_at_unix = 18;
+  int64 updated_at_unix = 19;
 }
 
 // --- Shield (general-purpose bot protection, declarative auth verification, rate limiting, PoW) ---
@@ -1533,4 +1557,5 @@ message Snapshot {
   map<string, OriginACMEEAB> origin_acme_eabs = 38;
   map<string, OriginTunnelToken> origin_tunnel_tokens = 39;
   map<string, ShieldProfile> shield_profiles = 40;
+  map<string, HaloOIDCClient> halo_oidc_clients = 41;
 }

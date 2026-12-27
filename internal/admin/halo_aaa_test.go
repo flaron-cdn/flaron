@@ -348,3 +348,65 @@ func TestHaloAdmin_RejectsUnsafeJWTHeaderAndReservedCustomFields(t *testing.T) {
 		t.Fatalf("PUT unsafe jwt_header_name: want 400, got %d (%s)", wBadPut.Code, wBadPut.Body.String())
 	}
 }
+
+func TestHaloAdmin_RS256RealmCreateUpdateAndRotate(t *testing.T) {
+	store := config.NewStore()
+	proposer := &mockRaftProposer{isLeader: true}
+	h := admin.NewHandler(store, proposer)
+	routes := h.Routes()
+
+	wCreate := doRequest(t, routes, "POST", "/api/v1/halo/realms", `{
+		"id": "rsa-realm",
+		"display_name": "RSA Realm",
+		"jwt_algorithm": "RS256"
+	}`, adminAuth())
+	if wCreate.Code != http.StatusCreated {
+		t.Fatalf("POST RS256 realm: status=%d body=%s", wCreate.Code, wCreate.Body.String())
+	}
+	var createdDTO admin.HaloRealmDTO
+	if err := json.Unmarshal(wCreate.Body.Bytes(), &createdDTO); err != nil {
+		t.Fatalf("unmarshal realm DTO: %v", err)
+	}
+	if createdDTO.JWTAlgorithm != "RS256" || len(createdDTO.SigningKeys) != 1 || createdDTO.SigningKeys[0].Algorithm != "RS256" {
+		t.Fatalf("unexpected RS256 realm DTO: %+v", createdDTO)
+	}
+	var pbRealm pb.HaloRealm
+	if err := proto.Unmarshal(proposer.appliedEntries()[0].Payload, &pbRealm); err != nil {
+		t.Fatalf("unmarshal pb realm: %v", err)
+	}
+	store.SetHaloRealm(&pbRealm)
+
+	// Update keeping RS256 succeeds.
+	wUpd := doRequest(t, routes, "PUT", "/api/v1/halo/realms/rsa-realm", `{
+		"display_name": "RSA Realm Updated",
+		"jwt_algorithm": "RS256"
+	}`, adminAuth())
+	if wUpd.Code != http.StatusOK {
+		t.Fatalf("PUT RS256 realm: status=%d body=%s", wUpd.Code, wUpd.Body.String())
+	}
+
+	// Reject unsupported algorithm.
+	wBad := doRequest(t, routes, "PUT", "/api/v1/halo/realms/rsa-realm", `{"jwt_algorithm":"HS256"}`, adminAuth())
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("PUT HS256 realm: want 400, got %d", wBad.Code)
+	}
+
+	// Rotate to a new RS256 key.
+	wRot := doRequest(t, routes, "POST", "/api/v1/halo/realms/rsa-realm/keys/rotate", `{"algorithm":"RS256","grace_hours":24}`, adminAuth())
+	if wRot.Code != http.StatusOK {
+		t.Fatalf("POST rotate RS256 key: status=%d body=%s", wRot.Code, wRot.Body.String())
+	}
+	var pbRot pb.HaloRealm
+	if err := proto.Unmarshal(proposer.appliedEntries()[2].Payload, &pbRot); err != nil {
+		t.Fatalf("unmarshal rotated pb realm: %v", err)
+	}
+	if len(pbRot.SigningKeys) != 2 || pbRot.SigningKeys[1].Algorithm != "RS256" {
+		t.Fatalf("expected 2 signing keys with RS256 new key, got %+v", pbRot.SigningKeys)
+	}
+	store.SetHaloRealm(&pbRot)
+
+	wJWKS := doRequest(t, routes, "GET", "/api/v1/halo/realms/rsa-realm/jwks", "", adminAuth())
+	if wJWKS.Code != http.StatusOK || !strings.Contains(wJWKS.Body.String(), `"alg":"RS256"`) || !strings.Contains(wJWKS.Body.String(), `"kty":"RSA"`) {
+		t.Fatalf("GET RS256 realm JWKS: status=%d body=%s", wJWKS.Code, wJWKS.Body.String())
+	}
+}

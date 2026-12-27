@@ -182,7 +182,7 @@ func (m *Middleware) handleLogin(w http.ResponseWriter, r *http.Request, domain 
 	}
 
 	cvalue := signCookie(domain, username, targetUser.PasswordHash, cfg.CookieSigningKey, now)
-	SetSessionCookie(w, r, cfg, nil, cvalue, sessionCookieMaxAge(cfg, nil, rememberMe))
+	SetSessionCookieAt(w, r, cfg, nil, cvalue, sessionCookieMaxAge(cfg, nil, rememberMe), now)
 
 	// Clear CSRF cookie after successful login
 	SetCSRFCookie(w, r, cfg, "", -1)
@@ -250,7 +250,7 @@ func (m *Middleware) handleRealmPasswordLogin(w http.ResponseWriter, r *http.Req
 		IssuedAt:     now,
 	}, user.PasswordHash, signingKey)
 
-	SetSessionCookie(w, r, cfg, realm, cvalue, sessionCookieMaxAge(cfg, realm, rememberMe))
+	SetSessionCookieAt(w, r, cfg, realm, cvalue, sessionCookieMaxAge(cfg, realm, rememberMe), now)
 	SetCSRFCookie(w, r, cfg, "", -1)
 
 	if mut := m.Mutator(); mut != nil {

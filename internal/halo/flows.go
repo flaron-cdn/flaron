@@ -319,7 +319,7 @@ func (h *FlowHandler) completeFirstFactorSignIn(w http.ResponseWriter, r *http.R
 		IssuedAt:     now,
 	}, user.PasswordHash, signingKey)
 
-	SetSessionCookie(w, r, rc.Config, rc.Realm, cvalue, sessionCookieMaxAge(rc.Config, rc.Realm, rememberMe))
+	SetSessionCookieAt(w, r, rc.Config, rc.Realm, cvalue, sessionCookieMaxAge(rc.Config, rc.Realm, rememberMe), now)
 	SetCSRFCookie(w, r, rc.Config, "", -1)
 
 	if mut := rc.Middleware.Mutator(); mut != nil {

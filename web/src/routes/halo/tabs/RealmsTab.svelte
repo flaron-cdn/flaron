@@ -91,6 +91,12 @@
 		{ value: 'boolean', label: 'Yes / No' }
 	];
 
+	const JWT_ALG_OPTIONS: SelectOption[] = [
+		{ value: 'ES256', label: 'ES256', description: 'ECDSA P-256 (default, fast & compact)' },
+		{ value: 'RS256', label: 'RS256', description: 'RSA-2048 (broad OIDC compatibility)' },
+		{ value: 'EdDSA', label: 'EdDSA', description: 'Ed25519 (modern Edwards-curve signing)' }
+	];
+
 	const REGISTRATION_MODES: Array<{ value: HaloRegistrationMode; label: string }> = [
 		{ value: 'closed', label: 'Closed' },
 		{ value: 'invite_only', label: 'Invite Only' },
@@ -305,7 +311,10 @@
 		formPowDifficulty = pol.pow_difficulty ?? 0;
 		formCookieName = realm.cookie_name || '';
 		formSessionTtlDays = realm.session_ttl_days || 14;
-		formJwtAlg = realm.jwt_algorithm === 'EdDSA' ? 'EdDSA' : 'ES256';
+		formJwtAlg =
+			realm.jwt_algorithm === 'RS256' || realm.jwt_algorithm === 'EdDSA'
+				? realm.jwt_algorithm
+				: 'ES256';
 		formJwtTtlSeconds = realm.jwt_ttl_seconds || 300;
 		formJwtHeaderName = realm.jwt_header_name || 'X-Halo-JWT';
 		formJwtIssuer = realm.jwt_issuer || '';
@@ -520,7 +529,7 @@
 	emptyDescription="Create a realm to enable passkeys, MFA, SSO across subdomains, and signed identity headers for your sites."
 >
 	{#snippet emptyAction()}
-		<button type="button" class="btn btn-primary" onclick={openCreate}>
+		<button type="button" class="btn btn-primary rounded-[3px]!" onclick={openCreate}>
 			<Plus class="h-4 w-4" />
 			Create Realm
 		</button>
@@ -568,7 +577,7 @@
 			<div class="inline-flex items-center justify-end gap-1">
 				<button
 					type="button"
-					class="btn btn-xs btn-ghost"
+					class="btn btn-sm btn-ghost rounded-[3px]! px-2! py-1! text-xs"
 					title="Edit realm"
 					aria-label="Edit {row.display_name}"
 					onclick={() => openEdit(row)}
@@ -577,7 +586,7 @@
 				</button>
 				<button
 					type="button"
-					class="btn btn-xs btn-danger-ghost"
+					class="btn btn-sm btn-danger-ghost rounded-[3px]! px-2! py-1! text-xs"
 					disabled={busyId === row.id}
 					title="Delete realm"
 					aria-label="Delete {row.display_name}"
@@ -602,7 +611,7 @@
 	<form id="halo-realm-form" class="space-y-5" onsubmit={handleSave}>
 		{#if formError}
 			<div
-				class="rounded-lg border px-3 py-2 text-xs"
+				class="rounded-[5px] border px-3 py-2 text-xs"
 				style="background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);"
 				role="alert"
 			>
@@ -617,7 +626,7 @@
 					<label class="label" for="realm-id">Realm ID</label>
 					<input
 						id="realm-id"
-						class="input font-mono"
+						class="input rounded-[3px]! font-mono"
 						placeholder="accounts"
 						required
 						disabled={Boolean(editingRealm)}
@@ -631,7 +640,7 @@
 					<label class="label" for="realm-name">Display Name</label>
 					<input
 						id="realm-name"
-						class="input"
+						class="input rounded-[3px]!"
 						placeholder="Example Accounts"
 						required
 						bind:value={formDisplayName}
@@ -644,7 +653,7 @@
 					<label class="label" for="realm-cookie-domain">SSO Cookie Domain</label>
 					<input
 						id="realm-cookie-domain"
-						class="input font-mono"
+						class="input rounded-[3px]! font-mono"
 						placeholder=".example.com"
 						bind:value={formCookieDomain}
 					/>
@@ -654,7 +663,7 @@
 					<label class="label" for="realm-rp-id">WebAuthn RP ID</label>
 					<input
 						id="realm-rp-id"
-						class="input font-mono"
+						class="input rounded-[3px]! font-mono"
 						placeholder="example.com"
 						bind:value={formRpId}
 					/>
@@ -663,7 +672,7 @@
 			</div>
 
 			<!-- Login Methods -->
-			<div class="space-y-2.5 rounded-xl border p-3.5" style="border-color: var(--border);">
+			<div class="space-y-2.5 rounded-[5px] border p-3.5" style="border-color: var(--border);">
 				<div class="text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
 					Allowed Sign-In Methods
 				</div>
@@ -704,7 +713,7 @@
 				<div>
 					<span class="label">MFA Policy</span>
 					<div
-						class="grid grid-cols-3 gap-1 rounded-lg border p-1"
+						class="grid grid-cols-3 gap-1 rounded-[3px] border p-1"
 						style="background: var(--bg-surface); border-color: var(--border);"
 						role="group"
 						aria-label="MFA policy"
@@ -712,9 +721,9 @@
 						{#each MFA_POLICIES as opt (opt.value)}
 							<button
 								type="button"
-								class="rounded-md px-2 py-1.5 text-xs font-medium transition-colors"
+								class="rounded-[3px] px-2 py-1.5 text-xs font-medium transition-colors"
 								style={formMfaPolicy === opt.value
-									? 'background: var(--accent); color: #fff;'
+									? 'background: var(--accent); color: var(--on-accent);'
 									: 'color: var(--text-secondary);'}
 								aria-pressed={formMfaPolicy === opt.value}
 								onclick={() => (formMfaPolicy = opt.value)}
@@ -728,7 +737,7 @@
 				<div>
 					<span class="label">Registration Mode</span>
 					<div
-						class="grid grid-cols-3 gap-1 rounded-lg border p-1"
+						class="grid grid-cols-3 gap-1 rounded-[3px] border p-1"
 						style="background: var(--bg-surface); border-color: var(--border);"
 						role="group"
 						aria-label="Registration mode"
@@ -736,9 +745,9 @@
 						{#each REGISTRATION_MODES as opt (opt.value)}
 							<button
 								type="button"
-								class="rounded-md px-2 py-1.5 text-xs font-medium transition-colors"
+								class="rounded-[3px] px-2 py-1.5 text-xs font-medium transition-colors"
 								style={formRegistrationMode === opt.value
-									? 'background: var(--accent); color: #fff;'
+									? 'background: var(--accent); color: var(--on-accent);'
 									: 'color: var(--text-secondary);'}
 								aria-pressed={formRegistrationMode === opt.value}
 								onclick={() => (formRegistrationMode = opt.value)}
@@ -774,7 +783,7 @@
 
 			{#if needsEmailWarning}
 				<div
-					class="flex items-start gap-2 rounded-lg border px-3 py-2 text-xs"
+					class="flex items-start gap-2 rounded-[5px] border px-3 py-2 text-xs"
 					style="background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);"
 					role="alert"
 				>
@@ -795,7 +804,7 @@
 			bind:open={fieldsSectionOpen}
 		>
 			<div class="space-y-4">
-				<div class="overflow-x-auto rounded-lg border" style="border-color: var(--border);">
+				<div class="overflow-x-auto rounded-[5px] border" style="border-color: var(--border);">
 					<table class="w-full border-collapse text-left text-xs">
 						<thead>
 							<tr
@@ -822,15 +831,15 @@
 									</td>
 									<td class="px-3 py-2">
 										<div
-											class="inline-grid grid-cols-3 gap-0.5 rounded-md border p-0.5"
+											class="inline-grid grid-cols-3 gap-0.5 rounded-[3px] border p-0.5"
 											style="background: var(--bg-surface); border-color: var(--border);"
 										>
 											{#each REQUIREMENTS as req (req.value)}
 												<button
 													type="button"
-													class="rounded px-2 py-1 text-[11px] font-medium"
+													class="rounded-[3px] px-2 py-1 text-[11px] font-medium"
 													style={fp.requirement === req.value
-														? 'background: var(--accent); color: #fff;'
+														? 'background: var(--accent); color: var(--on-accent);'
 														: 'color: var(--text-secondary);'}
 													onclick={() => (fp.requirement = req.value)}
 												>
@@ -873,7 +882,7 @@
 						<span class="text-xs font-semibold" style="color: var(--text-primary);">
 							Custom Attributes ({formCustomFields.length})
 						</span>
-						<button type="button" class="btn btn-xs btn-secondary" onclick={addCustomField}>
+						<button type="button" class="btn btn-sm btn-secondary rounded-[3px]! px-2! py-1! text-xs" onclick={addCustomField}>
 							<Plus class="h-3.5 w-3.5" />
 							Add Field
 						</button>
@@ -887,19 +896,19 @@
 						<div class="space-y-3">
 							{#each formCustomFields as cf (cf._id)}
 								<div
-									class="space-y-2.5 rounded-lg border p-3"
+									class="space-y-2.5 rounded-[5px] border p-3"
 									style="background: var(--bg-surface); border-color: var(--border);"
 								>
 									<div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
 										<input
 											aria-label="Custom field key"
-											class="input font-mono text-xs"
+											class="input rounded-[3px]! font-mono text-xs"
 											placeholder="key (e.g. handle)"
 											bind:value={cf.key}
 										/>
 										<input
 											aria-label="Custom field label"
-											class="input text-xs"
+											class="input rounded-[3px]! text-xs"
 											placeholder="Label (e.g. Handle)"
 											bind:value={cf.label}
 										/>
@@ -916,22 +925,22 @@
 									{#if cf.field_type === 'select'}
 										<input
 											aria-label="Choice list options"
-											class="input text-xs"
+											class="input rounded-[3px]! text-xs"
 											placeholder="Comma-separated choices (e.g. Personal, Team, Enterprise)"
 											bind:value={cf.optionsText}
 										/>
 									{/if}
 									<div class="flex flex-wrap items-center justify-between gap-2">
 										<div
-											class="inline-grid grid-cols-3 gap-0.5 rounded-md border p-0.5"
+											class="inline-grid grid-cols-3 gap-0.5 rounded-[3px] border p-0.5"
 											style="background: var(--bg-raised); border-color: var(--border);"
 										>
 											{#each REQUIREMENTS as req (req.value)}
 												<button
 													type="button"
-													class="rounded px-2 py-1 text-[11px] font-medium"
+													class="rounded-[3px] px-2 py-1 text-[11px] font-medium"
 													style={cf.requirement === req.value
-														? 'background: var(--accent); color: #fff;'
+														? 'background: var(--accent); color: var(--on-accent);'
 														: 'color: var(--text-secondary);'}
 													onclick={() => (cf.requirement = req.value)}
 												>
@@ -944,7 +953,7 @@
 											<ToggleSwitch compact label="In JWT" bind:checked={cf.include_in_jwt} />
 											<button
 												type="button"
-												class="btn btn-xs btn-danger-ghost"
+												class="btn btn-sm btn-danger-ghost rounded-[3px]! px-2! py-1! text-xs"
 												aria-label="Remove custom field"
 												onclick={() => removeCustomField(cf._id)}
 											>
@@ -987,7 +996,7 @@
 						type="number"
 						min="0"
 						max="32"
-						class="input font-mono"
+						class="input rounded-[3px]! font-mono"
 						bind:value={formPowDifficulty}
 					/>
 				</div>
@@ -1007,7 +1016,7 @@
 						<label class="label" for="realm-cookie-name">Cookie Name</label>
 						<input
 							id="realm-cookie-name"
-							class="input font-mono"
+							class="input rounded-[3px]! font-mono"
 							placeholder="__Host-flaron-halo"
 							bind:value={formCookieName}
 						/>
@@ -1019,7 +1028,7 @@
 							type="number"
 							min="1"
 							max="365"
-							class="input font-mono"
+							class="input rounded-[3px]! font-mono"
 							bind:value={formSessionTtlDays}
 						/>
 					</div>
@@ -1027,24 +1036,14 @@
 
 				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
 					<div>
-						<span class="label">JWT Signing Algorithm</span>
-						<div
-							class="grid grid-cols-2 gap-1 rounded-lg border p-1"
-							style="background: var(--bg-surface); border-color: var(--border);"
-						>
-							{#each (['ES256', 'EdDSA'] as const) as alg (alg)}
-								<button
-									type="button"
-									class="rounded-md px-3 py-1.5 font-mono text-xs font-medium"
-									style={formJwtAlg === alg
-										? 'background: var(--accent); color: #fff;'
-										: 'color: var(--text-secondary);'}
-									onclick={() => (formJwtAlg = alg)}
-								>
-									{alg}
-								</button>
-							{/each}
-						</div>
+						<label class="label" for="realm-jwt-alg">JWT Signing Algorithm</label>
+						<FilterableSelect
+							id="realm-jwt-alg"
+							value={formJwtAlg}
+							options={JWT_ALG_OPTIONS}
+							onchange={(v) =>
+								(formJwtAlg = v === 'RS256' || v === 'EdDSA' ? v : 'ES256')}
+						/>
 					</div>
 					<div>
 						<label class="label" for="realm-jwt-ttl">JWT Lifetime (seconds)</label>
@@ -1053,7 +1052,7 @@
 							type="number"
 							min="30"
 							max="86400"
-							class="input font-mono"
+							class="input rounded-[3px]! font-mono"
 							bind:value={formJwtTtlSeconds}
 						/>
 					</div>
@@ -1064,7 +1063,7 @@
 						<label class="label" for="realm-jwt-hdr">JWT Header Name</label>
 						<input
 							id="realm-jwt-hdr"
-							class="input font-mono text-xs"
+							class="input rounded-[3px]! font-mono text-xs"
 							placeholder="X-Halo-JWT"
 							bind:value={formJwtHeaderName}
 						/>
@@ -1073,7 +1072,7 @@
 						<label class="label" for="realm-jwt-iss">JWT Issuer</label>
 						<input
 							id="realm-jwt-iss"
-							class="input font-mono text-xs"
+							class="input rounded-[3px]! font-mono text-xs"
 							placeholder="https://example.com"
 							bind:value={formJwtIssuer}
 						/>
@@ -1082,7 +1081,7 @@
 						<label class="label" for="realm-jwt-aud">JWT Audience</label>
 						<input
 							id="realm-jwt-aud"
-							class="input font-mono text-xs"
+							class="input rounded-[3px]! font-mono text-xs"
 							placeholder="example-app"
 							bind:value={formJwtAudience}
 						/>
@@ -1092,19 +1091,19 @@
 				<div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
 					<div>
 						<label class="label text-xs" for="realm-ttl-reset">Reset (min)</label>
-						<input id="realm-ttl-reset" type="number" min="5" class="input font-mono text-xs" bind:value={formResetTtlMin} />
+						<input id="realm-ttl-reset" type="number" min="5" class="input rounded-[3px]! font-mono text-xs" bind:value={formResetTtlMin} />
 					</div>
 					<div>
 						<label class="label text-xs" for="realm-ttl-invite">Invite (hr)</label>
-						<input id="realm-ttl-invite" type="number" min="1" class="input font-mono text-xs" bind:value={formInviteTtlHours} />
+						<input id="realm-ttl-invite" type="number" min="1" class="input rounded-[3px]! font-mono text-xs" bind:value={formInviteTtlHours} />
 					</div>
 					<div>
 						<label class="label text-xs" for="realm-ttl-magic">Magic (min)</label>
-						<input id="realm-ttl-magic" type="number" min="5" class="input font-mono text-xs" bind:value={formMagicTtlMin} />
+						<input id="realm-ttl-magic" type="number" min="5" class="input rounded-[3px]! font-mono text-xs" bind:value={formMagicTtlMin} />
 					</div>
 					<div>
 						<label class="label text-xs" for="realm-ttl-verify">Verify (hr)</label>
-						<input id="realm-ttl-verify" type="number" min="1" class="input font-mono text-xs" bind:value={formVerifyTtlHours} />
+						<input id="realm-ttl-verify" type="number" min="1" class="input rounded-[3px]! font-mono text-xs" bind:value={formVerifyTtlHours} />
 					</div>
 				</div>
 
@@ -1124,7 +1123,7 @@
 								{#each sites as site (site)}
 									<a
 										href="/domains/{enc(site)}?tab=halo"
-										class="btn btn-xs btn-secondary font-mono"
+										class="btn btn-sm btn-secondary rounded-[3px]! px-2! py-1! font-mono text-xs"
 									>
 										<span>{site}</span>
 										<ExternalLink class="h-3 w-3" />
@@ -1139,10 +1138,10 @@
 	</form>
 
 	{#snippet footer()}
-		<button type="button" class="btn btn-secondary" onclick={() => (slideOpen = false)}>
+		<button type="button" class="btn btn-secondary rounded-[3px]!" onclick={() => (slideOpen = false)}>
 			Cancel
 		</button>
-		<button type="submit" form="halo-realm-form" class="btn btn-primary" disabled={saving}>
+		<button type="submit" form="halo-realm-form" class="btn btn-primary rounded-[3px]!" disabled={saving}>
 			<KeyRound class="h-4 w-4" />
 			{saving ? 'Saving…' : editingRealm ? 'Save Realm' : 'Create Realm'}
 		</button>
