@@ -949,7 +949,7 @@ func TestShieldConcurrentStoreUpdateAndRequests(t *testing.T) {
 	wg.Wait()
 }
 
-func TestGateJSNoBrandLabel(t *testing.T) {
+func TestGateJSAnimatedShieldIconOnly(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "https://app.example.com/.edge/gate.js", nil)
 	rec := httptest.NewRecorder()
 	ServeBuiltInScript(rec, req, "gate.js")
@@ -957,10 +957,14 @@ func TestGateJSNoBrandLabel(t *testing.T) {
 		t.Fatalf("expected 200 for gate.js, got %d", rec.Code)
 	}
 	body := rec.Body.String()
-	if strings.Contains(body, "fg-brand") || strings.Contains(body, ">Shield<") {
-		t.Fatalf("expected gate.js to omit hardcoded Shield brand label")
+	for _, forbidden := range []string{"fg-brand", ">Shield<", "fg-label"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("expected gate.js to omit %q", forbidden)
+		}
 	}
-	if !strings.Contains(body, "border-radius: 5px;") || !strings.Contains(body, "border-radius: 3px;") {
-		t.Fatalf("expected gate.js to use compact 5px/3px corner radii")
+	for _, required := range []string{"<svg", "fgspin", "fgthrob", "fgpop", ".fg-sr", "#10b981", "aria-live=\"polite\""} {
+		if !strings.Contains(body, required) {
+			t.Fatalf("expected gate.js to contain %q", required)
+		}
 	}
 }

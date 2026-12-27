@@ -243,17 +243,40 @@
     }
 
     const WIDGET_CSS = [
-        ":host { display: inline-block; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }",
-        ".fg-box { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-radius: 5px; border: 1px solid #cbd5e1; background: #f8fafc; color: #0f172a; font-size: 13px; min-width: 220px; }",
-        "@media (prefers-color-scheme: dark) { .fg-box { border-color: #334155; background: #1e293b; color: #f1f5f9; } }",
-        ".fg-btn { width: 20px; height: 20px; border-radius: 3px; border: 2px solid #64748b; background: transparent; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; padding: 0; color: #10b981; }",
+        ":host { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; vertical-align: middle; line-height: 0; }",
+        ".fg-wrap { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; margin: 0; border: 0; background: transparent; color: #94a3b8; vertical-align: middle; box-sizing: border-box; }",
+        "@media (prefers-color-scheme: dark) { .fg-wrap { color: #64748b; } }",
+        ".fg-ring { position: absolute; inset: 1px; border-radius: 50%; border: 2px solid rgba(148,163,184,0.28); border-top-color: #64748b; box-sizing: border-box; animation: fgspin 0.9s linear infinite; }",
+        "@media (prefers-color-scheme: dark) { .fg-ring { border-color: rgba(148,163,184,0.22); border-top-color: #94a3b8; } }",
+        ".fg-shield { display: block; width: 18px; height: 18px; transform-origin: center; }",
+        ".fg-verifying { animation: fgthrob 1.4s ease-in-out infinite; }",
+        ".fg-verified { width: 20px; height: 20px; color: #10b981; animation: fgpop 0.42s cubic-bezier(0.22, 1.4, 0.36, 1) both; }",
+        ".fg-btn { cursor: pointer; border-radius: 50%; border: 1px solid #94a3b8; transition: background-color 0.15s ease, border-color 0.15s ease; }",
+        ".fg-btn:hover { background: rgba(148,163,184,0.14); border-color: #64748b; }",
         ".fg-btn:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }",
-        ".fg-btn[aria-checked='true'] { border-color: #10b981; background: rgba(16,185,129,0.12); }",
-        ".fg-spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid #cbd5e1; border-top-color: #2563eb; animation: fgspin 0.8s linear infinite; }",
+        ".fg-interactive .fg-shield { color: #64748b; }",
+        "@media (prefers-color-scheme: dark) { .fg-btn { border-color: #64748b; } .fg-btn:hover { background: rgba(148,163,184,0.16); border-color: #94a3b8; } .fg-interactive .fg-shield { color: #94a3b8; } }",
+        ".fg-error { border-color: rgba(239,68,68,0.65); color: #ef4444; }",
+        ".fg-error:hover { background: rgba(239,68,68,0.1); border-color: #ef4444; }",
+        ".fg-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }",
         "@keyframes fgspin { to { transform: rotate(360deg); } }",
-        "@media (prefers-reduced-motion: reduce) { .fg-spin { animation-duration: 2.5s; } }",
-        ".fg-label { flex: 1; }",
+        "@keyframes fgthrob { 0%, 100% { transform: scale(0.92); opacity: 0.65; } 50% { transform: scale(1.06); opacity: 1; } }",
+        "@keyframes fgpop { 0% { transform: scale(0.85); opacity: 0.7; } 45% { transform: scale(1.28); opacity: 1; } 75% { transform: scale(0.95); } 100% { transform: scale(1); opacity: 1; } }",
+        "@media (prefers-reduced-motion: reduce) { .fg-ring { animation-duration: 2.5s; } .fg-verifying, .fg-verified { animation: none; } }",
     ].join("\n");
+
+    const SHIELD_PATH = "M12 2.5L4.5 5.6v5.5c0 4.9 3.2 9.2 7.5 10.4 4.3-1.2 7.5-5.5 7.5-10.4V5.6L12 2.5z";
+    const SHIELD_SVG_GREY =
+        '<svg class="fg-shield fg-verifying" viewBox="0 0 24 24" aria-hidden="true">' +
+        '<path fill="currentColor" d="' + SHIELD_PATH + '"/></svg>';
+    const SHIELD_SVG_CHECK =
+        '<svg class="fg-shield fg-verified" viewBox="0 0 24 24" aria-hidden="true">' +
+        '<path fill="currentColor" d="' + SHIELD_PATH + '"/>' +
+        '<path fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M8.5 12.4l2.4 2.4 4.8-5"/></svg>';
+    const SHIELD_SVG_ERROR =
+        '<svg class="fg-shield" viewBox="0 0 24 24" aria-hidden="true">' +
+        '<path fill="currentColor" d="' + SHIELD_PATH + '"/>' +
+        '<path fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" d="M12 7.8v5.2M12 16.4v.1"/></svg>';
 
     const instances = new WeakMap();
 
@@ -301,27 +324,29 @@
                 shadow.innerHTML = "";
                 return;
             }
-            let iconHTML = '<span class="fg-spin" aria-hidden="true"></span>';
-            let label = "Verifying browser\u2026";
+            let bodyHTML =
+                '<div class="fg-wrap" aria-label="Verifying" title="Verifying\u2026">' +
+                '<span class="fg-ring" aria-hidden="true"></span>' +
+                SHIELD_SVG_GREY +
+                '<span class="fg-sr" role="status" aria-live="polite">Verifying</span></div>';
             if (state.status === "verified") {
-                iconHTML = '<span class="fg-btn" role="checkbox" aria-checked="true" aria-label="Verified">\u2713</span>';
-                label = "Verified";
+                bodyHTML =
+                    '<div class="fg-wrap" aria-label="Verified" title="Verified">' +
+                    SHIELD_SVG_CHECK +
+                    '<span class="fg-sr" role="status" aria-live="polite">Verified</span></div>';
             } else if (state.status === "interactive") {
-                iconHTML = '<button type="button" class="fg-btn" role="checkbox" aria-checked="false" aria-label="Verify you are human"></button>';
-                label = "Verify you are human";
+                bodyHTML =
+                    '<button type="button" class="fg-wrap fg-btn fg-interactive" role="checkbox" aria-checked="false" aria-label="Verify you are human" title="Click to verify">' +
+                    SHIELD_SVG_GREY +
+                    '<span class="fg-sr" role="status" aria-live="polite">Click to verify</span></button>';
             } else if (state.status === "error") {
-                iconHTML = '<button type="button" class="fg-btn" aria-label="Retry verification">!</button>';
-                label = "Verification failed \u2014 click to retry";
+                bodyHTML =
+                    '<button type="button" class="fg-wrap fg-btn fg-error" aria-label="Verification failed, click to retry" title="Verification failed \u2014 click to retry">' +
+                    SHIELD_SVG_ERROR +
+                    '<span class="fg-sr" role="status" aria-live="polite">Verification failed, click to retry</span></button>';
             }
 
-            shadow.innerHTML =
-                "<style>" +
-                WIDGET_CSS +
-                '</style><div class="fg-box">' +
-                iconHTML +
-                '<span class="fg-label" role="status" aria-live="polite">' +
-                label +
-                "</span></div>";
+            shadow.innerHTML = "<style>" + WIDGET_CSS + "</style>" + bodyHTML;
 
             const btn = shadow.querySelector("button.fg-btn");
             if (btn) {
