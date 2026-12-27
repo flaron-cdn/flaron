@@ -948,3 +948,19 @@ func TestShieldConcurrentStoreUpdateAndRequests(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestGateJSNoBrandLabel(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "https://app.example.com/.edge/gate.js", nil)
+	rec := httptest.NewRecorder()
+	ServeBuiltInScript(rec, req, "gate.js")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for gate.js, got %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "fg-brand") || strings.Contains(body, ">Shield<") {
+		t.Fatalf("expected gate.js to omit hardcoded Shield brand label")
+	}
+	if !strings.Contains(body, "border-radius: 5px;") || !strings.Contains(body, "border-radius: 3px;") {
+		t.Fatalf("expected gate.js to use compact 5px/3px corner radii")
+	}
+}

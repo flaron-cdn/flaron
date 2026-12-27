@@ -244,16 +244,15 @@
 
     const WIDGET_CSS = [
         ":host { display: inline-block; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }",
-        ".fg-box { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-radius: 10px; border: 1px solid #cbd5e1; background: #f8fafc; color: #0f172a; font-size: 13px; min-width: 220px; }",
+        ".fg-box { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-radius: 5px; border: 1px solid #cbd5e1; background: #f8fafc; color: #0f172a; font-size: 13px; min-width: 220px; }",
         "@media (prefers-color-scheme: dark) { .fg-box { border-color: #334155; background: #1e293b; color: #f1f5f9; } }",
-        ".fg-btn { width: 20px; height: 20px; border-radius: 5px; border: 2px solid #64748b; background: transparent; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; padding: 0; color: #10b981; }",
+        ".fg-btn { width: 20px; height: 20px; border-radius: 3px; border: 2px solid #64748b; background: transparent; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; padding: 0; color: #10b981; }",
         ".fg-btn:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }",
         ".fg-btn[aria-checked='true'] { border-color: #10b981; background: rgba(16,185,129,0.12); }",
         ".fg-spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid #cbd5e1; border-top-color: #2563eb; animation: fgspin 0.8s linear infinite; }",
         "@keyframes fgspin { to { transform: rotate(360deg); } }",
         "@media (prefers-reduced-motion: reduce) { .fg-spin { animation-duration: 2.5s; } }",
         ".fg-label { flex: 1; }",
-        ".fg-brand { font-size: 10px; opacity: 0.65; }",
     ].join("\n");
 
     const instances = new WeakMap();
@@ -322,7 +321,7 @@
                 iconHTML +
                 '<span class="fg-label" role="status" aria-live="polite">' +
                 label +
-                '</span><span class="fg-brand">Shield</span></div>';
+                "</span></div>";
 
             const btn = shadow.querySelector("button.fg-btn");
             if (btn) {
