@@ -1,5 +1,15 @@
 <script lang="ts">
-	import { Plus, Pencil, Trash2, AlertTriangle, ExternalLink, Globe, KeyRound } from 'lucide-svelte';
+	import {
+		Plus,
+		Pencil,
+		Trash2,
+		AlertTriangle,
+		ExternalLink,
+		Globe,
+		KeyRound,
+		RotateCw,
+		ShieldCheck
+	} from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { toastStore } from '$lib/toast.svelte';
 	import { confirmStore } from '$lib/confirm.svelte';
@@ -12,6 +22,7 @@
 		ToggleSwitch
 	} from '$lib/components';
 	import type { ColumnDef, SelectOption } from '$lib/components';
+	import type { EdgeNode, EdgeSovereigntyPolicy, SovereigntyPolicyGroup } from '$lib/types';
 	import {
 		BUILTIN_PROFILE_FIELDS,
 		defaultAuthPolicy,
@@ -31,6 +42,8 @@
 	interface Props {
 		realms: HaloRealmDTO[];
 		emailProviders: HaloEmailProviderDTO[];
+		sovereigntyGroups?: SovereigntyPolicyGroup[];
+		edges?: EdgeNode[];
 		boundDomainsByRealm: Record<string, string[]>;
 		loading: boolean;
 		createSignal: number;
@@ -40,6 +53,8 @@
 	let {
 		realms,
 		emailProviders,
+		sovereigntyGroups = [],
+		edges = [],
 		boundDomainsByRealm,
 		loading,
 		createSignal,
@@ -155,7 +170,13 @@
 	let formCheckBreached = $state(true);
 	let formPowDifficulty = $state(0);
 
-	// Collapsed 3: Sessions, Tokens & JWT
+	// Collapsed 3: Data Residency & Encryption
+	let residencySectionOpen = $state(false);
+	let formSovereigntyGroupId = $state('');
+	let formEncryptUsersAtRest = $state(false);
+	let rotatingDek = $state(false);
+
+	// Collapsed 4: Sessions, Tokens & JWT
 	let sessionsSectionOpen = $state(false);
 	let formCookieName = $state('');
 	let formSessionTtlDays = $state(14);
@@ -185,6 +206,119 @@
 			description: `${p.provider_type.toUpperCase()} · ${p.from_address}`
 		}))
 	]);
+
+	let sovereigntyGroupOptions = $derived<SelectOption[]>([
+		{ value: '', label: 'None — All Edge PoPs', description: 'Allow all healthy PoPs to authenticate users' },
+		...sovereigntyGroups.map((g) => ({
+			value: g.id,
+			label: g.name,
+			badge: g.policy?.mode || 'unrestricted',
+			description: `${g.compliant_count} compliant · ${g.excluded_count} excluded PoPs`
+		}))
+	]);
+
+	function nodeMatchesPolicy(node: EdgeNode, policy: EdgeSovereigntyPolicy): boolean {
+		const mode = policy.mode || 'unrestricted';
+		if (mode === 'unrestricted') return true;
+		const idMatch = (policy.node_ids ?? []).includes(node.id);
+		const country = (node.country ?? '').trim().toUpperCase();
+		const continent = (node.continent ?? '').trim().toUpperCase();
+		const countryMatch = Boolean(country) && (policy.countries ?? []).map((c) => c.toUpperCase()).includes(country);
+		const continentMatch = Boolean(continent) && (policy.continents ?? []).map((c) => c.toUpperCase()).includes(continent);
+		const hasGeo = Boolean(country || continent);
+		const matched = idMatch || countryMatch || continentMatch;
+		if (mode === 'allow') {
+			if (!hasGeo && !idMatch && policy.fail_closed_unknown_geo) return false;
+			return matched;
+		}
+		if (mode === 'deny') {
+			if (!hasGeo && !idMatch && policy.fail_closed_unknown_geo) return false;
+			return !matched;
+		}
+		return true;
+	}
+
+	let compliancePreview = $derived.by(() => {
+		const group = sovereigntyGroups.find((g) => g.id === formSovereigntyGroupId) ?? null;
+		const inlineRestricted = Boolean(
+			editingRealm?.sovereignty?.mode && editingRealm.sovereignty.mode !== 'unrestricted'
+		);
+		const sameAsSaved =
+			Boolean(editingRealm) && formSovereigntyGroupId === (editingRealm?.sovereignty_group_id || '');
+
+		if (sameAsSaved && editingRealm?.effective_sovereignty?.restricted) {
+			const eff = editingRealm.effective_sovereignty;
+			return {
+				label: eff.group_name || eff.source_label || 'Sovereignty policy',
+				compliantCount: eff.compliant_count,
+				excludedCount: eff.excluded_count,
+				compliantNodes: eff.compliant_nodes ?? [],
+				excludedNodes: eff.excluded_nodes ?? []
+			};
+		}
+		if (group) {
+			const compliantNodes: string[] = [];
+			const excludedNodes: string[] = [];
+			if (edges.length > 0 && group.policy) {
+				for (const node of edges) {
+					if (nodeMatchesPolicy(node, group.policy)) compliantNodes.push(node.id);
+					else excludedNodes.push(node.id);
+				}
+			}
+			return {
+				label: group.name,
+				compliantCount: edges.length > 0 ? compliantNodes.length : group.compliant_count,
+				excludedCount: edges.length > 0 ? excludedNodes.length : group.excluded_count,
+				compliantNodes,
+				excludedNodes
+			};
+		}
+		if (inlineRestricted && sameAsSaved && editingRealm?.sovereignty) {
+			const compliantNodes: string[] = [];
+			const excludedNodes: string[] = [];
+			for (const node of edges) {
+				if (nodeMatchesPolicy(node, editingRealm.sovereignty)) compliantNodes.push(node.id);
+				else excludedNodes.push(node.id);
+			}
+			return {
+				label: 'Inline realm policy',
+				compliantCount: compliantNodes.length,
+				excludedCount: excludedNodes.length,
+				compliantNodes,
+				excludedNodes
+			};
+		}
+		return null;
+	});
+
+	let residencySummary = $derived.by(() => {
+		const sovLabel = compliancePreview
+			? compliancePreview.label
+			: formSovereigntyGroupId
+				? sovereigntyGroups.find((g) => g.id === formSovereigntyGroupId)?.name || formSovereigntyGroupId
+				: 'Unrestricted';
+		const encLabel = formEncryptUsersAtRest
+			? `Encrypted (DEK v${editingRealm?.dek_version || 1})`
+			: 'Plaintext';
+		return `${sovLabel} · ${encLabel}`;
+	});
+
+	function sovereigntyBadgeLabelFor(realm: HaloRealmDTO): string {
+		if (realm.effective_sovereignty?.group_name) return realm.effective_sovereignty.group_name;
+		if (realm.sovereignty_group_id) {
+			return (
+				sovereigntyGroups.find((g) => g.id === realm.sovereignty_group_id)?.name ||
+				realm.sovereignty_group_id
+			);
+		}
+		if (
+			realm.effective_sovereignty?.restricted ||
+			(realm.sovereignty?.mode && realm.sovereignty.mode !== 'unrestricted')
+		) {
+			return 'Sovereignty';
+		}
+		return '';
+	}
 
 	let needsEmailWarning = $derived(
 		!formEmailProviderId && (formMethodMagicLink || formEmailMode === 'required_verified')
@@ -271,8 +405,11 @@
 		formInviteTtlHours = def.invite_token_ttl_hours;
 		formMagicTtlMin = def.magic_token_ttl_minutes;
 		formVerifyTtlHours = def.verify_token_ttl_hours;
+		formSovereigntyGroupId = '';
+		formEncryptUsersAtRest = false;
 		fieldsSectionOpen = false;
 		securitySectionOpen = false;
+		residencySectionOpen = false;
 		sessionsSectionOpen = false;
 		slideOpen = true;
 	}
@@ -323,8 +460,15 @@
 		formInviteTtlHours = pol.invite_token_ttl_hours || 72;
 		formMagicTtlMin = pol.magic_token_ttl_minutes || 15;
 		formVerifyTtlHours = pol.verify_token_ttl_hours || 24;
+		formSovereigntyGroupId = realm.sovereignty_group_id || '';
+		formEncryptUsersAtRest = Boolean(realm.encrypt_users_at_rest);
 		fieldsSectionOpen = formCustomFields.length > 0;
 		securitySectionOpen = false;
+		residencySectionOpen = Boolean(
+			realm.sovereignty_group_id ||
+				(realm.sovereignty?.mode && realm.sovereignty.mode !== 'unrestricted') ||
+				realm.encrypt_users_at_rest
+		);
 		sessionsSectionOpen = false;
 		slideOpen = true;
 	}
@@ -419,6 +563,8 @@
 			jwt_issuer: formJwtIssuer.trim(),
 			jwt_audience: formJwtAudience.trim(),
 			email_provider_id: formEmailProviderId,
+			sovereignty_group_id: formSovereigntyGroupId,
+			encrypt_users_at_rest: formEncryptUsersAtRest,
 			auth_policy: {
 				registration_mode: formRegistrationMode,
 				email_mode: formEmailMode,
@@ -438,8 +584,9 @@
 
 		if (!editingRealm) {
 			payload.id = cleanId;
-		} else if (editingRealm.theme) {
-			payload.theme = editingRealm.theme;
+		} else {
+			if (editingRealm.theme) payload.theme = editingRealm.theme;
+			if (editingRealm.sovereignty) payload.sovereignty = editingRealm.sovereignty;
 		}
 
 		saving = true;
@@ -457,6 +604,34 @@
 			formError = err instanceof ApiError ? err.message : 'Failed to save realm';
 		} finally {
 			saving = false;
+		}
+	}
+
+	async function handleRotateDek() {
+		if (!editingRealm) return;
+		const ok = await confirmStore.ask({
+			title: `Rotate Encryption Key (DEK) for "${editingRealm.display_name}"?`,
+			message:
+				'Generates a new AES-256-GCM data encryption key version and re-encrypts realm user and token records at rest.',
+			confirmLabel: 'Rotate DEK',
+			danger: true
+		});
+		if (!ok) return;
+
+		rotatingDek = true;
+		try {
+			const res = await api.post<{ dek_version?: number }>(
+				`/api/v1/halo/realms/${enc(editingRealm.id)}/dek/rotate`,
+				{}
+			);
+			const nextVer = res?.dek_version ?? (editingRealm.dek_version || 1) + 1;
+			editingRealm = { ...editingRealm, dek_version: nextVer };
+			toastStore.success(`Rotated DEK for "${editingRealm.display_name}" to v${nextVer}.`);
+			await onRefresh();
+		} catch (err) {
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to rotate DEK');
+		} finally {
+			rotatingDek = false;
 		}
 	}
 
@@ -538,6 +713,7 @@
 	{#snippet rowSnippet(row)}
 		{@const sites = boundSitesFor(row)}
 		{@const methods = row.auth_policy?.allowed_login_methods ?? ['password']}
+		{@const sovLabel = sovereigntyBadgeLabelFor(row)}
 		<td class="px-4 py-3">
 			<div class="font-medium" style="color: var(--text-primary);">{row.display_name}</div>
 			<div class="font-mono text-xs" style="color: var(--text-muted);">{row.id}</div>
@@ -549,6 +725,26 @@
 			{#if row.rp_id}
 				<div class="font-mono text-[11px]" style="color: var(--text-muted);">
 					RP: {row.rp_id}
+				</div>
+			{/if}
+			{#if sovLabel || row.encrypt_users_at_rest}
+				<div class="mt-1 flex flex-wrap gap-1">
+					{#if sovLabel}
+						<span
+							class="inline-flex items-center rounded-[3px] border px-1.5 py-0.5 text-[10px] font-medium"
+							style="background: var(--bg-raised); border-color: var(--border); color: var(--text-secondary);"
+						>
+							{sovLabel}
+						</span>
+					{/if}
+					{#if row.encrypt_users_at_rest}
+						<span
+							class="inline-flex items-center rounded-[3px] border px-1.5 py-0.5 font-mono text-[10px] font-medium"
+							style="background: var(--success-bg); border-color: var(--success-text); color: var(--success-text);"
+						>
+							Encrypted · DEK v{row.dek_version || 1}
+						</span>
+					{/if}
 				</div>
 			{/if}
 		</td>
@@ -1003,7 +1199,104 @@
 			</div>
 		</CollapsibleSection>
 
-		<!-- Collapsed 3: Sessions, Tokens & JWT -->
+		<!-- Collapsed 3: Data Residency & Encryption -->
+		<CollapsibleSection
+			title="Data Residency & Encryption"
+			subtitle="Restrict which edge jurisdictions may authenticate users and seal realm PII at rest with a per-realm DEK."
+			summary={residencySummary}
+			bind:open={residencySectionOpen}
+		>
+			<div class="space-y-4">
+				<div>
+					<label class="label" for="realm-sov-group">Sovereignty Policy Group</label>
+					<FilterableSelect
+						id="realm-sov-group"
+						value={formSovereigntyGroupId}
+						options={sovereigntyGroupOptions}
+						onchange={(v) => (formSovereigntyGroupId = v)}
+					/>
+					<p class="field-hint">
+						Controls which edge jurisdictions may authenticate users or hold this realm's user encryption key (DEK).
+					</p>
+				</div>
+
+				{#if compliancePreview}
+					{@const zeroCompliant = compliancePreview.compliantCount === 0}
+					<div
+						class="space-y-1 rounded-[5px] border px-3 py-2.5 text-xs"
+						style={zeroCompliant
+							? 'background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);'
+							: 'background: var(--bg-raised); border-color: var(--border); color: var(--text-primary);'}
+						role="note"
+						title={compliancePreview.compliantNodes.length > 0
+							? `Compliant: ${compliancePreview.compliantNodes.join(', ')}${compliancePreview.excludedNodes.length > 0 ? ` | Excluded: ${compliancePreview.excludedNodes.join(', ')}` : ''}`
+							: undefined}
+					>
+						<div class="flex flex-wrap items-center gap-2 font-semibold">
+							{#if zeroCompliant}
+								<AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+							{:else}
+								<ShieldCheck class="h-3.5 w-3.5 shrink-0" style="color: var(--success-text);" />
+							{/if}
+							<span>
+								{compliancePreview.compliantCount} compliant · {compliancePreview.excludedCount} excluded PoPs
+							</span>
+						</div>
+						{#if compliancePreview.compliantNodes.length > 0 || compliancePreview.excludedNodes.length > 0}
+							<div
+								class="font-mono text-[11px]"
+								style={zeroCompliant ? 'color: var(--danger-text);' : 'color: var(--text-muted);'}
+							>
+								{#if compliancePreview.compliantNodes.length > 0}
+									<span>Allow: {compliancePreview.compliantNodes.join(', ')}</span>
+								{/if}
+								{#if compliancePreview.compliantNodes.length > 0 && compliancePreview.excludedNodes.length > 0}
+									<span> · </span>
+								{/if}
+								{#if compliancePreview.excludedNodes.length > 0}
+									<span>Exclude: {compliancePreview.excludedNodes.join(', ')}</span>
+								{/if}
+							</div>
+						{/if}
+					</div>
+				{/if}
+
+				<div class="rounded-[5px] border p-3" style="border-color: var(--border);">
+					<ToggleSwitch
+						id="realm-encrypt-users"
+						compact
+						label="Encrypt user & token PII at rest"
+						description="Seals user records and tokens with a realm AES-256-GCM DEK distributed only to compliant PoPs over mTLS."
+						bind:checked={formEncryptUsersAtRest}
+					/>
+				</div>
+
+				{#if editingRealm?.encrypt_users_at_rest}
+					<div
+						class="flex flex-wrap items-center justify-between gap-2 rounded-[5px] border px-3 py-2.5"
+						style="background: var(--bg-raised); border-color: var(--border);"
+					>
+						<div class="flex flex-wrap items-center gap-2">
+							<span class="text-xs font-medium" style="color: var(--text-secondary);">
+								Active encryption key:
+							</span>
+							<Badge variant="primary" mono>DEK v{editingRealm.dek_version || 1}</Badge>
+						</div>
+						<button
+							type="button"
+							class="btn btn-sm btn-secondary rounded-[3px]!"
+							disabled={rotatingDek}
+							onclick={handleRotateDek}
+						>
+							<RotateCw class="h-3.5 w-3.5 {rotatingDek ? 'animate-spin' : ''}" />
+							{rotatingDek ? 'Rotating…' : 'Rotate DEK'}
+						</button>
+					</div>
+				{/if}
+			</div>
+		</CollapsibleSection>
+
+		<!-- Collapsed 4: Sessions, Tokens & JWT -->
 		<CollapsibleSection
 			title="Sessions, Tokens & JWT"
 			subtitle="Session cookie lifetime, signed identity header settings, and token expirations."

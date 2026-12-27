@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"net/http"
+	"slices"
 	"time"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
@@ -38,6 +39,7 @@ type AuthInfo struct {
 	KeyID               string           // non-empty when authenticated via API key
 	Scopes              []pb.APIKeyScope // populated when authenticated via API key
 	AllowedSites        []string         // optional site restriction for deploy_sites API keys
+	AllowedHaloRealms   []string         // optional realm restriction for halo_read/halo_write API keys
 	PasswordFingerprint string           // session-only hash derivative of user.PasswordHash
 }
 
@@ -140,6 +142,46 @@ func (a AuthInfo) CanDeploySite(siteID string) bool {
 		return false
 	}
 	return true
+}
+
+// CanReadHaloRealm reports whether the identity can read resources inside realmID.
+// Requires Role == ADMIN; admins and managers have full access, while scoped
+// halo_read/halo_write API keys must explicitly list realmID in AllowedHaloRealms
+// (no wildcard match).
+func (a AuthInfo) CanReadHaloRealm(realmID string) bool {
+	if a.Role != pb.UserRole_ADMIN {
+		return false
+	}
+	if a.IsAdmin() || a.CanManage() {
+		return true
+	}
+	if a.KeyID == "" || realmID == "" {
+		return false
+	}
+	if !a.HasScope(pb.APIKeyScope_SCOPE_HALO_READ) && !a.HasScope(pb.APIKeyScope_SCOPE_HALO_WRITE) {
+		return false
+	}
+	return slices.Contains(a.AllowedHaloRealms, realmID)
+}
+
+// CanWriteHaloRealm reports whether the identity can mutate users/tokens inside realmID.
+// Requires Role == ADMIN; admins and managers have full access, while scoped
+// halo_write API keys must explicitly list realmID in AllowedHaloRealms
+// (no wildcard match).
+func (a AuthInfo) CanWriteHaloRealm(realmID string) bool {
+	if a.Role != pb.UserRole_ADMIN {
+		return false
+	}
+	if a.IsAdmin() || a.CanManage() {
+		return true
+	}
+	if a.KeyID == "" || realmID == "" {
+		return false
+	}
+	if !a.HasScope(pb.APIKeyScope_SCOPE_HALO_WRITE) {
+		return false
+	}
+	return slices.Contains(a.AllowedHaloRealms, realmID)
 }
 
 // CanAccessDomain returns true if the user is allowed to access the given domain.

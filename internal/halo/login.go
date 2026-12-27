@@ -295,10 +295,17 @@ func (m *Middleware) handleLogout(w http.ResponseWriter, r *http.Request, rc *Ro
 	allDevices := r.URL.Query().Get("all") == "1" || r.FormValue("all") == "1"
 	if allDevices && rc.Realm != nil && rc.User != nil {
 		if mut := m.Mutator(); mut != nil {
-			if _, err := mut.BumpSessionEpoch(r.Context(), rc.Realm.Id, rc.User.Id); err != nil {
+			newEpoch, err := mut.BumpSessionEpoch(r.Context(), rc.Realm.Id, rc.User.Id)
+			if err != nil {
 				writeHaloJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to revoke all sessions"})
 				return
 			}
+			m.EmitWebhook(rc.Realm.Id, WebhookEventUserSessionRevoked, map[string]any{
+				"user_id":       rc.User.Id,
+				"username":      rc.User.Username,
+				"session_epoch": newEpoch,
+				"reason":        "logout_all_devices",
+			})
 		}
 	}
 

@@ -214,6 +214,12 @@ func (h *FlowHandler) handleReset(w http.ResponseWriter, r *http.Request, rc *Ro
 		UserAgent: r.UserAgent(),
 		Outcome:   "success",
 	})
+	rc.Middleware.EmitWebhook(rc.Realm.Id, WebhookEventUserSessionRevoked, map[string]any{
+		"user_id":       updated.Id,
+		"username":      updated.Username,
+		"session_epoch": updated.SessionEpoch,
+		"reason":        "password_reset",
+	})
 
 	if updated.Email != "" {
 		_ = h.sendRealmEmail(r.Context(), rc, "security_alert", updated.Email, EmailData{

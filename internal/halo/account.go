@@ -185,6 +185,12 @@ func (a *AccountService) handleUpdateProfile(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	EmitAudit(m, r, waRouteCtxWithUser(rc, updated), AuditEventProfileUpdate, "success", "")
+	m.EmitWebhook(rc.Realm.Id, WebhookEventUserUpdated, map[string]any{
+		"user_id":  updated.Id,
+		"username": updated.Username,
+		"email":    updated.Email,
+		"source":   "self_service",
+	})
 	a.respondSuccess(w, r, rc, updated, "Profile updated.", acctRenderExtras{successMsg: "Profile updated."})
 }
 
@@ -355,6 +361,12 @@ func (a *AccountService) handleChangePassword(w http.ResponseWriter, r *http.Req
 	}
 
 	EmitAudit(m, r, waRouteCtxWithUser(rc, updated), AuditEventPasswordChange, "success", "updated")
+	m.EmitWebhook(rc.Realm.Id, WebhookEventUserSessionRevoked, map[string]any{
+		"user_id":       updated.Id,
+		"username":      updated.Username,
+		"session_epoch": updated.SessionEpoch,
+		"reason":        "password_change",
+	})
 	a.respondSuccess(w, r, rc, updated, "Password updated. Other sessions have been signed out.", acctRenderExtras{successMsg: "Password updated. Other sessions have been signed out."})
 }
 
@@ -766,6 +778,12 @@ func (a *AccountService) handleRevokeSessions(w http.ResponseWriter, r *http.Req
 	ClearWebAuthnChallengeCookie(w, r, rc.Config)
 
 	EmitAudit(m, r, rc, AuditEventRevokeSessions, "success", fmt.Sprintf("epoch=%d", newEpoch))
+	m.EmitWebhook(rc.Realm.Id, WebhookEventUserSessionRevoked, map[string]any{
+		"user_id":       rc.User.Id,
+		"username":      rc.User.Username,
+		"session_epoch": newEpoch,
+		"reason":        "sign_out_everywhere",
+	})
 	if wantsHTML(r) {
 		http.Redirect(w, r, resolveLoginActionPath(rc.Config), http.StatusSeeOther)
 		return

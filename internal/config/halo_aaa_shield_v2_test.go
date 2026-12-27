@@ -310,3 +310,129 @@ func TestStore_HaloAAAAndShieldV2_CRUDAndSnapshotRestore(t *testing.T) {
 		t.Fatal("expected all deleted Halo AAA / Shield PP issuer buckets to be empty")
 	}
 }
+
+func TestStore_HaloWebhooksAndPhase2Fields_CRUDAndSnapshotCascade(t *testing.T) {
+	s := config.NewStore()
+	s.SetHaloRealm(&pb.HaloRealm{
+		Id:                 "r1",
+		DisplayName:        "Realm One",
+		SovereigntyGroupId: "eu-only",
+		Sovereignty: &pb.EdgeSovereigntyPolicy{
+			Mode:      pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_ALLOW,
+			Countries: []string{"DE"},
+		},
+		EncryptUsersAtRest: true,
+		DekVersion:         2,
+	})
+	s.SetHaloRealm(&pb.HaloRealm{Id: "r2", DisplayName: "Realm Two"})
+
+	s.SetHaloUserRecord(&pb.HaloUserRecord{
+		Id:               "u1",
+		RealmId:          "r1",
+		Username:         "alice",
+		EncryptedPayload: []byte("enc-user-payload"),
+		DekVersion:       2,
+	})
+	s.SetHaloToken(&pb.HaloTokenRecord{
+		RealmId:          "r1",
+		TokenHash:        "th1",
+		Purpose:          "verify",
+		EncryptedPayload: []byte("enc-token-payload"),
+		DekVersion:       2,
+	})
+	s.SetAPIKey(&pb.APIKey{
+		KeyId:             "ak1",
+		Scopes:            []pb.APIKeyScope{pb.APIKeyScope_SCOPE_HALO_READ, pb.APIKeyScope_SCOPE_HALO_WRITE},
+		AllowedHaloRealms: []string{"r1"},
+	})
+
+	s.SetHaloWebhook(&pb.HaloWebhook{
+		Id:              "wh-b",
+		RealmId:         "r1",
+		Name:            "Webhook B",
+		Url:             "https://hooks.example.com/b",
+		SecretEncrypted: []byte("enc-b"),
+		Events:          []string{"user.created", "user.deleted"},
+		Enabled:         true,
+		CreatedAtUnix:   1700000000,
+		UpdatedAtUnix:   1700000001,
+	})
+	s.SetHaloWebhook(&pb.HaloWebhook{
+		Id:              "wh-a",
+		RealmId:         "r1",
+		Name:            "Webhook A",
+		Url:             "https://hooks.example.com/a",
+		SecretEncrypted: []byte("enc-a"),
+		Events:          []string{"user.updated"},
+		Enabled:         false,
+		CreatedAtUnix:   1700000000,
+		UpdatedAtUnix:   1700000002,
+	})
+	s.SetHaloWebhook(&pb.HaloWebhook{
+		Id:      "wh-other",
+		RealmId: "r2",
+		Name:    "Other Realm Hook",
+		Url:     "https://hooks.example.org/other",
+		Enabled: true,
+	})
+
+	// Clone isolation
+	got, ok := s.GetHaloWebhook("r1", "wh-a")
+	if !ok || got.Name != "Webhook A" {
+		t.Fatalf("GetHaloWebhook failed: ok=%v got=%+v", ok, got)
+	}
+	got.Name = "mutated"
+	if again, _ := s.GetHaloWebhook("r1", "wh-a"); again.Name != "Webhook A" {
+		t.Fatal("GetHaloWebhook leaked mutable reference")
+	}
+
+	// Deterministic sorting & realm filtering
+	all := s.ListHaloWebhooks("")
+	if len(all) != 3 || all[0].RealmId != "r1" || all[0].Id != "wh-a" || all[1].Id != "wh-b" || all[2].RealmId != "r2" {
+		t.Fatalf("unexpected webhook sort order: %+v", all)
+	}
+	if r1Only := s.ListHaloWebhooks("r1"); len(r1Only) != 2 {
+		t.Fatalf("ListHaloWebhooks(r1) len = %d, want 2", len(r1Only))
+	}
+
+	// Snapshot round-trip
+	raw, err := proto.Marshal(s.Snapshot())
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	var snap pb.Snapshot
+	if err := proto.Unmarshal(raw, &snap); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	s2 := config.NewStore()
+	s2.Restore(&snap)
+
+	if r1, ok := s2.GetHaloRealm("r1"); !ok || !r1.EncryptUsersAtRest || r1.DekVersion != 2 || r1.SovereigntyGroupId != "eu-only" {
+		t.Fatalf("restored r1 mismatch: ok=%v r1=%+v", ok, r1)
+	}
+	if u1, ok := s2.GetHaloUserRecord("r1", "u1"); !ok || string(u1.EncryptedPayload) != "enc-user-payload" || u1.DekVersion != 2 {
+		t.Fatalf("restored u1 mismatch: ok=%v u1=%+v", ok, u1)
+	}
+	if t1, ok := s2.GetHaloToken("r1", "th1"); !ok || string(t1.EncryptedPayload) != "enc-token-payload" || t1.DekVersion != 2 {
+		t.Fatalf("restored t1 mismatch: ok=%v t1=%+v", ok, t1)
+	}
+	if ak, ok := s2.GetAPIKey("ak1"); !ok || len(ak.Scopes) != 2 || len(ak.AllowedHaloRealms) != 1 || ak.AllowedHaloRealms[0] != "r1" {
+		t.Fatalf("restored api key mismatch: ok=%v ak=%+v", ok, ak)
+	}
+	if len(s2.ListHaloWebhooks("")) != 3 {
+		t.Fatalf("restored webhooks len = %d, want 3", len(s2.ListHaloWebhooks("")))
+	}
+
+	// Delete single webhook and cascade-delete on realm delete
+	s2.DeleteHaloWebhook("r1", "wh-a")
+	if _, ok := s2.GetHaloWebhook("r1", "wh-a"); ok {
+		t.Fatal("wh-a should be deleted")
+	}
+	s2.DeleteHaloRealm("r1")
+	if len(s2.ListHaloWebhooks("r1")) != 0 {
+		t.Fatalf("expected 0 webhooks in deleted realm r1, got %d", len(s2.ListHaloWebhooks("r1")))
+	}
+	if _, ok := s2.GetHaloWebhook("r2", "wh-other"); !ok {
+		t.Fatal("r2/wh-other should remain intact after deleting r1")
+	}
+}

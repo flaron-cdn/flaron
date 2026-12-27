@@ -13,6 +13,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/cluster"
 	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"github.com/flaron-cdn/flaron/internal/halo"
 	haloemail "github.com/flaron-cdn/flaron/internal/halo/email"
 	nebulastore "github.com/flaron-cdn/flaron/internal/nebula/store"
 	"github.com/flaron-cdn/flaron/internal/plasma"
@@ -72,6 +73,11 @@ type Handler struct {
 	originPKISecret     string
 	tunnelStatus        TunnelStatusProvider
 	haloEmailSenderOpts []haloemail.Option
+	haloDEKMgr          *halo.DEKManager
+	haloWebhooks        *halo.WebhookDispatcher
+	haloStore           *halo.Store
+	haloMutator         halo.Mutator
+	haloClusterSecret   []byte
 	ddnsLimiter         *ddnsRateLimiter
 	originTLSInsecure   bool
 	nodeID              string
@@ -241,6 +247,31 @@ func (h *Handler) SetTorController(tc TorController) {
 // WithHaloEmailSenderOptions configures optional halo/email.NewSender options (primarily for tests).
 func WithHaloEmailSenderOptions(opts ...haloemail.Option) Option {
 	return func(h *Handler) { h.haloEmailSenderOpts = append(h.haloEmailSenderOpts, opts...) }
+}
+
+// WithHaloDEKManager attaches the sovereignty-scoped Halo realm DEK manager.
+func WithHaloDEKManager(dm *halo.DEKManager) Option {
+	return func(h *Handler) { h.haloDEKMgr = dm }
+}
+
+// WithHaloWebhookDispatcher attaches the Halo lifecycle webhook dispatcher.
+func WithHaloWebhookDispatcher(wd *halo.WebhookDispatcher) Option {
+	return func(h *Handler) { h.haloWebhooks = wd }
+}
+
+// WithHaloStore attaches the decrypted in-memory Halo store for encrypted realms.
+func WithHaloStore(hs *halo.Store) Option {
+	return func(h *Handler) { h.haloStore = hs }
+}
+
+// WithHaloMutator attaches the Halo mutator so compliant followers can write encrypted realm users/tokens.
+func WithHaloMutator(m halo.Mutator) Option {
+	return func(h *Handler) { h.haloMutator = m }
+}
+
+// WithHaloClusterSecret sets the cluster secret used to encrypt webhook secrets for unencrypted realms.
+func WithHaloClusterSecret(secret []byte) Option {
+	return func(h *Handler) { h.haloClusterSecret = append([]byte(nil), secret...) }
 }
 
 // WithOriginTLSInsecure records whether FLARON_ORIGIN_TLS_INSECURE is enabled so
@@ -509,29 +540,37 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/domains/{domain}/halo/users/{username}", h.requireAuth(h.requireManage(h.handleDeleteHaloUser)))
 	mux.HandleFunc("PUT /api/v1/domains/{domain}/halo/users/{username}/password", h.requireAuth(h.requireManage(h.handleUpdateHaloUserPassword)))
 
-	mux.HandleFunc("GET /api/v1/halo/realms", h.requireAuth(h.requireManage(h.handleListHaloRealms)))
+	mux.HandleFunc("GET /api/v1/halo/realms", h.requireHaloRealmListAuth(h.handleListHaloRealms))
 	mux.HandleFunc("POST /api/v1/halo/realms", h.requireAuth(h.requireAdmin(h.handleCreateHaloRealm)))
-	mux.HandleFunc("GET /api/v1/halo/realms/{id}", h.requireAuth(h.requireManage(h.handleGetHaloRealm)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}", h.requireHaloRealmRead(h.handleGetHaloRealm))
 	mux.HandleFunc("PUT /api/v1/halo/realms/{id}", h.requireAuth(h.requireAdmin(h.handleUpdateHaloRealm)))
 	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}", h.requireAuth(h.requireAdmin(h.handleDeleteHaloRealm)))
 	mux.HandleFunc("POST /api/v1/halo/realms/{id}/keys/rotate", h.requireAuth(h.requireAdmin(h.handleRotateHaloRealmKey)))
-	mux.HandleFunc("GET /api/v1/halo/realms/{id}/jwks", h.requireAuth(h.requireManage(h.handleGetHaloRealmJWKS)))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/dek/rotate", h.requireAuth(h.requireAdmin(h.handleRotateHaloRealmDEK)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}/jwks", h.requireHaloRealmRead(h.handleGetHaloRealmJWKS))
 	mux.HandleFunc("POST /api/v1/halo/realms/{id}/templates/preview", h.requireAuth(h.requireManage(h.handlePreviewHaloTemplates)))
-	mux.HandleFunc("GET /api/v1/halo/realms/{id}/users", h.requireAuth(h.requireManage(h.handleListHaloRealmUsers)))
-	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users", h.requireAuth(h.requireManage(h.handleCreateHaloRealmUser)))
-	mux.HandleFunc("PUT /api/v1/halo/realms/{id}/users/{userId}", h.requireAuth(h.requireManage(h.handleUpdateHaloRealmUser)))
-	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}/users/{userId}", h.requireAuth(h.requireManage(h.handleDeleteHaloRealmUser)))
-	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users/{userId}/revoke", h.requireAuth(h.requireManage(h.handleRevokeHaloRealmUserSessions)))
-	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users/{userId}/reset-mfa", h.requireAuth(h.requireManage(h.handleResetHaloRealmUserMFA)))
-	mux.HandleFunc("GET /api/v1/halo/realms/{id}/tokens", h.requireAuth(h.requireManage(h.handleListHaloRealmTokens)))
-	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}/tokens/{tokenHash}", h.requireAuth(h.requireManage(h.handleDeleteHaloRealmToken)))
-	mux.HandleFunc("GET /api/v1/halo/realms/{id}/oidc-clients", h.requireAuth(h.requireManage(h.handleListHaloOIDCClients)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}/users", h.requireHaloRealmRead(h.handleListHaloRealmUsers))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users", h.requireHaloRealmWrite(h.handleCreateHaloRealmUser))
+	mux.HandleFunc("PUT /api/v1/halo/realms/{id}/users/{userId}", h.requireHaloRealmWrite(h.handleUpdateHaloRealmUser))
+	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}/users/{userId}", h.requireHaloRealmWrite(h.handleDeleteHaloRealmUser))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users/{userId}/revoke", h.requireHaloRealmWrite(h.handleRevokeHaloRealmUserSessions))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/users/{userId}/reset-mfa", h.requireHaloRealmWrite(h.handleResetHaloRealmUserMFA))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}/tokens", h.requireHaloRealmRead(h.handleListHaloRealmTokens))
+	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}/tokens/{tokenHash}", h.requireHaloRealmWrite(h.handleDeleteHaloRealmToken))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}/oidc-clients", h.requireHaloRealmRead(h.handleListHaloOIDCClients))
 	mux.HandleFunc("POST /api/v1/halo/realms/{id}/oidc-clients", h.requireAuth(h.requireAdmin(h.handleCreateHaloOIDCClient)))
-	mux.HandleFunc("GET /api/v1/halo/realms/{id}/oidc-clients/{clientId}", h.requireAuth(h.requireManage(h.handleGetHaloOIDCClient)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}/oidc-clients/{clientId}", h.requireHaloRealmRead(h.handleGetHaloOIDCClient))
 	mux.HandleFunc("PUT /api/v1/halo/realms/{id}/oidc-clients/{clientId}", h.requireAuth(h.requireAdmin(h.handleUpdateHaloOIDCClient)))
 	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}/oidc-clients/{clientId}", h.requireAuth(h.requireAdmin(h.handleDeleteHaloOIDCClient)))
 	mux.HandleFunc("POST /api/v1/halo/realms/{id}/oidc-clients/{clientId}/rotate-secret", h.requireAuth(h.requireAdmin(h.handleRotateHaloOIDCClientSecret)))
 	mux.HandleFunc("POST /api/v1/halo/realms/{id}/oidc-clients/{clientId}/revoke", h.requireAuth(h.requireAdmin(h.handleRevokeHaloOIDCClient)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}/webhooks", h.requireHaloRealmRead(h.handleListHaloWebhooks))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/webhooks", h.requireAuth(h.requireAdmin(h.handleCreateHaloWebhook)))
+	mux.HandleFunc("GET /api/v1/halo/realms/{id}/webhooks/{webhookId}", h.requireHaloRealmRead(h.handleGetHaloWebhook))
+	mux.HandleFunc("PUT /api/v1/halo/realms/{id}/webhooks/{webhookId}", h.requireAuth(h.requireAdmin(h.handleUpdateHaloWebhook)))
+	mux.HandleFunc("DELETE /api/v1/halo/realms/{id}/webhooks/{webhookId}", h.requireAuth(h.requireAdmin(h.handleDeleteHaloWebhook)))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/webhooks/{webhookId}/rotate-secret", h.requireAuth(h.requireAdmin(h.handleRotateHaloWebhookSecret)))
+	mux.HandleFunc("POST /api/v1/halo/realms/{id}/webhooks/{webhookId}/test", h.requireAuth(h.requireAdmin(h.handleTestHaloWebhook)))
 
 	mux.HandleFunc("GET /api/v1/halo/email-providers", h.requireAuth(h.requireAdmin(h.handleListHaloEmailProviders)))
 	mux.HandleFunc("POST /api/v1/halo/email-providers", h.requireAuth(h.requireAdmin(h.handleCreateHaloEmailProvider)))
@@ -614,6 +653,9 @@ func (h *Handler) hydrateKeyScopes(r *http.Request, info AuthInfo) (*http.Reques
 			if len(info.AllowedSites) == 0 {
 				info.AllowedSites = k.AllowedSites
 			}
+			if len(info.AllowedHaloRealms) == 0 {
+				info.AllowedHaloRealms = k.AllowedHaloRealms
+			}
 			r = r.WithContext(SetAuthInfo(r.Context(), info))
 		}
 	}
@@ -670,6 +712,65 @@ func (h *Handler) requireDeployAuth(next http.HandlerFunc) http.HandlerFunc {
 					return
 				}
 			}
+		}
+		next(w, r)
+	}
+}
+
+func (h *Handler) requireHaloRealmListAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		info, ok := GetAuthInfoFromRequest(r)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		r, info = h.hydrateKeyScopes(r, info)
+		if info.Role != pb.UserRole_ADMIN {
+			writeError(w, http.StatusForbidden, "admin role required")
+			return
+		}
+		if !info.CanManage() && !info.HasScope(pb.APIKeyScope_SCOPE_HALO_READ) && !info.HasScope(pb.APIKeyScope_SCOPE_HALO_WRITE) {
+			writeError(w, http.StatusForbidden, "halo_read, halo_write, manage, or admin scope required")
+			return
+		}
+		// Prevent operator session users without API key from listing realms.
+		if info.KeyID == "" && !info.CanManage() {
+			writeError(w, http.StatusForbidden, "manage or admin scope required")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (h *Handler) requireHaloRealmRead(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		info, ok := GetAuthInfoFromRequest(r)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		r, info = h.hydrateKeyScopes(r, info)
+		realmID := r.PathValue("id")
+		if !info.CanReadHaloRealm(realmID) {
+			writeError(w, http.StatusForbidden, "halo realm read access denied")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (h *Handler) requireHaloRealmWrite(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		info, ok := GetAuthInfoFromRequest(r)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		r, info = h.hydrateKeyScopes(r, info)
+		realmID := r.PathValue("id")
+		if !info.CanWriteHaloRealm(realmID) {
+			writeError(w, http.StatusForbidden, "halo realm write access denied")
+			return
 		}
 		next(w, r)
 	}

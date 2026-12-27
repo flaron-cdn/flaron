@@ -1,6 +1,8 @@
 // Local DTO definitions for the Halo AAA Identity & Access console (/halo) and HaloTab.
 // Kept self-contained under routes/halo/ to avoid collisions with shared types.ts edits.
 
+import type { EdgeSovereigntyPolicy } from '$lib/types';
+
 export type HaloFieldRequirement = 'hidden' | 'optional' | 'required';
 export type HaloCustomFieldType = 'text' | 'email' | 'tel' | 'url' | 'select' | 'boolean';
 export type HaloRegistrationMode = 'closed' | 'invite_only' | 'open';
@@ -75,6 +77,18 @@ export interface HaloSigningKeyDTO {
 	primary: boolean;
 }
 
+export interface HaloEffectiveSovereigntyDTO {
+	source: string;
+	source_label?: string;
+	group_id?: string;
+	group_name?: string;
+	restricted: boolean;
+	compliant_count: number;
+	excluded_count: number;
+	compliant_nodes?: string[];
+	excluded_nodes?: string[];
+}
+
 export interface HaloRealmDTO {
 	id: string;
 	display_name: string;
@@ -93,6 +107,11 @@ export interface HaloRealmDTO {
 	auth_policy?: HaloAuthPolicyDTO;
 	theme?: HaloThemeConfigDTO;
 	bound_domains?: string[];
+	sovereignty_group_id?: string;
+	sovereignty?: EdgeSovereigntyPolicy;
+	encrypt_users_at_rest?: boolean;
+	dek_version?: number;
+	effective_sovereignty?: HaloEffectiveSovereigntyDTO;
 	created_at_unix?: number;
 	updated_at_unix?: number;
 }
@@ -113,6 +132,9 @@ export interface HaloRealmRequest {
 	email_provider_id?: string;
 	auth_policy: HaloAuthPolicyDTO;
 	theme?: HaloThemeConfigDTO;
+	sovereignty_group_id?: string;
+	sovereignty?: EdgeSovereigntyPolicy;
+	encrypt_users_at_rest?: boolean;
 }
 
 export interface HaloPasskeySummaryDTO {
@@ -295,6 +317,49 @@ export interface HaloOIDCClientRequest {
 
 export interface HaloOIDCClientSecretResponse extends HaloOIDCClientDTO {
 	client_secret?: string;
+}
+
+export type HaloWebhookEvent =
+	| 'user.created'
+	| 'user.updated'
+	| 'user.disabled'
+	| 'user.deleted'
+	| 'user.roles_changed'
+	| 'user.session_revoked';
+
+export interface HaloWebhookDeliveryDTO {
+	delivery_id: string;
+	event: string;
+	status_code: number;
+	ok: boolean;
+	error?: string;
+	attempts: number;
+	timestamp_unix: number;
+	duration_ms: number;
+}
+
+export interface HaloWebhookDTO {
+	id: string;
+	realm_id: string;
+	name: string;
+	url: string;
+	events: string[];
+	enabled: boolean;
+	has_secret: boolean;
+	created_at_unix?: number;
+	updated_at_unix?: number;
+	recent_deliveries?: HaloWebhookDeliveryDTO[];
+}
+
+export interface HaloWebhookRequest {
+	name: string;
+	url: string;
+	events: string[];
+	enabled: boolean;
+}
+
+export interface HaloWebhookSecretResponse extends HaloWebhookDTO {
+	secret?: string;
 }
 
 export const BUILTIN_PROFILE_FIELDS: Array<{ name: string; label: string }> = [

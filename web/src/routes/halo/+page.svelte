@@ -8,7 +8,7 @@
 	import { toastStore } from '$lib/toast.svelte';
 	import { EmptyState, PageHeader, SectionTabs } from '$lib/components';
 	import type { SectionTabItem } from '$lib/components';
-	import type { DomainConfig } from '$lib/types';
+	import type { DomainConfig, EdgeNode, SovereigntyPolicyGroup } from '$lib/types';
 	import {
 		unwrapList,
 		type HaloDomainConfigDTO,
@@ -18,19 +18,39 @@
 	import RealmsTab from './tabs/RealmsTab.svelte';
 	import UsersTab from './tabs/UsersTab.svelte';
 	import OIDCAppsTab from './tabs/OIDCAppsTab.svelte';
+	import WebhooksTab from './tabs/WebhooksTab.svelte';
 	import EmailProvidersTab from './tabs/EmailProvidersTab.svelte';
 	import TemplatesTab from './tabs/TemplatesTab.svelte';
 	import SigningKeysTab from './tabs/SigningKeysTab.svelte';
 	import AuditTab from './tabs/AuditTab.svelte';
 
-	type HaloTabId = 'realms' | 'users' | 'oidc' | 'email' | 'templates' | 'keys' | 'audit';
+	type HaloTabId =
+		| 'realms'
+		| 'users'
+		| 'oidc'
+		| 'webhooks'
+		| 'email'
+		| 'templates'
+		| 'keys'
+		| 'audit';
 
-	const VALID_TABS: HaloTabId[] = ['realms', 'users', 'oidc', 'email', 'templates', 'keys', 'audit'];
+	const VALID_TABS: HaloTabId[] = [
+		'realms',
+		'users',
+		'oidc',
+		'webhooks',
+		'email',
+		'templates',
+		'keys',
+		'audit'
+	];
 
 	let activeTab = $state<HaloTabId>('realms');
 	let loading = $state(true);
 	let realms = $state<HaloRealmDTO[]>([]);
 	let emailProviders = $state<HaloEmailProviderDTO[]>([]);
+	let sovereigntyGroups = $state<SovereigntyPolicyGroup[]>([]);
+	let edges = $state<EdgeNode[]>([]);
 	let boundDomainsByRealm = $state<Record<string, string[]>>({});
 	let selectedRealmId = $state('');
 
@@ -38,6 +58,7 @@
 	let createRealmSignal = $state(0);
 	let createUserSignal = $state(0);
 	let createOidcAppSignal = $state(0);
+	let createWebhookSignal = $state(0);
 	let createEmailSignal = $state(0);
 	let rotateKeySignal = $state(0);
 
@@ -62,6 +83,7 @@
 		{ id: 'realms', label: 'Realms', badge: realms.length },
 		{ id: 'users', label: 'Users & Invites' },
 		{ id: 'oidc', label: 'OIDC Apps' },
+		{ id: 'webhooks', label: 'Webhooks' },
 		{ id: 'email', label: 'Email Providers', badge: emailProviders.length },
 		{ id: 'templates', label: 'Templates & Branding' },
 		{ id: 'keys', label: 'Signing Keys & JWKS' },
@@ -75,15 +97,19 @@
 		}
 		loading = true;
 		try {
-			const [realmRes, epRes, domRes] = await Promise.all([
+			const [realmRes, epRes, domRes, grpRes, edgeRes] = await Promise.all([
 				api.get<unknown>('/api/v1/halo/realms').catch(() => []),
 				api.get<unknown>('/api/v1/halo/email-providers').catch(() => []),
-				api.get<DomainConfig[]>('/api/v1/domains').catch(() => [] as DomainConfig[])
+				api.get<DomainConfig[]>('/api/v1/domains').catch(() => [] as DomainConfig[]),
+				api.get<unknown>('/api/v1/sovereignty/groups').catch(() => []),
+				api.get<unknown>('/api/v1/edges').catch(() => [])
 			]);
 			const rList = unwrapList<HaloRealmDTO>(realmRes, 'realms');
 			const epList = unwrapList<HaloEmailProviderDTO>(epRes, 'providers');
 			realms = rList;
 			emailProviders = epList;
+			sovereigntyGroups = unwrapList<SovereigntyPolicyGroup>(grpRes, 'groups');
+			edges = unwrapList<EdgeNode>(edgeRes, 'edges');
 
 			const map: Record<string, string[]> = {};
 			for (const r of rList) {
@@ -161,6 +187,16 @@
 						<Plus class="h-4 w-4" />
 						New OIDC App
 					</button>
+				{:else if activeTab === 'webhooks'}
+					<button
+						type="button"
+						class="btn btn-primary rounded-[3px]!"
+						disabled={!selectedRealmId}
+						onclick={() => (createWebhookSignal += 1)}
+					>
+						<Plus class="h-4 w-4" />
+						Add Webhook
+					</button>
 				{:else if activeTab === 'email'}
 					<button
 						type="button"
@@ -208,6 +244,8 @@
 			<RealmsTab
 				{realms}
 				{emailProviders}
+				{sovereigntyGroups}
+				{edges}
 				{boundDomainsByRealm}
 				{loading}
 				createSignal={createRealmSignal}
@@ -226,6 +264,13 @@
 				{selectedRealmId}
 				{boundDomainsByRealm}
 				createSignal={createOidcAppSignal}
+				onSelectRealm={(id) => (selectedRealmId = id)}
+			/>
+		{:else if activeTab === 'webhooks'}
+			<WebhooksTab
+				{realms}
+				{selectedRealmId}
+				createSignal={createWebhookSignal}
 				onSelectRealm={(id) => (selectedRealmId = id)}
 			/>
 		{:else if activeTab === 'email'}

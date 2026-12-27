@@ -81,6 +81,8 @@ enum EntryType {
   SHIELD_PROFILE_DELETE = 69;
   HALO_OIDC_CLIENT_UPSERT = 70;
   HALO_OIDC_CLIENT_DELETE = 71;
+  HALO_WEBHOOK_UPSERT = 72;
+  HALO_WEBHOOK_DELETE = 73;
 }
 
 message RaftLogEntry {
@@ -354,6 +356,10 @@ message HaloRealm {
   HaloThemeConfig theme = 17;
   int64 created_at_unix = 18;
   int64 updated_at_unix = 19;
+  string sovereignty_group_id = 20;
+  EdgeSovereigntyPolicy sovereignty = 21;
+  bool encrypt_users_at_rest = 22;
+  uint32 dek_version = 23;
 }
 
 message HaloAddress {
@@ -414,6 +420,8 @@ message HaloUserRecord {
   int64 created_at_unix = 24;
   int64 updated_at_unix = 25;
   int64 last_login_at_unix = 26;
+  bytes encrypted_payload = 27;
+  uint32 dek_version = 28;
 }
 
 message HaloTokenRecord {
@@ -426,6 +434,20 @@ message HaloTokenRecord {
   repeated string groups = 7;
   int64 expires_at_unix = 8;
   int64 created_at_unix = 9;
+  bytes encrypted_payload = 10;
+  uint32 dek_version = 11;
+}
+
+message HaloWebhook {
+  string id = 1;
+  string realm_id = 2;
+  string name = 3;
+  string url = 4;
+  bytes secret_encrypted = 5;
+  repeated string events = 6;
+  bool enabled = 7;
+  int64 created_at_unix = 8;
+  int64 updated_at_unix = 9;
 }
 
 message HaloOIDCClient {
@@ -1081,6 +1103,8 @@ enum APIKeyScope {
   SCOPE_ADMIN = 3;
   SCOPE_DEPLOY_SITES = 4;
   SCOPE_MANAGE = 5;
+  SCOPE_HALO_READ = 6;
+  SCOPE_HALO_WRITE = 7;
 }
 
 message APIKey {
@@ -1094,6 +1118,7 @@ message APIKey {
   repeated string allowed_sites = 8;
   repeated string fetch_allowed_hosts = 9;
   int64 fetch_max_response_bytes = 10;
+  repeated string allowed_halo_realms = 11;
 }
 
 // --- Global Settings ---
@@ -1558,4 +1583,5 @@ message Snapshot {
   map<string, OriginTunnelToken> origin_tunnel_tokens = 39;
   map<string, ShieldProfile> shield_profiles = 40;
   map<string, HaloOIDCClient> halo_oidc_clients = 41;
+  map<string, HaloWebhook> halo_webhooks = 42;
 }

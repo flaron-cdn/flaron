@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -11,11 +12,13 @@ import (
 	"net/http"
 	"net/mail"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/halo"
 	haloemail "github.com/flaron-cdn/flaron/internal/halo/email"
@@ -594,44 +597,64 @@ type HaloThemeUpdateDTO struct {
 	TermsURL       string                        `json:"terms_url,omitempty"`
 }
 
+type HaloEffectiveSovereigntyDTO struct {
+	Source         string   `json:"source"`
+	SourceLabel    string   `json:"source_label,omitempty"`
+	GroupID        string   `json:"group_id,omitempty"`
+	GroupName      string   `json:"group_name,omitempty"`
+	Restricted     bool     `json:"restricted"`
+	CompliantCount int      `json:"compliant_count"`
+	ExcludedCount  int      `json:"excluded_count"`
+	CompliantNodes []string `json:"compliant_nodes,omitempty"`
+	ExcludedNodes  []string `json:"excluded_nodes,omitempty"`
+}
+
 type HaloRealmDTO struct {
-	ID              string              `json:"id"`
-	DisplayName     string              `json:"display_name,omitempty"`
-	RPID            string              `json:"rp_id,omitempty"`
-	RPName          string              `json:"rp_name,omitempty"`
-	CookieDomain    string              `json:"cookie_domain,omitempty"`
-	CookieName      string              `json:"cookie_name,omitempty"`
-	SessionTTLDays  int32               `json:"session_ttl_days,omitempty"`
-	JWTAlgorithm    string              `json:"jwt_algorithm,omitempty"`
-	JWTTTLSeconds   int32               `json:"jwt_ttl_seconds,omitempty"`
-	JWTHeaderName   string              `json:"jwt_header_name,omitempty"`
-	JWTIssuer       string              `json:"jwt_issuer,omitempty"`
-	JWTAudience     string              `json:"jwt_audience,omitempty"`
-	SigningKeys     []HaloSigningKeyDTO `json:"signing_keys,omitempty"`
-	EmailProviderID string              `json:"email_provider_id,omitempty"`
-	AuthPolicy      *HaloAuthPolicyDTO  `json:"auth_policy,omitempty"`
-	Theme           *HaloThemeDTO       `json:"theme,omitempty"`
-	BoundDomains    []string            `json:"bound_domains"`
-	CreatedAtUnix   int64               `json:"created_at_unix,omitempty"`
-	UpdatedAtUnix   int64               `json:"updated_at_unix,omitempty"`
+	ID                   string                       `json:"id"`
+	DisplayName          string                       `json:"display_name,omitempty"`
+	RPID                 string                       `json:"rp_id,omitempty"`
+	RPName               string                       `json:"rp_name,omitempty"`
+	CookieDomain         string                       `json:"cookie_domain,omitempty"`
+	CookieName           string                       `json:"cookie_name,omitempty"`
+	SessionTTLDays       int32                        `json:"session_ttl_days,omitempty"`
+	JWTAlgorithm         string                       `json:"jwt_algorithm,omitempty"`
+	JWTTTLSeconds        int32                        `json:"jwt_ttl_seconds,omitempty"`
+	JWTHeaderName        string                       `json:"jwt_header_name,omitempty"`
+	JWTIssuer            string                       `json:"jwt_issuer,omitempty"`
+	JWTAudience          string                       `json:"jwt_audience,omitempty"`
+	SigningKeys          []HaloSigningKeyDTO          `json:"signing_keys,omitempty"`
+	EmailProviderID      string                       `json:"email_provider_id,omitempty"`
+	AuthPolicy           *HaloAuthPolicyDTO           `json:"auth_policy,omitempty"`
+	Theme                *HaloThemeDTO                `json:"theme,omitempty"`
+	BoundDomains         []string                     `json:"bound_domains"`
+	SovereigntyGroupID   string                       `json:"sovereignty_group_id,omitempty"`
+	Sovereignty          *EdgeSovereigntyPolicyDTO    `json:"sovereignty,omitempty"`
+	EncryptUsersAtRest   bool                         `json:"encrypt_users_at_rest,omitempty"`
+	DEKVersion           uint32                       `json:"dek_version,omitempty"`
+	EffectiveSovereignty *HaloEffectiveSovereigntyDTO `json:"effective_sovereignty,omitempty"`
+	CreatedAtUnix        int64                        `json:"created_at_unix,omitempty"`
+	UpdatedAtUnix        int64                        `json:"updated_at_unix,omitempty"`
 }
 
 type HaloRealmRequest struct {
-	ID              string              `json:"id,omitempty"`
-	DisplayName     string              `json:"display_name,omitempty"`
-	RPID            string              `json:"rp_id,omitempty"`
-	RPName          string              `json:"rp_name,omitempty"`
-	CookieDomain    string              `json:"cookie_domain,omitempty"`
-	CookieName      string              `json:"cookie_name,omitempty"`
-	SessionTTLDays  int32               `json:"session_ttl_days,omitempty"`
-	JWTAlgorithm    string              `json:"jwt_algorithm,omitempty"`
-	JWTTTLSeconds   int32               `json:"jwt_ttl_seconds,omitempty"`
-	JWTHeaderName   string              `json:"jwt_header_name,omitempty"`
-	JWTIssuer       string              `json:"jwt_issuer,omitempty"`
-	JWTAudience     string              `json:"jwt_audience,omitempty"`
-	EmailProviderID string              `json:"email_provider_id,omitempty"`
-	AuthPolicy      *HaloAuthPolicyDTO  `json:"auth_policy,omitempty"`
-	Theme           *HaloThemeUpdateDTO `json:"theme,omitempty"`
+	ID                 string                    `json:"id,omitempty"`
+	DisplayName        string                    `json:"display_name,omitempty"`
+	RPID               string                    `json:"rp_id,omitempty"`
+	RPName             string                    `json:"rp_name,omitempty"`
+	CookieDomain       string                    `json:"cookie_domain,omitempty"`
+	CookieName         string                    `json:"cookie_name,omitempty"`
+	SessionTTLDays     int32                     `json:"session_ttl_days,omitempty"`
+	JWTAlgorithm       string                    `json:"jwt_algorithm,omitempty"`
+	JWTTTLSeconds      int32                     `json:"jwt_ttl_seconds,omitempty"`
+	JWTHeaderName      string                    `json:"jwt_header_name,omitempty"`
+	JWTIssuer          string                    `json:"jwt_issuer,omitempty"`
+	JWTAudience        string                    `json:"jwt_audience,omitempty"`
+	EmailProviderID    string                    `json:"email_provider_id,omitempty"`
+	AuthPolicy         *HaloAuthPolicyDTO        `json:"auth_policy,omitempty"`
+	Theme              *HaloThemeUpdateDTO       `json:"theme,omitempty"`
+	SovereigntyGroupID *string                   `json:"sovereignty_group_id,omitempty"`
+	Sovereignty        *EdgeSovereigntyPolicyDTO `json:"sovereignty,omitempty"`
+	EncryptUsersAtRest *bool                     `json:"encrypt_users_at_rest,omitempty"`
 }
 
 type HaloKeyRotateRequest struct {
@@ -806,24 +829,56 @@ func (h *Handler) boundDomainsForRealm(realmID string) []string {
 	return out
 }
 
+func (h *Handler) haloEffectiveSovereigntyDTO(r *pb.HaloRealm) *HaloEffectiveSovereigntyDTO {
+	if h.store == nil || r == nil {
+		return nil
+	}
+	eff := h.store.ResolveHaloRealmSovereignty(r)
+	eval := h.store.EvaluateFleet(eff.Policy, nil)
+	compliantIDs := make([]string, 0, len(eval.Compliant))
+	for _, n := range eval.Compliant {
+		compliantIDs = append(compliantIDs, n.ID)
+	}
+	excludedIDs := make([]string, 0, len(eval.Excluded))
+	for _, n := range eval.Excluded {
+		excludedIDs = append(excludedIDs, n.ID)
+	}
+	return &HaloEffectiveSovereigntyDTO{
+		Source:         eff.Source,
+		SourceLabel:    eff.SourceLabel,
+		GroupID:        eff.GroupID,
+		GroupName:      eff.GroupName,
+		Restricted:     eff.IsRestricted(),
+		CompliantCount: eval.CompliantCount,
+		ExcludedCount:  eval.ExcludedCount,
+		CompliantNodes: compliantIDs,
+		ExcludedNodes:  excludedIDs,
+	}
+}
+
 func (h *Handler) haloRealmToDTO(r *pb.HaloRealm) HaloRealmDTO {
 	dto := HaloRealmDTO{
-		ID:              r.Id,
-		DisplayName:     r.DisplayName,
-		RPID:            r.RpId,
-		RPName:          r.RpName,
-		CookieDomain:    r.CookieDomain,
-		CookieName:      r.CookieName,
-		SessionTTLDays:  r.SessionTtlDays,
-		JWTAlgorithm:    r.JwtAlgorithm,
-		JWTTTLSeconds:   r.JwtTtlSeconds,
-		JWTHeaderName:   r.JwtHeaderName,
-		JWTIssuer:       r.JwtIssuer,
-		JWTAudience:     r.JwtAudience,
-		EmailProviderID: r.EmailProviderId,
-		BoundDomains:    h.boundDomainsForRealm(r.Id),
-		CreatedAtUnix:   r.CreatedAtUnix,
-		UpdatedAtUnix:   r.UpdatedAtUnix,
+		ID:                   r.Id,
+		DisplayName:          r.DisplayName,
+		RPID:                 r.RpId,
+		RPName:               r.RpName,
+		CookieDomain:         r.CookieDomain,
+		CookieName:           r.CookieName,
+		SessionTTLDays:       r.SessionTtlDays,
+		JWTAlgorithm:         r.JwtAlgorithm,
+		JWTTTLSeconds:        r.JwtTtlSeconds,
+		JWTHeaderName:        r.JwtHeaderName,
+		JWTIssuer:            r.JwtIssuer,
+		JWTAudience:          r.JwtAudience,
+		EmailProviderID:      r.EmailProviderId,
+		BoundDomains:         h.boundDomainsForRealm(r.Id),
+		SovereigntyGroupID:   r.SovereigntyGroupId,
+		Sovereignty:          sovereigntyPolicyToDTO(r.Sovereignty),
+		EncryptUsersAtRest:   r.EncryptUsersAtRest,
+		DEKVersion:           r.DekVersion,
+		EffectiveSovereignty: h.haloEffectiveSovereigntyDTO(r),
+		CreatedAtUnix:        r.CreatedAtUnix,
+		UpdatedAtUnix:        r.UpdatedAtUnix,
 	}
 	for _, k := range r.SigningKeys {
 		if k == nil {
@@ -1060,11 +1115,342 @@ func buildHaloThemeProto(in *HaloThemeUpdateDTO, existingAssets map[string]*pb.S
 	return theme, nil
 }
 
-func (h *Handler) handleListHaloRealms(w http.ResponseWriter, _ *http.Request) {
+func (h *Handler) checkHaloRealmCompliant(w http.ResponseWriter, realm *pb.HaloRealm) bool {
+	if realm == nil || !realm.EncryptUsersAtRest || h.nodeID == "" {
+		return true
+	}
+	compliant, _ := h.store.IsNodeIDCompliantForHaloRealm(realm, h.nodeID)
+	if !compliant {
+		writeError(w, http.StatusUnavailableForLegalReasons, "node excluded by realm sovereignty policy; manage this realm via a compliant edge node")
+		return false
+	}
+	return true
+}
+
+func (h *Handler) validateHaloRealmSovereignty(realm *pb.HaloRealm) error {
+	if gid := strings.TrimSpace(realm.SovereigntyGroupId); gid != "" {
+		if _, ok := h.store.GetSovereigntyGroup(gid); !ok {
+			return fmt.Errorf("unknown sovereignty_group_id %q", gid)
+		}
+	}
+	if realm.Sovereignty != nil {
+		if err := config.ValidateSovereigntyPolicy(realm.Sovereignty); err != nil {
+			return err
+		}
+	}
+	if realm.EncryptUsersAtRest {
+		eff := h.store.ResolveHaloRealmSovereignty(realm)
+		eval := h.store.EvaluateFleet(eff.Policy, nil)
+		if eval.TotalNodes > 0 && eval.CompliantCount == 0 {
+			return errors.New("sovereignty policy leaves zero compliant edge nodes for encryption")
+		}
+	}
+	return nil
+}
+
+func (h *Handler) listDecryptedHaloUsers(realm *pb.HaloRealm) []*pb.HaloUserRecord {
+	if !realm.EncryptUsersAtRest {
+		return h.store.ListHaloUserRecords(realm.Id)
+	}
+	if h.haloStore != nil {
+		if users := h.haloStore.ListUsersByRealm(realm.Id); len(users) > 0 {
+			return users
+		}
+	}
+	raw := h.store.ListHaloUserRecords(realm.Id)
+	if h.haloDEKMgr == nil {
+		return nil
+	}
+	out := make([]*pb.HaloUserRecord, 0, len(raw))
+	for _, u := range raw {
+		plain, err := halo.OpenUserRecord(u, h.haloDEKMgr.GetDEK)
+		if err != nil {
+			continue
+		}
+		out = append(out, plain)
+	}
+	return out
+}
+
+func (h *Handler) getDecryptedHaloUser(realm *pb.HaloRealm, userID string) (*pb.HaloUserRecord, bool) {
+	if !realm.EncryptUsersAtRest {
+		return h.store.GetHaloUserRecord(realm.Id, userID)
+	}
+	if h.haloStore != nil {
+		if u, ok := h.haloStore.GetUserByID(realm.Id, userID); ok {
+			return u, true
+		}
+	}
+	raw, ok := h.store.GetHaloUserRecord(realm.Id, userID)
+	if !ok || h.haloDEKMgr == nil {
+		return nil, false
+	}
+	plain, err := halo.OpenUserRecord(raw, h.haloDEKMgr.GetDEK)
+	if err != nil {
+		return nil, false
+	}
+	return plain, true
+}
+
+func (h *Handler) findDecryptedHaloUserByUsername(realm *pb.HaloRealm, username string) (*pb.HaloUserRecord, bool) {
+	if !realm.EncryptUsersAtRest {
+		return h.store.GetHaloUserRecordByUsername(realm.Id, username)
+	}
+	if h.haloStore != nil {
+		if u, ok := h.haloStore.GetUserByUsername(realm.Id, username); ok {
+			return u, true
+		}
+	}
+	for _, u := range h.listDecryptedHaloUsers(realm) {
+		if strings.EqualFold(u.Username, username) {
+			return u, true
+		}
+	}
+	return nil, false
+}
+
+func (h *Handler) findDecryptedHaloUserByEmail(realm *pb.HaloRealm, emailAddr string) (*pb.HaloUserRecord, bool) {
+	if !realm.EncryptUsersAtRest {
+		return h.store.GetHaloUserRecordByEmail(realm.Id, emailAddr)
+	}
+	if h.haloStore != nil {
+		if u, ok := h.haloStore.GetUserByEmail(realm.Id, emailAddr); ok {
+			return u, true
+		}
+	}
+	for _, u := range h.listDecryptedHaloUsers(realm) {
+		if strings.EqualFold(u.Email, emailAddr) {
+			return u, true
+		}
+	}
+	return nil, false
+}
+
+func (h *Handler) listDecryptedHaloTokens(realm *pb.HaloRealm) []*pb.HaloTokenRecord {
+	if !realm.EncryptUsersAtRest {
+		return h.store.ListHaloTokens(realm.Id)
+	}
+	if h.haloStore != nil {
+		if tokens := h.haloStore.ListTokensByRealm(realm.Id); len(tokens) > 0 {
+			return tokens
+		}
+	}
+	raw := h.store.ListHaloTokens(realm.Id)
+	if h.haloDEKMgr == nil {
+		return nil
+	}
+	out := make([]*pb.HaloTokenRecord, 0, len(raw))
+	for _, tok := range raw {
+		plain, err := halo.OpenTokenRecord(tok, h.haloDEKMgr.GetDEK)
+		if err != nil {
+			continue
+		}
+		out = append(out, plain)
+	}
+	return out
+}
+
+func (h *Handler) getDecryptedHaloToken(realm *pb.HaloRealm, tokHash string) (*pb.HaloTokenRecord, bool) {
+	if !realm.EncryptUsersAtRest {
+		return h.store.GetHaloToken(realm.Id, tokHash)
+	}
+	if h.haloStore != nil {
+		if tok, ok := h.haloStore.GetToken(realm.Id, tokHash); ok {
+			return tok, true
+		}
+	}
+	raw, ok := h.store.GetHaloToken(realm.Id, tokHash)
+	if !ok || h.haloDEKMgr == nil {
+		return nil, false
+	}
+	plain, err := halo.OpenTokenRecord(raw, h.haloDEKMgr.GetDEK)
+	if err != nil {
+		return nil, false
+	}
+	return plain, true
+}
+
+func (h *Handler) ensureHaloWriteTarget(w http.ResponseWriter, r *http.Request, realm *pb.HaloRealm) bool {
+	if realm.EncryptUsersAtRest && !h.proposer.IsLeader() && h.haloMutator != nil {
+		return true
+	}
+	return h.requireLeader(w, r)
+}
+
+func (h *Handler) writeHaloUserRecord(ctx context.Context, realm *pb.HaloRealm, user *pb.HaloUserRecord) error {
+	toWrite := user
+	if realm.EncryptUsersAtRest {
+		if h.haloDEKMgr == nil {
+			return halo.ErrDEKUnavailable
+		}
+		dek, ok := h.haloDEKMgr.GetDEK(realm.Id, realm.DekVersion)
+		if !ok {
+			return halo.ErrDEKUnavailable
+		}
+		var err error
+		toWrite, err = halo.SealUserRecord(user, dek, realm.DekVersion)
+		if err != nil {
+			return err
+		}
+	}
+	if realm.EncryptUsersAtRest && !h.proposer.IsLeader() && h.haloMutator != nil {
+		return h.haloMutator.UpsertUser(ctx, toWrite)
+	}
+	return h.propose(pb.EntryType_HALO_USER_UPSERT, toWrite)
+}
+
+func (h *Handler) deleteHaloUserRecord(ctx context.Context, realm *pb.HaloRealm, userID string) error {
+	if realm.EncryptUsersAtRest && !h.proposer.IsLeader() && h.haloMutator != nil {
+		return h.haloMutator.DeleteUser(ctx, realm.Id, userID)
+	}
+	return h.propose(pb.EntryType_HALO_USER_DELETE, &pb.HaloUserRecord{RealmId: realm.Id, Id: userID})
+}
+
+func (h *Handler) writeHaloTokenRecord(ctx context.Context, realm *pb.HaloRealm, tok *pb.HaloTokenRecord) error {
+	toWrite := tok
+	if realm.EncryptUsersAtRest {
+		if h.haloDEKMgr == nil {
+			return halo.ErrDEKUnavailable
+		}
+		dek, ok := h.haloDEKMgr.GetDEK(realm.Id, realm.DekVersion)
+		if !ok {
+			return halo.ErrDEKUnavailable
+		}
+		var err error
+		toWrite, err = halo.SealTokenRecord(tok, dek, realm.DekVersion)
+		if err != nil {
+			return err
+		}
+	}
+	if realm.EncryptUsersAtRest && !h.proposer.IsLeader() && h.haloMutator != nil {
+		return h.haloMutator.UpsertToken(ctx, toWrite)
+	}
+	return h.propose(pb.EntryType_HALO_TOKEN_UPSERT, toWrite)
+}
+
+func (h *Handler) deleteHaloTokenRecord(ctx context.Context, realm *pb.HaloRealm, tokHash string) error {
+	if realm.EncryptUsersAtRest && !h.proposer.IsLeader() && h.haloMutator != nil {
+		return h.haloMutator.DeleteToken(ctx, realm.Id, tokHash)
+	}
+	return h.propose(pb.EntryType_HALO_TOKEN_DELETE, &pb.HaloTokenRecord{RealmId: realm.Id, TokenHash: tokHash})
+}
+
+func (h *Handler) ensureHaloWebhookWriteTarget(w http.ResponseWriter, r *http.Request, realm *pb.HaloRealm) bool {
+	if realm.EncryptUsersAtRest && !h.proposer.IsLeader() && h.haloMutator != nil {
+		return true
+	}
+	return h.requireLeader(w, r)
+}
+
+func (h *Handler) writeHaloWebhookRecord(ctx context.Context, realm *pb.HaloRealm, wh *pb.HaloWebhook) error {
+	if realm.EncryptUsersAtRest && !h.proposer.IsLeader() && h.haloMutator != nil {
+		return h.haloMutator.UpsertWebhook(ctx, wh)
+	}
+	return h.propose(pb.EntryType_HALO_WEBHOOK_UPSERT, wh)
+}
+
+func (h *Handler) haloRealmHasRecords(realmID string) bool {
+	return len(h.store.ListHaloUserRecords(realmID)) > 0 ||
+		len(h.store.ListHaloTokens(realmID)) > 0 ||
+		len(h.store.ListHaloWebhooks(realmID)) > 0
+}
+
+func (h *Handler) reencryptHaloRealmRecords(ctx context.Context, oldRealm, newRealm *pb.HaloRealm) error {
+	if !newRealm.EncryptUsersAtRest {
+		return nil
+	}
+	users := h.store.ListHaloUserRecords(newRealm.Id)
+	tokens := h.store.ListHaloTokens(newRealm.Id)
+	webhooks := h.store.ListHaloWebhooks(newRealm.Id)
+	if len(users) == 0 && len(tokens) == 0 && len(webhooks) == 0 {
+		return nil
+	}
+	if h.haloDEKMgr == nil {
+		return halo.ErrDEKUnavailable
+	}
+	if _, ok := h.haloDEKMgr.GetDEK(newRealm.Id, newRealm.DekVersion); !ok {
+		return halo.ErrDEKUnavailable
+	}
+	for _, u := range users {
+		plain, err := halo.OpenUserRecord(u, h.haloDEKMgr.GetDEK)
+		if err != nil {
+			return fmt.Errorf("open user %s: %w", u.Id, err)
+		}
+		if err := h.writeHaloUserRecord(ctx, newRealm, plain); err != nil {
+			return fmt.Errorf("re-encrypt user %s: %w", u.Id, err)
+		}
+	}
+	for _, tok := range tokens {
+		plain, err := halo.OpenTokenRecord(tok, h.haloDEKMgr.GetDEK)
+		if err != nil {
+			return fmt.Errorf("open token %s: %w", tok.TokenHash, err)
+		}
+		if err := h.writeHaloTokenRecord(ctx, newRealm, plain); err != nil {
+			return fmt.Errorf("re-encrypt token %s: %w", tok.TokenHash, err)
+		}
+	}
+	for _, wh := range webhooks {
+		if len(wh.SecretEncrypted) == 0 {
+			continue
+		}
+		plainSecret, err := halo.DecryptWebhookSecret(wh.SecretEncrypted, oldRealm, h.haloDEKMgr, h.haloClusterSecret)
+		if err != nil {
+			return fmt.Errorf("decrypt webhook %s secret: %w", wh.Id, err)
+		}
+		reenc, err := halo.EncryptWebhookSecret(plainSecret, newRealm, h.haloDEKMgr, h.haloClusterSecret)
+		if err != nil {
+			return fmt.Errorf("re-encrypt webhook %s secret: %w", wh.Id, err)
+		}
+		updatedWH := proto.Clone(wh).(*pb.HaloWebhook)
+		updatedWH.SecretEncrypted = reenc
+		updatedWH.UpdatedAtUnix = time.Now().Unix()
+		if err := h.writeHaloWebhookRecord(ctx, newRealm, updatedWH); err != nil {
+			return fmt.Errorf("upsert re-encrypted webhook %s: %w", wh.Id, err)
+		}
+	}
+	return nil
+}
+
+func (h *Handler) emitHaloUserWebhook(realmID, event string, user *pb.HaloUserRecord, extra map[string]any) {
+	if h.haloWebhooks == nil || user == nil {
+		return
+	}
+	data := map[string]any{
+		"user_id":       user.Id,
+		"username":      user.Username,
+		"email":         user.Email,
+		"display_name":  user.DisplayName,
+		"disabled":      user.Disabled,
+		"roles":         nonNilStrings(user.Roles),
+		"groups":        nonNilStrings(user.Groups),
+		"session_epoch": user.SessionEpoch,
+	}
+	for k, v := range extra {
+		data[k] = v
+	}
+	h.haloWebhooks.Emit(realmID, event, data)
+}
+
+func stringSlicesEqualUnordered(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ca := slices.Clone(a)
+	cb := slices.Clone(b)
+	sort.Strings(ca)
+	sort.Strings(cb)
+	return slices.Equal(ca, cb)
+}
+
+func (h *Handler) handleListHaloRealms(w http.ResponseWriter, r *http.Request) {
+	info, _ := GetAuthInfoFromRequest(r)
 	realms := h.store.ListHaloRealms()
 	out := make([]HaloRealmDTO, 0, len(realms))
-	for _, r := range realms {
-		out = append(out, h.haloRealmToDTO(r))
+	for _, realm := range realms {
+		if !info.IsAdmin() && !info.CanManage() && !info.CanReadHaloRealm(realm.Id) {
+			continue
+		}
+		out = append(out, h.haloRealmToDTO(realm))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -1149,35 +1535,67 @@ func (h *Handler) handleCreateHaloRealm(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	sovPolicy, err := sovereigntyPolicyFromDTO(req.Sovereignty)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var sovGroupID string
+	if req.SovereigntyGroupID != nil {
+		sovGroupID = strings.TrimSpace(*req.SovereigntyGroupID)
+	}
+	encryptAtRest := false
+	if req.EncryptUsersAtRest != nil {
+		encryptAtRest = *req.EncryptUsersAtRest
+	}
+	var dekVersion uint32
+	if encryptAtRest {
+		dekVersion = 1
+	}
+
 	now := time.Now().Unix()
 	realm := &pb.HaloRealm{
-		Id:               id,
-		DisplayName:      strings.TrimSpace(req.DisplayName),
-		RpId:             strings.TrimSpace(req.RPID),
-		RpName:           strings.TrimSpace(req.RPName),
-		CookieDomain:     strings.TrimSpace(req.CookieDomain),
-		CookieName:       strings.TrimSpace(req.CookieName),
-		CookieSigningKey: cookieKey,
-		SessionTtlDays:   req.SessionTTLDays,
-		JwtAlgorithm:     alg,
-		JwtTtlSeconds:    req.JWTTTLSeconds,
-		JwtHeaderName:    jwtHeaderName,
-		JwtIssuer:        strings.TrimSpace(req.JWTIssuer),
-		JwtAudience:      strings.TrimSpace(req.JWTAudience),
-		SigningKeys:      []*pb.HaloSigningKey{signingKey},
-		EmailProviderId:  provID,
-		AuthPolicy:       authPolicy,
-		Theme:            theme,
-		CreatedAtUnix:    now,
-		UpdatedAtUnix:    now,
+		Id:                 id,
+		DisplayName:        strings.TrimSpace(req.DisplayName),
+		RpId:               strings.TrimSpace(req.RPID),
+		RpName:             strings.TrimSpace(req.RPName),
+		CookieDomain:       strings.TrimSpace(req.CookieDomain),
+		CookieName:         strings.TrimSpace(req.CookieName),
+		CookieSigningKey:   cookieKey,
+		SessionTtlDays:     req.SessionTTLDays,
+		JwtAlgorithm:       alg,
+		JwtTtlSeconds:      req.JWTTTLSeconds,
+		JwtHeaderName:      jwtHeaderName,
+		JwtIssuer:          strings.TrimSpace(req.JWTIssuer),
+		JwtAudience:        strings.TrimSpace(req.JWTAudience),
+		SigningKeys:        []*pb.HaloSigningKey{signingKey},
+		EmailProviderId:    provID,
+		AuthPolicy:         authPolicy,
+		Theme:              theme,
+		SovereigntyGroupId: sovGroupID,
+		Sovereignty:        sovPolicy,
+		EncryptUsersAtRest: encryptAtRest,
+		DekVersion:         dekVersion,
+		CreatedAtUnix:      now,
+		UpdatedAtUnix:      now,
 	}
 	if realm.DisplayName == "" {
 		realm.DisplayName = id
 	}
-
+	if err := h.validateHaloRealmSovereignty(realm); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err := h.propose(pb.EntryType_HALO_REALM_UPSERT, realm); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if realm.EncryptUsersAtRest && h.haloDEKMgr != nil {
+		if err := h.haloDEKMgr.GenerateAndDistribute(r.Context(), realm, realm.DekVersion); err != nil {
+			_ = h.propose(pb.EntryType_HALO_REALM_DELETE, &pb.HaloRealm{Id: id})
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	writeJSON(w, http.StatusCreated, h.haloRealmToDTO(realm))
 }
@@ -1262,11 +1680,64 @@ func (h *Handler) handleUpdateHaloRealm(w http.ResponseWriter, r *http.Request) 
 	if req.Theme != nil {
 		updated.Theme = theme
 	}
+	if req.SovereigntyGroupID != nil {
+		updated.SovereigntyGroupId = strings.TrimSpace(*req.SovereigntyGroupID)
+	}
+	if req.Sovereignty != nil {
+		sovPolicy, err := sovereigntyPolicyFromDTO(req.Sovereignty)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		updated.Sovereignty = sovPolicy
+	}
+	if req.EncryptUsersAtRest != nil {
+		if existing.EncryptUsersAtRest && !*req.EncryptUsersAtRest {
+			writeError(w, http.StatusBadRequest, "cannot disable encrypt_users_at_rest once enabled")
+			return
+		}
+		updated.EncryptUsersAtRest = *req.EncryptUsersAtRest
+	}
+	if err := h.validateHaloRealmSovereignty(updated); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sovChanged := updated.SovereigntyGroupId != existing.SovereigntyGroupId || !sovereigntyPoliciesEqual(updated.Sovereignty, existing.Sovereignty)
+	enablingEnc := !existing.EncryptUsersAtRest && updated.EncryptUsersAtRest
+	if enablingEnc && h.haloRealmHasRecords(updated.Id) {
+		if !h.checkHaloRealmCompliant(w, updated) {
+			return
+		}
+	}
+	if enablingEnc && updated.DekVersion == 0 {
+		updated.DekVersion = 1
+	}
 	updated.UpdatedAtUnix = time.Now().Unix()
 
 	if err := h.propose(pb.EntryType_HALO_REALM_UPSERT, updated); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if enablingEnc && h.haloDEKMgr != nil {
+		if err := h.haloDEKMgr.GenerateAndDistribute(r.Context(), updated, updated.DekVersion); err != nil {
+			_ = h.propose(pb.EntryType_HALO_REALM_UPSERT, existing)
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if err := h.reencryptHaloRealmRecords(r.Context(), existing, updated); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else if updated.EncryptUsersAtRest && sovChanged && h.haloDEKMgr != nil {
+		if err := h.haloDEKMgr.DistributeToCompliantPeers(r.Context(), updated); err != nil {
+			h.logger.Warn("halo dek distribution after sovereignty change failed", "realm", updated.Id, "error", err)
+		}
+		h.haloDEKMgr.PurgeFromExcludedPeers(r.Context(), updated)
+		if h.nodeID != "" {
+			if compliant, _ := h.store.IsNodeIDCompliantForHaloRealm(updated, h.nodeID); !compliant {
+				h.haloDEKMgr.PurgeRealm(updated.Id)
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, h.haloRealmToDTO(updated))
 }
@@ -1288,7 +1759,60 @@ func (h *Handler) handleDeleteHaloRealm(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if h.haloDEKMgr != nil {
+		h.haloDEKMgr.DeleteRealmEverywhere(r.Context(), id)
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "id": id})
+}
+
+func (h *Handler) handleRotateHaloRealmDEK(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	realm, ok := h.store.GetHaloRealm(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+	if !realm.EncryptUsersAtRest {
+		writeError(w, http.StatusBadRequest, "encrypt_users_at_rest is not enabled for this realm")
+		return
+	}
+	if !h.checkHaloRealmCompliant(w, realm) {
+		return
+	}
+	useMutator := !h.proposer.IsLeader() && h.haloMutator != nil
+	if !useMutator && !h.requireLeader(w, r) {
+		return
+	}
+	nextVer := realm.DekVersion + 1
+	if nextVer < 1 {
+		nextVer = 1
+	}
+	updated := proto.Clone(realm).(*pb.HaloRealm)
+	updated.DekVersion = nextVer
+	updated.UpdatedAtUnix = time.Now().Unix()
+
+	if h.haloDEKMgr != nil {
+		if err := h.haloDEKMgr.GenerateAndDistribute(r.Context(), updated, nextVer); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+	}
+	if useMutator {
+		if err := h.haloMutator.ApplyRealm(r.Context(), updated); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else {
+		if err := h.propose(pb.EntryType_HALO_REALM_UPSERT, updated); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if err := h.reencryptHaloRealmRecords(r.Context(), realm, updated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, h.haloRealmToDTO(updated))
 }
 
 func (h *Handler) handleRotateHaloRealmKey(w http.ResponseWriter, r *http.Request) {
@@ -1502,11 +2026,15 @@ func haloUserRecordToDTO(u *pb.HaloUserRecord) HaloUserRecordDTO {
 
 func (h *Handler) handleListHaloRealmUsers(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, ok := h.store.GetHaloRealm(id); !ok {
+	realm, ok := h.store.GetHaloRealm(id)
+	if !ok {
 		writeError(w, http.StatusNotFound, "halo realm not found")
 		return
 	}
-	users := h.store.ListHaloUserRecords(id)
+	if !h.checkHaloRealmCompliant(w, realm) {
+		return
+	}
+	users := h.listDecryptedHaloUsers(realm)
 	out := make([]HaloUserRecordDTO, 0, len(users))
 	for _, u := range users {
 		out = append(out, haloUserRecordToDTO(u))
@@ -1515,13 +2043,16 @@ func (h *Handler) handleListHaloRealmUsers(w http.ResponseWriter, r *http.Reques
 }
 
 func (h *Handler) handleCreateHaloRealmUser(w http.ResponseWriter, r *http.Request) {
-	if !h.requireLeader(w, r) {
-		return
-	}
 	realmID := r.PathValue("id")
 	realm, ok := h.store.GetHaloRealm(realmID)
 	if !ok {
 		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+	if !h.checkHaloRealmCompliant(w, realm) {
+		return
+	}
+	if !h.ensureHaloWriteTarget(w, r, realm) {
 		return
 	}
 
@@ -1544,7 +2075,7 @@ func (h *Handler) handleCreateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if uname != "" {
-		if _, dup := h.store.GetHaloUserRecordByUsername(realmID, uname); dup {
+		if _, dup := h.findDecryptedHaloUserByUsername(realm, uname); dup {
 			writeError(w, http.StatusConflict, "username already exists in realm")
 			return
 		}
@@ -1554,7 +2085,7 @@ func (h *Handler) handleCreateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 			writeError(w, http.StatusBadRequest, "invalid email address")
 			return
 		}
-		if _, dup := h.store.GetHaloUserRecordByEmail(realmID, emailAddr); dup {
+		if _, dup := h.findDecryptedHaloUserByEmail(realm, emailAddr); dup {
 			writeError(w, http.StatusConflict, "email already exists in realm")
 			return
 		}
@@ -1609,10 +2140,11 @@ func (h *Handler) handleCreateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	if err := h.propose(pb.EntryType_HALO_USER_UPSERT, user); err != nil {
+	if err := h.writeHaloUserRecord(r.Context(), realm, user); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	h.emitHaloUserWebhook(realmID, halo.WebhookEventUserCreated, user, nil)
 	writeJSON(w, http.StatusCreated, haloUserRecordToDTO(user))
 }
 
@@ -1626,7 +2158,7 @@ func (h *Handler) handleCreateHaloInvite(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusBadRequest, "invalid email address")
 		return
 	}
-	if _, dup := h.store.GetHaloUserRecordByEmail(realm.Id, emailAddr); dup {
+	if _, dup := h.findDecryptedHaloUserByEmail(realm, emailAddr); dup {
 		writeError(w, http.StatusConflict, "user with this email already exists in realm")
 		return
 	}
@@ -1660,7 +2192,7 @@ func (h *Handler) handleCreateHaloInvite(w http.ResponseWriter, r *http.Request,
 		ExpiresAtUnix: exp.Unix(),
 		CreatedAtUnix: now.Unix(),
 	}
-	if err := h.propose(pb.EntryType_HALO_TOKEN_UPSERT, tok); err != nil {
+	if err := h.writeHaloTokenRecord(r.Context(), realm, tok); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -1717,12 +2249,20 @@ func (h *Handler) handleCreateHaloInvite(w http.ResponseWriter, r *http.Request,
 }
 
 func (h *Handler) handleUpdateHaloRealmUser(w http.ResponseWriter, r *http.Request) {
-	if !h.requireLeader(w, r) {
-		return
-	}
 	realmID := r.PathValue("id")
 	userID := r.PathValue("userId")
-	existing, ok := h.store.GetHaloUserRecord(realmID, userID)
+	realm, ok := h.store.GetHaloRealm(realmID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+	if !h.checkHaloRealmCompliant(w, realm) {
+		return
+	}
+	if !h.ensureHaloWriteTarget(w, r, realm) {
+		return
+	}
+	existing, ok := h.getDecryptedHaloUser(realm, userID)
 	if !ok {
 		writeError(w, http.StatusNotFound, "halo user not found")
 		return
@@ -1739,7 +2279,7 @@ func (h *Handler) handleUpdateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 	if req.Username != nil {
 		uname := strings.TrimSpace(*req.Username)
 		if uname != "" && !strings.EqualFold(uname, existing.Username) {
-			if dup, exists := h.store.GetHaloUserRecordByUsername(realmID, uname); exists && dup.Id != userID {
+			if dup, exists := h.findDecryptedHaloUserByUsername(realm, uname); exists && dup.Id != userID {
 				writeError(w, http.StatusConflict, "username already exists in realm")
 				return
 			}
@@ -1753,7 +2293,7 @@ func (h *Handler) handleUpdateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 				writeError(w, http.StatusBadRequest, "invalid email address")
 				return
 			}
-			if dup, exists := h.store.GetHaloUserRecordByEmail(realmID, em); exists && dup.Id != userID {
+			if dup, exists := h.findDecryptedHaloUserByEmail(realm, em); exists && dup.Id != userID {
 				writeError(w, http.StatusConflict, "email already exists in realm")
 				return
 			}
@@ -1763,6 +2303,7 @@ func (h *Handler) handleUpdateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 	if req.EmailVerified != nil {
 		updated.EmailVerified = *req.EmailVerified
 	}
+	passwordChanged := false
 	if req.Password != nil && *req.Password != "" {
 		if len(*req.Password) < haloMinPasswordLen {
 			writeError(w, http.StatusBadRequest, "password must be at least 12 characters")
@@ -1775,6 +2316,7 @@ func (h *Handler) handleUpdateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 		}
 		updated.PasswordHash = hash
 		updated.SessionEpoch++
+		passwordChanged = true
 	}
 	if req.PasswordDisabled != nil {
 		updated.PasswordDisabled = *req.PasswordDisabled
@@ -1827,37 +2369,70 @@ func (h *Handler) handleUpdateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 	}
 	updated.UpdatedAtUnix = time.Now().Unix()
 
-	if err := h.propose(pb.EntryType_HALO_USER_UPSERT, updated); err != nil {
+	if err := h.writeHaloUserRecord(r.Context(), realm, updated); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	h.emitHaloUserWebhook(realmID, halo.WebhookEventUserUpdated, updated, nil)
+	if !existing.Disabled && updated.Disabled {
+		h.emitHaloUserWebhook(realmID, halo.WebhookEventUserDisabled, updated, nil)
+	}
+	if !stringSlicesEqualUnordered(existing.Roles, updated.Roles) || !stringSlicesEqualUnordered(existing.Groups, updated.Groups) {
+		h.emitHaloUserWebhook(realmID, halo.WebhookEventUserRolesChanged, updated, map[string]any{
+			"previous_roles":  nonNilStrings(existing.Roles),
+			"previous_groups": nonNilStrings(existing.Groups),
+		})
+	}
+	if passwordChanged {
+		h.emitHaloUserWebhook(realmID, halo.WebhookEventUserSessionRevoked, updated, map[string]any{
+			"reason": "password_changed",
+		})
 	}
 	writeJSON(w, http.StatusOK, haloUserRecordToDTO(updated))
 }
 
 func (h *Handler) handleDeleteHaloRealmUser(w http.ResponseWriter, r *http.Request) {
-	if !h.requireLeader(w, r) {
-		return
-	}
 	realmID := r.PathValue("id")
 	userID := r.PathValue("userId")
-	if _, ok := h.store.GetHaloUserRecord(realmID, userID); !ok {
+	realm, ok := h.store.GetHaloRealm(realmID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+	if !h.checkHaloRealmCompliant(w, realm) {
+		return
+	}
+	if !h.ensureHaloWriteTarget(w, r, realm) {
+		return
+	}
+	existing, ok := h.getDecryptedHaloUser(realm, userID)
+	if !ok {
 		writeError(w, http.StatusNotFound, "halo user not found")
 		return
 	}
-	if err := h.propose(pb.EntryType_HALO_USER_DELETE, &pb.HaloUserRecord{RealmId: realmID, Id: userID}); err != nil {
+	if err := h.deleteHaloUserRecord(r.Context(), realm, userID); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	h.emitHaloUserWebhook(realmID, halo.WebhookEventUserDeleted, existing, nil)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "id": userID})
 }
 
 func (h *Handler) handleRevokeHaloRealmUserSessions(w http.ResponseWriter, r *http.Request) {
-	if !h.requireLeader(w, r) {
-		return
-	}
 	realmID := r.PathValue("id")
 	userID := r.PathValue("userId")
-	existing, ok := h.store.GetHaloUserRecord(realmID, userID)
+	realm, ok := h.store.GetHaloRealm(realmID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+	if !h.checkHaloRealmCompliant(w, realm) {
+		return
+	}
+	if !h.ensureHaloWriteTarget(w, r, realm) {
+		return
+	}
+	existing, ok := h.getDecryptedHaloUser(realm, userID)
 	if !ok {
 		writeError(w, http.StatusNotFound, "halo user not found")
 		return
@@ -1865,10 +2440,13 @@ func (h *Handler) handleRevokeHaloRealmUserSessions(w http.ResponseWriter, r *ht
 	updated := proto.Clone(existing).(*pb.HaloUserRecord)
 	updated.SessionEpoch++
 	updated.UpdatedAtUnix = time.Now().Unix()
-	if err := h.propose(pb.EntryType_HALO_USER_UPSERT, updated); err != nil {
+	if err := h.writeHaloUserRecord(r.Context(), realm, updated); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	h.emitHaloUserWebhook(realmID, halo.WebhookEventUserSessionRevoked, updated, map[string]any{
+		"session_epoch": updated.SessionEpoch,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":        "revoked",
 		"session_epoch": updated.SessionEpoch,
@@ -1876,12 +2454,20 @@ func (h *Handler) handleRevokeHaloRealmUserSessions(w http.ResponseWriter, r *ht
 }
 
 func (h *Handler) handleResetHaloRealmUserMFA(w http.ResponseWriter, r *http.Request) {
-	if !h.requireLeader(w, r) {
-		return
-	}
 	realmID := r.PathValue("id")
 	userID := r.PathValue("userId")
-	existing, ok := h.store.GetHaloUserRecord(realmID, userID)
+	realm, ok := h.store.GetHaloRealm(realmID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+	if !h.checkHaloRealmCompliant(w, realm) {
+		return
+	}
+	if !h.ensureHaloWriteTarget(w, r, realm) {
+		return
+	}
+	existing, ok := h.getDecryptedHaloUser(realm, userID)
 	if !ok {
 		writeError(w, http.StatusNotFound, "halo user not found")
 		return
@@ -1893,7 +2479,7 @@ func (h *Handler) handleResetHaloRealmUserMFA(w http.ResponseWriter, r *http.Req
 	}
 	updated.SessionEpoch++
 	updated.UpdatedAtUnix = time.Now().Unix()
-	if err := h.propose(pb.EntryType_HALO_USER_UPSERT, updated); err != nil {
+	if err := h.writeHaloUserRecord(r.Context(), realm, updated); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -1905,11 +2491,15 @@ func (h *Handler) handleResetHaloRealmUserMFA(w http.ResponseWriter, r *http.Req
 
 func (h *Handler) handleListHaloRealmTokens(w http.ResponseWriter, r *http.Request) {
 	realmID := r.PathValue("id")
-	if _, ok := h.store.GetHaloRealm(realmID); !ok {
+	realm, ok := h.store.GetHaloRealm(realmID)
+	if !ok {
 		writeError(w, http.StatusNotFound, "halo realm not found")
 		return
 	}
-	tokens := h.store.ListHaloTokens(realmID)
+	if !h.checkHaloRealmCompliant(w, realm) {
+		return
+	}
+	tokens := h.listDecryptedHaloTokens(realm)
 	out := make([]HaloTokenRecordDTO, 0, len(tokens))
 	for _, tok := range tokens {
 		out = append(out, HaloTokenRecordDTO{
@@ -1928,16 +2518,24 @@ func (h *Handler) handleListHaloRealmTokens(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) handleDeleteHaloRealmToken(w http.ResponseWriter, r *http.Request) {
-	if !h.requireLeader(w, r) {
-		return
-	}
 	realmID := r.PathValue("id")
 	tokHash := r.PathValue("tokenHash")
-	if _, ok := h.store.GetHaloToken(realmID, tokHash); !ok {
+	realm, ok := h.store.GetHaloRealm(realmID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "halo realm not found")
+		return
+	}
+	if !h.checkHaloRealmCompliant(w, realm) {
+		return
+	}
+	if !h.ensureHaloWriteTarget(w, r, realm) {
+		return
+	}
+	if _, ok := h.getDecryptedHaloToken(realm, tokHash); !ok {
 		writeError(w, http.StatusNotFound, "halo token not found")
 		return
 	}
-	if err := h.propose(pb.EntryType_HALO_TOKEN_DELETE, &pb.HaloTokenRecord{RealmId: realmID, TokenHash: tokHash}); err != nil {
+	if err := h.deleteHaloTokenRecord(r.Context(), realm, tokHash); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

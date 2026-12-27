@@ -53,6 +53,7 @@ type Store struct {
 	haloTokens          map[string]*pb.HaloTokenRecord // keyed by "realm_id/token_hash"
 	haloEmailProviders  map[string]*pb.HaloEmailProvider
 	haloOIDCClients     map[string]*pb.HaloOIDCClient // keyed by "realm_id/client_id"
+	haloWebhooks        map[string]*pb.HaloWebhook    // keyed by "realm_id/webhook_id"
 	shieldPPIssuer      *pb.ShieldPrivacyPassIssuer
 	managedCAs          map[string]*pb.ManagedCA
 	originACMEEABs      map[string]*pb.OriginACMEEAB
@@ -95,6 +96,7 @@ func NewStore() *Store {
 		haloTokens:         make(map[string]*pb.HaloTokenRecord),
 		haloEmailProviders: make(map[string]*pb.HaloEmailProvider),
 		haloOIDCClients:    make(map[string]*pb.HaloOIDCClient),
+		haloWebhooks:       make(map[string]*pb.HaloWebhook),
 		managedCAs:         make(map[string]*pb.ManagedCA),
 		originACMEEABs:     make(map[string]*pb.OriginACMEEAB),
 		originTunnelTokens: make(map[string]*pb.OriginTunnelToken),
@@ -1182,6 +1184,7 @@ func (s *Store) Snapshot() *pb.Snapshot {
 		HaloTokens:          make(map[string]*pb.HaloTokenRecord, len(s.haloTokens)),
 		HaloEmailProviders:  make(map[string]*pb.HaloEmailProvider, len(s.haloEmailProviders)),
 		HaloOidcClients:     make(map[string]*pb.HaloOIDCClient, len(s.haloOIDCClients)),
+		HaloWebhooks:        make(map[string]*pb.HaloWebhook, len(s.haloWebhooks)),
 		ManagedCas:          make(map[string]*pb.ManagedCA, len(s.managedCAs)),
 		OriginAcmeEabs:      make(map[string]*pb.OriginACMEEAB, len(s.originACMEEABs)),
 		OriginTunnelTokens:  make(map[string]*pb.OriginTunnelToken, len(s.originTunnelTokens)),
@@ -1277,6 +1280,9 @@ func (s *Store) Snapshot() *pb.Snapshot {
 	}
 	for k, v := range s.haloOIDCClients {
 		snap.HaloOidcClients[k] = proto.Clone(v).(*pb.HaloOIDCClient)
+	}
+	for k, v := range s.haloWebhooks {
+		snap.HaloWebhooks[k] = proto.Clone(v).(*pb.HaloWebhook)
 	}
 	if s.shieldPPIssuer != nil {
 		snap.ShieldPpIssuer = proto.Clone(s.shieldPPIssuer).(*pb.ShieldPrivacyPassIssuer)
@@ -1656,6 +1662,28 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 			continue
 		}
 		s.haloOIDCClients[haloOIDCClientKey(cp.RealmId, cp.ClientId)] = cp
+	}
+
+	s.haloWebhooks = make(map[string]*pb.HaloWebhook, len(snap.HaloWebhooks))
+	for k, v := range snap.HaloWebhooks {
+		if v == nil {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.HaloWebhook)
+		if cp.RealmId == "" || cp.Id == "" {
+			if rID, wID, ok := strings.Cut(k, "/"); ok {
+				if cp.RealmId == "" {
+					cp.RealmId = rID
+				}
+				if cp.Id == "" {
+					cp.Id = wID
+				}
+			}
+		}
+		if cp.RealmId == "" || cp.Id == "" {
+			continue
+		}
+		s.haloWebhooks[haloWebhookKey(cp.RealmId, cp.Id)] = cp
 	}
 
 	if snap.ShieldPpIssuer != nil {
@@ -2329,6 +2357,10 @@ func haloOIDCClientKey(realmID, clientID string) string {
 	return realmID + "/" + clientID
 }
 
+func haloWebhookKey(realmID, webhookID string) string {
+	return realmID + "/" + webhookID
+}
+
 // --- HaloRealm CRUD ---
 
 // GetHaloRealm returns a cloned HaloRealm by ID.
@@ -2369,12 +2401,13 @@ func (s *Store) SetHaloRealm(realm *pb.HaloRealm) {
 	s.haloRealms[cp.Id] = cp
 }
 
-// DeleteHaloRealm removes a HaloRealm by ID and cascades deletion of its OIDC clients.
+// DeleteHaloRealm removes a HaloRealm by ID and cascades deletion of its OIDC clients and webhooks.
 func (s *Store) DeleteHaloRealm(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.haloRealms, id)
 	s.deleteHaloOIDCClientsForRealmLocked(id)
+	s.deleteHaloWebhooksForRealmLocked(id)
 }
 
 // --- HaloOIDCClient CRUD ---
@@ -2446,6 +2479,72 @@ func (s *Store) deleteHaloOIDCClientsForRealmLocked(realmID string) {
 	for k, c := range s.haloOIDCClients {
 		if c == nil || c.RealmId == realmID {
 			delete(s.haloOIDCClients, k)
+		}
+	}
+}
+
+// --- HaloWebhook CRUD ---
+
+// GetHaloWebhook returns a cloned HaloWebhook by (realmID, webhookID).
+func (s *Store) GetHaloWebhook(realmID, webhookID string) (*pb.HaloWebhook, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	w, ok := s.haloWebhooks[haloWebhookKey(realmID, webhookID)]
+	if !ok || w == nil {
+		return nil, false
+	}
+	return proto.Clone(w).(*pb.HaloWebhook), true
+}
+
+// ListHaloWebhooks returns cloned HaloWebhooks for realmID (or all realms if realmID is empty),
+// sorted by RealmId then Id.
+func (s *Store) ListHaloWebhooks(realmID string) []*pb.HaloWebhook {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*pb.HaloWebhook, 0, len(s.haloWebhooks))
+	for _, w := range s.haloWebhooks {
+		if w == nil {
+			continue
+		}
+		if realmID != "" && w.RealmId != realmID {
+			continue
+		}
+		result = append(result, proto.Clone(w).(*pb.HaloWebhook))
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].RealmId != result[j].RealmId {
+			return result[i].RealmId < result[j].RealmId
+		}
+		return result[i].Id < result[j].Id
+	})
+	return result
+}
+
+// SetHaloWebhook stores or updates a HaloWebhook keyed by realm_id/id.
+func (s *Store) SetHaloWebhook(w *pb.HaloWebhook) {
+	if w == nil || w.RealmId == "" || w.Id == "" {
+		return
+	}
+	cp := proto.Clone(w).(*pb.HaloWebhook)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.haloWebhooks[haloWebhookKey(cp.RealmId, cp.Id)] = cp
+}
+
+// DeleteHaloWebhook removes a HaloWebhook by (realmID, webhookID).
+func (s *Store) DeleteHaloWebhook(realmID, webhookID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.haloWebhooks, haloWebhookKey(realmID, webhookID))
+}
+
+func (s *Store) deleteHaloWebhooksForRealmLocked(realmID string) {
+	if realmID == "" {
+		return
+	}
+	for k, w := range s.haloWebhooks {
+		if w == nil || w.RealmId == realmID {
+			delete(s.haloWebhooks, k)
 		}
 	}
 }

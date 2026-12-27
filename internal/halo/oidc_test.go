@@ -1121,3 +1121,30 @@ func TestOIDC_SecurityAuditFixes(t *testing.T) {
 		t.Fatalf("logout redirected for id_token_hint without aud: %q", loNoAud.Header().Get("Location"))
 	}
 }
+
+func TestOIDC_EmailScopeOmitsEmailVerifiedWhenEmailEmpty(t *testing.T) {
+	claims := jwt.MapClaims{}
+	applyOIDCScopedClaims(claims, &pb.HaloUserRecord{
+		Id:            "u-no-email",
+		Username:      "noemail",
+		Email:         "",
+		EmailVerified: false,
+	}, []string{"openid", "email"})
+	if _, ok := claims["email"]; ok {
+		t.Fatal("expected email claim omitted when user.Email is empty")
+	}
+	if _, ok := claims["email_verified"]; ok {
+		t.Fatal("expected email_verified claim omitted when user.Email is empty")
+	}
+
+	withEmail := jwt.MapClaims{}
+	applyOIDCScopedClaims(withEmail, &pb.HaloUserRecord{
+		Id:            "u-with-email",
+		Username:      "alice",
+		Email:         "alice@example.com",
+		EmailVerified: true,
+	}, []string{"openid", "email"})
+	if withEmail["email"] != "alice@example.com" || withEmail["email_verified"] != true {
+		t.Fatalf("expected email and email_verified when user.Email present, got %+v", withEmail)
+	}
+}

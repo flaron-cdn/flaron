@@ -822,6 +822,11 @@ type adminExtraDeps struct {
 	originPKISecret    string
 	tunnelStatus       admin.TunnelStatusProvider
 	haloMutator        halo.Mutator
+	haloAdminMutator   halo.Mutator
+	haloStore          *halo.Store
+	haloDEKMgr         *halo.DEKManager
+	haloWebhooks       *halo.WebhookDispatcher
+	haloClusterSecret  []byte
 	clusterRL          *shield.ClusterRateCoordinator
 	isDraining         func() bool
 	localPurge         func(string)

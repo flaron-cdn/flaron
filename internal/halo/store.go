@@ -81,6 +81,9 @@ type Store struct {
 	tokens         atomic.Pointer[map[string]*pb.HaloTokenRecord]
 	emailProviders atomic.Pointer[map[string]*pb.HaloEmailProvider]
 	oidcClients    atomic.Pointer[map[string]*pb.HaloOIDCClient]
+	webhooks       atomic.Pointer[map[string]*pb.HaloWebhook]
+
+	dekProvider atomic.Pointer[func(realmID string, version uint32) ([]byte, bool)]
 
 	jwtMu    sync.RWMutex
 	jwtCache map[string]jwtCacheEntry
@@ -96,13 +99,34 @@ func NewStore() *Store {
 	emptyTokens := make(map[string]*pb.HaloTokenRecord)
 	emptyProviders := make(map[string]*pb.HaloEmailProvider)
 	emptyOIDCClients := make(map[string]*pb.HaloOIDCClient)
+	emptyWebhooks := make(map[string]*pb.HaloWebhook)
 	s.configs.Store(&emptyConfigs)
 	s.realms.Store(&emptyRealms)
 	s.users.Store(&emptyUsers)
 	s.tokens.Store(&emptyTokens)
 	s.emailProviders.Store(&emptyProviders)
 	s.oidcClients.Store(&emptyOIDCClients)
+	s.webhooks.Store(&emptyWebhooks)
 	return s
+}
+
+// SetDEKProvider registers the lookup callback used to decrypt sealed user and
+// token records synced from Raft. Excluded nodes returning ok=false keep zero
+// decrypted PII in Store.
+func (s *Store) SetDEKProvider(fn func(realmID string, version uint32) ([]byte, bool)) {
+	if fn == nil {
+		s.dekProvider.Store(nil)
+		return
+	}
+	s.dekProvider.Store(&fn)
+}
+
+func (s *Store) getDEKFunc() func(realmID string, version uint32) ([]byte, bool) {
+	p := s.dekProvider.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
 }
 
 // Get returns the HaloConfig for a domain (normalizing host case/port/trailing
@@ -249,7 +273,18 @@ func (s *Store) SyncUser(user *pb.HaloUserRecord) {
 	if user == nil || user.RealmId == "" || user.Id == "" {
 		return
 	}
-	cp := proto.Clone(user).(*pb.HaloUserRecord)
+	var cp *pb.HaloUserRecord
+	if len(user.EncryptedPayload) > 0 {
+		opened, err := OpenUserRecord(user, s.getDEKFunc())
+		if err != nil {
+			// DEK unavailable (e.g. excluded PoP): ensure no stale plaintext remains.
+			s.DeleteUser(user.RealmId, user.Id)
+			return
+		}
+		cp = opened
+	} else {
+		cp = proto.Clone(user).(*pb.HaloUserRecord)
+	}
 	for {
 		old := s.users.Load()
 		next := make(map[string]*userRealmBucket, len(*old)+1)
@@ -295,12 +330,23 @@ func (s *Store) DeleteUser(realmID, userID string) {
 }
 
 func (s *Store) ReplaceUsers(users []*pb.HaloUserRecord) {
+	getDEK := s.getDEKFunc()
 	next := make(map[string]*userRealmBucket)
 	for _, u := range users {
 		if u == nil || u.RealmId == "" || u.Id == "" {
 			continue
 		}
-		cp := proto.Clone(u).(*pb.HaloUserRecord)
+		var cp *pb.HaloUserRecord
+		if len(u.EncryptedPayload) > 0 {
+			opened, err := OpenUserRecord(u, getDEK)
+			if err != nil {
+				// Skip undecryptable sealed record so excluded PoPs hold zero PII.
+				continue
+			}
+			cp = opened
+		} else {
+			cp = proto.Clone(u).(*pb.HaloUserRecord)
+		}
 		b, ok := next[cp.RealmId]
 		if !ok {
 			b = newUserRealmBucket()
@@ -392,7 +438,17 @@ func (s *Store) SyncToken(tok *pb.HaloTokenRecord) {
 	if tok == nil || tok.RealmId == "" || tok.TokenHash == "" {
 		return
 	}
-	cp := proto.Clone(tok).(*pb.HaloTokenRecord)
+	var cp *pb.HaloTokenRecord
+	if len(tok.EncryptedPayload) > 0 {
+		opened, err := OpenTokenRecord(tok, s.getDEKFunc())
+		if err != nil {
+			s.DeleteToken(tok.RealmId, tok.TokenHash)
+			return
+		}
+		cp = opened
+	} else {
+		cp = proto.Clone(tok).(*pb.HaloTokenRecord)
+	}
 	key := storeTokenKey(cp.RealmId, cp.TokenHash)
 	for {
 		old := s.tokens.Load()
@@ -430,10 +486,20 @@ func (s *Store) DeleteToken(realmID, tokenHash string) {
 }
 
 func (s *Store) ReplaceTokens(tokens []*pb.HaloTokenRecord) {
+	getDEK := s.getDEKFunc()
 	next := make(map[string]*pb.HaloTokenRecord, len(tokens))
 	for _, tok := range tokens {
 		if tok != nil && tok.RealmId != "" && tok.TokenHash != "" {
-			cp := proto.Clone(tok).(*pb.HaloTokenRecord)
+			var cp *pb.HaloTokenRecord
+			if len(tok.EncryptedPayload) > 0 {
+				opened, err := OpenTokenRecord(tok, getDEK)
+				if err != nil {
+					continue
+				}
+				cp = opened
+			} else {
+				cp = proto.Clone(tok).(*pb.HaloTokenRecord)
+			}
 			next[storeTokenKey(cp.RealmId, cp.TokenHash)] = cp
 		}
 	}
@@ -580,6 +646,85 @@ func (s *Store) ListOIDCClients(realmID string) []*pb.HaloOIDCClient {
 			return out[i].RealmId < out[j].RealmId
 		}
 		return out[i].ClientId < out[j].ClientId
+	})
+	return out
+}
+
+// --- Webhooks ---
+
+func storeWebhookKey(realmID, webhookID string) string {
+	return realmID + "/" + webhookID
+}
+
+// SyncWebhook upserts a single HaloWebhook into the atomic snapshot.
+func (s *Store) SyncWebhook(wh *pb.HaloWebhook) {
+	if wh == nil || wh.RealmId == "" || wh.Id == "" {
+		return
+	}
+	cp := proto.Clone(wh).(*pb.HaloWebhook)
+	key := storeWebhookKey(cp.RealmId, cp.Id)
+	for {
+		old := s.webhooks.Load()
+		next := make(map[string]*pb.HaloWebhook, len(*old)+1)
+		for k, v := range *old {
+			next[k] = v
+		}
+		next[key] = cp
+		if s.webhooks.CompareAndSwap(old, &next) {
+			return
+		}
+	}
+}
+
+// DeleteWebhook removes a HaloWebhook by (realmID, webhookID).
+func (s *Store) DeleteWebhook(realmID, webhookID string) {
+	if realmID == "" || webhookID == "" {
+		return
+	}
+	key := storeWebhookKey(realmID, webhookID)
+	for {
+		old := s.webhooks.Load()
+		if _, ok := (*old)[key]; !ok {
+			return
+		}
+		next := make(map[string]*pb.HaloWebhook, len(*old))
+		for k, v := range *old {
+			if k != key {
+				next[k] = v
+			}
+		}
+		if s.webhooks.CompareAndSwap(old, &next) {
+			return
+		}
+	}
+}
+
+// ReplaceWebhooks atomically replaces the in-memory snapshot of Halo webhooks.
+func (s *Store) ReplaceWebhooks(hooks []*pb.HaloWebhook) {
+	next := make(map[string]*pb.HaloWebhook, len(hooks))
+	for _, wh := range hooks {
+		if wh != nil && wh.RealmId != "" && wh.Id != "" {
+			cp := proto.Clone(wh).(*pb.HaloWebhook)
+			next[storeWebhookKey(cp.RealmId, cp.Id)] = cp
+		}
+	}
+	s.webhooks.Store(&next)
+}
+
+// ListWebhooks returns webhooks for realmID (or all realms if empty), sorted by (realm_id, id).
+func (s *Store) ListWebhooks(realmID string) []*pb.HaloWebhook {
+	m := s.webhooks.Load()
+	var out []*pb.HaloWebhook
+	for _, wh := range *m {
+		if wh != nil && (realmID == "" || wh.RealmId == realmID) {
+			out = append(out, wh)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RealmId != out[j].RealmId {
+			return out[i].RealmId < out[j].RealmId
+		}
+		return out[i].Id < out[j].Id
 	})
 	return out
 }

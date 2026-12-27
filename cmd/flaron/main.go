@@ -901,12 +901,82 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	}
 	defer func() { _ = auditStore.Close() }()
 
-	// Wire Halo AAA Raft/mTLS mutator, audit recorder, and zero-loopback Shield <-> Halo integration.
+	// Wire Halo AAA Raft/mTLS mutator, sovereignty-scoped DEK manager, webhooks, audit recorder,
+	// and zero-loopback Shield <-> Halo integration.
 	haloScheme := "http"
 	if clusterTLS != nil {
 		haloScheme = "https"
 	}
+	shieldSecretBytes := resolveShieldSecret(secret)
+	haloDEKMgr, err := halo.NewDEKManager(halo.DEKManagerConfig{
+		DataDir:    dataDir,
+		NodeID:     nodeID,
+		Store:      node.Store(),
+		PeerClient: serveHTTPClient,
+		PeersFn: func() []halo.DEKPeer {
+			nodes := node.Store().ListEdgeNodes()
+			out := make([]halo.DEKPeer, 0, len(nodes))
+			for _, n := range nodes {
+				if n == nil || n.Id == "" || n.RaftAddress == "" {
+					continue
+				}
+				out = append(out, halo.DEKPeer{
+					ID:           n.Id,
+					InternalAddr: fmt.Sprintf("%s://%s", haloScheme, cluster.InternalAddrFromRaft(n.RaftAddress)),
+				})
+			}
+			return out
+		},
+		Logger: logger.With("component", "halo-dek"),
+	})
+	if err != nil {
+		return fmt.Errorf("create halo dek manager: %w", err)
+	}
+	p.haloStore.SetDEKProvider(haloDEKMgr.GetDEK)
+	haloDEKMgr.OnKeyChange(func(_ string) {
+		p.haloStore.ReplaceUsers(node.Store().ListHaloUserRecords(""))
+		p.haloStore.ReplaceTokens(node.Store().ListHaloTokens(""))
+	})
+	haloDEKMgr.Reconcile(ctx)
+	p.haloStore.ReplaceUsers(node.Store().ListHaloUserRecords(""))
+	p.haloStore.ReplaceTokens(node.Store().ListHaloTokens(""))
+	p.haloStore.ReplaceWebhooks(node.Store().ListHaloWebhooks(""))
+
+	dekReconcileCh := make(chan struct{}, 1)
+	triggerDEKReconcile := func() {
+		select {
+		case dekReconcileCh <- struct{}{}:
+		default:
+		}
+	}
+	node.FSM().SetHaloRealmChangeFunc(func() {
+		p.haloStore.ReplaceRealms(node.Store().ListHaloRealms())
+		triggerDEKReconcile()
+	})
+	node.FSM().SetHaloWebhookChangeFunc(func() {
+		p.haloStore.ReplaceWebhooks(node.Store().ListHaloWebhooks(""))
+	})
+	g.Go(func() error {
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-dekReconcileCh:
+				haloDEKMgr.Reconcile(ctx)
+			case <-ticker.C:
+				haloDEKMgr.Reconcile(ctx)
+			}
+		}
+	})
+
+	haloWebhooks := halo.NewWebhookDispatcher(p.haloStore, haloDEKMgr, shieldSecretBytes, logger.With("component", "halo-webhooks"))
+	defer haloWebhooks.Close()
+
 	haloLocalMut := halo.NewLocalMutator(p.haloStore, &haloClusterProposer{node: node}, node.IsLeader)
+	haloLocalMut.SetDEKManager(haloDEKMgr)
+	haloLocalMut.SetRawStore(node.Store())
 	haloRemoteMut := halo.NewRemoteMutator(serveHTTPClient, func() (string, error) {
 		leaderRaft := strings.TrimSpace(node.LeaderAddress())
 		if leaderRaft == "" {
@@ -914,8 +984,15 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		}
 		return fmt.Sprintf("%s://%s", haloScheme, cluster.InternalAddrFromRaft(leaderRaft)), nil
 	})
+	haloRemoteMut.SetDEKManager(haloDEKMgr)
+	haloRemoteMut.SetLocalStore(p.haloStore)
 	haloRoutingMut := halo.NewRoutingMutator(node.IsLeader, haloLocalMut, haloRemoteMut)
 	if p.haloMW != nil {
+		p.haloMW.SetSovereigntyChecker(func(realm *pb.HaloRealm) (bool, int) {
+			allowed, eff := node.Store().IsNodeIDCompliantForHaloRealm(realm, nodeID)
+			return allowed, eff.BlockedHTTPStatus()
+		})
+		p.haloMW.SetWebhookEmitter(haloWebhooks.Emit)
 		haloRenderer := halo.NewRenderer()
 		haloMetrics := halo.NewMetrics(metricsReg)
 		flowOpts := []halo.FlowOption{
@@ -1037,6 +1114,11 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		originPKISecret:    originPKISecret,
 		tunnelStatus:       tunnelHub,
 		haloMutator:        haloLocalMut,
+		haloAdminMutator:   haloRoutingMut,
+		haloStore:          p.haloStore,
+		haloDEKMgr:         haloDEKMgr,
+		haloWebhooks:       haloWebhooks,
+		haloClusterSecret:  shieldSecretBytes,
 		clusterRL:          p.clusterRL,
 		isDraining:         p.proxySrv.IsDraining,
 		localPurge:         localPurgeFn,
@@ -1154,7 +1236,10 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		}
 	}
 	node.FSM().SetGlobalSettingsChangeFunc(reloader.Apply)
-	node.FSM().SetEdgeNodeChangeFunc(reloader.ApplyEdgeNode)
+	node.FSM().SetEdgeNodeChangeFunc(func(n *pb.EdgeNode) {
+		reloader.ApplyEdgeNode(n)
+		triggerDEKReconcile()
+	})
 
 	// Wire active Edge Sovereignty residency reconciliation (scrubs restricted TLS keys,
 	// Tor .onion keys, and RAM/Comet caches immediately on startup and on every policy/geo mutation).
@@ -1168,7 +1253,10 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		logger.With("component", "sovereignty-reconciler"),
 	)
 	sovReconciler.Reconcile()
-	node.FSM().SetSovereigntyChangeFunc(sovReconciler.Trigger)
+	node.FSM().SetSovereigntyChangeFunc(func() {
+		sovReconciler.Trigger()
+		triggerDEKReconcile()
+	})
 	if p.torMgr != nil {
 		node.FSM().SetOnionServiceChangeFunc(func() {
 			p.torMgr.ScrubExcludedKeys()
@@ -2556,6 +2644,9 @@ func syncHaloStore(node *cluster.Node, hStore *halo.Store, logger *slog.Logger) 
 	node.FSM().SetHaloOIDCClientChangeFunc(func() {
 		hStore.SyncOIDCClients(node.Store().ListHaloOIDCClients(""))
 	})
+	node.FSM().SetHaloWebhookChangeFunc(func() {
+		hStore.ReplaceWebhooks(node.Store().ListHaloWebhooks(""))
+	})
 
 	logger.Info("halo store synced", "domains", count, "realms", len(node.Store().ListHaloRealms()))
 }
@@ -3057,6 +3148,21 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	if extra.tunnelStatus != nil {
 		adminOpts = append(adminOpts, admin.WithTunnelStatusProvider(extra.tunnelStatus))
 	}
+	if extra.haloDEKMgr != nil {
+		adminOpts = append(adminOpts, admin.WithHaloDEKManager(extra.haloDEKMgr))
+	}
+	if extra.haloWebhooks != nil {
+		adminOpts = append(adminOpts, admin.WithHaloWebhookDispatcher(extra.haloWebhooks))
+	}
+	if extra.haloStore != nil {
+		adminOpts = append(adminOpts, admin.WithHaloStore(extra.haloStore))
+	}
+	if extra.haloAdminMutator != nil {
+		adminOpts = append(adminOpts, admin.WithHaloMutator(extra.haloAdminMutator))
+	}
+	if len(extra.haloClusterSecret) > 0 {
+		adminOpts = append(adminOpts, admin.WithHaloClusterSecret(extra.haloClusterSecret))
+	}
 	adminOpts = append(adminOpts, admin.WithOriginTLSInsecure(extra.originTLSInsecure))
 	if extra.nodeID != "" {
 		adminOpts = append(adminOpts, admin.WithNodeID(extra.nodeID))
@@ -3206,6 +3312,10 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	if extra.haloMutator != nil {
 		internalHaloMutateHandler = cluster.RequireClusterPeerCN(halo.NewInternalMutateHandler(extra.haloMutator), knownNodes)
 	}
+	var internalHaloKeyHandler http.Handler
+	if extra.haloDEKMgr != nil {
+		internalHaloKeyHandler = cluster.RequireClusterPeerCN(http.HandlerFunc(extra.haloDEKMgr.ServeInternalKey), knownNodes)
+	}
 
 	if pf := node.PeerFilter(); pf != nil {
 		joinChain = pf.SilentDropHTTPMiddleware(joinChain)
@@ -3241,6 +3351,9 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		}
 		if internalHaloMutateHandler != nil {
 			internalHaloMutateHandler = pf.SilentDropHTTPMiddleware(internalHaloMutateHandler)
+		}
+		if internalHaloKeyHandler != nil {
+			internalHaloKeyHandler = pf.SilentDropHTTPMiddleware(internalHaloKeyHandler)
 		}
 	}
 
@@ -3279,6 +3392,12 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	}
 	if internalHaloMutateHandler != nil {
 		mux.Handle("POST "+halo.InternalMutatePath, internalHaloMutateHandler)
+	}
+	if internalHaloKeyHandler != nil {
+		mux.Handle("GET "+halo.InternalKeysPrefix+"{realmId}", internalHaloKeyHandler)
+		mux.Handle("PUT "+halo.InternalKeysPrefix+"{realmId}", internalHaloKeyHandler)
+		mux.Handle("DELETE "+halo.InternalKeysPrefix+"{realmId}", internalHaloKeyHandler)
+		mux.Handle("POST "+halo.InternalKeysPrefix+"{realmId}/generate", internalHaloKeyHandler)
 	}
 	mux.Handle("PUT /certs/{domain}", certHandler)
 	mux.Handle("GET /certs/{domain}", certHandler)

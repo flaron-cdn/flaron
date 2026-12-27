@@ -252,6 +252,14 @@ func (h *FlowHandler) handleRegister(w http.ResponseWriter, r *http.Request, rc 
 		UserAgent: r.UserAgent(),
 		Outcome:   "success",
 	})
+	rc.Middleware.EmitWebhook(rc.Realm.Id, WebhookEventUserCreated, map[string]any{
+		"user_id":  user.Id,
+		"username": user.Username,
+		"email":    user.Email,
+		"roles":    user.Roles,
+		"groups":   user.Groups,
+		"source":   "self_service",
+	})
 
 	// When email verification is required and not yet verified, dispatch verify email and stop before issuing session.
 	if emailMode == "required_verified" && !user.EmailVerified && user.Email != "" {

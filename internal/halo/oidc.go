@@ -912,10 +912,8 @@ func computeATHash(accessToken, alg string) string {
 }
 
 func applyOIDCScopedClaims(claims jwt.MapClaims, user *pb.HaloUserRecord, scopes []string) {
-	if slices.Contains(scopes, "email") {
-		if user.Email != "" {
-			claims["email"] = user.Email
-		}
+	if slices.Contains(scopes, "email") && user.Email != "" {
+		claims["email"] = user.Email
 		claims["email_verified"] = user.EmailVerified
 	}
 	if slices.Contains(scopes, "profile") {

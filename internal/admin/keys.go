@@ -25,6 +25,7 @@ type APIKeyResponse struct {
 	Owner                 string   `json:"owner"`
 	Scopes                []string `json:"scopes,omitempty"`
 	AllowedSites          []string `json:"allowed_sites,omitempty"`
+	AllowedHaloRealms     []string `json:"allowed_halo_realms,omitempty"`
 	Description           string   `json:"description,omitempty"`
 	CreatedAt             string   `json:"created_at,omitempty"`
 	LastUsed              string   `json:"last_used,omitempty"`
@@ -41,6 +42,7 @@ type CreateAPIKeyRequest struct {
 	Description           string   `json:"description"`
 	Scopes                []string `json:"scopes"`
 	AllowedSites          []string `json:"allowed_sites,omitempty"`
+	AllowedHaloRealms     []string `json:"allowed_halo_realms,omitempty"`
 	FetchAllowedHosts     []string `json:"fetch_allowed_hosts,omitempty"`
 	FetchMaxResponseBytes int64    `json:"fetch_max_response_bytes,omitempty"`
 }
@@ -50,6 +52,7 @@ func apiKeyToResponse(k *pb.APIKey) APIKeyResponse {
 		KeyID:                 k.KeyId,
 		Owner:                 k.Owner,
 		AllowedSites:          k.AllowedSites,
+		AllowedHaloRealms:     k.AllowedHaloRealms,
 		Description:           k.Description,
 		FetchAllowedHosts:     k.FetchAllowedHosts,
 		FetchMaxResponseBytes: k.FetchMaxResponseBytes,
@@ -75,11 +78,15 @@ var scopeStringMap = map[string]pb.APIKeyScope{
 	"manage":             pb.APIKeyScope_SCOPE_MANAGE,
 	"admin":              pb.APIKeyScope_SCOPE_ADMIN,
 	"deploy_sites":       pb.APIKeyScope_SCOPE_DEPLOY_SITES,
+	"halo_read":          pb.APIKeyScope_SCOPE_HALO_READ,
+	"halo_write":         pb.APIKeyScope_SCOPE_HALO_WRITE,
 	"SCOPE_READ":         pb.APIKeyScope_SCOPE_READ,
 	"SCOPE_WRITE":        pb.APIKeyScope_SCOPE_WRITE,
 	"SCOPE_MANAGE":       pb.APIKeyScope_SCOPE_MANAGE,
 	"SCOPE_ADMIN":        pb.APIKeyScope_SCOPE_ADMIN,
 	"SCOPE_DEPLOY_SITES": pb.APIKeyScope_SCOPE_DEPLOY_SITES,
+	"SCOPE_HALO_READ":    pb.APIKeyScope_SCOPE_HALO_READ,
+	"SCOPE_HALO_WRITE":   pb.APIKeyScope_SCOPE_HALO_WRITE,
 }
 
 var scopeEnumMap = map[pb.APIKeyScope]string{
@@ -88,6 +95,8 @@ var scopeEnumMap = map[pb.APIKeyScope]string{
 	pb.APIKeyScope_SCOPE_MANAGE:       "manage",
 	pb.APIKeyScope_SCOPE_ADMIN:        "admin",
 	pb.APIKeyScope_SCOPE_DEPLOY_SITES: "deploy_sites",
+	pb.APIKeyScope_SCOPE_HALO_READ:    "halo_read",
+	pb.APIKeyScope_SCOPE_HALO_WRITE:   "halo_write",
 }
 
 func scopeToString(s pb.APIKeyScope) string {
@@ -219,6 +228,62 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	allowedHaloRealms := trimStrings(req.AllowedHaloRealms)
+	hasHaloScope := false
+	hasAdminOrManageScope := false
+	for _, s := range scopes {
+		switch s {
+		case pb.APIKeyScope_SCOPE_HALO_READ, pb.APIKeyScope_SCOPE_HALO_WRITE:
+			hasHaloScope = true
+		case pb.APIKeyScope_SCOPE_ADMIN, pb.APIKeyScope_SCOPE_MANAGE:
+			hasAdminOrManageScope = true
+		}
+	}
+	if hasHaloScope {
+		if !info.IsAdmin() && !info.CanManage() {
+			if info.KeyID == "" {
+				writeError(w, http.StatusForbidden, "only admins or managers can create halo-scoped keys")
+				return
+			}
+			for _, s := range scopes {
+				if (s == pb.APIKeyScope_SCOPE_HALO_READ || s == pb.APIKeyScope_SCOPE_HALO_WRITE) && !info.HasScope(s) {
+					writeError(w, http.StatusForbidden, fmt.Sprintf("cannot mint scope %q not held by caller key", scopeToString(s)))
+					return
+				}
+			}
+		}
+		if !hasAdminOrManageScope && len(allowedHaloRealms) == 0 {
+			writeError(w, http.StatusBadRequest, "allowed_halo_realms is required for halo_read and halo_write keys")
+			return
+		}
+		for _, rid := range allowedHaloRealms {
+			if rid == "*" {
+				writeError(w, http.StatusBadRequest, "wildcard '*' is not allowed in allowed_halo_realms")
+				return
+			}
+			if _, ok := h.store.GetHaloRealm(rid); !ok {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("unknown halo realm_id %q", rid))
+				return
+			}
+		}
+	}
+	if info.KeyID != "" && !info.HasScope(pb.APIKeyScope_SCOPE_ADMIN) && len(info.AllowedHaloRealms) > 0 {
+		if len(allowedHaloRealms) == 0 {
+			writeError(w, http.StatusForbidden, "cannot widen allowed_halo_realms beyond caller key restrictions")
+			return
+		}
+		callerRealms := make(map[string]struct{}, len(info.AllowedHaloRealms))
+		for _, rID := range info.AllowedHaloRealms {
+			callerRealms[rID] = struct{}{}
+		}
+		for _, rID := range allowedHaloRealms {
+			if _, ok := callerRealms[rID]; !ok {
+				writeError(w, http.StatusForbidden, fmt.Sprintf("caller key is not authorized for halo realm %q", rID))
+				return
+			}
+		}
+	}
+
 	if req.FetchMaxResponseBytes < 0 {
 		writeError(w, http.StatusBadRequest, "fetch_max_response_bytes must be >= 0")
 		return
@@ -259,6 +324,7 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		Owner:                 info.Username,
 		Scopes:                scopes,
 		AllowedSites:          allowedSites,
+		AllowedHaloRealms:     allowedHaloRealms,
 		Description:           req.Description,
 		CreatedAt:             timestamppb.Now(),
 		FetchAllowedHosts:     fetchAllowedHosts,

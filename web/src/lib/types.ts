@@ -1537,6 +1537,7 @@ export interface APIKey {
 	owner: string;
 	scopes?: string[];
 	allowed_sites?: string[];
+	allowed_halo_realms?: string[];
 	description?: string;
 	created_at?: string;
 	last_used?: string;

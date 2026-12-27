@@ -261,12 +261,13 @@ func (s *Service) VerifyAPIKey(key string) (AuthInfo, error) {
 	}
 
 	return AuthInfo{
-		Username:       owner.Username,
-		Role:           owner.Role,
-		AllowedDomains: owner.AllowedDomains,
-		KeyID:          keyID,
-		Scopes:         apiKey.Scopes,
-		AllowedSites:   apiKey.AllowedSites,
+		Username:          owner.Username,
+		Role:              owner.Role,
+		AllowedDomains:    owner.AllowedDomains,
+		KeyID:             keyID,
+		Scopes:            apiKey.Scopes,
+		AllowedSites:      apiKey.AllowedSites,
+		AllowedHaloRealms: apiKey.AllowedHaloRealms,
 	}, nil
 }
 

@@ -116,6 +116,8 @@ type Middleware struct {
 	auditRecorder       AuditRecorderFunc
 	formGateVerifier    FormGateVerifierFunc
 	privacyPassCallback PrivacyPassCallbackFunc
+	sovereigntyChecker  func(realm *pb.HaloRealm) (allowed bool, blockedStatus int)
+	webhookEmitter      func(realmID, event string, data map[string]any)
 }
 
 // Option configures the Halo middleware.
@@ -263,6 +265,31 @@ func (m *Middleware) PrivacyPassCallback() PrivacyPassCallbackFunc {
 	return m.privacyPassCallback
 }
 
+// SetSovereigntyChecker registers a per-realm sovereignty gate checked before
+// cookies, sessions, login, or OIDC endpoints execute on a resolved realm.
+func (m *Middleware) SetSovereigntyChecker(fn func(realm *pb.HaloRealm) (allowed bool, blockedStatus int)) {
+	m.hookMu.Lock()
+	m.sovereigntyChecker = fn
+	m.hookMu.Unlock()
+}
+
+// SetWebhookEmitter registers a callback for emitting Halo lifecycle webhook events.
+func (m *Middleware) SetWebhookEmitter(fn func(realmID, event string, data map[string]any)) {
+	m.hookMu.Lock()
+	m.webhookEmitter = fn
+	m.hookMu.Unlock()
+}
+
+// EmitWebhook emits a lifecycle webhook event when an emitter is configured.
+func (m *Middleware) EmitWebhook(realmID, event string, data map[string]any) {
+	m.hookMu.RLock()
+	fn := m.webhookEmitter
+	m.hookMu.RUnlock()
+	if fn != nil {
+		fn(realmID, event, data)
+	}
+}
+
 // IsAuthenticatedRequest reports whether r carries a valid Halo v1 or v2 session
 // for its Host. Intended for Shield's self-hosted Privacy Pass issuer gate.
 func (m *Middleware) IsAuthenticatedRequest(r *http.Request) bool {
@@ -277,6 +304,16 @@ func (m *Middleware) IsAuthenticatedRequest(r *http.Request) bool {
 	var realm *pb.HaloRealm
 	if cfg.RealmId != "" {
 		realm, _ = m.store.GetRealm(cfg.RealmId)
+	}
+	if realm != nil {
+		m.hookMu.RLock()
+		sovCheck := m.sovereigntyChecker
+		m.hookMu.RUnlock()
+		if sovCheck != nil {
+			if allowed, _ := sovCheck(realm); !allowed {
+				return false
+			}
+		}
 	}
 	auth := m.authenticateRequest(r, host, cfg, realm)
 	return auth.authenticated
@@ -302,6 +339,25 @@ func (m *Middleware) Wrap(next http.Handler) http.Handler {
 		var realm *pb.HaloRealm
 		if cfg.RealmId != "" {
 			realm, _ = m.store.GetRealm(cfg.RealmId)
+		}
+
+		// 0. Per-realm sovereignty gate (fail before reading cookies/sessions/OIDC/login).
+		if realm != nil {
+			m.hookMu.RLock()
+			sovCheck := m.sovereigntyChecker
+			m.hookMu.RUnlock()
+			if sovCheck != nil {
+				if allowed, status := sovCheck(realm); !allowed {
+					if status < 400 || status > 499 {
+						status = http.StatusUnavailableForLegalReasons
+					}
+					markGenerator(r)
+					w.Header().Set("Cache-Control", "no-store")
+					w.Header().Set("X-Flaron-Sovereignty", "blocked")
+					writeHaloJSON(w, status, map[string]string{"error": "realm unavailable in this jurisdiction"})
+					return
+				}
+			}
 		}
 
 		cleanPath := cleanRequestPath(r.URL.Path)

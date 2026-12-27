@@ -368,3 +368,140 @@ func TestFSM_HaloOIDCClient_ApplyCallbacksSnapshotDeleteAndRealmCascade(t *testi
 		t.Fatal("expected error for oidc client delete missing client_id")
 	}
 }
+
+func TestFSM_HaloWebhook_ApplyCallbacksSnapshotDeleteAndRealmCascade(t *testing.T) {
+	store := config.NewStore()
+	fsm := cluster.NewFSM(store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	var whCalls int
+	fsm.SetHaloWebhookChangeFunc(func() { whCalls++ })
+
+	if err := applyTestEntry(t, fsm, 1, pb.EntryType_HALO_REALM_UPSERT, &pb.HaloRealm{Id: "main", DisplayName: "Main"}); err != nil {
+		t.Fatalf("HALO_REALM_UPSERT main: %v", err)
+	}
+	if err := applyTestEntry(t, fsm, 2, pb.EntryType_HALO_REALM_UPSERT, &pb.HaloRealm{Id: "other", DisplayName: "Other"}); err != nil {
+		t.Fatalf("HALO_REALM_UPSERT other: %v", err)
+	}
+	if err := applyTestEntry(t, fsm, 3, pb.EntryType_HALO_WEBHOOK_UPSERT, &pb.HaloWebhook{
+		Id:              "wh-1",
+		RealmId:         "main",
+		Name:            "Primary Hook",
+		Url:             "https://hooks.example.com/events",
+		SecretEncrypted: []byte("enc-secret"),
+		Events:          []string{"user.created", "user.disabled"},
+		Enabled:         true,
+	}); err != nil {
+		t.Fatalf("HALO_WEBHOOK_UPSERT wh-1: %v", err)
+	}
+	if err := applyTestEntry(t, fsm, 4, pb.EntryType_HALO_WEBHOOK_UPSERT, &pb.HaloWebhook{
+		Id:      "wh-2",
+		RealmId: "main",
+		Name:    "Audit Hook",
+		Url:     "https://hooks.example.com/audit",
+		Enabled: true,
+	}); err != nil {
+		t.Fatalf("HALO_WEBHOOK_UPSERT wh-2: %v", err)
+	}
+	if err := applyTestEntry(t, fsm, 5, pb.EntryType_HALO_WEBHOOK_UPSERT, &pb.HaloWebhook{
+		Id:      "wh-other",
+		RealmId: "other",
+		Name:    "Other Hook",
+		Url:     "https://hooks.example.org/events",
+		Enabled: true,
+	}); err != nil {
+		t.Fatalf("HALO_WEBHOOK_UPSERT wh-other: %v", err)
+	}
+	if whCalls != 3 {
+		t.Fatalf("whCalls after 3 upserts = %d, want 3", whCalls)
+	}
+
+	// Preserve created_at_unix when existing > 0 and incoming == 0
+	origWH, ok := store.GetHaloWebhook("main", "wh-1")
+	if !ok || origWH.CreatedAtUnix == 0 || origWH.UpdatedAtUnix == 0 {
+		t.Fatalf("expected non-zero timestamps on webhook: %+v", origWH)
+	}
+	if err := applyTestEntry(t, fsm, 6, pb.EntryType_HALO_WEBHOOK_UPSERT, &pb.HaloWebhook{
+		Id:      "wh-1",
+		RealmId: "main",
+		Name:    "Primary Hook v2",
+		Url:     "https://hooks.example.com/v2",
+		Enabled: false,
+	}); err != nil {
+		t.Fatalf("HALO_WEBHOOK_UPSERT v2: %v", err)
+	}
+	updWH, ok := store.GetHaloWebhook("main", "wh-1")
+	if !ok {
+		t.Fatal("missing updated webhook")
+	}
+	if updWH.CreatedAtUnix != origWH.CreatedAtUnix || updWH.Name != "Primary Hook v2" {
+		t.Fatalf("expected CreatedAtUnix preserved (%d vs %d), name=%q",
+			updWH.CreatedAtUnix, origWH.CreatedAtUnix, updWH.Name)
+	}
+
+	// Snapshot -> Restore into fresh FSM & verify callback fires
+	snapObj, err := fsm.Snapshot()
+	if err != nil {
+		t.Fatalf("FSM Snapshot: %v", err)
+	}
+	sink := &memSnapshotSink{}
+	if err := snapObj.Persist(sink); err != nil {
+		t.Fatalf("Snapshot Persist: %v", err)
+	}
+
+	store2 := config.NewStore()
+	fsm2 := cluster.NewFSM(store2, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	var restoredCalls int
+	fsm2.SetHaloWebhookChangeFunc(func() { restoredCalls++ })
+
+	if err := fsm2.Restore(io.NopCloser(bytes.NewReader(sink.Bytes()))); err != nil {
+		t.Fatalf("FSM Restore: %v", err)
+	}
+	if restoredCalls != 1 {
+		t.Fatalf("restore webhook callback count = %d, want 1", restoredCalls)
+	}
+	if len(store2.ListHaloWebhooks("")) != 3 {
+		t.Fatalf("restored FSM webhook count = %d, want 3", len(store2.ListHaloWebhooks("")))
+	}
+
+	// Explicit webhook delete
+	if err := applyTestEntry(t, fsm2, 7, pb.EntryType_HALO_WEBHOOK_DELETE, &pb.HaloWebhook{
+		RealmId: "main",
+		Id:      "wh-2",
+	}); err != nil {
+		t.Fatalf("HALO_WEBHOOK_DELETE: %v", err)
+	}
+	if restoredCalls != 2 {
+		t.Fatalf("webhook callback count after delete = %d, want 2", restoredCalls)
+	}
+	if _, ok := store2.GetHaloWebhook("main", "wh-2"); ok {
+		t.Fatal("wh-2 should be deleted")
+	}
+
+	// Realm delete cascades to remaining webhooks in main and fires callback
+	if err := applyTestEntry(t, fsm2, 8, pb.EntryType_HALO_REALM_DELETE, &pb.HaloRealm{Id: "main"}); err != nil {
+		t.Fatalf("HALO_REALM_DELETE main: %v", err)
+	}
+	if restoredCalls != 3 {
+		t.Fatalf("webhook callback count after realm delete = %d, want 3", restoredCalls)
+	}
+	if _, ok := store2.GetHaloWebhook("main", "wh-1"); ok {
+		t.Fatal("wh-1 should be cascade-deleted with realm main")
+	}
+	if _, ok := store2.GetHaloWebhook("other", "wh-other"); !ok {
+		t.Fatal("other/wh-other should remain intact after deleting realm main")
+	}
+
+	// Validation errors on missing keys
+	if err := applyTestEntry(t, fsm2, 9, pb.EntryType_HALO_WEBHOOK_UPSERT, &pb.HaloWebhook{Id: "x"}); err == nil {
+		t.Fatal("expected error for webhook upsert missing realm_id")
+	}
+	if err := applyTestEntry(t, fsm2, 10, pb.EntryType_HALO_WEBHOOK_UPSERT, &pb.HaloWebhook{RealmId: "other"}); err == nil {
+		t.Fatal("expected error for webhook upsert missing id")
+	}
+	if err := applyTestEntry(t, fsm2, 11, pb.EntryType_HALO_WEBHOOK_DELETE, &pb.HaloWebhook{Id: "x"}); err == nil {
+		t.Fatal("expected error for webhook delete missing realm_id")
+	}
+	if err := applyTestEntry(t, fsm2, 12, pb.EntryType_HALO_WEBHOOK_DELETE, &pb.HaloWebhook{RealmId: "other"}); err == nil {
+		t.Fatal("expected error for webhook delete missing id")
+	}
+}

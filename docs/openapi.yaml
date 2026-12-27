@@ -1555,7 +1555,13 @@ components:
               - manage
               - admin
               - deploy_sites
+              - halo_read
+              - halo_write
         allowed_sites:
+          type: array
+          items:
+            type: string
+        allowed_halo_realms:
           type: array
           items:
             type: string
@@ -2714,11 +2720,153 @@ components:
           items:
             type: object
             additionalProperties: true
+        sovereignty_group_id:
+          type: string
+        sovereignty:
+          "$ref": "#/components/schemas/EdgeSovereigntyPolicy"
+        encrypt_users_at_rest:
+          type: boolean
+        dek_version:
+          type: integer
+        effective_sovereignty:
+          "$ref": "#/components/schemas/HaloEffectiveSovereignty"
         created_at_unix:
           type: integer
         updated_at_unix:
           type: integer
       additionalProperties: true
+    HaloEffectiveSovereignty:
+      type: object
+      properties:
+        source:
+          type: string
+        source_label:
+          type: string
+        group_id:
+          type: string
+        group_name:
+          type: string
+        restricted:
+          type: boolean
+        compliant_count:
+          type: integer
+        excluded_count:
+          type: integer
+        compliant_nodes:
+          type: array
+          items:
+            type: string
+        excluded_nodes:
+          type: array
+          items:
+            type: string
+    HaloWebhookDelivery:
+      type: object
+      properties:
+        delivery_id:
+          type: string
+        event:
+          type: string
+        status_code:
+          type: integer
+        ok:
+          type: boolean
+        error:
+          type: string
+        attempts:
+          type: integer
+        timestamp_unix:
+          type: integer
+          format: int64
+        duration_ms:
+          type: integer
+          format: int64
+    HaloWebhook:
+      type: object
+      properties:
+        id:
+          type: string
+        realm_id:
+          type: string
+        name:
+          type: string
+          example: Provisioning Sync
+        url:
+          type: string
+          example: https://hooks.example.com/halo
+        events:
+          type: array
+          items:
+            type: string
+            enum:
+              - user.created
+              - user.updated
+              - user.disabled
+              - user.deleted
+              - user.roles_changed
+              - user.session_revoked
+        enabled:
+          type: boolean
+        has_secret:
+          type: boolean
+        created_at_unix:
+          type: integer
+          format: int64
+        updated_at_unix:
+          type: integer
+          format: int64
+        recent_deliveries:
+          type: array
+          items:
+            "$ref": "#/components/schemas/HaloWebhookDelivery"
+      required:
+        - id
+        - realm_id
+        - name
+        - url
+        - events
+        - enabled
+        - has_secret
+        - created_at_unix
+        - updated_at_unix
+    HaloWebhookRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          maxLength: 128
+          example: Provisioning Sync
+        url:
+          type: string
+          example: https://hooks.example.com/halo
+        events:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            enum:
+              - user.created
+              - user.updated
+              - user.disabled
+              - user.deleted
+              - user.roles_changed
+              - user.session_revoked
+        enabled:
+          type: boolean
+      required:
+        - name
+        - url
+        - events
+    HaloWebhookSecretResponse:
+      allOf:
+        - "$ref": "#/components/schemas/HaloWebhook"
+        - type: object
+          properties:
+            secret:
+              type: string
+              description: Plaintext whsec_ signing secret returned once on create or rotate-secret.
+          required:
+            - secret
     HaloUserRecord:
       type: object
       properties:
@@ -13599,6 +13747,45 @@ paths:
                 "$ref": "#/components/schemas/HaloRealm"
         "307":
           description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/halo/realms/{id}/dek/rotate":
+    post:
+      tags:
+        - "Halo Identity & Access"
+      operationId: post_halo_realm_dek_rotate
+      summary: Rotate the sovereignty-scoped AES-256-GCM DEK for an encrypted Halo realm
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: DEK rotated and distributed to compliant edge nodes
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloRealm"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+        "400":
+          description: Encryption at rest not enabled for this realm
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Halo realm not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
   "/api/v1/halo/realms/{id}/jwks":
     get:
       tags:
@@ -14221,6 +14408,300 @@ paths:
           description: Temporary Redirect to current Raft leader when called on a follower
         "404":
           description: Halo realm or OIDC client not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/halo/realms/{id}/webhooks":
+    get:
+      tags:
+        - "Halo Identity & Access"
+      operationId: list_halo_webhooks
+      summary: List lifecycle webhooks registered in a Halo realm
+      x-flaron-rbac: halo_read
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  "$ref": "#/components/schemas/HaloWebhook"
+        "404":
+          description: Halo realm not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    post:
+      tags:
+        - "Halo Identity & Access"
+      operationId: create_halo_webhook
+      summary: Create a lifecycle webhook in a Halo realm (returns signing secret once)
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/HaloWebhookRequest"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloWebhookSecretResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Halo realm not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "451":
+          description: Node excluded by realm sovereignty policy
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/halo/realms/{id}/webhooks/{webhookId}":
+    get:
+      tags:
+        - "Halo Identity & Access"
+      operationId: get_halo_webhook
+      summary: Get a Halo realm lifecycle webhook (never returns signing secret)
+      x-flaron-rbac: halo_read
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: webhookId
+          in: path
+          required: true
+          description: "Webhook identifier"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloWebhook"
+        "404":
+          description: Halo realm or webhook not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    put:
+      tags:
+        - "Halo Identity & Access"
+      operationId: update_halo_webhook
+      summary: Update a Halo realm lifecycle webhook
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: webhookId
+          in: path
+          required: true
+          description: "Webhook identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/HaloWebhookRequest"
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloWebhook"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Halo realm or webhook not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    delete:
+      tags:
+        - "Halo Identity & Access"
+      operationId: delete_halo_webhook
+      summary: Delete a Halo realm lifecycle webhook
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: webhookId
+          in: path
+          required: true
+          description: "Webhook identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/StatusResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+        "404":
+          description: Halo realm or webhook not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/halo/realms/{id}/webhooks/{webhookId}/rotate-secret":
+    post:
+      tags:
+        - "Halo Identity & Access"
+      operationId: rotate_halo_webhook_secret
+      summary: Rotate a Halo webhook signing secret and return the new secret once
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: webhookId
+          in: path
+          required: true
+          description: "Webhook identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Secret rotated
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloWebhookSecretResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+        "404":
+          description: Halo realm or webhook not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "451":
+          description: Node excluded by realm sovereignty policy
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/halo/realms/{id}/webhooks/{webhookId}/test":
+    post:
+      tags:
+        - "Halo Identity & Access"
+      operationId: test_halo_webhook
+      summary: Send a signed webhook.test delivery to verify the endpoint
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: "Realm identifier"
+          schema:
+            type: string
+        - name: webhookId
+          in: path
+          required: true
+          description: "Webhook identifier"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Test delivery result
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/HaloWebhookDelivery"
+        "404":
+          description: Halo realm or webhook not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "451":
+          description: Node excluded by realm sovereignty policy
           content:
             application/json:
               schema:

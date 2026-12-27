@@ -203,3 +203,61 @@ func TestSovereignty_ResolveOnionServiceInheritance(t *testing.T) {
 		t.Fatalf("expected explicit unrestricted override, got ok=%v eff=%+v", ok, effInline)
 	}
 }
+
+func TestSovereignty_ResolveHaloRealmPrecedenceAndCompliance(t *testing.T) {
+	store := NewStore()
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-eu-1", Country: "DE", Continent: "EU"})
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-us-1", Country: "US", Continent: "NA"})
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-unknown", Country: "", Continent: ""})
+	store.SetSovereigntyGroup(&pb.SovereigntyPolicyGroup{
+		Id:   "eu-only",
+		Name: "EU Only",
+		Policy: &pb.EdgeSovereigntyPolicy{
+			Mode:                 pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_ALLOW,
+			Continents:           []string{"EU"},
+			FailClosedUnknownGeo: true,
+		},
+	})
+
+	// 1. Default unrestricted when neither inline policy nor group is set.
+	realmDefault := &pb.HaloRealm{Id: "default"}
+	if ok, eff := store.IsNodeIDCompliantForHaloRealm(realmDefault, "edge-us-1"); !ok || eff.Source != SovereigntySourceUnrestricted {
+		t.Fatalf("expected unrestricted default realm, got ok=%v eff=%+v", ok, eff)
+	}
+
+	// 2. Group policy applies when inline policy is unset/unspecified.
+	realmGroup := &pb.HaloRealm{Id: "eu-realm", SovereigntyGroupId: "eu-only"}
+	if ok, eff := store.IsNodeIDCompliantForHaloRealm(realmGroup, "edge-eu-1"); !ok || eff.Source != SovereigntySourceHaloGroup || eff.GroupID != "eu-only" {
+		t.Fatalf("expected edge-eu-1 compliant via halo_group, got ok=%v eff=%+v", ok, eff)
+	}
+	if ok, _ := store.IsNodeIDCompliantForHaloRealm(realmGroup, "edge-us-1"); ok {
+		t.Fatalf("expected edge-us-1 excluded via halo_group")
+	}
+	if ok, _ := store.IsNodeIDCompliantForHaloRealm(realmGroup, "edge-unknown"); ok {
+		t.Fatalf("expected unknown geo node excluded via halo_group")
+	}
+	if ok, _ := store.IsNodeIDCompliantForHaloRealm(realmGroup, "edge-unregistered"); ok {
+		t.Fatalf("expected unregistered node excluded via halo_group")
+	}
+
+	// 3. Explicit inline policy overrides group policy.
+	realmInline := &pb.HaloRealm{
+		Id:                 "inline-realm",
+		SovereigntyGroupId: "eu-only",
+		Sovereignty: &pb.EdgeSovereigntyPolicy{
+			Mode:      pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_DENY,
+			Countries: []string{"DE"},
+		},
+	}
+	if ok, eff := store.IsNodeIDCompliantForHaloRealm(realmInline, "edge-us-1"); !ok || eff.Source != SovereigntySourceHaloRealm {
+		t.Fatalf("expected edge-us-1 allowed via inline halo_realm policy, got ok=%v eff=%+v", ok, eff)
+	}
+	if ok, _ := store.IsNodeIDCompliantForHaloRealm(realmInline, "edge-eu-1"); ok {
+		t.Fatalf("expected edge-eu-1 excluded via inline halo_realm deny DE")
+	}
+
+	// 4. Nil realm is unrestricted.
+	if ok, eff := store.IsNodeIDCompliantForHaloRealm(nil, "edge-us-1"); !ok || eff.Source != SovereigntySourceUnrestricted {
+		t.Fatalf("expected nil realm unrestricted, got ok=%v eff=%+v", ok, eff)
+	}
+}

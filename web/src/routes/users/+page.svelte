@@ -29,6 +29,7 @@
 	} from '$lib/components';
 	import type { ColumnDef, SectionTabItem, SelectOption } from '$lib/components';
 	import type { APIKey, DomainConfig } from '$lib/types';
+	import { unwrapList, type HaloRealmDTO } from '../halo/haloTypes';
 
 	interface UserRow extends Record<string, unknown> {
 		username: string;
@@ -62,13 +63,16 @@
 		{ id: 'write', label: 'write — Update sites, DNS, and edge rules' },
 		{ id: 'manage', label: 'manage — Manage origins, certs, Shield, cache, Nebula, DNS ops, and Halo users' },
 		{ id: 'admin', label: 'admin — Full cluster & user administration' },
-		{ id: 'deploy_sites', label: 'deploy_sites — Upload Nebula static site bundles' }
+		{ id: 'deploy_sites', label: 'deploy_sites — Upload Nebula static site bundles' },
+		{ id: 'halo_read', label: 'halo_read — Read Halo realm users, tokens, OIDC apps, and webhooks' },
+		{ id: 'halo_write', label: 'halo_write — Manage Halo realm users, invites, roles, and sessions' }
 	];
 
 	let activeTab = $state<'users' | 'keys'>('users');
 	let users = $state<UserRow[]>([]);
 	let keys = $state<KeyRow[]>([]);
 	let domains = $state<DomainConfig[]>([]);
+	let haloRealms = $state<HaloRealmDTO[]>([]);
 	let loading = $state(true);
 
 	// User create/edit modal
@@ -88,6 +92,7 @@
 	let kDesc = $state('');
 	let kScopes = $state<string[]>(['read']);
 	let kAllowedSites = $state<string[]>([]);
+	let kAllowedHaloRealms = $state<string[]>([]);
 	let kFetchHostsText = $state('');
 	let kFetchMaxBytes = $state(0);
 	let kFetchOpen = $state(false);
@@ -121,17 +126,28 @@
 		domains.map((d) => ({ value: d.domain, label: d.domain }))
 	);
 
+	let haloRealmOptions = $derived<SelectOption[]>(
+		haloRealms.map((r) => ({ value: r.id, label: r.display_name, badge: r.id }))
+	);
+
+	let hasHaloScope = $derived(kScopes.includes('halo_read') || kScopes.includes('halo_write'));
+	let requiresHaloRealms = $derived(
+		hasHaloScope && !kScopes.includes('admin') && !kScopes.includes('manage')
+	);
+
 	async function loadAll() {
 		loading = true;
 		try {
-			const [uList, kList, dList] = await Promise.all([
+			const [uList, kList, dList, rRes] = await Promise.all([
 				authStore.isAdmin ? api.get<UserRow[]>('/api/v1/users').catch(() => []) : Promise.resolve([]),
 				api.get<APIKey[]>('/api/v1/keys').catch(() => [] as APIKey[]),
-				api.get<DomainConfig[]>('/api/v1/domains').catch(() => [] as DomainConfig[])
+				api.get<DomainConfig[]>('/api/v1/domains').catch(() => [] as DomainConfig[]),
+				api.get<unknown>('/api/v1/halo/realms').catch(() => [])
 			]);
 			users = uList ?? [];
 			keys = (kList ?? []).map((k) => ({ ...k }));
 			domains = dList ?? [];
+			haloRealms = unwrapList<HaloRealmDTO>(rRes, 'realms');
 			if (!authStore.isAdmin) {
 				activeTab = 'keys';
 			}
@@ -252,6 +268,7 @@
 		kDesc = '';
 		kScopes = ['read'];
 		kAllowedSites = [];
+		kAllowedHaloRealms = [];
 		kFetchHostsText = '';
 		kFetchMaxBytes = 0;
 		kFetchOpen = false;
@@ -265,6 +282,10 @@
 			keyError = 'Description and at least one scope are required.';
 			return;
 		}
+		if (requiresHaloRealms && kAllowedHaloRealms.length === 0) {
+			keyError = 'Select at least one Halo realm for halo_read / halo_write keys without admin or manage scope.';
+			return;
+		}
 		savingKey = true;
 		try {
 			const fetchHosts = splitLinesOrCommas(kFetchHostsText);
@@ -272,6 +293,7 @@
 				description: kDesc.trim(),
 				scopes: kScopes,
 				allowed_sites: kScopes.includes('deploy_sites') ? kAllowedSites : [],
+				allowed_halo_realms: hasHaloScope ? kAllowedHaloRealms : [],
 				fetch_allowed_hosts: fetchHosts.length > 0 ? fetchHosts : undefined,
 				fetch_max_response_bytes: kFetchMaxBytes > 0 ? Math.max(0, Number(kFetchMaxBytes) || 0) : undefined
 			});
@@ -279,6 +301,7 @@
 			kDesc = '';
 			kScopes = ['read'];
 			kAllowedSites = [];
+			kAllowedHaloRealms = [];
 			kFetchHostsText = '';
 			kFetchMaxBytes = 0;
 			kFetchOpen = false;
@@ -329,7 +352,7 @@
 	const keyColumns: ColumnDef<KeyRow>[] = [
 		{ key: 'description', label: 'Description / ID', sortable: true },
 		{ key: 'owner', label: 'Owner', sortable: true, hideOnMobile: true },
-		{ key: 'scopes', label: 'Scopes & Sites' },
+		{ key: 'scopes', label: 'Scopes & Targets' },
 		{ key: 'last_used', label: 'Last Used', sortable: true, hideOnMobile: true },
 		{ key: 'actions', label: 'Actions', align: 'right' }
 	];
@@ -479,14 +502,15 @@
 			rowKey={(r) => r.key_id}
 			defaultSort="created_at"
 			defaultDir="desc"
-			searchPlaceholder="Filter API keys by description, owner, scope, or site…"
+			searchPlaceholder="Filter API keys by description, owner, scope, site, or realm…"
 			searchText={(r) =>
 				[
 					r.key_id,
 					r.description ?? '',
 					r.owner ?? '',
 					...(r.scopes ?? []),
-					...(r.allowed_sites ?? [])
+					...(r.allowed_sites ?? []),
+					...(r.allowed_halo_realms ?? [])
 				].join(' ')}
 			{loading}
 			emptyTitle="No API keys yet"
@@ -514,6 +538,9 @@
 						{/each}
 						{#each row.allowed_sites ?? [] as site, idx (`${site}-${idx}`)}
 							<Badge variant="neutral" mono>site:{site}</Badge>
+						{/each}
+						{#each row.allowed_halo_realms ?? [] as realmId, idx (`realm-${realmId}-${idx}`)}
+							<Badge variant="primary" mono>realm:{realmId}</Badge>
 						{/each}
 						{#if row.fetch_allowed_hosts?.length}
 							<Badge variant="neutral" mono>fetch:{row.fetch_allowed_hosts.length} host(s)</Badge>
@@ -621,7 +648,7 @@
 	<form id="api-key-form" class="space-y-4" onsubmit={handleCreateKey}>
 		{#if keyError}
 			<div
-				class="rounded-lg border px-3 py-2 text-sm"
+				class="rounded-[5px] border px-3 py-2 text-sm"
 				style="background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);"
 				role="alert"
 			>
@@ -631,12 +658,12 @@
 
 		<div>
 			<label class="label" for="k-desc">Description</label>
-			<input id="k-desc" class="input" placeholder="Terraform / CI Pipeline" required bind:value={kDesc} />
+			<input id="k-desc" class="input rounded-[3px]!" placeholder="Terraform / CI Pipeline" required bind:value={kDesc} />
 		</div>
 
 		<div>
 			<span class="label">Scopes</span>
-			<div class="space-y-1.5 rounded-lg border p-2.5" style="border-color: var(--border); background: var(--bg-raised);">
+			<div class="space-y-1.5 rounded-[5px] border p-2.5" style="border-color: var(--border); background: var(--bg-raised);">
 				{#each ALL_SCOPES as sc (sc.id)}
 					<label class="flex cursor-pointer items-center gap-2 text-xs">
 						<input
@@ -662,6 +689,29 @@
 					options={siteOnlyOptions}
 					bind:selected={kAllowedSites}
 				/>
+			</div>
+		{/if}
+
+		{#if hasHaloScope}
+			<div>
+				<label class="label" for="k-halo-realms">
+					Allowed Halo Realms {requiresHaloRealms ? '(required)' : '(optional)'}
+				</label>
+				<FilterableMultiSelect
+					id="k-halo-realms"
+					mono
+					allowCustom
+					placeholder={requiresHaloRealms
+						? 'Select target Halo realm(s)…'
+						: 'Select realms (leave empty for all realms)…'}
+					options={haloRealmOptions}
+					bind:selected={kAllowedHaloRealms}
+				/>
+				<p class="field-hint">
+					{requiresHaloRealms
+						? 'Required for halo_read / halo_write keys without admin or manage scope.'
+						: 'Limits Halo access to the selected realm IDs.'}
+				</p>
 			</div>
 		{/if}
 
@@ -695,10 +745,10 @@
 		</CollapsibleSection>
 	</form>
 	{#snippet footer()}
-		<button type="button" class="btn btn-secondary" onclick={() => (keyModalOpen = false)}>
+		<button type="button" class="btn btn-secondary rounded-[3px]!" onclick={() => (keyModalOpen = false)}>
 			Cancel
 		</button>
-		<button type="submit" form="api-key-form" class="btn btn-primary" disabled={savingKey}>
+		<button type="submit" form="api-key-form" class="btn btn-primary rounded-[3px]!" disabled={savingKey}>
 			{savingKey ? 'Generating…' : 'Generate Key'}
 		</button>
 	{/snippet}

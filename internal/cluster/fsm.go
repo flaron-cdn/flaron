@@ -131,6 +131,9 @@ type HaloEmailProviderChangeFunc func()
 // HaloOIDCClientChangeFunc is called by the FSM whenever Halo OIDC clients change or restore.
 type HaloOIDCClientChangeFunc func()
 
+// HaloWebhookChangeFunc is called by the FSM whenever Halo webhooks change or restore.
+type HaloWebhookChangeFunc func()
+
 // ShieldPPIssuerChangeFunc is called by the FSM whenever the Shield Privacy Pass issuer changes or restores.
 type ShieldPPIssuerChangeFunc func()
 
@@ -175,6 +178,7 @@ type fsmCallbacks struct {
 	onHaloTokenChange           HaloTokenChangeFunc
 	onHaloEmailProviderChange   HaloEmailProviderChangeFunc
 	onHaloOIDCClientChange      HaloOIDCClientChangeFunc
+	onHaloWebhookChange         HaloWebhookChangeFunc
 	onShieldPPIssuerChange      ShieldPPIssuerChangeFunc
 	onShieldProfileChange       ShieldProfileChangeFunc
 	onOriginPKIChange           OriginPKIChangeFunc
@@ -425,6 +429,13 @@ func (f *FSM) SetHaloOIDCClientChangeFunc(fn HaloOIDCClientChangeFunc) {
 	f.cbMu.Unlock()
 }
 
+// SetHaloWebhookChangeFunc sets a callback invoked whenever Halo webhooks change or restore.
+func (f *FSM) SetHaloWebhookChangeFunc(fn HaloWebhookChangeFunc) {
+	f.cbMu.Lock()
+	f.cbs.onHaloWebhookChange = fn
+	f.cbMu.Unlock()
+}
+
 // SetShieldPPIssuerChangeFunc sets a callback invoked whenever the Shield Privacy Pass issuer changes or restores.
 func (f *FSM) SetShieldPPIssuerChangeFunc(fn ShieldPPIssuerChangeFunc) {
 	f.cbMu.Lock()
@@ -604,6 +615,10 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 		err = f.applyHaloOIDCClientUpsert(entry.Payload)
 	case pb.EntryType_HALO_OIDC_CLIENT_DELETE:
 		err = f.applyHaloOIDCClientDelete(entry.Payload)
+	case pb.EntryType_HALO_WEBHOOK_UPSERT:
+		err = f.applyHaloWebhookUpsert(entry.Payload)
+	case pb.EntryType_HALO_WEBHOOK_DELETE:
+		err = f.applyHaloWebhookDelete(entry.Payload)
 	default:
 		// Rolling upgrade safety: an old binary must skip entry types introduced
 		// in a newer binary rather than wedge the FSM.
@@ -765,6 +780,9 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	}
 	if cbs.onHaloOIDCClientChange != nil {
 		cbs.onHaloOIDCClientChange()
+	}
+	if cbs.onHaloWebhookChange != nil {
+		cbs.onHaloWebhookChange()
 	}
 	if cbs.onShieldPPIssuerChange != nil {
 		cbs.onShieldPPIssuerChange()
@@ -2030,6 +2048,9 @@ func (f *FSM) applyOnionServiceUpsert(payload []byte) error {
 	if cbs.onHaloOIDCClientChange != nil {
 		cbs.onHaloOIDCClientChange()
 	}
+	if cbs.onHaloWebhookChange != nil {
+		cbs.onHaloWebhookChange()
+	}
 	if cbs.onShieldPPIssuerChange != nil {
 		cbs.onShieldPPIssuerChange()
 	}
@@ -2067,6 +2088,9 @@ func (f *FSM) applyOnionServiceDelete(payload []byte) error {
 	}
 	if cbs.onHaloOIDCClientChange != nil {
 		cbs.onHaloOIDCClientChange()
+	}
+	if cbs.onHaloWebhookChange != nil {
+		cbs.onHaloWebhookChange()
 	}
 	if cbs.onShieldPPIssuerChange != nil {
 		cbs.onShieldPPIssuerChange()
@@ -2120,6 +2144,9 @@ func (f *FSM) applyHaloRealmDelete(payload []byte) error {
 	}
 	if cbs.onHaloOIDCClientChange != nil {
 		cbs.onHaloOIDCClientChange()
+	}
+	if cbs.onHaloWebhookChange != nil {
+		cbs.onHaloWebhookChange()
 	}
 	f.logger.Info("halo realm deleted", "id", realm.Id)
 	return nil
@@ -2287,6 +2314,50 @@ func (f *FSM) applyHaloOIDCClientDelete(payload []byte) error {
 		cbs.onHaloOIDCClientChange()
 	}
 	f.logger.Info("halo oidc client deleted", "realm_id", client.RealmId, "client_id", client.ClientId)
+	return nil
+}
+
+func (f *FSM) applyHaloWebhookUpsert(payload []byte) error {
+	cbs := f.callbacks()
+	var wh pb.HaloWebhook
+	if err := proto.Unmarshal(payload, &wh); err != nil {
+		return fmt.Errorf("unmarshal halo webhook: %w", err)
+	}
+	if wh.RealmId == "" || wh.Id == "" {
+		return fmt.Errorf("halo webhook missing realm_id or id")
+	}
+	now := time.Now().Unix()
+	if existing, ok := f.store.GetHaloWebhook(wh.RealmId, wh.Id); ok && existing.CreatedAtUnix > 0 && wh.CreatedAtUnix == 0 {
+		wh.CreatedAtUnix = existing.CreatedAtUnix
+	}
+	if wh.CreatedAtUnix == 0 {
+		wh.CreatedAtUnix = now
+	}
+	if wh.UpdatedAtUnix == 0 {
+		wh.UpdatedAtUnix = now
+	}
+	f.store.SetHaloWebhook(&wh)
+	if cbs.onHaloWebhookChange != nil {
+		cbs.onHaloWebhookChange()
+	}
+	f.logger.Info("halo webhook updated", "realm_id", wh.RealmId, "id", wh.Id)
+	return nil
+}
+
+func (f *FSM) applyHaloWebhookDelete(payload []byte) error {
+	cbs := f.callbacks()
+	var wh pb.HaloWebhook
+	if err := proto.Unmarshal(payload, &wh); err != nil {
+		return fmt.Errorf("unmarshal halo webhook delete: %w", err)
+	}
+	if wh.RealmId == "" || wh.Id == "" {
+		return fmt.Errorf("halo webhook delete missing realm_id or id")
+	}
+	f.store.DeleteHaloWebhook(wh.RealmId, wh.Id)
+	if cbs.onHaloWebhookChange != nil {
+		cbs.onHaloWebhookChange()
+	}
+	f.logger.Info("halo webhook deleted", "realm_id", wh.RealmId, "id", wh.Id)
 	return nil
 }
 

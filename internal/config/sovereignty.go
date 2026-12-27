@@ -23,6 +23,8 @@ const (
 	SovereigntySourceCustom             = "custom"
 	SovereigntySourceOnionService       = "onion_service"
 	SovereigntySourceOnionGroup         = "onion_group"
+	SovereigntySourceHaloRealm          = "halo_realm"
+	SovereigntySourceHaloGroup          = "halo_group"
 )
 
 // DefaultBlockedHTTPStatus is returned when an excluded PoP receives direct HTTP traffic.
@@ -437,6 +439,60 @@ func (s *Store) ResolveOnionSovereignty(svc *pb.OnionServiceConfig) EffectiveSov
 // to host the private key and serve traffic for svc.
 func (s *Store) IsNodeIDCompliantForOnionService(svc *pb.OnionServiceConfig, nodeID string) (bool, EffectiveSovereignty) {
 	eff := s.ResolveOnionSovereignty(svc)
+	if !eff.IsRestricted() {
+		return true, eff
+	}
+	var node *pb.EdgeNode
+	if s != nil && nodeID != "" {
+		if n, ok := s.GetEdgeNode(nodeID); ok {
+			node = n
+		} else {
+			node = &pb.EdgeNode{Id: nodeID}
+		}
+	}
+	allowed, _ := IsNodeCompliant(eff.Policy, node)
+	return allowed, eff
+}
+
+// ResolveHaloRealmSovereignty resolves the effective sovereignty policy for a Halo realm
+// following the precedence chain:
+//  1. realm.Sovereignty (mode != UNSPECIFIED)
+//  2. realm.SovereigntyGroupId -> SovereigntyPolicyGroup
+//  3. Unrestricted
+func (s *Store) ResolveHaloRealmSovereignty(realm *pb.HaloRealm) EffectiveSovereignty {
+	if s == nil || realm == nil {
+		return unrestrictedEffective()
+	}
+	if realm.Sovereignty != nil && realm.Sovereignty.Mode != pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_UNSPECIFIED {
+		return EffectiveSovereignty{
+			Source:      SovereigntySourceHaloRealm,
+			SourceLabel: "halo_realm:" + realm.Id,
+			Policy:      NormalizeSovereigntyPolicy(realm.Sovereignty),
+		}
+	}
+	if gid := strings.TrimSpace(realm.SovereigntyGroupId); gid != "" {
+		if grp, ok := s.GetSovereigntyGroup(gid); ok && grp != nil &&
+			grp.Policy != nil && grp.Policy.Mode != pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_UNSPECIFIED {
+			name := grp.Name
+			if name == "" {
+				name = grp.Id
+			}
+			return EffectiveSovereignty{
+				Source:      SovereigntySourceHaloGroup,
+				SourceLabel: "group:" + name,
+				GroupID:     grp.Id,
+				GroupName:   name,
+				Policy:      NormalizeSovereigntyPolicy(grp.Policy),
+			}
+		}
+	}
+	return unrestrictedEffective()
+}
+
+// IsNodeIDCompliantForHaloRealm evaluates whether edge node nodeID is permitted
+// to hold data and serve requests for realm.
+func (s *Store) IsNodeIDCompliantForHaloRealm(realm *pb.HaloRealm, nodeID string) (bool, EffectiveSovereignty) {
+	eff := s.ResolveHaloRealmSovereignty(realm)
 	if !eff.IsRestricted() {
 		return true, eff
 	}

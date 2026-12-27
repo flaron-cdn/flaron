@@ -49,6 +49,7 @@ const (
 	MutateOpConsumeOIDCCode        MutateOp = "consume_oidc_code"
 	MutateOpRevokeOIDCToken        MutateOp = "revoke_oidc_token"
 	MutateOpCheckOIDCRevoked       MutateOp = "check_oidc_revoked"
+	MutateOpUpsertWebhook          MutateOp = "upsert_webhook"
 )
 
 const maxOIDCEphemeralEntries = 100000
@@ -93,11 +94,19 @@ type Mutator interface {
 	ConsumeOIDCCode(ctx context.Context, realmID, jti string, expiresAtUnix int64) error
 	RevokeOIDCToken(ctx context.Context, realmID, jti string, expiresAtUnix int64) error
 	IsOIDCTokenRevoked(ctx context.Context, realmID, jti string) (bool, error)
+	UpsertWebhook(ctx context.Context, wh *pb.HaloWebhook) error
 }
 
 // Proposer submits a Raft log entry on the local leader node.
 type Proposer interface {
 	Propose(entryType pb.EntryType, msg proto.Message) error
+}
+
+// RawUserStore provides raw (potentially encrypted) Raft-backed Halo record lookups
+// so an excluded leader can preserve EncryptedPayload during cleartext metadata updates.
+type RawUserStore interface {
+	GetHaloUserRecord(realmID, userID string) (*pb.HaloUserRecord, bool)
+	GetHaloToken(realmID, tokenHash string) (*pb.HaloTokenRecord, bool)
 }
 
 // LocalMutator applies Halo mutations directly through the local Raft leader proposer,
@@ -108,6 +117,8 @@ type LocalMutator struct {
 	proposer Proposer
 	isLeader func() bool
 	mu       sync.Mutex
+	dekMgr   *DEKManager
+	rawStore RawUserStore
 
 	oidcMu           sync.Mutex
 	consumedCodes    map[string]int64
@@ -127,6 +138,84 @@ func NewLocalMutator(store *Store, proposer Proposer, isLeader func() bool) *Loc
 		consumedRefresh: make(map[string]int64),
 		revokedTokens:   make(map[string]int64),
 	}
+}
+
+// SetDEKManager attaches the sovereignty-scoped DEK manager used to seal user and
+// token records for realms with EncryptUsersAtRest enabled.
+func (m *LocalMutator) SetDEKManager(dm *DEKManager) {
+	m.mu.Lock()
+	m.dekMgr = dm
+	m.mu.Unlock()
+}
+
+// SetRawStore attaches the Raft-backed raw config store so an excluded leader can
+// update cleartext envelope fields (session_epoch, last_login_at_unix) without DEKs.
+func (m *LocalMutator) SetRawStore(rs RawUserStore) {
+	m.mu.Lock()
+	m.rawStore = rs
+	m.mu.Unlock()
+}
+
+func (m *LocalMutator) realmEncryptsAtRest(realmID string) (*pb.HaloRealm, bool) {
+	var realm *pb.HaloRealm
+	if m.store != nil {
+		realm, _ = m.store.GetRealm(realmID)
+	}
+	if realm == nil && m.dekMgr != nil {
+		realm, _ = m.dekMgr.lookupRealm(realmID)
+	}
+	if realm != nil && realm.EncryptUsersAtRest {
+		return realm, true
+	}
+	return realm, false
+}
+
+func sealUserForRealm(user *pb.HaloUserRecord, realm *pb.HaloRealm, dm *DEKManager) (*pb.HaloUserRecord, error) {
+	if realm == nil || !realm.EncryptUsersAtRest || len(user.EncryptedPayload) > 0 {
+		return proto.Clone(user).(*pb.HaloUserRecord), nil
+	}
+	if dm == nil {
+		return nil, ErrDEKUnavailable
+	}
+	var (
+		ver uint32
+		dek []byte
+		ok  bool
+	)
+	if realm.DekVersion > 0 {
+		ver = realm.DekVersion
+		dek, ok = dm.GetDEK(realm.Id, ver)
+	} else {
+		ver, dek, ok = dm.ActiveDEK(realm.Id)
+	}
+	if !ok {
+		return nil, ErrDEKUnavailable
+	}
+	return SealUserRecord(user, dek, ver)
+}
+
+func sealTokenForRealm(tok *pb.HaloTokenRecord, realm *pb.HaloRealm, dm *DEKManager) (*pb.HaloTokenRecord, error) {
+	if realm == nil || !realm.EncryptUsersAtRest || len(tok.EncryptedPayload) > 0 {
+		return proto.Clone(tok).(*pb.HaloTokenRecord), nil
+	}
+	if dm == nil {
+		return nil, ErrDEKUnavailable
+	}
+	var (
+		ver uint32
+		dek []byte
+		ok  bool
+	)
+	if realm.DekVersion > 0 {
+		ver = realm.DekVersion
+		dek, ok = dm.GetDEK(realm.Id, ver)
+	} else {
+		ver, dek, ok = dm.ActiveDEK(realm.Id)
+	}
+	if !ok {
+		return nil, ErrDEKUnavailable
+	}
+	return SealTokenRecord(tok, dek, ver)
 }
 
 func (m *LocalMutator) checkLeader() error {
@@ -165,7 +254,9 @@ func (m *LocalMutator) UpsertUser(_ context.Context, user *pb.HaloUserRecord) er
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.store != nil {
+	realm, encrypt := m.realmEncryptsAtRest(user.RealmId)
+	alreadySealed := len(user.EncryptedPayload) > 0
+	if m.store != nil && !alreadySealed {
 		// Enforce per-realm case-insensitive username/email uniqueness under lock.
 		if uname := strings.ToLower(strings.TrimSpace(user.Username)); uname != "" {
 			if other, ok := m.store.GetUserByUsername(user.RealmId, uname); ok && other.Id != user.Id {
@@ -204,13 +295,33 @@ func (m *LocalMutator) UpsertUser(_ context.Context, user *pb.HaloUserRecord) er
 				}
 			}
 		}
+	} else if alreadySealed {
+		var existing *pb.HaloUserRecord
+		if m.store != nil {
+			existing, _ = m.store.GetUserByID(user.RealmId, user.Id)
+		}
+		if existing == nil && m.rawStore != nil {
+			existing, _ = m.rawStore.GetHaloUserRecord(user.RealmId, user.Id)
+		}
+		if existing != nil && user.SessionEpoch < existing.SessionEpoch {
+			return fmt.Errorf("%w: session_epoch rollback (%d < %d)", ErrMutatorConflict, user.SessionEpoch, existing.SessionEpoch)
+		}
 	}
-	cp := proto.Clone(user).(*pb.HaloUserRecord)
-	if err := m.proposer.Propose(pb.EntryType_HALO_USER_UPSERT, cp); err != nil {
+	var toStore *pb.HaloUserRecord
+	if encrypt && !alreadySealed {
+		var err error
+		toStore, err = sealUserForRealm(user, realm, m.dekMgr)
+		if err != nil {
+			return err
+		}
+	} else {
+		toStore = proto.Clone(user).(*pb.HaloUserRecord)
+	}
+	if err := m.proposer.Propose(pb.EntryType_HALO_USER_UPSERT, toStore); err != nil {
 		return err
 	}
 	if m.store != nil {
-		m.store.SyncUser(cp)
+		m.store.SyncUser(toStore)
 	}
 	return nil
 }
@@ -245,12 +356,24 @@ func (m *LocalMutator) UpsertToken(_ context.Context, token *pb.HaloTokenRecord)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	cp := proto.Clone(token).(*pb.HaloTokenRecord)
-	if err := m.proposer.Propose(pb.EntryType_HALO_TOKEN_UPSERT, cp); err != nil {
+	realm, encrypt := m.realmEncryptsAtRest(token.RealmId)
+	var (
+		toStore *pb.HaloTokenRecord
+		err     error
+	)
+	if encrypt && len(token.EncryptedPayload) == 0 {
+		toStore, err = sealTokenForRealm(token, realm, m.dekMgr)
+		if err != nil {
+			return err
+		}
+	} else {
+		toStore = proto.Clone(token).(*pb.HaloTokenRecord)
+	}
+	if err := m.proposer.Propose(pb.EntryType_HALO_TOKEN_UPSERT, toStore); err != nil {
 		return err
 	}
 	if m.store != nil {
-		m.store.SyncToken(cp)
+		m.store.SyncToken(toStore)
 	}
 	return nil
 }
@@ -276,7 +399,30 @@ func (m *LocalMutator) DeleteToken(_ context.Context, realmID, tokenHash string)
 	return nil
 }
 
-func (m *LocalMutator) ConsumeToken(_ context.Context, realmID, purpose, tokenHash string, nowUnix int64) (*pb.HaloTokenRecord, error) {
+func (m *LocalMutator) UpsertWebhook(_ context.Context, wh *pb.HaloWebhook) error {
+	if wh == nil || wh.RealmId == "" || wh.Id == "" {
+		return fmt.Errorf("halo mutator: webhook realm_id and id required")
+	}
+	if err := m.checkLeader(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := proto.Clone(wh).(*pb.HaloWebhook)
+	if err := m.proposer.Propose(pb.EntryType_HALO_WEBHOOK_UPSERT, cp); err != nil {
+		return err
+	}
+	if m.store != nil {
+		m.store.SyncWebhook(cp)
+	}
+	return nil
+}
+
+type rawTokenConsumer interface {
+	consumeTokenRaw(ctx context.Context, realmID, purpose, tokenHash string, nowUnix int64) (*pb.HaloTokenRecord, error)
+}
+
+func (m *LocalMutator) consumeTokenRaw(_ context.Context, realmID, purpose, tokenHash string, nowUnix int64) (*pb.HaloTokenRecord, error) {
 	if realmID == "" || tokenHash == "" {
 		return nil, fmt.Errorf("halo mutator: token realm_id and token_hash required")
 	}
@@ -286,10 +432,18 @@ func (m *LocalMutator) ConsumeToken(_ context.Context, realmID, purpose, tokenHa
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.store == nil {
-		return nil, ErrMutatorNotFound
+	// Prefer rawStore so encrypted realms validate cleartext Purpose/ExpiresAtUnix
+	// and always return the sealed envelope over /internal/halo/mutate without DEKs.
+	var (
+		tok *pb.HaloTokenRecord
+		ok  bool
+	)
+	if m.rawStore != nil {
+		tok, ok = m.rawStore.GetHaloToken(realmID, tokenHash)
 	}
-	tok, ok := m.store.GetToken(realmID, tokenHash)
+	if (!ok || tok == nil) && m.store != nil {
+		tok, ok = m.store.GetToken(realmID, tokenHash)
+	}
 	if !ok || tok == nil {
 		return nil, ErrMutatorNotFound
 	}
@@ -309,8 +463,27 @@ func (m *LocalMutator) ConsumeToken(_ context.Context, realmID, purpose, tokenHa
 	}); err != nil {
 		return nil, err
 	}
-	m.store.DeleteToken(realmID, tokenHash)
+	if m.store != nil {
+		m.store.DeleteToken(realmID, tokenHash)
+	}
 	return cp, nil
+}
+
+func (m *LocalMutator) ConsumeToken(ctx context.Context, realmID, purpose, tokenHash string, nowUnix int64) (*pb.HaloTokenRecord, error) {
+	rawTok, err := m.consumeTokenRaw(ctx, realmID, purpose, tokenHash, nowUnix)
+	if err != nil {
+		return nil, err
+	}
+	if len(rawTok.EncryptedPayload) > 0 {
+		var getDEK func(string, uint32) ([]byte, bool)
+		if m.dekMgr != nil {
+			getDEK = m.dekMgr.GetDEK
+		} else if m.store != nil {
+			getDEK = m.store.getDEKFunc()
+		}
+		return OpenTokenRecord(rawTok, getDEK)
+	}
+	return rawTok, nil
 }
 
 func (m *LocalMutator) BumpSessionEpoch(_ context.Context, realmID, userID string) (uint64, error) {
@@ -323,17 +496,39 @@ func (m *LocalMutator) BumpSessionEpoch(_ context.Context, realmID, userID strin
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	existing, ok := m.store.GetUserByID(realmID, userID)
-	if !ok {
+	var existing *pb.HaloUserRecord
+	var ok bool
+	if m.store != nil {
+		existing, ok = m.store.GetUserByID(realmID, userID)
+	}
+	fromRaw := false
+	if !ok && m.rawStore != nil {
+		existing, ok = m.rawStore.GetHaloUserRecord(realmID, userID)
+		fromRaw = ok
+	}
+	if !ok || existing == nil {
 		return 0, ErrMutatorNotFound
 	}
 	cp := proto.Clone(existing).(*pb.HaloUserRecord)
 	cp.SessionEpoch++
 	cp.UpdatedAtUnix = time.Now().Unix()
-	if err := m.proposer.Propose(pb.EntryType_HALO_USER_UPSERT, cp); err != nil {
+
+	toStore := cp
+	if !fromRaw {
+		if realm, encrypt := m.realmEncryptsAtRest(realmID); encrypt {
+			var err error
+			toStore, err = sealUserForRealm(cp, realm, m.dekMgr)
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
+	if err := m.proposer.Propose(pb.EntryType_HALO_USER_UPSERT, toStore); err != nil {
 		return 0, err
 	}
-	m.store.SyncUser(cp)
+	if m.store != nil {
+		m.store.SyncUser(toStore)
+	}
 	return cp.SessionEpoch, nil
 }
 
@@ -347,8 +542,17 @@ func (m *LocalMutator) UpdatePasskeySignCount(_ context.Context, realmID, userID
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	existing, ok := m.store.GetUserByID(realmID, userID)
+	var existing *pb.HaloUserRecord
+	var ok bool
+	if m.store != nil {
+		existing, ok = m.store.GetUserByID(realmID, userID)
+	}
 	if !ok {
+		if m.rawStore != nil {
+			if raw, rawOK := m.rawStore.GetHaloUserRecord(realmID, userID); rawOK && raw != nil && len(raw.EncryptedPayload) > 0 {
+				return ErrDEKUnavailable
+			}
+		}
 		return ErrMutatorNotFound
 	}
 	cp := proto.Clone(existing).(*pb.HaloUserRecord)
@@ -373,10 +577,20 @@ func (m *LocalMutator) UpdatePasskeySignCount(_ context.Context, realmID, userID
 	}
 	target.LastUsedAtUnix = lastUsedUnix
 	cp.UpdatedAtUnix = lastUsedUnix
-	if err := m.proposer.Propose(pb.EntryType_HALO_USER_UPSERT, cp); err != nil {
+	toStore := cp
+	if realm, encrypt := m.realmEncryptsAtRest(realmID); encrypt {
+		var err error
+		toStore, err = sealUserForRealm(cp, realm, m.dekMgr)
+		if err != nil {
+			return err
+		}
+	}
+	if err := m.proposer.Propose(pb.EntryType_HALO_USER_UPSERT, toStore); err != nil {
 		return err
 	}
-	m.store.SyncUser(cp)
+	if m.store != nil {
+		m.store.SyncUser(toStore)
+	}
 	return nil
 }
 
@@ -390,8 +604,20 @@ func (m *LocalMutator) UpdateTOTPUsedStep(_ context.Context, realmID, userID str
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	existing, ok := m.store.GetUserByID(realmID, userID)
-	if !ok || existing.Totp == nil {
+	var existing *pb.HaloUserRecord
+	var ok bool
+	if m.store != nil {
+		existing, ok = m.store.GetUserByID(realmID, userID)
+	}
+	if !ok {
+		if m.rawStore != nil {
+			if raw, rawOK := m.rawStore.GetHaloUserRecord(realmID, userID); rawOK && raw != nil && len(raw.EncryptedPayload) > 0 {
+				return ErrDEKUnavailable
+			}
+		}
+		return ErrMutatorNotFound
+	}
+	if existing.Totp == nil {
 		return ErrMutatorNotFound
 	}
 	if step <= existing.Totp.LastUsedStep {
@@ -400,10 +626,20 @@ func (m *LocalMutator) UpdateTOTPUsedStep(_ context.Context, realmID, userID str
 	cp := proto.Clone(existing).(*pb.HaloUserRecord)
 	cp.Totp.LastUsedStep = step
 	cp.UpdatedAtUnix = time.Now().Unix()
-	if err := m.proposer.Propose(pb.EntryType_HALO_USER_UPSERT, cp); err != nil {
+	toStore := cp
+	if realm, encrypt := m.realmEncryptsAtRest(realmID); encrypt {
+		var err error
+		toStore, err = sealUserForRealm(cp, realm, m.dekMgr)
+		if err != nil {
+			return err
+		}
+	}
+	if err := m.proposer.Propose(pb.EntryType_HALO_USER_UPSERT, toStore); err != nil {
 		return err
 	}
-	m.store.SyncUser(cp)
+	if m.store != nil {
+		m.store.SyncUser(toStore)
+	}
 	return nil
 }
 
@@ -417,8 +653,17 @@ func (m *LocalMutator) UpdateLastLogin(_ context.Context, realmID, userID string
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	existing, ok := m.store.GetUserByID(realmID, userID)
-	if !ok {
+	var existing *pb.HaloUserRecord
+	var ok bool
+	if m.store != nil {
+		existing, ok = m.store.GetUserByID(realmID, userID)
+	}
+	fromRaw := false
+	if !ok && m.rawStore != nil {
+		existing, ok = m.rawStore.GetHaloUserRecord(realmID, userID)
+		fromRaw = ok
+	}
+	if !ok || existing == nil {
 		return ErrMutatorNotFound
 	}
 	if lastLoginUnix <= 0 {
@@ -426,10 +671,22 @@ func (m *LocalMutator) UpdateLastLogin(_ context.Context, realmID, userID string
 	}
 	cp := proto.Clone(existing).(*pb.HaloUserRecord)
 	cp.LastLoginAtUnix = lastLoginUnix
-	if err := m.proposer.Propose(pb.EntryType_HALO_USER_UPSERT, cp); err != nil {
+	toStore := cp
+	if !fromRaw {
+		if realm, encrypt := m.realmEncryptsAtRest(realmID); encrypt {
+			var err error
+			toStore, err = sealUserForRealm(cp, realm, m.dekMgr)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if err := m.proposer.Propose(pb.EntryType_HALO_USER_UPSERT, toStore); err != nil {
 		return err
 	}
-	m.store.SyncUser(cp)
+	if m.store != nil {
+		m.store.SyncUser(toStore)
+	}
 	return nil
 }
 
@@ -559,6 +816,9 @@ func (m *LocalMutator) IsOIDCTokenRevoked(_ context.Context, realmID, jti string
 type RemoteMutator struct {
 	client      *http.Client
 	leaderURLFn func() (string, error)
+	mu          sync.RWMutex
+	dekMgr      *DEKManager
+	localStore  *Store
 }
 
 // NewRemoteMutator creates a RemoteMutator. leaderURLFn should return the leader's
@@ -571,6 +831,28 @@ func NewRemoteMutator(client *http.Client, leaderURLFn func() (string, error)) *
 		client:      client,
 		leaderURLFn: leaderURLFn,
 	}
+}
+
+// SetDEKManager attaches the local DEK manager so encrypted-realm writes are
+// sealed on this compliant node before crossing /internal/halo/mutate.
+func (r *RemoteMutator) SetDEKManager(dm *DEKManager) {
+	r.mu.Lock()
+	r.dekMgr = dm
+	r.mu.Unlock()
+}
+
+// SetLocalStore attaches the local decrypted Store for client-side fallback when
+// an excluded leader returns dek_unavailable on passkey/TOTP updates.
+func (r *RemoteMutator) SetLocalStore(s *Store) {
+	r.mu.Lock()
+	r.localStore = s
+	r.mu.Unlock()
+}
+
+func (r *RemoteMutator) getDEKAndStore() (*DEKManager, *Store) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.dekMgr, r.localStore
 }
 
 func (r *RemoteMutator) send(ctx context.Context, reqBody MutateRequest) (MutateResponse, error) {
@@ -616,6 +898,8 @@ func (r *RemoteMutator) send(ctx context.Context, reqBody MutateRequest) (Mutate
 		return mresp, fmt.Errorf("%w: %s", ErrMutatorConflict, mresp.Error)
 	case "not_leader":
 		return mresp, fmt.Errorf("%w: %s", ErrMutatorNotLeader, mresp.Error)
+	case "dek_unavailable":
+		return mresp, fmt.Errorf("%w: %s", ErrDEKUnavailable, mresp.Error)
 	default:
 		msg := mresp.Error
 		if msg == "" {
@@ -641,7 +925,25 @@ func (r *RemoteMutator) UpsertUser(ctx context.Context, user *pb.HaloUserRecord)
 	if user == nil || user.RealmId == "" || user.Id == "" {
 		return fmt.Errorf("halo mutator: user realm_id and id required")
 	}
-	b, err := proto.Marshal(user)
+	payloadUser := user
+	dm, st := r.getDEKAndStore()
+	if len(user.EncryptedPayload) == 0 && (dm != nil || st != nil) {
+		var realm *pb.HaloRealm
+		if st != nil {
+			realm, _ = st.GetRealm(user.RealmId)
+		}
+		if realm == nil && dm != nil {
+			realm, _ = dm.lookupRealm(user.RealmId)
+		}
+		if realm != nil && realm.EncryptUsersAtRest {
+			sealed, err := sealUserForRealm(user, realm, dm)
+			if err != nil {
+				return err
+			}
+			payloadUser = sealed
+		}
+	}
+	b, err := proto.Marshal(payloadUser)
 	if err != nil {
 		return err
 	}
@@ -658,7 +960,25 @@ func (r *RemoteMutator) UpsertToken(ctx context.Context, token *pb.HaloTokenReco
 	if token == nil || token.RealmId == "" || token.TokenHash == "" {
 		return fmt.Errorf("halo mutator: token realm_id and token_hash required")
 	}
-	b, err := proto.Marshal(token)
+	payloadTok := token
+	dm, st := r.getDEKAndStore()
+	if len(token.EncryptedPayload) == 0 && (dm != nil || st != nil) {
+		var realm *pb.HaloRealm
+		if st != nil {
+			realm, _ = st.GetRealm(token.RealmId)
+		}
+		if realm == nil && dm != nil {
+			realm, _ = dm.lookupRealm(token.RealmId)
+		}
+		if realm != nil && realm.EncryptUsersAtRest {
+			sealed, err := sealTokenForRealm(token, realm, dm)
+			if err != nil {
+				return err
+			}
+			payloadTok = sealed
+		}
+	}
+	b, err := proto.Marshal(payloadTok)
 	if err != nil {
 		return err
 	}
@@ -686,7 +1006,29 @@ func (r *RemoteMutator) ConsumeToken(ctx context.Context, realmID, purpose, toke
 	if err := proto.Unmarshal(resp.Payload, &tok); err != nil {
 		return nil, fmt.Errorf("decode consumed token: %w", err)
 	}
+	if len(tok.EncryptedPayload) > 0 {
+		dm, st := r.getDEKAndStore()
+		var getDEK func(string, uint32) ([]byte, bool)
+		if dm != nil {
+			getDEK = dm.GetDEK
+		} else if st != nil {
+			getDEK = st.getDEKFunc()
+		}
+		return OpenTokenRecord(&tok, getDEK)
+	}
 	return &tok, nil
+}
+
+func (r *RemoteMutator) UpsertWebhook(ctx context.Context, wh *pb.HaloWebhook) error {
+	if wh == nil || wh.RealmId == "" || wh.Id == "" {
+		return fmt.Errorf("halo mutator: webhook realm_id and id required")
+	}
+	b, err := proto.Marshal(wh)
+	if err != nil {
+		return err
+	}
+	_, err = r.send(ctx, MutateRequest{Op: MutateOpUpsertWebhook, RealmID: wh.RealmId, TokenHash: wh.Id, Payload: b})
+	return err
 }
 
 func (r *RemoteMutator) BumpSessionEpoch(ctx context.Context, realmID, userID string) (uint64, error) {
@@ -703,7 +1045,43 @@ func (r *RemoteMutator) UpdatePasskeySignCount(ctx context.Context, realmID, use
 		SignCount:     signCount,
 		TimestampUnix: lastUsedUnix,
 	})
-	return err
+	if !errors.Is(err, ErrDEKUnavailable) {
+		return err
+	}
+	// Leader is excluded by sovereignty policy; apply monotonically from local decrypted store and seal.
+	_, st := r.getDEKAndStore()
+	if st == nil {
+		return err
+	}
+	existing, ok := st.GetUserByID(realmID, userID)
+	if !ok || existing == nil {
+		return ErrMutatorNotFound
+	}
+	cp := proto.Clone(existing).(*pb.HaloUserRecord)
+	var target *pb.HaloPasskeyCredential
+	for _, pk := range cp.Passkeys {
+		if pk != nil && pk.Id == credID {
+			target = pk
+			break
+		}
+	}
+	if target == nil {
+		return ErrMutatorNotFound
+	}
+	if (target.SignCount > 0 || signCount > 0) && signCount <= target.SignCount {
+		return fmt.Errorf("%w: passkey sign_count %d <= stored %d", ErrMutatorConflict, signCount, target.SignCount)
+	}
+	target.SignCount = signCount
+	if lastUsedUnix <= 0 {
+		lastUsedUnix = time.Now().Unix()
+	}
+	target.LastUsedAtUnix = lastUsedUnix
+	cp.UpdatedAtUnix = lastUsedUnix
+	if err := r.UpsertUser(ctx, cp); err != nil {
+		return err
+	}
+	st.SyncUser(cp)
+	return nil
 }
 
 func (r *RemoteMutator) UpdateTOTPUsedStep(ctx context.Context, realmID, userID string, step int64) error {
@@ -713,7 +1091,28 @@ func (r *RemoteMutator) UpdateTOTPUsedStep(ctx context.Context, realmID, userID 
 		UserID:  userID,
 		Step:    step,
 	})
-	return err
+	if !errors.Is(err, ErrDEKUnavailable) {
+		return err
+	}
+	_, st := r.getDEKAndStore()
+	if st == nil {
+		return err
+	}
+	existing, ok := st.GetUserByID(realmID, userID)
+	if !ok || existing == nil || existing.Totp == nil {
+		return ErrMutatorNotFound
+	}
+	if step <= existing.Totp.LastUsedStep {
+		return fmt.Errorf("%w: totp step %d already consumed", ErrMutatorConflict, step)
+	}
+	cp := proto.Clone(existing).(*pb.HaloUserRecord)
+	cp.Totp.LastUsedStep = step
+	cp.UpdatedAtUnix = time.Now().Unix()
+	if err := r.UpsertUser(ctx, cp); err != nil {
+		return err
+	}
+	st.SyncUser(cp)
+	return nil
 }
 
 func (r *RemoteMutator) UpdateLastLogin(ctx context.Context, realmID, userID string, lastLoginUnix int64) error {
@@ -816,6 +1215,9 @@ func (rm *RoutingMutator) RevokeOIDCToken(ctx context.Context, realmID, jti stri
 func (rm *RoutingMutator) IsOIDCTokenRevoked(ctx context.Context, realmID, jti string) (bool, error) {
 	return rm.pick().IsOIDCTokenRevoked(ctx, realmID, jti)
 }
+func (rm *RoutingMutator) UpsertWebhook(ctx context.Context, wh *pb.HaloWebhook) error {
+	return rm.pick().UpsertWebhook(ctx, wh)
+}
 
 // NewInternalMutateHandler serves POST /internal/halo/mutate on the cluster-internal
 // mTLS port (:4648) so follower edge nodes can apply Halo AAA writes through the leader.
@@ -864,9 +1266,18 @@ func NewInternalMutateHandler(mut Mutator) http.Handler {
 			err = mut.DeleteToken(r.Context(), req.RealmID, req.TokenHash)
 		case MutateOpConsumeToken:
 			var tok *pb.HaloTokenRecord
-			tok, err = mut.ConsumeToken(r.Context(), req.RealmID, req.Purpose, req.TokenHash, req.TimestampUnix)
+			if rawConsumer, ok := mut.(rawTokenConsumer); ok {
+				tok, err = rawConsumer.consumeTokenRaw(r.Context(), req.RealmID, req.Purpose, req.TokenHash, req.TimestampUnix)
+			} else {
+				tok, err = mut.ConsumeToken(r.Context(), req.RealmID, req.Purpose, req.TokenHash, req.TimestampUnix)
+			}
 			if err == nil && tok != nil {
 				respPayload, err = proto.Marshal(tok)
+			}
+		case MutateOpUpsertWebhook:
+			var wh pb.HaloWebhook
+			if err = proto.Unmarshal(req.Payload, &wh); err == nil {
+				err = mut.UpsertWebhook(r.Context(), &wh)
 			}
 		case MutateOpBumpSessionEpoch:
 			epoch, err = mut.BumpSessionEpoch(r.Context(), req.RealmID, req.UserID)
@@ -900,6 +1311,9 @@ func NewInternalMutateHandler(mut Mutator) http.Handler {
 			case errors.Is(err, ErrMutatorNotLeader):
 				status = http.StatusServiceUnavailable
 				code = "not_leader"
+			case errors.Is(err, ErrDEKUnavailable):
+				status = http.StatusUnavailableForLegalReasons
+				code = "dek_unavailable"
 			}
 			writeMutateJSON(w, status, MutateResponse{Error: err.Error(), Code: code})
 			return
