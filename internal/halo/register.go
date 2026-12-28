@@ -1,6 +1,7 @@
 package halo
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/mail"
@@ -8,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/flaron-cdn/flaron/internal/breachedpw"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"github.com/flaron-cdn/flaron/internal/pwstrength"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -204,7 +205,11 @@ func (h *FlowHandler) handleRegister(w http.ResponseWriter, r *http.Request, rc 
 		}
 	}
 
-	if err := validateNewPassword(password, policy); err != nil {
+	pwCtxInputs := []string{username, rawEmail, r.FormValue("display_name"), r.FormValue("field_display_name"), rc.Realm.DisplayName, rc.Host}
+	if inviteRec != nil && inviteRec.DisplayName != "" {
+		pwCtxInputs = append(pwCtxInputs, inviteRec.DisplayName)
+	}
+	if err := validateNewPasswordWithContext(r.Context(), password, policy, pwCtxInputs, rc.Middleware.HIBPClient()); err != nil {
 		renderErr(http.StatusBadRequest, username, rawEmail, err.Error())
 		return
 	}
@@ -354,14 +359,11 @@ func validateEmailAddress(raw string) error {
 }
 
 func validateNewPassword(password string, policy *pb.HaloAuthPolicy) error {
-	if len(password) < minPasswordLength {
-		return fmt.Errorf("password must be at least %d characters long", minPasswordLength)
-	}
-	if len(password) > maxPasswordLength {
-		return fmt.Errorf("password must be at most %d bytes long", maxPasswordLength)
-	}
-	if policy != nil && policy.CheckBreachedPasswords && breachedpw.IsBreached(password) {
-		return fmt.Errorf("that password appears in a known data breach; please choose a stronger password")
-	}
-	return nil
+	return validateNewPasswordWithContext(context.Background(), password, policy, nil, nil)
+}
+
+func validateNewPasswordWithContext(ctx context.Context, password string, policy *pb.HaloAuthPolicy, userInputs []string, hibp *pwstrength.HIBPClient) error {
+	p := pwstrength.PolicyFromProto(policy)
+	_, err := pwstrength.CheckPassword(ctx, password, p, userInputs, hibp)
+	return err
 }

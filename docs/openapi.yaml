@@ -2710,8 +2710,7 @@ components:
         email_provider_id:
           type: string
         auth_policy:
-          type: object
-          additionalProperties: true
+          "$ref": "#/components/schemas/HaloAuthPolicy"
         theme:
           type: object
           additionalProperties: true
@@ -2750,6 +2749,89 @@ components:
           type: integer
         updated_at_unix:
           type: integer
+      additionalProperties: true
+    HaloPasswordPolicy:
+      type: object
+      properties:
+        min_length:
+          type: integer
+          minimum: 0
+          maximum: 64
+          default: 12
+          description: "0 defaults to 12; explicit values 6..64 (6-7 show a warning in Admin UI)."
+        min_strength:
+          type: integer
+          minimum: 0
+          maximum: 4
+        min_char_classes:
+          type: integer
+          minimum: 0
+          maximum: 4
+        min_chars_per_class:
+          type: integer
+          minimum: 0
+          maximum: 8
+        required_classes:
+          type: array
+          items:
+            type: string
+            enum:
+              - upper
+              - lower
+              - digit
+              - special
+        combination_mode:
+          type: string
+          enum:
+            - ""
+            - and
+            - or
+        check_hibp:
+          type: boolean
+        hibp_min_count:
+          type: integer
+          minimum: 0
+        reject_user_context:
+          type: boolean
+    HaloAuthPolicy:
+      type: object
+      properties:
+        registration_mode:
+          type: string
+        email_mode:
+          type: string
+        allowed_login_methods:
+          type: array
+          items:
+            type: string
+        mfa_policy:
+          type: string
+        check_breached_passwords:
+          type: boolean
+        password_policy:
+          "$ref": "#/components/schemas/HaloPasswordPolicy"
+        require_form_gate:
+          type: boolean
+        pow_difficulty:
+          type: integer
+        reset_token_ttl_minutes:
+          type: integer
+        invite_token_ttl_hours:
+          type: integer
+        magic_token_ttl_minutes:
+          type: integer
+        verify_token_ttl_hours:
+          type: integer
+        field_policies:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        custom_fields:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
       additionalProperties: true
     HaloRoleDef:
       type: object

@@ -17,16 +17,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/flaron-cdn/flaron/internal/breachedpw"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/halo/email"
+	"github.com/flaron-cdn/flaron/internal/pwstrength"
 	"golang.org/x/crypto/bcrypt"
 	"google.golang.org/protobuf/proto"
 )
 
 const (
 	acctMaxFormBodyBytes    = 64 * 1024
-	acctMinPasswordLen      = 12
 	acctMaxPasswordBytes    = 72 // bcrypt hard input limit
 	acctRecentAuthWindow    = 10 * time.Minute
 	acctTOTPCookieName      = "__Host-halo-totp-enroll"
@@ -324,16 +323,10 @@ func (a *AccountService) handleChangePassword(w http.ResponseWriter, r *http.Req
 		a.respondError(w, r, rc, rc.User, http.StatusBadRequest, "Passwords do not match.")
 		return
 	}
-	if len(newPassword) < acctMinPasswordLen {
-		a.respondError(w, r, rc, rc.User, http.StatusBadRequest, fmt.Sprintf("Password must be at least %d characters.", acctMinPasswordLen))
-		return
-	}
-	if len(newPassword) > acctMaxPasswordBytes {
-		a.respondError(w, r, rc, rc.User, http.StatusBadRequest, fmt.Sprintf("Password must be at most %d bytes.", acctMaxPasswordBytes))
-		return
-	}
-	if rc.Realm.AuthPolicy != nil && rc.Realm.AuthPolicy.CheckBreachedPasswords && breachedpw.IsBreached(newPassword) {
-		a.respondError(w, r, rc, rc.User, http.StatusBadRequest, "That password appears in known data breaches. Please choose another.")
+	pwPolicy := pwstrength.PolicyFromProto(rc.Realm.AuthPolicy)
+	userInputs := []string{rc.User.Username, rc.User.Email, rc.User.DisplayName, rc.Realm.DisplayName, rc.Host}
+	if _, err := pwstrength.CheckPassword(r.Context(), newPassword, pwPolicy, userInputs, m.HIBPClient()); err != nil {
+		a.respondError(w, r, rc, rc.User, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -833,6 +826,9 @@ func (a *AccountService) renderAccountPage(w http.ResponseWriter, r *http.Reques
 	data.ReturnTo = returnTo
 	data.ReturnToHost = returnToHost
 	data.SetupMode = r.URL.Query().Get("setup") == "1"
+	pwPolicy := pwstrength.PolicyFromProto(rc.Realm.AuthPolicy)
+	data.PasswordPolicySummary = pwstrength.PolicySummary(pwPolicy)
+	data.PasswordPolicyJSON = pwstrength.PolicyJSON(pwPolicy)
 	if EffectiveRealmRole(rc.Realm, user) != RealmRoleMember {
 		adminURL := EndpointAdmin
 		if returnTo != "" {

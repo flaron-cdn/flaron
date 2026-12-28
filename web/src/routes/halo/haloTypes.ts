@@ -14,6 +14,20 @@ export type HaloColorMode = 'auto' | 'light' | 'dark';
 export type HaloEmailProviderType = 'ses' | 'mailgun' | 'resend' | 'custom';
 export type HaloDomainMode = 'gate' | 'passthrough';
 export type HaloRealmRole = '' | 'admin' | 'owner';
+export type HaloPasswordCharClass = 'upper' | 'lower' | 'digit' | 'special';
+export type HaloPasswordComboMode = 'and' | 'or';
+
+export interface HaloPasswordPolicyDTO {
+	min_length?: number;
+	min_strength?: number;
+	min_char_classes?: number;
+	min_chars_per_class?: number;
+	required_classes?: HaloPasswordCharClass[];
+	combination_mode?: HaloPasswordComboMode;
+	check_hibp?: boolean;
+	hibp_min_count?: number;
+	reject_user_context?: boolean;
+}
 
 export interface HaloRoleDefDTO {
 	name: string;
@@ -52,6 +66,7 @@ export interface HaloAuthPolicyDTO {
 	allowed_login_methods: HaloLoginMethod[];
 	mfa_policy: HaloMFAPolicy;
 	check_breached_passwords: boolean;
+	password_policy?: HaloPasswordPolicyDTO;
 	require_form_gate: boolean;
 	pow_difficulty: number;
 	reset_token_ttl_minutes: number;

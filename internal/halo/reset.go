@@ -149,7 +149,17 @@ func (h *FlowHandler) handleReset(w http.ResponseWriter, r *http.Request, rc *Ro
 		})
 		return
 	}
-	if err := validateNewPassword(password, rc.Realm.AuthPolicy); err != nil {
+	var resetCtxInputs []string
+	if rc.Realm != nil {
+		resetCtxInputs = append(resetCtxInputs, rc.Realm.DisplayName, rc.Host)
+	}
+	if preRec, ok := lookupValidToken(rc.Middleware.Store(), rc.Realm.Id, TokenPurposeReset, tok, now); ok && preRec != nil {
+		resetCtxInputs = append(resetCtxInputs, preRec.Email, preRec.Username, preRec.DisplayName)
+		if u, found := rc.Middleware.Store().GetUserByID(rc.Realm.Id, preRec.UserId); found && u != nil {
+			resetCtxInputs = append(resetCtxInputs, u.Username, u.Email, u.DisplayName)
+		}
+	}
+	if err := validateNewPasswordWithContext(r.Context(), password, rc.Realm.AuthPolicy, resetCtxInputs, rc.Middleware.HIBPClient()); err != nil {
 		h.renderPage(w, r, rc, http.StatusBadRequest, "reset", PageData{
 			ActionURL: actionURL,
 			Error:     err.Error(),

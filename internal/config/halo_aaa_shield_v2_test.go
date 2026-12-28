@@ -540,3 +540,61 @@ func TestStore_HaloPhase3DelegationAndDefinitions_SnapshotRoundTripAndClone(t *t
 		t.Fatalf("restored token phase 3 fields mismatch: ok=%v t=%+v", ok, t2)
 	}
 }
+
+func TestStore_HaloPasswordPolicy_SnapshotRoundTripAndClone(t *testing.T) {
+	s := config.NewStore()
+	s.SetHaloRealm(&pb.HaloRealm{
+		Id:          "pw-realm",
+		DisplayName: "Password Policy Realm",
+		AuthPolicy: &pb.HaloAuthPolicy{
+			CheckBreachedPasswords: true,
+			PasswordPolicy: &pb.HaloPasswordPolicy{
+				MinLength:         12,
+				MinStrength:       3,
+				MinCharClasses:    3,
+				MinCharsPerClass:  2,
+				RequiredClasses:   []string{"upper", "lower", "digit"},
+				CombinationMode:   "or",
+				CheckHibp:         true,
+				HibpMinCount:      5,
+				RejectUserContext: true,
+			},
+		},
+	})
+
+	// Clone isolation
+	got, ok := s.GetHaloRealm("pw-realm")
+	if !ok || got.AuthPolicy == nil || got.AuthPolicy.PasswordPolicy == nil {
+		t.Fatal("missing password policy on realm")
+	}
+	got.AuthPolicy.PasswordPolicy.RequiredClasses[0] = "mutated"
+	got.AuthPolicy.PasswordPolicy.MinLength = 99
+	check, _ := s.GetHaloRealm("pw-realm")
+	if check.AuthPolicy.PasswordPolicy.RequiredClasses[0] != "upper" ||
+		check.AuthPolicy.PasswordPolicy.MinLength != 12 {
+		t.Fatal("GetHaloRealm leaked mutable PasswordPolicy references")
+	}
+
+	// Full protobuf marshal -> unmarshal -> Restore round-trip
+	raw, err := proto.Marshal(s.Snapshot())
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	var snap pb.Snapshot
+	if err := proto.Unmarshal(raw, &snap); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	s2 := config.NewStore()
+	s2.Restore(&snap)
+
+	r2, ok := s2.GetHaloRealm("pw-realm")
+	if !ok || r2.AuthPolicy == nil || !r2.AuthPolicy.CheckBreachedPasswords || r2.AuthPolicy.PasswordPolicy == nil {
+		t.Fatalf("restored realm missing auth/password policy: ok=%v r=%+v", ok, r2)
+	}
+	pp := r2.AuthPolicy.PasswordPolicy
+	if pp.MinLength != 12 || pp.MinStrength != 3 || pp.MinCharClasses != 3 || pp.MinCharsPerClass != 2 ||
+		len(pp.RequiredClasses) != 3 || pp.RequiredClasses[0] != "upper" || pp.RequiredClasses[1] != "lower" || pp.RequiredClasses[2] != "digit" ||
+		pp.CombinationMode != "or" || !pp.CheckHibp || pp.HibpMinCount != 5 || !pp.RejectUserContext {
+		t.Fatalf("restored password_policy mismatch: %+v", pp)
+	}
+}

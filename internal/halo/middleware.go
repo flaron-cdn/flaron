@@ -2,6 +2,7 @@ package halo
 
 import (
 	"crypto/subtle"
+	_ "embed"
 	"encoding/json"
 	"html"
 	"net/http"
@@ -14,7 +15,11 @@ import (
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	myhttp "github.com/flaron-cdn/flaron/internal/httputil"
 	"github.com/flaron-cdn/flaron/internal/pipeline"
+	"github.com/flaron-cdn/flaron/internal/pwstrength"
 )
+
+//go:embed assets/pw-meter.js
+var pwMeterJS []byte
 
 // markGenerator records halo as the generating middleware for the pipeline
 // state attached to r. Safe to call when no pipeline state is present.
@@ -57,6 +62,7 @@ const (
 	EndpointOIDCUserInfo           = "/.edge/oidc-userinfo"
 	EndpointOIDCRevoke             = "/.edge/oidc-revoke"
 	EndpointOIDCLogout             = "/.edge/oidc-logout"
+	EndpointPWMeterJS              = "/.edge/pw-meter.js"
 	EndpointAssetsPrefix           = "/.edge/halo-assets/"
 )
 
@@ -103,9 +109,10 @@ type PrivacyPassCallbackFunc func(r *http.Request) bool
 // Middleware gates or enriches requests with per-domain / realm Halo authentication,
 // short-lived JWS identity headers, JWKS publishing, and edge RBAC path rules.
 type Middleware struct {
-	store   *Store
-	timeFn  func() time.Time
-	limiter *rateLimiter
+	store      *Store
+	timeFn     func() time.Time
+	limiter    *rateLimiter
+	hibpClient *pwstrength.HIBPClient
 
 	hookMu              sync.RWMutex
 	mutator             Mutator
@@ -140,17 +147,35 @@ func WithMutator(mut Mutator) Option {
 	return func(m *Middleware) { m.mutator = mut }
 }
 
+// WithHIBPClient overrides the HIBP k-anonymity client (useful in tests).
+func WithHIBPClient(c *pwstrength.HIBPClient) Option {
+	return func(m *Middleware) {
+		if c != nil {
+			m.hibpClient = c
+		}
+	}
+}
+
 // NewMiddleware creates a Halo authentication middleware.
 func NewMiddleware(store *Store, opts ...Option) *Middleware {
 	m := &Middleware{
-		store:   store,
-		timeFn:  time.Now,
-		limiter: newRateLimiter(),
+		store:      store,
+		timeFn:     time.Now,
+		limiter:    newRateLimiter(),
+		hibpClient: pwstrength.NewHIBPClient(),
 	}
 	for _, o := range opts {
 		o(m)
 	}
 	return m
+}
+
+// HIBPClient returns the configured HIBP k-anonymity client.
+func (m *Middleware) HIBPClient() *pwstrength.HIBPClient {
+	if m == nil {
+		return nil
+	}
+	return m.hibpClient
 }
 
 // Store returns the backing Halo store.
@@ -383,7 +408,12 @@ func (m *Middleware) Wrap(next http.Handler) http.Handler {
 			return
 		}
 
-		// 2. Realm static theme assets under /.edge/halo-assets/<name>.
+		// 2. Realm static theme assets under /.edge/halo-assets/<name> and pw-meter.js.
+		if cleanPath == EndpointPWMeterJS {
+			markGenerator(r)
+			servePWMeterJS(w, r)
+			return
+		}
 		if realm != nil && strings.HasPrefix(cleanPath, EndpointAssetsPrefix) {
 			markGenerator(r)
 			serveRealmAsset(w, r, realm, strings.TrimPrefix(cleanPath, EndpointAssetsPrefix))
@@ -856,6 +886,20 @@ func serveForbidden(w http.ResponseWriter, r *http.Request, reason string) {
 		return
 	}
 	writeHaloJSON(w, http.StatusForbidden, map[string]string{"error": reason})
+}
+
+func servePWMeterJS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(pwMeterJS)
+	}
 }
 
 func serveRealmAsset(w http.ResponseWriter, r *http.Request, realm *pb.HaloRealm, name string) {

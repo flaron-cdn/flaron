@@ -17,6 +17,7 @@ import (
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/halo/email"
+	"github.com/flaron-cdn/flaron/internal/pwstrength"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -370,6 +371,9 @@ func (h *FlowHandler) renderPage(w http.ResponseWriter, r *http.Request, rc *Rou
 	data.IsOnion = isOnionHTTPRequest(r, rc.Config)
 	data.Links = buildPageLinks(rc.Config, rc.Realm)
 	data.AllowedMethods = buildAllowedMethods(rc.Realm.AuthPolicy)
+	pwPolicy := pwstrength.PolicyFromProto(rc.Realm.AuthPolicy)
+	data.PasswordPolicySummary = pwstrength.PolicySummary(pwPolicy)
+	data.PasswordPolicyJSON = pwstrength.PolicyJSON(pwPolicy)
 
 	if rc.Realm.AuthPolicy != nil && rc.Realm.AuthPolicy.RequireFormGate {
 		if h.formGateSpec != nil {

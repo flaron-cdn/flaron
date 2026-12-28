@@ -34,6 +34,8 @@
 		type HaloJWTAlgorithm,
 		type HaloLoginMethod,
 		type HaloMFAPolicy,
+		type HaloPasswordCharClass,
+		type HaloPasswordComboMode,
 		type HaloProfileFieldPolicyDTO,
 		type HaloRealmDTO,
 		type HaloRealmRequest,
@@ -113,6 +115,91 @@
 		{ value: 'EdDSA', label: 'EdDSA', description: 'Ed25519 (modern Edwards-curve signing)' }
 	];
 
+	const PW_STRENGTH_OPTIONS: SelectOption[] = [
+		{ value: '0', label: 'Off (0)', description: 'No entropy/pattern check' },
+		{ value: '1', label: '1 — Weak', description: 'Blocks trivial passwords' },
+		{ value: '2', label: '2 — Fair', description: 'Moderate guesswork resistance' },
+		{ value: '3', label: '3 — Strong (Recommended)', description: 'Resists targeted & offline cracking' },
+		{ value: '4', label: '4 — Very Strong', description: 'High-entropy passphrase or random string' }
+	];
+
+	const PW_MIN_CLASSES_OPTIONS: SelectOption[] = [
+		{ value: '0', label: 'Off (0)' },
+		{ value: '1', label: '1 of 4' },
+		{ value: '2', label: '2 of 4' },
+		{ value: '3', label: '3 of 4' },
+		{ value: '4', label: 'All 4' }
+	];
+
+	const PW_CHAR_CLASS_OPTIONS: SelectOption[] = [
+		{ value: 'upper', label: 'Uppercase (A-Z)' },
+		{ value: 'lower', label: 'Lowercase (a-z)' },
+		{ value: 'digit', label: 'Digits (0-9)' },
+		{ value: 'special', label: 'Special (!@#…)' }
+	];
+
+	const PW_STRENGTH_NAMES = ['Off', 'Weak', 'Fair', 'Strong', 'Very Strong'];
+
+	interface PwPreset {
+		id: string;
+		label: string;
+		min_length: number;
+		min_strength: number;
+		min_char_classes: number;
+		min_chars_per_class: number;
+		required_classes: HaloPasswordCharClass[];
+		combination_mode: HaloPasswordComboMode;
+		check_breached_passwords: boolean;
+		check_hibp: boolean;
+		hibp_min_count: number;
+		reject_user_context: boolean;
+	}
+
+	const PW_PRESETS: PwPreset[] = [
+		{
+			id: 'passphrase',
+			label: 'Modern Passphrase',
+			min_length: 12,
+			min_strength: 3,
+			min_char_classes: 0,
+			min_chars_per_class: 1,
+			required_classes: [],
+			combination_mode: 'and',
+			check_breached_passwords: true,
+			check_hibp: true,
+			hibp_min_count: 1,
+			reject_user_context: true
+		},
+		{
+			id: 'mix_or_strong',
+			label: 'Mix OR Strong',
+			min_length: 12,
+			min_strength: 3,
+			min_char_classes: 3,
+			min_chars_per_class: 2,
+			required_classes: [],
+			combination_mode: 'or',
+			check_breached_passwords: true,
+			check_hibp: true,
+			hibp_min_count: 1,
+			reject_user_context: true
+		},
+		{
+			id: 'strict',
+			label: 'Strict',
+			min_length: 12,
+			min_strength: 3,
+			min_char_classes: 3,
+			min_chars_per_class: 2,
+			required_classes: [],
+			combination_mode: 'and',
+			check_breached_passwords: true,
+			check_hibp: true,
+			hibp_min_count: 1,
+			reject_user_context: true
+		}
+	];
+
 	const REGISTRATION_MODES: Array<{ value: HaloRegistrationMode; label: string }> = [
 		{ value: 'closed', label: 'Closed' },
 		{ value: 'invite_only', label: 'Invite Only' },
@@ -170,6 +257,15 @@
 	let formRequireFormGate = $state(true);
 	let formCheckBreached = $state(true);
 	let formPowDifficulty = $state(0);
+	let formPwMinLength = $state(12);
+	let formPwMinStrength = $state(0);
+	let formPwMinCharClasses = $state(0);
+	let formPwMinCharsPerClass = $state(1);
+	let formPwRequiredClasses = $state<HaloPasswordCharClass[]>([]);
+	let formPwComboMode = $state<HaloPasswordComboMode>('and');
+	let formPwCheckHibp = $state(false);
+	let formPwHibpMinCount = $state(1);
+	let formPwRejectUserContext = $state(false);
 
 	// Collapsed 3: Data Residency & Encryption
 	let residencySectionOpen = $state(false);
@@ -415,6 +511,15 @@
 		formRequireFormGate = def.require_form_gate;
 		formCheckBreached = def.check_breached_passwords;
 		formPowDifficulty = def.pow_difficulty;
+		formPwMinLength = 12;
+		formPwMinStrength = 0;
+		formPwMinCharClasses = 0;
+		formPwMinCharsPerClass = 1;
+		formPwRequiredClasses = [];
+		formPwComboMode = 'and';
+		formPwCheckHibp = false;
+		formPwHibpMinCount = 1;
+		formPwRejectUserContext = false;
 		formCookieName = '';
 		formSessionTtlDays = 14;
 		formJwtAlg = 'ES256';
@@ -470,6 +575,16 @@
 		formRequireFormGate = Boolean(pol.require_form_gate);
 		formCheckBreached = Boolean(pol.check_breached_passwords);
 		formPowDifficulty = pol.pow_difficulty ?? 0;
+		const pwp = pol.password_policy;
+		formPwMinLength = pwp?.min_length && pwp.min_length >= 6 ? pwp.min_length : 12;
+		formPwMinStrength = pwp?.min_strength ?? 0;
+		formPwMinCharClasses = pwp?.min_char_classes ?? 0;
+		formPwMinCharsPerClass = pwp?.min_chars_per_class && pwp.min_chars_per_class >= 1 ? pwp.min_chars_per_class : 1;
+		formPwRequiredClasses = [...(pwp?.required_classes ?? [])];
+		formPwComboMode = pwp?.combination_mode === 'or' ? 'or' : 'and';
+		formPwCheckHibp = Boolean(pwp?.check_hibp);
+		formPwHibpMinCount = pwp?.hibp_min_count && pwp.hibp_min_count >= 1 ? pwp.hibp_min_count : 1;
+		formPwRejectUserContext = Boolean(pwp?.reject_user_context);
 		formCookieName = realm.cookie_name || '';
 		formSessionTtlDays = realm.session_ttl_days || 14;
 		formJwtAlg =
@@ -579,6 +694,14 @@
 			});
 		}
 
+		const pwMinLen = Number(formPwMinLength);
+		if (!Number.isFinite(pwMinLen) || pwMinLen < 6 || pwMinLen > 64) {
+			formError = 'Minimum password length must be between 6 and 64 characters.';
+			return;
+		}
+		const pwPerClass = Math.min(8, Math.max(1, Number(formPwMinCharsPerClass) || 1));
+		const pwHibpCount = Math.max(1, Number(formPwHibpMinCount) || 1);
+
 		const payload: HaloRealmRequest = {
 			display_name: cleanName,
 			rp_id: formRpId.trim(),
@@ -602,6 +725,17 @@
 				allowed_login_methods: methods,
 				mfa_policy: formMfaPolicy,
 				check_breached_passwords: formCheckBreached,
+				password_policy: {
+					min_length: Math.round(pwMinLen),
+					min_strength: Math.min(4, Math.max(0, Number(formPwMinStrength) || 0)),
+					min_char_classes: Math.min(4, Math.max(0, Number(formPwMinCharClasses) || 0)),
+					min_chars_per_class: pwPerClass,
+					required_classes: [...formPwRequiredClasses],
+					combination_mode: formPwComboMode,
+					check_hibp: formPwCheckHibp,
+					hibp_min_count: pwHibpCount,
+					reject_user_context: formPwRejectUserContext
+				},
 				require_form_gate: formRequireFormGate,
 				pow_difficulty: Math.min(32, Math.max(0, Number(formPowDifficulty) || 0)),
 				reset_token_ttl_minutes: Math.max(5, Number(formResetTtlMin) || 30),
@@ -712,12 +846,99 @@
 		return `${active} built-in · ${formCustomFields.length} custom`;
 	});
 
-	let securitySummary = $derived.by(() => {
+	function applyPwPreset(preset: PwPreset) {
+		formPwMinLength = preset.min_length;
+		formPwMinStrength = preset.min_strength;
+		formPwMinCharClasses = preset.min_char_classes;
+		formPwMinCharsPerClass = preset.min_chars_per_class;
+		formPwRequiredClasses = [...preset.required_classes];
+		formPwComboMode = preset.combination_mode;
+		formCheckBreached = preset.check_breached_passwords;
+		formPwCheckHibp = preset.check_hibp;
+		formPwHibpMinCount = preset.hibp_min_count;
+		formPwRejectUserContext = preset.reject_user_context;
+	}
+
+	let pwClassRulesActive = $derived(formPwMinCharClasses > 0 || formPwRequiredClasses.length > 0);
+	let pwEffectiveClassCount = $derived(Math.max(formPwMinCharClasses, formPwRequiredClasses.length));
+	let pwPerClassVal = $derived(Math.max(1, Number(formPwMinCharsPerClass) || 1));
+	let pwMinLenVal = $derived(Math.max(6, Number(formPwMinLength) || 12));
+	let pwClassFloor = $derived(pwEffectiveClassCount * pwPerClassVal);
+	let pwShowComboRule = $derived(formPwMinStrength > 0 && pwClassRulesActive);
+	let pwShowShortWarning = $derived(Number(formPwMinLength) >= 6 && Number(formPwMinLength) <= 7);
+	let pwShowFloorNote = $derived(
+		pwClassRulesActive && pwClassFloor > pwMinLenVal && formPwComboMode !== 'or'
+	);
+
+	let activePwPresetId = $derived.by(() => {
+		const match = PW_PRESETS.find(
+			(p) =>
+				p.min_length === Number(formPwMinLength) &&
+				p.min_strength === formPwMinStrength &&
+				p.min_char_classes === formPwMinCharClasses &&
+				(!pwClassRulesActive || p.min_chars_per_class === pwPerClassVal) &&
+				p.required_classes.length === formPwRequiredClasses.length &&
+				p.combination_mode === formPwComboMode &&
+				p.check_breached_passwords === formCheckBreached &&
+				p.check_hibp === formPwCheckHibp &&
+				(!formPwCheckHibp || p.hibp_min_count === (Number(formPwHibpMinCount) || 1)) &&
+				p.reject_user_context === formPwRejectUserContext
+		);
+		return match?.id ?? '';
+	});
+
+	let pwSummarySentence = $derived.by(() => {
+		const breachParts: string[] = [];
+		if (formCheckBreached) breachParts.push('offline list');
+		if (formPwCheckHibp) breachParts.push('HIBP');
+		let base = `Users must choose a password of at least ${pwMinLenVal} characters`;
+		if (breachParts.length > 0) {
+			base += ` not found in known breaches (${breachParts.join(' + ')})`;
+		}
+		if (formPwRejectUserContext) {
+			base += breachParts.length > 0 ? ' and not containing their account info' : ' without their account info';
+		}
+		base += '.';
+
 		const parts: string[] = [];
+		if (pwClassRulesActive) {
+			const classLabelMap: Record<HaloPasswordCharClass, string> = {
+				upper: 'uppercase',
+				lower: 'lowercase',
+				digit: 'digits',
+				special: 'special characters'
+			};
+			const countText =
+				formPwMinCharClasses > 0
+					? `${formPwMinCharClasses} of 4 classes`
+					: `${formPwRequiredClasses.length} required class${formPwRequiredClasses.length === 1 ? '' : 'es'}`;
+			let cls = `include at least ${pwPerClassVal} character${pwPerClassVal === 1 ? '' : 's'} from ${countText}`;
+			if (formPwRequiredClasses.length > 0 && formPwMinCharClasses > 0) {
+				cls += ` (including ${formPwRequiredClasses.map((c) => classLabelMap[c]).join(', ')})`;
+			} else if (formPwRequiredClasses.length > 0) {
+				cls = `include at least ${pwPerClassVal} character${pwPerClassVal === 1 ? '' : 's'} from ${formPwRequiredClasses.map((c) => classLabelMap[c]).join(', ')}`;
+			}
+			parts.push(cls);
+		}
+		if (formPwMinStrength > 0) {
+			parts.push(`reach ${PW_STRENGTH_NAMES[formPwMinStrength]} (${formPwMinStrength}/4) quality`);
+		}
+		if (parts.length === 0) return base;
+		if (parts.length === 1) return `${base} Must ${parts[0]}.`;
+		const joiner = formPwComboMode === 'or' ? ' OR ' : ' AND ';
+		return `${base} Must ${parts[0]}${joiner}${parts[1]}.`;
+	});
+
+	let securitySummary = $derived.by(() => {
+		const parts: string[] = [`Min ${pwMinLenVal}ch`];
+		if (formPwMinStrength > 0) {
+			parts.push(`${PW_STRENGTH_NAMES[formPwMinStrength]} (${formPwMinStrength}/4)`);
+		}
+		if (formPwCheckHibp) parts.push('HIBP');
+		else if (formCheckBreached) parts.push('Breach Check');
 		if (formRequireFormGate) parts.push('Form Gate');
-		if (formCheckBreached) parts.push('Breach Check');
 		if (formPowDifficulty > 0) parts.push(`PoW ${formPowDifficulty}`);
-		return parts.length > 0 ? parts.join(' · ') : 'Minimal';
+		return parts.join(' · ');
 	});
 
 	let sessionsSummary = $derived(
@@ -1209,33 +1430,239 @@
 		<!-- Collapsed 2: Anti-Bot & Password Security -->
 		<CollapsibleSection
 			title="Anti-Bot & Password Security"
-			subtitle="Protect login, signup, and reset forms with Shield Form Gate and breached-password screening."
+			subtitle="Protect login, signup, and reset forms with Shield Form Gate, password quality scoring, and breach screening."
 			summary={securitySummary}
 			bind:open={securitySectionOpen}
 		>
-			<div class="space-y-3">
-				<ToggleSwitch
-					id="realm-form-gate"
-					label="Require Shield Form Gate"
-					description="Embeds invisible Proof-of-Work + dynamic honeypot on /.edge/login, /.edge/register, and /.edge/forgot."
-					bind:checked={formRequireFormGate}
-				/>
-				<ToggleSwitch
-					id="realm-breached"
-					label="Check Breached Passwords"
-					description="Rejects passwords found in known breach corpuses using k-anonymity (never sends plaintext)."
-					bind:checked={formCheckBreached}
-				/>
-				<div>
-					<label class="label" for="realm-pow">Auth Form PoW Difficulty (0 = inherit site)</label>
-					<input
-						id="realm-pow"
-						type="number"
-						min="0"
-						max="32"
-						class="input rounded-[3px]! font-mono"
-						bind:value={formPowDifficulty}
+			<div class="space-y-4">
+				<!-- 1. Anti-Bot Protection -->
+				<div class="space-y-3">
+					<div class="text-[11px] font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
+						Anti-Bot Protection
+					</div>
+					<ToggleSwitch
+						id="realm-form-gate"
+						label="Require Shield Form Gate"
+						description="Embeds invisible Proof-of-Work + dynamic honeypot on /.edge/login, /.edge/register, and /.edge/forgot."
+						bind:checked={formRequireFormGate}
 					/>
+					<div>
+						<label class="label" for="realm-pow">Auth Form PoW Difficulty (0 = inherit site)</label>
+						<input
+							id="realm-pow"
+							type="number"
+							min="0"
+							max="32"
+							class="input rounded-[3px]! font-mono"
+							bind:value={formPowDifficulty}
+						/>
+					</div>
+				</div>
+
+				<!-- 2. Password Policy -->
+				<div class="space-y-4 border-t pt-4" style="border-color: var(--border);">
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<div class="text-[11px] font-semibold uppercase tracking-wider" style="color: var(--text-muted);">
+							Password Policy
+						</div>
+						<div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Password policy presets">
+							<span class="text-[11px]" style="color: var(--text-muted);">Presets</span>
+							{#each PW_PRESETS as preset (preset.id)}
+								<button
+									type="button"
+									class="btn btn-sm rounded-[3px]! px-2! py-1! text-xs {activePwPresetId === preset.id
+										? 'btn-primary'
+										: 'btn-secondary'}"
+									aria-pressed={activePwPresetId === preset.id}
+									onclick={() => applyPwPreset(preset)}
+								>
+									{preset.label}
+								</button>
+							{/each}
+						</div>
+					</div>
+
+					<!-- Core Length & Quality Grid -->
+					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+						<div>
+							<label class="label" for="realm-pw-min-len">Minimum Length</label>
+							<input
+								id="realm-pw-min-len"
+								type="number"
+								min="6"
+								max="64"
+								class="input rounded-[3px]! font-mono"
+								bind:value={formPwMinLength}
+							/>
+							<p class="field-hint">6–64 characters (default 12).</p>
+						</div>
+						<div>
+							<label class="label" for="realm-pw-strength">Minimum Quality Score</label>
+							<FilterableSelect
+								id="realm-pw-strength"
+								value={String(formPwMinStrength)}
+								options={PW_STRENGTH_OPTIONS}
+								onchange={(v) => (formPwMinStrength = Math.min(4, Math.max(0, Number(v) || 0)))}
+							/>
+						</div>
+					</div>
+
+					{#if pwShowShortWarning}
+						<div
+							class="flex items-start gap-2 rounded-[5px] border px-3 py-2 text-xs"
+							style="background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);"
+							role="note"
+						>
+							<AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+							<span>
+								Passwords shorter than 8 characters are vulnerable to offline brute-force attacks. Recommended: 12+ characters.
+							</span>
+						</div>
+					{/if}
+
+					<!-- Character Class Mix -->
+					<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+						<div>
+							<label class="label" for="realm-pw-classes">Minimum Classes Required</label>
+							<FilterableSelect
+								id="realm-pw-classes"
+								value={String(formPwMinCharClasses)}
+								options={PW_MIN_CLASSES_OPTIONS}
+								onchange={(v) => (formPwMinCharClasses = Math.min(4, Math.max(0, Number(v) || 0)))}
+							/>
+						</div>
+						{#if pwClassRulesActive}
+							<div>
+								<label class="label" for="realm-pw-per-class">Min Characters per Class</label>
+								<input
+									id="realm-pw-per-class"
+									type="number"
+									min="1"
+									max="8"
+									class="input rounded-[3px]! font-mono"
+									bind:value={formPwMinCharsPerClass}
+								/>
+							</div>
+						{/if}
+					</div>
+
+					<div>
+						<label class="label" for="realm-pw-req-classes">Required Classes (optional)</label>
+						<FilterableMultiSelect
+							id="realm-pw-req-classes"
+							placeholder="Any classes (optional)"
+							options={PW_CHAR_CLASS_OPTIONS}
+							selected={formPwRequiredClasses}
+							onchange={(v) =>
+								(formPwRequiredClasses = v.filter(
+									(c): c is HaloPasswordCharClass =>
+										c === 'upper' || c === 'lower' || c === 'digit' || c === 'special'
+								))}
+						/>
+					</div>
+
+					{#if pwShowFloorNote}
+						<div
+							class="rounded-[5px] border px-3 py-2 text-xs"
+							style="background: var(--bg-raised); border-color: var(--border); color: var(--text-secondary);"
+							role="note"
+						>
+							Note: {pwEffectiveClassCount} classes × {pwPerClassVal} chars/class requires at least {pwClassFloor} characters (exceeds Minimum Length {pwMinLenVal}).
+						</div>
+					{/if}
+
+					<!-- Combination Rule (only when both strength > 0 and class rules active) -->
+					{#if pwShowComboRule}
+						<div class="space-y-1.5">
+							<span class="label mb-0!">Combination Rule</span>
+							<div
+								class="inline-grid grid-cols-2 gap-1 rounded-[5px] border p-1"
+								style="background: var(--bg-surface); border-color: var(--border);"
+								role="group"
+								aria-label="Password quality and character class combination rule"
+							>
+								<button
+									type="button"
+									class="rounded-[3px] px-3 py-1.5 text-xs font-medium"
+									style={formPwComboMode === 'and'
+										? 'background: var(--accent); color: var(--on-accent);'
+										: 'color: var(--text-secondary);'}
+									aria-pressed={formPwComboMode === 'and'}
+									onclick={() => (formPwComboMode = 'and')}
+								>
+									Require BOTH (AND)
+								</button>
+								<button
+									type="button"
+									class="rounded-[3px] px-3 py-1.5 text-xs font-medium"
+									style={formPwComboMode === 'or'
+										? 'background: var(--accent); color: var(--on-accent);'
+										: 'color: var(--text-secondary);'}
+									aria-pressed={formPwComboMode === 'or'}
+									onclick={() => (formPwComboMode = 'or')}
+								>
+									Either passes (OR)
+								</button>
+							</div>
+							<p class="field-hint">
+								Minimum length and breach checks are always enforced regardless of AND/OR.
+							</p>
+						</div>
+					{/if}
+
+					<!-- Live Plain-English Policy Summary Callout -->
+					<div
+						class="rounded-[5px] border px-3 py-2.5 text-xs"
+						style="background: var(--bg-raised); border-color: var(--border); color: var(--text-primary);"
+						role="note"
+					>
+						{pwSummarySentence}
+					</div>
+
+					<!-- Breach & Context Screening Toggles -->
+					<div
+						class="space-y-3 rounded-[5px] border p-3"
+						style="border-color: var(--border);"
+					>
+						<ToggleSwitch
+							id="realm-breached"
+							compact
+							label="Check offline top-100K breached passwords"
+							description="Blocks common leaked passwords locally with zero outbound network requests."
+							bind:checked={formCheckBreached}
+						/>
+						<div class="space-y-2">
+							<ToggleSwitch
+								id="realm-hibp"
+								compact
+								label="Check Have I Been Pwned (HIBP k-anonymity)"
+								description="Opt-in. Sends only the first 5 SHA-1 hash characters (with Add-Padding) to api.pwnedpasswords.com; fails open if unreachable so signups never break."
+								bind:checked={formPwCheckHibp}
+							/>
+							{#if formPwCheckHibp}
+								<div class="pl-12">
+									<label class="label" for="realm-hibp-min">Minimum Breach Count</label>
+									<input
+										id="realm-hibp-min"
+										type="number"
+										min="1"
+										class="input rounded-[3px]! w-32 font-mono"
+										bind:value={formPwHibpMinCount}
+									/>
+									<p class="field-hint">
+										Reject passwords seen in at least this many breaches (default 1).
+									</p>
+								</div>
+							{/if}
+						</div>
+						<ToggleSwitch
+							id="realm-pw-context"
+							compact
+							label="Penalize username / email in password"
+							description="Penalizes or rejects passwords containing the user's username, email, display name, or realm name."
+							bind:checked={formPwRejectUserContext}
+						/>
+					</div>
 				</div>
 			</div>
 		</CollapsibleSection>

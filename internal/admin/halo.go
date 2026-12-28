@@ -17,11 +17,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/halo"
 	haloemail "github.com/flaron-cdn/flaron/internal/halo/email"
+	"github.com/flaron-cdn/flaron/internal/pwstrength"
 	"github.com/oklog/ulid/v2"
 	"golang.org/x/crypto/bcrypt"
 	"google.golang.org/protobuf/proto"
@@ -551,12 +553,25 @@ type HaloCustomFieldDefDTO struct {
 	IncludeInJWT bool     `json:"include_in_jwt"`
 }
 
+type HaloPasswordPolicyDTO struct {
+	MinLength         int32    `json:"min_length,omitempty"`
+	MinStrength       int32    `json:"min_strength,omitempty"`
+	MinCharClasses    int32    `json:"min_char_classes,omitempty"`
+	MinCharsPerClass  int32    `json:"min_chars_per_class,omitempty"`
+	RequiredClasses   []string `json:"required_classes,omitempty"`
+	CombinationMode   string   `json:"combination_mode,omitempty"`
+	CheckHIBP         bool     `json:"check_hibp,omitempty"`
+	HIBPMinCount      int32    `json:"hibp_min_count,omitempty"`
+	RejectUserContext bool     `json:"reject_user_context,omitempty"`
+}
+
 type HaloAuthPolicyDTO struct {
 	RegistrationMode       string                      `json:"registration_mode,omitempty"`
 	EmailMode              string                      `json:"email_mode,omitempty"`
 	AllowedLoginMethods    []string                    `json:"allowed_login_methods,omitempty"`
 	MFAPolicy              string                      `json:"mfa_policy,omitempty"`
 	CheckBreachedPasswords bool                        `json:"check_breached_passwords,omitempty"`
+	PasswordPolicy         *HaloPasswordPolicyDTO      `json:"password_policy,omitempty"`
 	RequireFormGate        bool                        `json:"require_form_gate,omitempty"`
 	PoWDifficulty          int32                       `json:"pow_difficulty,omitempty"`
 	ResetTokenTTLMinutes   int32                       `json:"reset_token_ttl_minutes,omitempty"`
@@ -940,6 +955,19 @@ func (h *Handler) haloRealmToDTO(r *pb.HaloRealm) HaloRealmDTO {
 			MagicTokenTTLMinutes:   p.MagicTokenTtlMinutes,
 			VerifyTokenTTLHours:    p.VerifyTokenTtlHours,
 		}
+		if pp := p.PasswordPolicy; pp != nil {
+			ap.PasswordPolicy = &HaloPasswordPolicyDTO{
+				MinLength:         pp.MinLength,
+				MinStrength:       pp.MinStrength,
+				MinCharClasses:    pp.MinCharClasses,
+				MinCharsPerClass:  pp.MinCharsPerClass,
+				RequiredClasses:   nonNilStrings(pp.RequiredClasses),
+				CombinationMode:   pp.CombinationMode,
+				CheckHIBP:         pp.CheckHibp,
+				HIBPMinCount:      pp.HibpMinCount,
+				RejectUserContext: pp.RejectUserContext,
+			}
+		}
 		for _, fp := range p.FieldPolicies {
 			if fp == nil {
 				continue
@@ -1090,6 +1118,42 @@ func buildHaloAuthPolicyProto(in *HaloAuthPolicyDTO) (*pb.HaloAuthPolicy, error)
 			UserEditable: cf.UserEditable,
 			IncludeInJwt: cf.IncludeInJWT,
 		})
+	}
+	if in.PasswordPolicy != nil {
+		pp := in.PasswordPolicy
+		reqClasses := make([]string, 0, len(pp.RequiredClasses))
+		for _, c := range pp.RequiredClasses {
+			v := strings.ToLower(strings.TrimSpace(c))
+			if v != "" {
+				reqClasses = append(reqClasses, v)
+			}
+		}
+		pbPP := &pb.HaloPasswordPolicy{
+			MinLength:         pp.MinLength,
+			MinStrength:       pp.MinStrength,
+			MinCharClasses:    pp.MinCharClasses,
+			MinCharsPerClass:  pp.MinCharsPerClass,
+			RequiredClasses:   reqClasses,
+			CombinationMode:   strings.ToLower(strings.TrimSpace(pp.CombinationMode)),
+			CheckHibp:         pp.CheckHIBP,
+			HibpMinCount:      pp.HIBPMinCount,
+			RejectUserContext: pp.RejectUserContext,
+		}
+		if err := pwstrength.ValidatePolicyConfig(pwstrength.Policy{
+			MinLength:            int(pbPP.MinLength),
+			MinStrength:          int(pbPP.MinStrength),
+			MinCharClasses:       int(pbPP.MinCharClasses),
+			MinCharsPerClass:     int(pbPP.MinCharsPerClass),
+			RequiredClasses:      pbPP.RequiredClasses,
+			CombinationMode:      pbPP.CombinationMode,
+			CheckBreachedOffline: in.CheckBreachedPasswords,
+			CheckHIBP:            pbPP.CheckHibp,
+			HIBPMinCount:         int(pbPP.HibpMinCount),
+			RejectUserContext:    pbPP.RejectUserContext,
+		}); err != nil {
+			return nil, err
+		}
+		out.PasswordPolicy = pbPP
 	}
 	return out, nil
 }
@@ -2142,6 +2206,25 @@ func (h *Handler) handleListHaloRealmUsers(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, out)
 }
 
+func haloAdminEffectiveMinPasswordLen(realm *pb.HaloRealm) int {
+	var minLen int
+	if realm != nil && realm.AuthPolicy != nil && realm.AuthPolicy.PasswordPolicy != nil {
+		minLen = int(realm.AuthPolicy.PasswordPolicy.MinLength)
+	}
+	return pwstrength.EffectiveMinLength(minLen)
+}
+
+func validateHaloAdminPassword(realm *pb.HaloRealm, password string) error {
+	minLen := haloAdminEffectiveMinPasswordLen(realm)
+	if utf8.RuneCountInString(password) < minLen {
+		return fmt.Errorf("password must be at least %d characters", minLen)
+	}
+	if len(password) > pwstrength.MaxBcryptBytes {
+		return fmt.Errorf("password cannot exceed %d bytes", pwstrength.MaxBcryptBytes)
+	}
+	return nil
+}
+
 func (h *Handler) handleCreateHaloRealmUser(w http.ResponseWriter, r *http.Request) {
 	realmID := r.PathValue("id")
 	realm, ok := h.store.GetHaloRealm(realmID)
@@ -2193,8 +2276,8 @@ func (h *Handler) handleCreateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 
 	var pwHash []byte
 	if req.Password != "" {
-		if len(req.Password) < haloMinPasswordLen {
-			writeError(w, http.StatusBadRequest, "password must be at least 12 characters")
+		if err := validateHaloAdminPassword(realm, req.Password); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		var err error
@@ -2464,8 +2547,8 @@ func (h *Handler) handleUpdateHaloRealmUser(w http.ResponseWriter, r *http.Reque
 	}
 	passwordChanged := false
 	if req.Password != nil && *req.Password != "" {
-		if len(*req.Password) < haloMinPasswordLen {
-			writeError(w, http.StatusBadRequest, "password must be at least 12 characters")
+		if err := validateHaloAdminPassword(realm, *req.Password); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		hash, err := bcrypt.GenerateFromPassword([]byte(*req.Password), haloBcryptCost)

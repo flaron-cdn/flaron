@@ -305,6 +305,18 @@ message HaloCustomFieldDef {
   bool include_in_jwt = 7;
 }
 
+message HaloPasswordPolicy {
+  int32 min_length = 1;                  // 0 = default (12); explicit 6..64 (6-7 allowed with warning; 8+ no warning)
+  int32 min_strength = 2;                // 0..4 (0=off, 1=Weak, 2=Fair, 3=Strong, 4=Very Strong)
+  int32 min_char_classes = 3;            // 0..4 distinct classes required from upper/lower/digit/special
+  int32 min_chars_per_class = 4;         // 1..8 (default 1 when min_char_classes > 0 or required_classes non-empty)
+  repeated string required_classes = 5;  // optional explicit subset of ["upper", "lower", "digit", "special"]
+  string combination_mode = 6;           // "" / "and" (both char-class AND strength) | "or" (either char-class OR strength)
+  bool check_hibp = 7;                   // opt-in HIBP Pwned Passwords v3 k-anonymity check (Add-Padding: true, fail-open)
+  int32 hibp_min_count = 8;              // minimum breach count to reject (0 -> default 1)
+  bool reject_user_context = 9;          // penalize/reject passwords containing username/email/display_name/realm
+}
+
 message HaloAuthPolicy {
   string registration_mode = 1; // "closed" | "invite_only" | "open"
   string email_mode = 2;        // "required_verified" | "required_unverified" | "optional" | "none"
@@ -319,6 +331,7 @@ message HaloAuthPolicy {
   int32 verify_token_ttl_hours = 11;
   repeated HaloProfileFieldPolicy field_policies = 12;
   repeated HaloCustomFieldDef custom_fields = 13;
+  HaloPasswordPolicy password_policy = 14;
 }
 
 message HaloThemeConfig {

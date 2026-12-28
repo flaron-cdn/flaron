@@ -231,41 +231,43 @@ type PageOIDCView struct {
 // PageData is the strict value-only view model passed to Halo HTML page
 // templates. It intentionally excludes *http.Request, secrets, and raw configs.
 type PageData struct {
-	BrandName      string
-	Domain         string
-	LogoURL        string
-	AccentColor    string
-	ColorMode      string
-	CustomCSS      htmltmpl.CSS
-	SupportURL     string
-	PrivacyURL     string
-	TermsURL       string
-	CSPNonce       string
-	CSRFToken      string
-	NextURL        string
-	Error          string
-	Success        string
-	Notice         string
-	Username       string
-	LockUsername   bool
-	Email          string
-	EmailLocked    bool
-	ReturnTo       string
-	ReturnToHost   string
-	SetupMode      bool
-	ActionURL      string
-	Links          PageLinks
-	AllowedMethods PageAllowedMethods
-	FormGate       PageFormGate
-	ProfileFields  []PageProfileField
-	QRSVG          htmltmpl.HTML
-	TOTPSecret     string
-	RecoveryCodes  []string
-	Passkeys       []PagePasskeyView
-	UserProfile    *PageUserProfile
-	Admin          *PageAdminView
-	OIDC           *PageOIDCView
-	IsOnion        bool
+	BrandName             string
+	Domain                string
+	LogoURL               string
+	AccentColor           string
+	ColorMode             string
+	CustomCSS             htmltmpl.CSS
+	SupportURL            string
+	PrivacyURL            string
+	TermsURL              string
+	CSPNonce              string
+	CSRFToken             string
+	NextURL               string
+	Error                 string
+	Success               string
+	Notice                string
+	Username              string
+	LockUsername          bool
+	Email                 string
+	EmailLocked           bool
+	ReturnTo              string
+	ReturnToHost          string
+	SetupMode             bool
+	PasswordPolicySummary string
+	PasswordPolicyJSON    string
+	ActionURL             string
+	Links                 PageLinks
+	AllowedMethods        PageAllowedMethods
+	FormGate              PageFormGate
+	ProfileFields         []PageProfileField
+	QRSVG                 htmltmpl.HTML
+	TOTPSecret            string
+	RecoveryCodes         []string
+	Passkeys              []PagePasskeyView
+	UserProfile           *PageUserProfile
+	Admin                 *PageAdminView
+	OIDC                  *PageOIDCView
+	IsOnion               bool
 }
 
 // EmailData is the strict value-only view model passed to Halo email templates.
@@ -670,6 +672,9 @@ const haloBaseCSS = `
   --info-bg: #eff6ff;
   --info-text: #1d4ed8;
   --info-border: #bfdbfe;
+  --warn-bg: #fffbeb;
+  --warn-text: #b45309;
+  --warn-border: #fde68a;
 }
 @media (prefers-color-scheme: dark) {
   [data-color-mode="auto"] {
@@ -688,6 +693,9 @@ const haloBaseCSS = `
     --info-bg: #172554;
     --info-text: #93c5fd;
     --info-border: #1e40af;
+    --warn-bg: #451a03;
+    --warn-text: #fcd34d;
+    --warn-border: #92400e;
   }
 }
 [data-color-mode="dark"] {
@@ -706,6 +714,9 @@ const haloBaseCSS = `
   --info-bg: #172554;
   --info-text: #93c5fd;
   --info-border: #1e40af;
+  --warn-bg: #451a03;
+  --warn-text: #fcd34d;
+  --warn-border: #92400e;
 }
 *, *::before, *::after { box-sizing: border-box; }
 body {
@@ -910,6 +921,19 @@ table.adm-tbl th { font-size: 0.75rem; text-transform: uppercase; letter-spacing
 .search-bar { display: flex; gap: 0.5rem; margin-bottom: 0.75rem; }
 .search-bar input { flex: 1; padding: 0.45rem 0.65rem; border-radius: 3px; font-size: 0.85rem; }
 details.adm-details summary { cursor: pointer; font-weight: 600; font-size: 0.9rem; margin-bottom: 0.5rem; }
+.pw-hint { margin: 0.35rem 0 0; font-size: 0.78rem; color: var(--muted); }
+.pw-meter { margin-top: 0.45rem; }
+.pw-bar { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin: 0.45rem 0 0.35rem; }
+.pw-seg { height: 5px; border-radius: 3px; background: var(--border); }
+.pw-seg-err { background: var(--danger-text); }
+.pw-seg-warn { background: var(--warn-text); }
+.pw-seg-ok { background: var(--ok-text); }
+.pw-status { font-size: 0.78rem; font-weight: 600; color: var(--text); }
+.pw-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; margin-top: 0.35rem; }
+.pw-chip { display: inline-block; padding: 0.1rem 0.4rem; border: 1px solid var(--border); border-radius: 3px; font-size: 0.75rem; background: var(--bg); color: var(--muted); }
+.pw-chip-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); }
+.pw-or { font-size: 0.7rem; font-weight: 600; color: var(--muted); padding: 0 0.15rem; }
+.pw-tip { margin: 0.3rem 0 0; font-size: 0.78rem; color: var(--muted); }
 `
 
 const pageShellStart = `<!DOCTYPE html>
@@ -1125,7 +1149,9 @@ var defaultPageTemplates = map[string]string{
   </div>
   <div class="field">
     <label for="password">Password</label>
-    <input id="password" name="password" type="password" autocomplete="new-password" required>
+    <input id="password" name="password" type="password" autocomplete="new-password"{{if .PasswordPolicySummary}} aria-describedby="pw-policy-hint"{{end}} required>
+    {{if .PasswordPolicySummary}}<p id="pw-policy-hint" class="pw-hint">{{.PasswordPolicySummary}}</p>{{end}}
+    <div class="pw-meter" data-pw-meter data-input="password" data-policy="{{.PasswordPolicyJSON}}" data-context-inputs="username,email" hidden></div>
   </div>
   {{range .ProfileFields}}
   <div class="field">
@@ -1148,6 +1174,7 @@ var defaultPageTemplates = map[string]string{
   {{if .Links.LoginURL}}<a href="{{.Links.LoginURL}}">Back to sign in</a>{{end}}
 </div>
 </main>
+<script src="/.edge/pw-meter.js" nonce="{{.CSPNonce}}" defer></script>
 ` + pageShellEnd,
 
 	"mfa": pageShellStart + `<main class="card">
@@ -1196,7 +1223,9 @@ var defaultPageTemplates = map[string]string{
   <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
   <div class="field">
     <label for="password">New password</label>
-    <input id="password" name="password" type="password" autocomplete="new-password" required autofocus>
+    <input id="password" name="password" type="password" autocomplete="new-password"{{if .PasswordPolicySummary}} aria-describedby="pw-policy-hint"{{end}} required autofocus>
+    {{if .PasswordPolicySummary}}<p id="pw-policy-hint" class="pw-hint">{{.PasswordPolicySummary}}</p>{{end}}
+    <div class="pw-meter" data-pw-meter data-input="password" data-policy="{{.PasswordPolicyJSON}}" hidden></div>
   </div>
   <div class="field">
     <label for="password_confirm">Confirm new password</label>
@@ -1205,6 +1234,7 @@ var defaultPageTemplates = map[string]string{
   <button class="btn" type="submit">Update password</button>
 </form>
 </main>
+<script src="/.edge/pw-meter.js" nonce="{{.CSPNonce}}" defer></script>
 ` + pageShellEnd,
 
 	"magic": pageShellStart + `<main class="card">
@@ -1307,6 +1337,34 @@ var defaultPageTemplates = map[string]string{
 </section>
 {{end}}
 
+{{if .AllowedMethods.Password}}
+<section class="section">
+  <h2>Password</h2>
+  <form method="post" action="{{.ActionURL}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="change_password">
+    {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+    {{if and .UserProfile (not .UserProfile.PasswordDisabled)}}
+    <div class="field">
+      <label for="current_password">Current password</label>
+      <input id="current_password" name="current_password" type="password" autocomplete="current-password" required>
+    </div>
+    {{end}}
+    <div class="field">
+      <label for="new_password">New password</label>
+      <input id="new_password" name="new_password" type="password" autocomplete="new-password"{{if .PasswordPolicySummary}} aria-describedby="pw-policy-hint"{{end}} required>
+      {{if .PasswordPolicySummary}}<p id="pw-policy-hint" class="pw-hint">{{.PasswordPolicySummary}}</p>{{end}}
+      <div class="pw-meter" data-pw-meter data-input="new_password" data-policy="{{.PasswordPolicyJSON}}" hidden></div>
+    </div>
+    <div class="field">
+      <label for="password_confirm">Confirm new password</label>
+      <input id="password_confirm" name="password_confirm" type="password" autocomplete="new-password" required>
+    </div>
+    <button class="btn" type="submit">Update password</button>
+  </form>
+</section>
+{{end}}
+
 <section class="section">
   <h2>Passkeys</h2>
   {{if .Passkeys}}
@@ -1337,6 +1395,7 @@ var defaultPageTemplates = map[string]string{
   {{end}}
 </section>
 </main>
+{{if .AllowedMethods.Password}}<script src="/.edge/pw-meter.js" nonce="{{.CSPNonce}}" defer></script>{{end}}
 ` + pageShellEnd,
 
 	"consent": pageShellStart + `<main class="oidc-card">
