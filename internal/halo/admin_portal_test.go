@@ -425,3 +425,83 @@ func TestAdminPortal_EmailOptionalInvite_Register_ResetLink_And_GroupWebhookFano
 		t.Fatalf("expected user.roles_changed webhook fan-out, got %v", env.webhooks)
 	}
 }
+
+func TestAdminPortal_ReturnToSingleEncoded(t *testing.T) {
+	env := newPortalTestEnv(t)
+	owner := env.addUser("u-owner", "owner1", "owner@example.com", "owner", nil, nil)
+	env.addUser("u-member", "member1", "member@example.com", "", nil, []string{"staff"})
+	env.realm.DefaultReturnUrl = "https://app.example.com/admin"
+	env.store.SyncRealm(env.realm)
+
+	ownSess := env.cookieFor(owner, env.now)
+	target := "https://app.example.com/admin"
+	escaped := url.QueryEscape(target)
+	// Go html/template's URL query-value escaper emits lowercase hex (%3a/%2f).
+	escapedLower := strings.ToLower(escaped)
+
+	for _, view := range []string{"users", "invites", "roles"} {
+		req := httptest.NewRequest(http.MethodGet, "https://portal.example.com"+EndpointAdmin+"?view="+view+"&return_to="+escaped, nil)
+		req.Header.Set("Accept", "text/html")
+		req.AddCookie(ownSess)
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET admin view=%s status=%d", view, rec.Code)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{
+			`href="` + EndpointAdmin + `?view=users&amp;return_to=` + escapedLower + `"`,
+			`href="` + EndpointAdmin + `?view=invites&amp;return_to=` + escapedLower + `"`,
+			`href="` + EndpointAdmin + `?view=roles&amp;return_to=` + escapedLower + `"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("view=%s missing expected single-encoded link %s", view, want)
+			}
+		}
+		if view == "invites" {
+			wantAction := `action="` + EndpointAdmin + `?view=invites&amp;return_to=` + escapedLower + `"`
+			if !strings.Contains(body, wantAction) {
+				t.Fatalf("view=invites missing expected single-encoded form action %s", wantAction)
+			}
+		}
+		if view == "roles" {
+			wantEditRole := `href="` + EndpointAdmin + `?view=roles&amp;edit_role=editor&amp;return_to=` + escapedLower + `"`
+			wantEditGroup := `href="` + EndpointAdmin + `?view=roles&amp;edit_group=staff&amp;return_to=` + escapedLower + `"`
+			if !strings.Contains(body, wantEditRole) || !strings.Contains(body, wantEditGroup) {
+				t.Fatalf("view=roles missing expected single-encoded edit links")
+			}
+		}
+		if view == "users" {
+			wantEditUser := `href="` + EndpointAdmin + `?view=users&amp;edit=u-member&amp;return_to=` + escapedLower + `"`
+			if !strings.Contains(body, wantEditUser) {
+				t.Fatalf("view=users missing expected single-encoded edit user link %s", wantEditUser)
+			}
+		}
+		lowerBody := strings.ToLower(body)
+		for _, bad := range []string{"%26", "%3d", "%253a", "%252f"} {
+			if strings.Contains(lowerBody, bad) {
+				t.Fatalf("view=%s contains double-encoded sequence %q", view, bad)
+			}
+		}
+	}
+
+	// Verify Account page's "Manage Realm Users" link is also single-encoded.
+	reqAcct := httptest.NewRequest(http.MethodGet, "https://portal.example.com"+EndpointAccount+"?return_to="+escaped, nil)
+	reqAcct.Header.Set("Accept", "text/html")
+	reqAcct.AddCookie(ownSess)
+	recAcct := httptest.NewRecorder()
+	env.handler.ServeHTTP(recAcct, reqAcct)
+	if recAcct.Code != http.StatusOK {
+		t.Fatalf("GET account status=%d", recAcct.Code)
+	}
+	acctBody := recAcct.Body.String()
+	wantAdminLink := `href="` + EndpointAdmin + `?return_to=` + escaped + `"`
+	if !strings.Contains(acctBody, wantAdminLink) {
+		t.Fatalf("account missing expected link %s", wantAdminLink)
+	}
+	for _, bad := range []string{"%26", "%3d", "%3D", "%253A", "%252F"} {
+		if strings.Contains(acctBody, bad) {
+			t.Fatalf("account contains double-encoded sequence %q", bad)
+		}
+	}
+}

@@ -994,12 +994,10 @@ func (a *AccountService) renderAdminPortal(w http.ResponseWriter, r *http.Reques
 
 	returnTo := extractPortalReturnTo(r, rc)
 	returnToHost := ""
-	returnToQuery := ""
 	if returnTo != "" {
 		if u, err := url.Parse(returnTo); err == nil {
 			returnToHost = u.Host
 		}
-		returnToQuery = "&return_to=" + url.QueryEscape(returnTo)
 	}
 
 	callerRole := EffectiveRealmRole(rc.Realm, rc.User)
@@ -1203,7 +1201,6 @@ func (a *AccountService) renderAdminPortal(w http.ResponseWriter, r *http.Reques
 		EditGroup:        editGroupRow,
 		AllRoleNames:     allRoleNames,
 		AllGroupNames:    allGroupNames,
-		ReturnToQuery:    returnToQuery,
 	}
 
 	renderer := waResolveRenderer(rc.Middleware, a.renderer)

@@ -210,7 +210,6 @@ type PageAdminView struct {
 	AllRoleNames     []string
 	AllGroupNames    []string
 	Forbidden        bool
-	ReturnToQuery    string
 }
 
 // PageOIDCScopeView describes a single OAuth/OIDC scope in plain language.
@@ -2050,9 +2049,9 @@ var defaultPageTemplates = map[string]string{
 {{end}}
 
 <nav class="subnav" aria-label="Realm management">
-  <a href="{{.ActionURL}}?view=users{{.Admin.ReturnToQuery}}"{{if eq .Admin.View "users"}} aria-current="page"{{end}}>Users</a>
-  <a href="{{.ActionURL}}?view=invites{{.Admin.ReturnToQuery}}"{{if eq .Admin.View "invites"}} aria-current="page"{{end}}>Invites</a>
-  <a href="{{.ActionURL}}?view=roles{{.Admin.ReturnToQuery}}"{{if eq .Admin.View "roles"}} aria-current="page"{{end}}>Roles &amp; Groups</a>
+  <a href="{{.ActionURL}}?view=users{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}"{{if eq .Admin.View "users"}} aria-current="page"{{end}}>Users</a>
+  <a href="{{.ActionURL}}?view=invites{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}"{{if eq .Admin.View "invites"}} aria-current="page"{{end}}>Invites</a>
+  <a href="{{.ActionURL}}?view=roles{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}"{{if eq .Admin.View "roles"}} aria-current="page"{{end}}>Roles &amp; Groups</a>
 </nav>
 
 {{if eq .Admin.View "users"}}
@@ -2060,12 +2059,12 @@ var defaultPageTemplates = map[string]string{
   <section class="panel" aria-label="Edit user">
     <div class="top-bar">
       <h2>Edit {{.Admin.EditUser.Username}}</h2>
-      <a class="btn-inline" href="{{.ActionURL}}?view=users{{.Admin.ReturnToQuery}}">Close</a>
+      <a class="btn-inline" href="{{.ActionURL}}?view=users{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}">Close</a>
     </div>
     {{if .Admin.EditUser.IsSelf}}
     <div class="alert alert-info" role="note">You are editing your own account. Disabling yourself or lowering your tier will immediately end your access to this portal.</div>
     {{end}}
-    <form method="post" action="{{.ActionURL}}?view=users{{.Admin.ReturnToQuery}}">
+    <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="update_user">
       <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
@@ -2123,14 +2122,14 @@ var defaultPageTemplates = map[string]string{
     <div class="section">
       <h3>Account actions</h3>
       <div class="actions-row" style="margin-bottom:0.75rem;">
-        <form method="post" action="{{.ActionURL}}?view=users{{.Admin.ReturnToQuery}}">
+        <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}">
           <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
           <input type="hidden" name="action" value="revoke_sessions">
           <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
           {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
           <button type="submit" class="btn-inline">Revoke sessions</button>
         </form>
-        <form method="post" action="{{.ActionURL}}?view=users{{.Admin.ReturnToQuery}}">
+        <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}">
           <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
           <input type="hidden" name="action" value="reset_mfa">
           <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
@@ -2138,7 +2137,7 @@ var defaultPageTemplates = map[string]string{
           <button type="submit" class="btn-inline">Reset MFA &amp; passkeys</button>
         </form>
       </div>
-      <form method="post" action="{{.ActionURL}}?view=users{{.Admin.ReturnToQuery}}" class="panel">
+      <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}" class="panel">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <input type="hidden" name="action" value="mint_reset_link">
         <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
@@ -2150,7 +2149,7 @@ var defaultPageTemplates = map[string]string{
           <button type="submit" class="btn-inline btn-primary-sm">Mint reset link</button>
         </div>
       </form>
-      <form method="post" action="{{.ActionURL}}?view=users{{.Admin.ReturnToQuery}}" class="panel">
+      <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}" class="panel">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <input type="hidden" name="action" value="delete_user">
         <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
@@ -2191,8 +2190,8 @@ var defaultPageTemplates = map[string]string{
         <td>
           {{if .ReadOnly}}<span class="muted">Owner (read-only)</span>{{else}}
           <div class="actions-row">
-            <a class="btn-inline" href="{{$.ActionURL}}?view=users&amp;edit={{.ID}}{{$.Admin.ReturnToQuery}}">Edit</a>
-            <form method="post" action="{{$.ActionURL}}?view=users{{$.Admin.ReturnToQuery}}">
+            <a class="btn-inline" href="{{$.ActionURL}}?view=users&amp;edit={{.ID}}{{if $.ReturnTo}}&amp;return_to={{$.ReturnTo}}{{end}}">Edit</a>
+            <form method="post" action="{{$.ActionURL}}?view=users{{if $.ReturnTo}}&amp;return_to={{$.ReturnTo}}{{end}}">
               <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
               <input type="hidden" name="action" value="revoke_sessions">
               <input type="hidden" name="user_id" value="{{.ID}}">
@@ -2213,7 +2212,7 @@ var defaultPageTemplates = map[string]string{
 {{else if eq .Admin.View "invites"}}
   <details class="panel adm-details"{{if not .Admin.Invites}} open{{end}}>
     <summary>Create invite link</summary>
-    <form method="post" action="{{.ActionURL}}?view=invites{{.Admin.ReturnToQuery}}">
+    <form method="post" action="{{.ActionURL}}?view=invites{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="create_invite">
       {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
@@ -2290,7 +2289,7 @@ var defaultPageTemplates = map[string]string{
         <td class="muted">{{.ExpiresAt}}</td>
         <td>
           {{if .ReadOnly}}<span class="muted">Owner (read-only)</span>{{else}}
-          <form method="post" action="{{$.ActionURL}}?view=invites{{$.Admin.ReturnToQuery}}">
+          <form method="post" action="{{$.ActionURL}}?view=invites{{if $.ReturnTo}}&amp;return_to={{$.ReturnTo}}{{end}}">
             <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
             <input type="hidden" name="action" value="revoke_invite">
             <input type="hidden" name="token_hash" value="{{.TokenHash}}">
@@ -2320,7 +2319,7 @@ var defaultPageTemplates = map[string]string{
         <td>{{.MemberCount}}</td>
         <td>
           {{if .ReadOnly}}<span class="muted">Owner (read-only)</span>{{else}}
-          <a class="btn-inline" href="{{$.ActionURL}}?view=roles&amp;edit_role={{.Name}}{{$.Admin.ReturnToQuery}}">Edit</a>
+          <a class="btn-inline" href="{{$.ActionURL}}?view=roles&amp;edit_role={{.Name}}{{if $.ReturnTo}}&amp;return_to={{$.ReturnTo}}{{end}}">Edit</a>
           {{end}}
         </td>
       </tr>
@@ -2332,7 +2331,7 @@ var defaultPageTemplates = map[string]string{
   </div>
   <section class="panel">
     <h3>{{if .Admin.EditRole}}Edit role {{.Admin.EditRole.Name}}{{else}}Add role{{end}}</h3>
-    <form method="post" action="{{.ActionURL}}?view=roles{{.Admin.ReturnToQuery}}">
+    <form method="post" action="{{.ActionURL}}?view=roles{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="upsert_role">
       {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
@@ -2344,7 +2343,7 @@ var defaultPageTemplates = map[string]string{
       <button type="submit" class="btn-inline btn-primary-sm">Save role</button>
     </form>
     {{if and .Admin.EditRole (not .Admin.EditRole.ReadOnly)}}
-    <form method="post" action="{{.ActionURL}}?view=roles{{.Admin.ReturnToQuery}}" style="margin-top:0.75rem;">
+    <form method="post" action="{{.ActionURL}}?view=roles{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}" style="margin-top:0.75rem;">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="delete_role">
       <input type="hidden" name="name" value="{{.Admin.EditRole.Name}}">
@@ -2371,7 +2370,7 @@ var defaultPageTemplates = map[string]string{
         <td>{{.MemberCount}}</td>
         <td>
           {{if .ReadOnly}}<span class="muted">Owner (read-only)</span>{{else}}
-          <a class="btn-inline" href="{{$.ActionURL}}?view=roles&amp;edit_group={{.Name}}{{$.Admin.ReturnToQuery}}">Edit</a>
+          <a class="btn-inline" href="{{$.ActionURL}}?view=roles&amp;edit_group={{.Name}}{{if $.ReturnTo}}&amp;return_to={{$.ReturnTo}}{{end}}">Edit</a>
           {{end}}
         </td>
       </tr>
@@ -2383,7 +2382,7 @@ var defaultPageTemplates = map[string]string{
   </div>
   <section class="panel">
     <h3>{{if .Admin.EditGroup}}Edit group @{{.Admin.EditGroup.Name}}{{else}}Add group{{end}}</h3>
-    <form method="post" action="{{.ActionURL}}?view=roles{{.Admin.ReturnToQuery}}">
+    <form method="post" action="{{.ActionURL}}?view=roles{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="upsert_group">
       {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
@@ -2417,7 +2416,7 @@ var defaultPageTemplates = map[string]string{
       <button type="submit" class="btn-inline btn-primary-sm">Save group</button>
     </form>
     {{if and .Admin.EditGroup (not .Admin.EditGroup.ReadOnly)}}
-    <form method="post" action="{{.ActionURL}}?view=roles{{.Admin.ReturnToQuery}}" style="margin-top:0.75rem;">
+    <form method="post" action="{{.ActionURL}}?view=roles{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}" style="margin-top:0.75rem;">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="delete_group">
       <input type="hidden" name="name" value="{{.Admin.EditGroup.Name}}">
