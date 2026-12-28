@@ -711,7 +711,7 @@ func TestAccount_ProfileEmailPasswordlessLockoutAndRevoke(t *testing.T) {
 
 	// 3. Email change requires re-auth when session is stale (>10m), succeeds with current_password,
 	//    and dispatches BOTH email_change_verify (new) and security_alert (old)!
-	staleSess := f.sessionCookieFor(u1, host, []string{"pwd"}, f.now.Add(-20*time.Minute))
+	staleSess := f.sessionCookieFor(u1, host, []string{"pwd"}, f.now.Add(-45*time.Minute))
 	recEmailDenied := postAcct(staleSess, url.Values{"action": {"change_email"}, "new_email": {"alice2@example.com"}})
 	if recEmailDenied.Code != http.StatusForbidden {
 		t.Fatalf("stale session change_email status=%d, want 403", recEmailDenied.Code)
@@ -823,7 +823,7 @@ func TestSecurity_P0_ReAuthTOTPOverwriteAndMFARefreshBlocked(t *testing.T) {
 	csrfVal := "csrf-sec-1"
 	csrfCookie := &http.Cookie{Name: csrfCookieName, Value: csrfVal}
 	freshSess := f.sessionCookieFor(f.user, host, []string{"pwd"}, f.now)
-	staleSess := f.sessionCookieFor(f.user, host, []string{"pwd"}, f.now.Add(-15*time.Minute))
+	staleSess := f.sessionCookieFor(f.user, host, []string{"pwd"}, f.now.Add(-45*time.Minute))
 
 	// 1. On a STALE (>10m) session without a reauth cookie, sensitive actions MUST fail with 403.
 	for _, action := range []string{"start_totp", "delete_passkey", "update_login_methods", "change_email"} {
@@ -1190,7 +1190,7 @@ func TestAccountTemplate_SecurityControlsAndUnicodeWebAuthnReAuth(t *testing.T) 
 	}))
 
 	// Use a stale (>10m) session so the pre-verified "Verify it's you" card and inline current_password prompts render.
-	sess := f.sessionCookieFor(f.user, host, []string{"pwd"}, f.now.Add(-15*time.Minute))
+	sess := f.sessionCookieFor(f.user, host, []string{"pwd"}, f.now.Add(-45*time.Minute))
 	csrfVal := "csrf-acct-sec-1"
 	csrfCookie := &http.Cookie{Name: csrfCookieName, Value: csrfVal, Path: "/", Secure: true, HttpOnly: true}
 
@@ -1415,7 +1415,7 @@ func TestAccountTemplate_SecurityControlsAndUnicodeWebAuthnReAuth(t *testing.T) 
 	pwless.PasswordHash = nil
 	pwless.PasswordDisabled = true
 	f.store.SyncUser(pwless)
-	sess = f.sessionCookieFor(pwless, host, []string{"hwk", "uv"}, f.now.Add(-15*time.Minute))
+	sess = f.sessionCookieFor(pwless, host, []string{"hwk", "uv"}, f.now.Add(-45*time.Minute))
 	html3 := getAcct()
 	if strings.Contains(html3, `id="passkey_current_password"`) || strings.Contains(html3, `name="current_password"`) {
 		t.Fatal("passwordless account must not render current_password inputs")

@@ -189,6 +189,13 @@ type PageAdminGroupRow struct {
 	ReadOnly       bool
 }
 
+// PageAdminPendingAction describes a saved sensitive /.edge/admin submission
+// awaiting inline step-up verification before execution.
+type PageAdminPendingAction struct {
+	Summary       string
+	ReadyToResume bool
+}
+
 // PageAdminView holds safe view data for the delegated /.edge/admin portal.
 type PageAdminView struct {
 	RealmName        string
@@ -200,6 +207,7 @@ type PageAdminView struct {
 	OneTimeLabel     string
 	OneTimeLink      string
 	OneTimeExpires   string
+	PendingAction    *PageAdminPendingAction
 	Users            []PageAdminUserRow
 	EditUser         *PageAdminUserRow
 	Invites          []PageAdminInviteRow
@@ -1419,7 +1427,7 @@ var defaultPageTemplates = map[string]string{
 {{else if or (and .Passkeys .AllowedMethods.Passkey) .DeviceApprovalEnabled (and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled))}}
 <section class="verify-card" aria-label="Verify it is you">
   <h2>Verify it's you</h2>
-  <p class="sub">Confirm your identity once to unlock security changes for 10 minutes.</p>
+  <p class="sub">Confirm your identity once to unlock security changes for 30 minutes.</p>
   {{if and .Passkeys .AllowedMethods.Passkey}}
   <div id="passkey-reauth-err" class="alert alert-err" role="alert" hidden></div>
   <button id="passkey-reauth-btn" class="btn" type="button" data-begin="/.edge/webauthn-reauth-begin" data-finish="/.edge/webauthn-reauth-finish" data-csrf="{{.CSRFToken}}">Verify with existing passkey</button>
@@ -1442,7 +1450,7 @@ var defaultPageTemplates = map[string]string{
       <label for="reauth_current_password">Confirm with password</label>
       <input id="reauth_current_password" name="current_password" type="password" autocomplete="current-password" required style="border-radius:3px;">
     </div>
-    <button class="btn-inline btn-primary-sm" type="submit">Unlock for 10 minutes</button>
+    <button class="btn-inline btn-primary-sm" type="submit">Unlock for 30 minutes</button>
   </form>
   {{end}}
 </section>
@@ -2074,11 +2082,97 @@ var defaultPageTemplates = map[string]string{
 </div>
 {{end}}
 
+{{if .Admin.PendingAction}}
+<section class="verify-card" aria-label="Confirm it is you">
+  <h2>Confirm it's you</h2>
+  <p class="sub">Your saved submission (<strong>{{.Admin.PendingAction.Summary}}</strong>) is ready &mdash; confirm once to finish without re-entering anything.</p>
+  {{if .Admin.PendingAction.ReadyToResume}}
+  <form id="resume-pending-form" method="post" action="{{.ActionURL}}?view={{.Admin.View}}{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="resume_pending">
+    {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
+    <button class="btn" type="submit">Finish now</button>
+  </form>
+  {{else}}
+  <form id="resume-pending-form" method="post" action="{{.ActionURL}}?view={{.Admin.View}}{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}" hidden>
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="resume_pending">
+    {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
+  </form>
+  {{if and .Passkeys .AllowedMethods.Passkey}}
+  <div id="passkey-reauth-err" class="alert alert-err" role="alert" hidden></div>
+  <button id="passkey-reauth-btn" class="btn" type="button" data-begin="/.edge/webauthn-reauth-begin" data-finish="/.edge/webauthn-reauth-finish" data-csrf="{{.CSRFToken}}">Verify with existing passkey</button>
+  {{end}}
+  {{if and .DeviceApprovalEnabled .Links.DeviceURL}}
+  <form method="post" action="{{.Links.DeviceURL}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="start">
+    <input type="hidden" name="mode" value="reauth">
+    <input type="hidden" name="next" value="{{.ActionURL}}?resume=1">
+    <button class="btn btn-secondary" type="submit">Approve with another device</button>
+  </form>
+  {{end}}
+  {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
+  <form method="post" action="{{.ActionURL}}?view={{.Admin.View}}{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}" style="margin-top:0.85rem;">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="confirm_pending_password">
+    {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
+    <div class="field" style="margin-bottom:0.55rem;">
+      <label for="pending_current_password">Confirm with password</label>
+      <input id="pending_current_password" name="current_password" type="password" autocomplete="current-password" required style="border-radius:3px;">
+    </div>
+    <button class="btn-inline btn-primary-sm" type="submit">Confirm &amp; finish</button>
+  </form>
+  {{end}}
+  {{end}}
+  <form method="post" action="{{.ActionURL}}?view={{.Admin.View}}{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}" style="margin-top:0.75rem;">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="cancel_pending">
+    {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
+    <button class="btn-inline" type="submit">Cancel</button>
+  </form>
+</section>
+{{else}}
 <nav class="subnav" aria-label="Realm management">
   <a href="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}"{{if eq .Admin.View "users"}} aria-current="page"{{end}}>Users</a>
   <a href="{{.ActionURL}}?view=invites{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}"{{if eq .Admin.View "invites"}} aria-current="page"{{end}}>Invites</a>
   <a href="{{.ActionURL}}?view=roles{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}"{{if eq .Admin.View "roles"}} aria-current="page"{{end}}>Roles &amp; Groups</a>
 </nav>
+
+{{if not .ReAuthFresh}}
+<div class="verify-card" style="padding:0.75rem 0.9rem;margin:0 0 1rem;" aria-label="Unlock sensitive actions">
+  <div class="actions-row" style="justify-content:space-between;gap:0.6rem;">
+    <span class="muted"><strong>Verify once to unlock sensitive actions (30 min)</strong></span>
+    <div class="actions-row">
+      {{if and .Passkeys .AllowedMethods.Passkey}}
+      <button id="passkey-reauth-btn" class="btn-inline btn-primary-sm" type="button" data-begin="/.edge/webauthn-reauth-begin" data-finish="/.edge/webauthn-reauth-finish" data-csrf="{{.CSRFToken}}">Verify with passkey</button>
+      {{end}}
+      {{if and .DeviceApprovalEnabled .Links.DeviceURL}}
+      <form method="post" action="{{.Links.DeviceURL}}">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="action" value="start">
+        <input type="hidden" name="mode" value="reauth">
+        <input type="hidden" name="next" value="{{.ActionURL}}?view={{.Admin.View}}">
+        <button class="btn-inline" type="submit">Approve with another device</button>
+      </form>
+      {{end}}
+    </div>
+  </div>
+  {{if and .Passkeys .AllowedMethods.Passkey}}<div id="passkey-reauth-err" class="alert alert-err" role="alert" style="margin-top:0.55rem;margin-bottom:0;" hidden></div>{{end}}
+  {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
+  <details class="adm-disclosure">
+    <summary>Unlock with password</summary>
+    <form method="post" action="{{.ActionURL}}?view={{.Admin.View}}{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}" class="actions-row" style="margin-top:0.35rem;">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="reauth_password">
+      {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
+      <input type="password" name="current_password" autocomplete="current-password" placeholder="Current password" aria-label="Current password" required style="max-width:240px;padding:0.38rem 0.55rem;border-radius:3px;">
+      <button class="btn-inline btn-primary-sm" type="submit">Unlock</button>
+    </form>
+  </details>
+  {{end}}
+</div>
+{{end}}
 
 {{if eq .Admin.View "users"}}
   {{if .Admin.EditUser}}
@@ -2590,10 +2684,45 @@ var defaultPageTemplates = map[string]string{
     {{end}}
   </details>
 {{end}}
+{{end}}
 </main>
 {{if .Admin.OneTimeLink}}
 <script nonce="{{.CSPNonce}}">
 (function(){var b=document.querySelector('[data-copy-target]');if(b&&navigator.clipboard){b.hidden=false;b.addEventListener('click',function(){var el=document.getElementById(b.dataset.copyTarget);if(el){navigator.clipboard.writeText(el.value).then(function(){b.textContent='Copied';});}});}})();
+</script>
+{{end}}
+{{if and .Admin.PendingAction .Admin.PendingAction.ReadyToResume}}
+<script nonce="{{.CSPNonce}}">
+(function(){var f=document.getElementById("resume-pending-form");if(f){f.submit();}})();
+</script>
+{{end}}
+{{if and .Passkeys .AllowedMethods.Passkey (or (not .ReAuthFresh) .Admin.PendingAction)}}
+<script nonce="{{.CSPNonce}}">
+(function(){
+  var btn=document.getElementById("passkey-reauth-btn");
+  var errBox=document.getElementById("passkey-reauth-err");
+  if(!btn)return;
+  function showErr(m){if(!errBox)return;errBox.textContent=m||"Passkey verification failed.";errBox.hidden=false;}
+  function b64uToBuf(s){var p=s.replace(/-/g,"+").replace(/_/g,"/");while(p.length%4)p+="=";var b=atob(p),o=new Uint8Array(b.length);for(var i=0;i<b.length;i++)o[i]=b.charCodeAt(i);return o;}
+  function bufToB64u(buf){var bs=new Uint8Array(buf),s="";for(var i=0;i<bs.length;i++)s+=String.fromCharCode(bs[i]);return btoa(s).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/g,"");}
+  if(!window.PublicKeyCredential||!navigator.credentials||!navigator.credentials.get){btn.disabled=true;return;}
+  btn.addEventListener("click",function(){
+    if(errBox){errBox.hidden=true;errBox.textContent="";}
+    btn.disabled=true;
+    var csrf=btn.dataset.csrf||"";
+    fetch(btn.dataset.begin,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","X-Halo-CSRF":csrf},body:"{}"})
+      .then(function(r){return r.json().catch(function(){return {};}).then(function(b){if(!r.ok)throw new Error((b&&b.error)||"Could not start verification.");return b;});})
+      .then(function(o){var pk=o.publicKey;pk.challenge=b64uToBuf(pk.challenge);if(Array.isArray(pk.allowCredentials)){pk.allowCredentials=pk.allowCredentials.map(function(c){return Object.assign({},c,{id:b64uToBuf(c.id)});});}return navigator.credentials.get({publicKey:pk});})
+      .then(function(cred){
+        if(!cred||!cred.response)throw new Error("Verification cancelled.");
+        var payload={id:cred.id,rawId:bufToB64u(cred.rawId),type:cred.type,response:{authenticatorData:bufToB64u(cred.response.authenticatorData),clientDataJSON:bufToB64u(cred.response.clientDataJSON),signature:bufToB64u(cred.response.signature)}};
+        if(cred.response.userHandle&&cred.response.userHandle.byteLength){payload.response.userHandle=bufToB64u(cred.response.userHandle);}
+        return fetch(btn.dataset.finish,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","X-Halo-CSRF":csrf},body:JSON.stringify(payload)});
+      })
+      .then(function(r){return r.json().catch(function(){return {};}).then(function(b){if(!r.ok)throw new Error((b&&b.error)||"Verification failed.");var rf=document.getElementById("resume-pending-form");if(rf){rf.submit();}else{window.location.reload();}});})
+      .catch(function(e){showErr(e&&e.name==="NotAllowedError"?"Passkey verification was cancelled or timed out.":(e&&e.message));btn.disabled=false;});
+  });
+})();
 </script>
 {{end}}
 {{end}}` + oidcPageShellEnd,

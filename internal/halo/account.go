@@ -27,7 +27,7 @@ import (
 const (
 	acctMaxFormBodyBytes    = 64 * 1024
 	acctMaxPasswordBytes    = 72 // bcrypt hard input limit
-	acctRecentAuthWindow    = 10 * time.Minute
+	acctRecentAuthWindow    = 30 * time.Minute
 	acctTOTPCookieName      = "__Host-halo-totp-enroll"
 	acctOnionTOTPCookieName = "halo_totp_enroll"
 	acctDefaultVerifyHours  = 24
@@ -780,6 +780,9 @@ func (a *AccountService) handleRevokeSessions(w http.ResponseWriter, r *http.Req
 	SetCSRFCookie(w, r, rc.Config, "", -1)
 	ClearMFAPendingCookie(w, r, rc.Config)
 	ClearWebAuthnChallengeCookie(w, r, rc.Config)
+	ClearReAuthCookie(w, r, rc.Config, rc.Realm)
+	ClearDevicePendingCookie(w, r, rc.Config, rc.Realm)
+	ClearAdminPendingActionCookie(w, r, rc.Config, rc.Realm)
 
 	EmitAudit(m, r, rc, AuditEventRevokeSessions, "success", fmt.Sprintf("epoch=%d", newEpoch))
 	m.EmitWebhook(rc.Realm.Id, WebhookEventUserSessionRevoked, map[string]any{
@@ -801,9 +804,8 @@ func (a *AccountService) handleRevokeSessions(w http.ResponseWriter, r *http.Req
 // --- Rendering & Internal Helpers ---
 
 func (a *AccountService) renderAccountPage(w http.ResponseWriter, r *http.Request, rc *RouteContext, user *pb.HaloUserRecord, status int, ex acctRenderExtras) {
-	csrf := GenerateCSRFToken()
+	csrf := ensureCSRFCookie(w, r, rc.Config)
 	nonce := GenerateCSPNonce()
-	SetCSRFCookie(w, r, rc.Config, csrf, 600)
 
 	returnTo := resolveAccountReturnTo(r, rc)
 	returnToHost := ""
@@ -937,7 +939,7 @@ func (a *AccountService) handleReAuthPassword(w http.ResponseWriter, r *http.Req
 		IssuedAtUnix: now.Unix(),
 	}, effectiveSigningKey(rc.Config, rc.Realm), now)
 	EmitAudit(rc.Middleware, r, rc, AuditEventPasswordReAuth, "success", "")
-	msg := "Identity verified for 10 minutes."
+	msg := "Identity verified for 30 minutes."
 	a.respondSuccess(w, r, rc, rc.User, msg, acctRenderExtras{successMsg: msg, reAuthFresh: true})
 }
 

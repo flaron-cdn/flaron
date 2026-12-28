@@ -216,7 +216,7 @@ func TestDevice_EndToEndLoginAndReAuth(t *testing.T) {
 	}
 
 	// --- C. End-to-end device_reauth on stale (>10m) session ---
-	staleSess := f.sessionCookieFor(f.user, host, []string{"pwd"}, f.now.Add(-15*time.Minute))
+	staleSess := f.sessionCookieFor(f.user, host, []string{"pwd"}, f.now.Add(-45*time.Minute))
 	rDevC, rSt, rMeta := deviceStartAndReadMeta(t, h, f, host, "reauth", EndpointAccount, csrfVal, []*http.Cookie{staleSess, csrfCookie}, false)
 	rAppr := url.Values{"csrf_token": {csrfVal}, "action": {"approve"}, "t": {rSt.ApprovalToken}, "choice": {rMeta.VerifyCode}}
 	reqRA := httptest.NewRequest(http.MethodPost, "https://"+host+EndpointDevice, strings.NewReader(rAppr.Encode()))

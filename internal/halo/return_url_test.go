@@ -269,6 +269,9 @@ func TestPostAuthRedirect_InviteDefaultAndAccountUX(t *testing.T) {
 	if err := json.Unmarshal(recLF.Body.Bytes(), &lfOut); err != nil || !lfOut.Authenticated || lfOut.Redirect != appDest {
 		t.Fatalf("passkey login redirect = %d %s, want %q", recLF.Code, recLF.Body.String(), appDest)
 	}
+	if clearedCSRF := findCookie(recLF.Result().Cookies(), csrfCookieName); clearedCSRF == nil || clearedCSRF.MaxAge >= 0 {
+		t.Fatalf("passkey login finish must clear pre-auth CSRF cookie, got %+v", clearedCSRF)
+	}
 
 	// 4. /.edge/account renders Passkeys before Password, collapses Change password inside <details>,
 	// and shows Continue to app.example.com inside ?setup=1 alert.

@@ -215,32 +215,22 @@ func TestAdminPortal_Auth_Hierarchy_StepUp_And_NoLastOwnerLockout(t *testing.T) 
 		t.Fatalf("admin deleting disabled owner = %d, want 403", bad.Code)
 	}
 
-	// 4. Stale session (>15m) triggers step-up redirect on sensitive actions incl. role/group promotions.
-	staleSess := env.cookieFor(owner, env.now.Add(-20*time.Minute))
+	// 4. Stale session (>30m) triggers inline Confirm it's you step-up card (HTTP 200, zero 303 redirect, preserves form).
+	staleSess := env.cookieFor(owner, env.now.Add(-45*time.Minute))
 	sCSRF, sCSRFCookie, _ := env.getAdminCSRF(staleSess, "")
-	stepUp := env.postAdmin(staleSess, sCSRFCookie, url.Values{
-		"csrf_token": {sCSRF}, "action": {"delete_user"}, "user_id": {member.Id}, "confirm_delete": {"1"},
-	})
-	if stepUp.Code != http.StatusSeeOther || !strings.Contains(stepUp.Header().Get("Location"), "reauth=1") {
-		t.Fatalf("stale delete_user = %d %q, want 303 reauth=1", stepUp.Code, stepUp.Header().Get("Location"))
-	}
-	stepUpRole := env.postAdmin(staleSess, sCSRFCookie, url.Values{
-		"csrf_token": {sCSRF}, "action": {"update_user"}, "user_id": {member.Id}, "roles": {"realm-owner"},
-	})
-	if stepUpRole.Code != http.StatusSeeOther || !strings.Contains(stepUpRole.Header().Get("Location"), "reauth=1") {
-		t.Fatalf("stale role-based owner promotion = %d %q, want 303 reauth=1", stepUpRole.Code, stepUpRole.Header().Get("Location"))
-	}
-	stepUpInv := env.postAdmin(staleSess, sCSRFCookie, url.Values{
-		"csrf_token": {sCSRF}, "action": {"create_invite"}, "groups": {"exec"},
-	})
-	if stepUpInv.Code != http.StatusSeeOther || !strings.Contains(stepUpInv.Header().Get("Location"), "reauth=1") {
-		t.Fatalf("stale owner-group invite = %d %q, want 303 reauth=1", stepUpInv.Code, stepUpInv.Header().Get("Location"))
-	}
-	stepUpGrp := env.postAdmin(staleSess, sCSRFCookie, url.Values{
-		"csrf_token": {sCSRF}, "action": {"upsert_group"}, "name": {"new-owners"}, "roles": {"realm-owner"},
-	})
-	if stepUpGrp.Code != http.StatusSeeOther || !strings.Contains(stepUpGrp.Header().Get("Location"), "reauth=1") {
-		t.Fatalf("stale owner-granting upsert_group = %d %q, want 303 reauth=1", stepUpGrp.Code, stepUpGrp.Header().Get("Location"))
+	for _, tc := range []struct {
+		name string
+		vals url.Values
+	}{
+		{"delete_user", url.Values{"csrf_token": {sCSRF}, "action": {"delete_user"}, "user_id": {member.Id}, "confirm_delete": {"1"}}},
+		{"role_promotion", url.Values{"csrf_token": {sCSRF}, "action": {"update_user"}, "user_id": {member.Id}, "roles": {"realm-owner"}}},
+		{"owner_group_invite", url.Values{"csrf_token": {sCSRF}, "action": {"create_invite"}, "groups": {"exec"}}},
+		{"owner_group_upsert", url.Values{"csrf_token": {sCSRF}, "action": {"upsert_group"}, "name": {"new-owners"}, "roles": {"realm-owner"}}},
+	} {
+		stepUp := env.postAdmin(staleSess, sCSRFCookie, tc.vals)
+		if stepUp.Code != http.StatusOK || !strings.Contains(stepUp.Body.String(), "Confirm it's you") || findCookie(stepUp.Result().Cookies(), adminPendingCookieName) == nil {
+			t.Fatalf("stale %s = %d (want 200 inline Confirm it's you + admin_pending cookie): %s", tc.name, stepUp.Code, stepUp.Body.String())
+		}
 	}
 
 	// 5. Fresh owner can demote self (NO last-owner lockout).
@@ -634,6 +624,198 @@ func TestAdminPortal_PlainLanguageRedesignZeroSelect(t *testing.T) {
 	for _, want := range []string{"Roles are individual permissions", "Roles in this group", "Also includes groups", "Total permissions"} {
 		if !strings.Contains(rolesBody, want) {
 			t.Fatalf("roles view missing plain-language copy %q", want)
+		}
+	}
+}
+
+func TestAdminPortal_StepUpPreservesFormAndReplays(t *testing.T) {
+	env := newPortalTestEnv(t)
+	owner := env.addUser("u-owner", "owner1", "owner@example.com", "owner", nil, nil)
+	other := env.addUser("u-other", "owner2", "owner2@example.com", "owner", nil, nil)
+
+	staleSess := env.cookieFor(owner, env.now.Add(-45*time.Minute))
+
+	// 1. Two consecutive GET /.edge/admin reuse the same 4h CSRF token (multi-tab safe).
+	csrf1, csrfC1, _ := env.getAdminCSRF(staleSess, "?view=invites")
+	req2 := httptest.NewRequest(http.MethodGet, "https://portal.example.com"+EndpointAdmin+"?view=users", nil)
+	req2.Header.Set("Accept", "text/html")
+	req2.AddCookie(staleSess)
+	req2.AddCookie(csrfC1)
+	rec2 := httptest.NewRecorder()
+	env.handler.ServeHTTP(rec2, req2)
+	csrfC2 := findCookie(rec2.Result().Cookies(), csrfCookieName)
+	if csrfC2 == nil || csrfC2.Value != csrf1 || csrfC2.MaxAge != csrfCookieMaxAge {
+		t.Fatalf("expected reused 4h CSRF cookie (%q, %d), got %+v", csrf1, csrfCookieMaxAge, csrfC2)
+	}
+
+	// 2. JSON caller with stale session still receives 403.
+	reqJSON := httptest.NewRequest(http.MethodPost, "https://portal.example.com"+EndpointAdmin, strings.NewReader(url.Values{
+		"csrf_token": {csrf1}, "action": {"create_invite"}, "realm_role": {"admin"}, "username": {"json_inv"},
+	}.Encode()))
+	reqJSON.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqJSON.Header.Set("Accept", "application/json")
+	reqJSON.AddCookie(staleSess)
+	reqJSON.AddCookie(csrfC1)
+	recJSON := httptest.NewRecorder()
+	env.handler.ServeHTTP(recJSON, reqJSON)
+	if recJSON.Code != http.StatusForbidden {
+		t.Fatalf("stale JSON step-up = %d, want 403", recJSON.Code)
+	}
+
+	// 3. Stale HTML create_invite (with full fields) saves pending cookie, returns 200 inline card, does NOT execute yet.
+	invForm := url.Values{
+		"csrf_token":   {csrf1},
+		"action":       {"create_invite"},
+		"username":     {"savedinv"},
+		"display_name": {"Saved Invitee"},
+		"email":        {"saved@example.com"},
+		"realm_role":   {"admin"},
+		"roles":        {"editor"},
+	}
+	recStep := env.postAdmin(staleSess, csrfC1, invForm)
+	if recStep.Code != http.StatusOK || !strings.Contains(recStep.Body.String(), "Confirm it's you") || !strings.Contains(recStep.Body.String(), "Create invite link") {
+		t.Fatalf("stale HTML create_invite = %d: %s", recStep.Code, recStep.Body.String())
+	}
+	pendC := findCookie(recStep.Result().Cookies(), adminPendingCookieName)
+	if pendC == nil {
+		t.Fatal("expected admin_pending cookie")
+	}
+	for _, tk := range env.store.ListTokensByRealm(env.realm.Id) {
+		if tk != nil && tk.Purpose == TokenPurposeInvite && tk.Username == "savedinv" {
+			t.Fatal("invite must NOT be created before step-up confirmation")
+		}
+	}
+
+	// Security check: cookie never contains csrf_token or current_password.
+	rawPA, err := ValidatePendingCookie("admin_pending", pendC.Value, env.key, env.now)
+	if err != nil {
+		t.Fatalf("validate pending cookie: %v", err)
+	}
+	if strings.Contains(string(rawPA), "csrf_token") || strings.Contains(string(rawPA), "current_password") {
+		t.Fatalf("admin_pending cookie leaked forbidden secret key: %s", string(rawPA))
+	}
+
+	// Security check: another user / bumped SessionEpoch cannot read admin_pending.
+	reqBadUser := httptest.NewRequest(http.MethodGet, "https://portal.example.com"+EndpointAdmin+"?resume=1", nil)
+	reqBadUser.AddCookie(pendC)
+	if _, err := ReadAdminPendingActionCookie(reqBadUser, env.cfg, env.realm, "portal.example.com", other.Id, other.SessionEpoch, env.key, env.now); err == nil {
+		t.Fatal("other user must not read admin_pending cookie")
+	}
+	if _, err := ReadAdminPendingActionCookie(reqBadUser, env.cfg, env.realm, "portal.example.com", owner.Id, owner.SessionEpoch+1, env.key, env.now); err == nil {
+		t.Fatal("bumped SessionEpoch must invalidate admin_pending cookie")
+	}
+
+	// Security check: GET /.edge/admin?resume=1 NEVER executes mutation.
+	reqResumeGET := httptest.NewRequest(http.MethodGet, "https://portal.example.com"+EndpointAdmin+"?resume=1", nil)
+	reqResumeGET.Header.Set("Accept", "text/html")
+	reqResumeGET.AddCookie(env.cookieFor(owner, env.now))
+	reqResumeGET.AddCookie(pendC)
+	recResumeGET := httptest.NewRecorder()
+	env.handler.ServeHTTP(recResumeGET, reqResumeGET)
+	if recResumeGET.Code != http.StatusOK || !strings.Contains(recResumeGET.Body.String(), "Finish now") {
+		t.Fatalf("GET ?resume=1 with fresh session = %d: %s", recResumeGET.Code, recResumeGET.Body.String())
+	}
+	for _, tk := range env.store.ListTokensByRealm(env.realm.Id) {
+		if tk != nil && tk.Purpose == TokenPurposeInvite && tk.Username == "savedinv" {
+			t.Fatal("GET ?resume=1 must NEVER execute pending mutation")
+		}
+	}
+
+	// 4. confirm_pending_password sets reauth cookie, clears admin_pending, and immediately creates the exact invite!
+	reqConf := httptest.NewRequest(http.MethodPost, "https://portal.example.com"+EndpointAdmin, strings.NewReader(url.Values{
+		"csrf_token":       {csrf1},
+		"action":           {"confirm_pending_password"},
+		"current_password": {"correct-horse-battery-staple"},
+	}.Encode()))
+	reqConf.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqConf.Header.Set("Accept", "text/html")
+	reqConf.AddCookie(staleSess)
+	reqConf.AddCookie(csrfC1)
+	reqConf.AddCookie(pendC)
+	recConf := httptest.NewRecorder()
+	env.handler.ServeHTTP(recConf, reqConf)
+	if recConf.Code != http.StatusOK || !strings.Contains(recConf.Body.String(), "Invite link created") || !strings.Contains(recConf.Body.String(), `id="onetime-link"`) {
+		t.Fatalf("confirm_pending_password = %d: %s", recConf.Code, recConf.Body.String())
+	}
+	if ra := findCookie(recConf.Result().Cookies(), reauthCookieName); ra == nil {
+		t.Fatal("confirm_pending_password did not set reauth cookie")
+	}
+	if cleared := findCookie(recConf.Result().Cookies(), adminPendingCookieName); cleared == nil || cleared.MaxAge >= 0 {
+		t.Fatalf("confirm_pending_password must clear admin_pending cookie, got %+v", cleared)
+	}
+	var createdInv *pb.HaloTokenRecord
+	for _, tk := range env.store.ListTokensByRealm(env.realm.Id) {
+		if tk != nil && tk.Purpose == TokenPurposeInvite && tk.Username == "savedinv" {
+			createdInv = tk
+			break
+		}
+	}
+	if createdInv == nil || createdInv.DisplayName != "Saved Invitee" || createdInv.Email != "saved@example.com" || createdInv.RealmRole != "admin" {
+		t.Fatalf("replayed invite missing original fields: %+v", createdInv)
+	}
+
+	// 5. resume_pending with valid reauth cookie executes saved action immediately.
+	reqStep2 := env.postAdmin(staleSess, csrfC1, url.Values{
+		"csrf_token": {csrf1}, "action": {"create_invite"}, "username": {"resumedinv"}, "realm_role": {"admin"},
+	})
+	pendC2 := findCookie(reqStep2.Result().Cookies(), adminPendingCookieName)
+	if pendC2 == nil {
+		t.Fatal("expected second admin_pending cookie")
+	}
+	raC := findCookie(recConf.Result().Cookies(), reauthCookieName)
+	reqRes := httptest.NewRequest(http.MethodPost, "https://portal.example.com"+EndpointAdmin, strings.NewReader(url.Values{
+		"csrf_token": {csrf1}, "action": {"resume_pending"},
+	}.Encode()))
+	reqRes.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqRes.Header.Set("Accept", "text/html")
+	reqRes.AddCookie(staleSess)
+	reqRes.AddCookie(csrfC1)
+	reqRes.AddCookie(raC)
+	reqRes.AddCookie(pendC2)
+	recRes := httptest.NewRecorder()
+	env.handler.ServeHTTP(recRes, reqRes)
+	if recRes.Code != http.StatusOK || !strings.Contains(recRes.Body.String(), "Invite link created") {
+		t.Fatalf("resume_pending = %d: %s", recRes.Code, recRes.Body.String())
+	}
+	var resumed bool
+	for _, tk := range env.store.ListTokensByRealm(env.realm.Id) {
+		if tk != nil && tk.Purpose == TokenPurposeInvite && tk.Username == "resumedinv" {
+			resumed = true
+		}
+	}
+	if !resumed {
+		t.Fatal("resume_pending did not execute saved create_invite")
+	}
+}
+
+func TestSecurityRegressions_WeakCSRFCookieAndOIDCLogoutClear(t *testing.T) {
+	env := newPortalTestEnv(t)
+	owner := env.addUser("u-owner", "owner1", "owner@example.com", "owner", nil, nil)
+	ownSess := env.cookieFor(owner, env.now)
+
+	// 1. Weak/short/malformed pre-existing CSRF cookies are rotated instead of reused for 4h.
+	for _, weak := range []string{"weak", "short-123", strings.Repeat("a", 31), strings.Repeat("!", 40)} {
+		req := httptest.NewRequest(http.MethodGet, "https://portal.example.com"+EndpointAdmin, nil)
+		req.Header.Set("Accept", "text/html")
+		req.AddCookie(ownSess)
+		req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: weak, Path: "/", Secure: true})
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		c := findCookie(rec.Result().Cookies(), csrfCookieName)
+		if c == nil || c.Value == weak || !isValidCSRFToken(c.Value) {
+			t.Fatalf("expected weak CSRF cookie %q rotated, got %+v", weak, c)
+		}
+	}
+
+	// 2. OIDC logout clears reauth, device, and admin_pending cookies.
+	reqLogout := httptest.NewRequest(http.MethodPost, "https://portal.example.com"+EndpointOIDCLogout, nil)
+	reqLogout.AddCookie(ownSess)
+	recLogout := httptest.NewRecorder()
+	env.handler.ServeHTTP(recLogout, reqLogout)
+	for _, name := range []string{reauthCookieName, deviceCookieName, adminPendingCookieName} {
+		c := findCookie(recLogout.Result().Cookies(), name)
+		if c == nil || c.MaxAge >= 0 {
+			t.Fatalf("OIDC logout must clear %s, got %+v", name, c)
 		}
 	}
 }

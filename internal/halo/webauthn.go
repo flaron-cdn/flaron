@@ -321,9 +321,8 @@ func (s *WebAuthnService) handleMFAPost(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *WebAuthnService) renderMFAPage(w http.ResponseWriter, r *http.Request, rc *RouteContext, status int, nextURL, errMsg string) {
-	csrf := GenerateCSRFToken()
+	csrf := ensureCSRFCookie(w, r, rc.Config)
 	nonce := GenerateCSPNonce()
-	SetCSRFCookie(w, r, rc.Config, csrf, 600)
 
 	data := waBuildBasePageData(rc, r, nonce, csrf)
 	data.ActionURL = EndpointMFA
@@ -692,6 +691,7 @@ func (s *WebAuthnService) handleLoginFinish(w http.ResponseWriter, r *http.Reque
 					NextURL:    nextURL,
 					RememberMe: state.RememberMe,
 				}, now)
+				SetCSRFCookie(w, r, rc.Config, "", -1)
 				writeHaloJSON(w, http.StatusOK, map[string]any{
 					"authenticated": false,
 					"mfa_required":  true,
@@ -707,6 +707,7 @@ func (s *WebAuthnService) handleLoginFinish(w http.ResponseWriter, r *http.Reque
 	}
 
 	waIssueV2Session(w, r, rc, user, amr, state.RememberMe, now)
+	SetCSRFCookie(w, r, rc.Config, "", -1)
 	_ = mut.UpdateLastLogin(r.Context(), rc.Realm.Id, user.Id, now.Unix())
 
 	s.recordAuthMetric(rc.Realm.Id, "passkey", "success")

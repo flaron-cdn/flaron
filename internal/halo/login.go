@@ -354,6 +354,7 @@ func (m *Middleware) handleLogout(w http.ResponseWriter, r *http.Request, rc *Ro
 	ClearWebAuthnChallengeCookie(w, r, rc.Config)
 	ClearReAuthCookie(w, r, rc.Config, rc.Realm)
 	ClearDevicePendingCookie(w, r, rc.Config, rc.Realm)
+	ClearAdminPendingActionCookie(w, r, rc.Config, rc.Realm)
 	acctClearPendingTOTPCookie(w, r, rc.Config)
 
 	m.RecordAudit(AuditEvent{
@@ -455,9 +456,8 @@ func serveLoginForm(w http.ResponseWriter, domain, nextURL string, status int, e
 }
 
 func serveLoginFormForRequest(w http.ResponseWriter, r *http.Request, domain string, cfg *pb.HaloConfig, nextURL string, status int, errs ...string) {
-	csrf := GenerateCSRFToken()
+	csrf := ensureCSRFCookie(w, r, cfg)
 	nonce := GenerateCSPNonce()
-	SetCSRFCookie(w, r, cfg, csrf, 600)
 
 	var errorHTML string
 	if len(errs) > 0 && errs[0] != "" {

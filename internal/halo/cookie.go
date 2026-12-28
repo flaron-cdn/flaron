@@ -17,29 +17,34 @@ import (
 )
 
 const (
-	defaultCookieName = "__Host-halo"
-	onionSessionName  = "halo_session"
-	onionCSRFName     = "halo_csrf"
-	mfaCookieName     = "__Host-halo-mfa"
-	onionMFACookie    = "halo_mfa"
-	waCookieName      = "__Host-halo-wa"
-	onionWACookie     = "halo_wa"
-	oidcReauthReqName = "__Host-halo-oidc-rr"
-	onionOIDCReauthR  = "halo_oidc_rr"
-	oidcReauthOKName  = "__Host-halo-oidc-ro"
-	onionOIDCReauthOK = "halo_oidc_ro"
-	reauthCookieName  = "__Host-halo-reauth"
-	onionReauthCookie = "halo_reauth"
-	deviceCookieName  = "__Host-halo-dev"
-	onionDeviceCookie = "halo_dev"
+	defaultCookieName      = "__Host-halo"
+	onionSessionName       = "halo_session"
+	onionCSRFName          = "halo_csrf"
+	mfaCookieName          = "__Host-halo-mfa"
+	onionMFACookie         = "halo_mfa"
+	waCookieName           = "__Host-halo-wa"
+	onionWACookie          = "halo_wa"
+	oidcReauthReqName      = "__Host-halo-oidc-rr"
+	onionOIDCReauthR       = "halo_oidc_rr"
+	oidcReauthOKName       = "__Host-halo-oidc-ro"
+	onionOIDCReauthOK      = "halo_oidc_ro"
+	reauthCookieName       = "__Host-halo-reauth"
+	onionReauthCookie      = "halo_reauth"
+	deviceCookieName       = "__Host-halo-dev"
+	onionDeviceCookie      = "halo_dev"
+	adminPendingCookieName = "__Host-halo-adm-pend"
+	onionAdminPendingName  = "halo_adm_pend"
 
 	payloadParts   = 4 // v1: domain|username|hash_derivative|issued_at
 	payloadV2Parts = 8 // v2: v2|realm_id|host|user_id|session_epoch|amr_csv|issued_at|hash_deriv
 	signedParts    = 2 // payload.signature
 
-	pendingCookieTTL = 5 * time.Minute
-	oidcReauthOKTTL  = 2 * time.Minute
-	deviceCookieTTL  = 240 * time.Second
+	pendingCookieTTL     = 5 * time.Minute
+	oidcReauthOKTTL      = 2 * time.Minute
+	deviceCookieTTL      = 240 * time.Second
+	adminPendingTTL      = 5 * time.Minute
+	adminPendingMaxBytes = 3072
+	csrfCookieMaxAge     = 14400 // 4 hours so multi-tab forms never expire mid-edit
 )
 
 // SessionClaimsV2 holds the verified fields extracted from a Halo AAA v2 session cookie.
@@ -159,6 +164,11 @@ func resolveCookieParams(r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloReal
 			return onionDeviceCookie, "", false
 		}
 		return deviceCookieName, "", true
+	case "admin_pending":
+		if onion {
+			return onionAdminPendingName, "", false
+		}
+		return adminPendingCookieName, "", true
 	default: // "session"
 		base := ""
 		if realm != nil && realm.CookieName != "" {
@@ -766,9 +776,121 @@ func ReadDevicePendingCookie(r *http.Request, cfg *pb.HaloConfig, realm *pb.Halo
 	return st, nil
 }
 
+// ensureCSRFCookie reuses an existing valid CSRF cookie (refreshing its 4-hour
+// MaxAge so multiple open tabs stay valid) or generates and sets a fresh one.
+func isValidCSRFToken(tok string) bool {
+	if len(tok) < 32 || len(tok) > 128 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func ensureCSRFCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig) string {
+	var tok string
+	if r != nil {
+		if existing, err := ReadCSRFCookie(r, cfg); err == nil && isValidCSRFToken(existing) {
+			tok = existing
+		}
+	}
+	if tok == "" {
+		tok = GenerateCSRFToken()
+	}
+	SetCSRFCookie(w, r, cfg, tok, csrfCookieMaxAge)
+	return tok
+}
+
 // ClearDevicePendingCookie expires the cross-device pending cookie.
 func ClearDevicePendingCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm) {
 	name, _, secure := resolveCookieParams(r, cfg, realm, "device")
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// AdminPendingAction stores a submitted sensitive /.edge/admin form inside a
+// signed 5-minute HttpOnly cookie so step-up verification never discards user input.
+type AdminPendingAction struct {
+	RealmID      string              `json:"realm_id"`
+	Host         string              `json:"host"`
+	UserID       string              `json:"user_id"`
+	SessionEpoch uint64              `json:"session_epoch"`
+	Action       string              `json:"action"`
+	Summary      string              `json:"summary"`
+	View         string              `json:"view"`
+	ReturnTo     string              `json:"return_to,omitempty"`
+	Values       map[string][]string `json:"values"`
+}
+
+// SetAdminPendingActionCookie marshals and signs a 5-minute pending admin action
+// cookie (strictly capped at adminPendingMaxBytes).
+func SetAdminPendingActionCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm, pa AdminPendingAction, signingKey []byte, now time.Time) error {
+	raw, err := json.Marshal(pa)
+	if err != nil {
+		return err
+	}
+	if len(raw) > adminPendingMaxBytes {
+		return fmt.Errorf("pending action exceeds maximum cookie size")
+	}
+	name, _, secure := resolveCookieParams(r, cfg, realm, "admin_pending")
+	val := SignPendingCookie("admin_pending", raw, signingKey, now, adminPendingTTL)
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    val,
+		Path:     "/",
+		MaxAge:   int(adminPendingTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+	return nil
+}
+
+// ReadAdminPendingActionCookie verifies the signed pending admin action cookie
+// against realm, host, user, and session_epoch.
+func ReadAdminPendingActionCookie(r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm, host, userID string, sessionEpoch uint64, signingKey []byte, now time.Time) (AdminPendingAction, error) {
+	if r == nil || realm == nil || userID == "" {
+		return AdminPendingAction{}, fmt.Errorf("missing request or realm")
+	}
+	name, _, _ := resolveCookieParams(r, cfg, realm, "admin_pending")
+	c, err := r.Cookie(name)
+	if err != nil || c.Value == "" {
+		return AdminPendingAction{}, fmt.Errorf("missing pending admin action cookie")
+	}
+	raw, err := ValidatePendingCookie("admin_pending", c.Value, signingKey, now)
+	if err != nil {
+		return AdminPendingAction{}, err
+	}
+	if len(raw) > adminPendingMaxBytes {
+		return AdminPendingAction{}, fmt.Errorf("pending admin action oversized")
+	}
+	var pa AdminPendingAction
+	if err := json.Unmarshal(raw, &pa); err != nil {
+		return AdminPendingAction{}, fmt.Errorf("malformed pending admin action")
+	}
+	if pa.RealmID != realm.Id || pa.UserID != userID || pa.SessionEpoch != sessionEpoch || pa.Action == "" {
+		return AdminPendingAction{}, fmt.Errorf("pending admin action binding mismatch")
+	}
+	if !strings.EqualFold(pa.Host, host) {
+		return AdminPendingAction{}, fmt.Errorf("pending admin action host mismatch")
+	}
+	return pa, nil
+}
+
+// ClearAdminPendingActionCookie expires the pending admin action cookie.
+func ClearAdminPendingActionCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm) {
+	name, _, secure := resolveCookieParams(r, cfg, realm, "admin_pending")
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
 		Value:    "",

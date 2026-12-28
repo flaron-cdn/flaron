@@ -12,12 +12,13 @@ import (
 	"time"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"golang.org/x/crypto/bcrypt"
 	"google.golang.org/protobuf/proto"
 )
 
 const (
 	adminMaxFormBodyBytes = 64 * 1024
-	adminRecentAuthWindow = 15 * time.Minute
+	adminRecentAuthWindow = 30 * time.Minute
 	adminDefaultInviteHrs = 72
 	adminMaxInviteHrs     = 168
 	adminDefaultResetMins = 30
@@ -36,6 +37,8 @@ type adminExtras struct {
 	editUserID     string
 	editRoleName   string
 	editGroupName  string
+	pendingAction  *PageAdminPendingAction
+	reAuthFresh    bool
 }
 
 // HandleAdminPortal serves the zero-JS delegated realm management portal at /.edge/admin.
@@ -76,7 +79,18 @@ func (a *AccountService) HandleAdminPortal(w http.ResponseWriter, r *http.Reques
 
 	switch r.Method {
 	case http.MethodGet:
-		a.renderAdminPortal(w, r, rc, http.StatusOK, adminExtras{})
+		var ex adminExtras
+		if r.URL.Query().Get("resume") == "1" {
+			signingKey := effectiveSigningKey(rc.Config, rc.Realm)
+			if pa, err := ReadAdminPendingActionCookie(r, rc.Config, rc.Realm, rc.Host, rc.User.Id, rc.User.SessionEpoch, signingKey, rc.Middleware.Now()); err == nil {
+				ex.viewOverride = pa.View
+				ex.pendingAction = &PageAdminPendingAction{
+					Summary:       pa.Summary,
+					ReadyToResume: adminHasRecentAuthReadOnly(r, rc),
+				}
+			}
+		}
+		a.renderAdminPortal(w, r, rc, http.StatusOK, ex)
 	case http.MethodPost:
 		a.handleAdminPost(w, r, rc, callerRole)
 	default:
@@ -102,61 +116,75 @@ func (a *AccountService) handleAdminPost(w http.ResponseWriter, r *http.Request,
 	}
 
 	action := strings.ToLower(strings.TrimSpace(r.PostFormValue("action")))
-	needsStepUp := false
-	switch action {
-	case "delete_user", "reset_mfa", "mint_reset_link", "delete_role", "delete_group":
-		needsStepUp = true
-	case "update_user":
-		if target, ok := rc.Middleware.Store().GetUserByID(rc.Realm.Id, strings.TrimSpace(r.PostFormValue("user_id"))); ok && target != nil {
-			oldTier := configuredTierForAccess(rc.Realm, target.RealmRole, target.Roles, target.Groups)
-			wantRole, roleErr := ValidateRealmRole(r.PostFormValue("realm_role"))
-			wantRoles, rErr := parseCombinedRBACSlugs(r.PostForm["roles"], r.PostFormValue("new_role"))
-			wantGroups, gErr := parseCombinedRBACSlugs(r.PostForm["groups"], r.PostFormValue("new_group"))
-			if roleErr == nil && rErr == nil && gErr == nil {
-				newTier := configuredTierForAccess(rc.Realm, wantRole, wantRoles, wantGroups)
-				if newTier != oldTier {
-					needsStepUp = true
-				}
-			}
-		}
-	case "create_invite":
-		wantRole, roleErr := ValidateRealmRole(r.PostFormValue("realm_role"))
-		wantRoles, rErr := parseCombinedRBACSlugs(r.PostForm["roles"], r.PostFormValue("new_role"))
-		wantGroups, gErr := parseCombinedRBACSlugs(r.PostForm["groups"], r.PostFormValue("new_group"))
-		if roleErr == nil && rErr == nil && gErr == nil {
-			if configuredTierForAccess(rc.Realm, wantRole, wantRoles, wantGroups) != RealmRoleMember {
-				needsStepUp = true
-			}
-		}
-	case "upsert_group":
-		if gName, err := ValidateRBACSlug(r.PostFormValue("name")); err == nil {
-			if configuredTierForAccess(rc.Realm, "", nil, []string{gName}) != RealmRoleMember {
-				needsStepUp = true
-			} else {
-				wantRoles, rErr := normalizeUniqueSlugs(r.PostForm["roles"])
-				wantInc, iErr := normalizeUniqueSlugs(r.PostForm["included_groups"])
-				if rErr == nil && iErr == nil && configuredTierForAccess(rc.Realm, "", wantRoles, wantInc) != RealmRoleMember {
-					needsStepUp = true
-				}
-			}
-		}
-	}
+	callerIsOwner := callerRole == RealmRoleOwner
+	now := rc.Middleware.Now()
+	signingKey := effectiveSigningKey(rc.Config, rc.Realm)
 
-	if needsStepUp && !adminHasRecentAuth(w, r, rc) {
-		if wantsHTML(r) {
-			signingKey := effectiveSigningKey(rc.Config, rc.Realm)
-			if len(signingKey) >= minSigningKeyLen {
-				setOIDCReauthReqCookie(w, r, rc.Config, signingKey, rc.Middleware.Now())
-			}
-			loginURL := resolveLoginActionPath(rc.Config) + "?reauth=1&prompt=login&next=" + url.QueryEscape(r.URL.RequestURI())
-			http.Redirect(w, r, loginURL, http.StatusSeeOther)
-			return
-		}
-		writeHaloJSON(w, http.StatusForbidden, map[string]string{"error": "recent authentication required"})
+	// Top-level step-up / pending-action control actions (never nested).
+	switch action {
+	case "reauth_password":
+		a.adminHandleReAuthPassword(w, r, rc, now)
+		return
+	case "cancel_pending":
+		ClearAdminPendingActionCookie(w, r, rc.Config, rc.Realm)
+		a.renderAdminPortal(w, r, rc, http.StatusOK, adminExtras{noticeMsg: "Pending action cancelled."})
+		return
+	case "confirm_pending_password":
+		a.adminHandleConfirmPendingPassword(w, r, rc, mut, callerIsOwner, now, signingKey)
+		return
+	case "resume_pending":
+		a.adminHandleResumePending(w, r, rc, mut, callerIsOwner, now, signingKey)
 		return
 	}
 
-	callerIsOwner := callerRole == RealmRoleOwner
+	needsStepUp := adminActionNeedsStepUp(r, rc, action)
+	if needsStepUp && !adminHasRecentAuth(w, r, rc) {
+		if !wantsHTML(r) {
+			writeHaloJSON(w, http.StatusForbidden, map[string]string{"error": "recent authentication required"})
+			return
+		}
+		pendingView := adminActionView(action)
+		summary := adminActionSummary(action)
+		vals := make(map[string][]string, len(r.PostForm))
+		for k, vs := range r.PostForm {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk == "csrf_token" || lk == "current_password" || lk == "_csrf" {
+				continue
+			}
+			vals[k] = append([]string(nil), vs...)
+		}
+		pa := AdminPendingAction{
+			RealmID:      rc.Realm.Id,
+			Host:         rc.Host,
+			UserID:       rc.User.Id,
+			SessionEpoch: rc.User.SessionEpoch,
+			Action:       action,
+			Summary:      summary,
+			View:         pendingView,
+			ReturnTo:     explicitNonDefaultReturnTo(extractPortalReturnTo(r, rc), rc.Realm),
+			Values:       vals,
+		}
+		if err := SetAdminPendingActionCookie(w, r, rc.Config, rc.Realm, pa, signingKey, now); err != nil {
+			a.renderAdminPortal(w, r, rc, http.StatusBadRequest, adminExtras{
+				viewOverride: pendingView,
+				errMsg:       "Please verify your identity above first — this form is too large to save temporarily.",
+			})
+			return
+		}
+		a.renderAdminPortal(w, r, rc, http.StatusOK, adminExtras{
+			viewOverride: pendingView,
+			pendingAction: &PageAdminPendingAction{
+				Summary:       summary,
+				ReadyToResume: false,
+			},
+		})
+		return
+	}
+
+	a.dispatchAdminAction(w, r, rc, mut, callerIsOwner, action)
+}
+
+func (a *AccountService) dispatchAdminAction(w http.ResponseWriter, r *http.Request, rc *RouteContext, mut Mutator, callerIsOwner bool, action string) {
 	switch action {
 	case "update_user":
 		a.adminUpdateUser(w, r, rc, mut, callerIsOwner)
@@ -185,17 +213,189 @@ func (a *AccountService) handleAdminPost(w http.ResponseWriter, r *http.Request,
 	}
 }
 
-func adminHasRecentAuth(w http.ResponseWriter, r *http.Request, rc *RouteContext) bool {
+func adminActionNeedsStepUp(r *http.Request, rc *RouteContext, action string) bool {
+	switch action {
+	case "delete_user", "reset_mfa", "mint_reset_link", "delete_role", "delete_group":
+		return true
+	case "update_user":
+		if target, ok := rc.Middleware.Store().GetUserByID(rc.Realm.Id, strings.TrimSpace(r.PostFormValue("user_id"))); ok && target != nil {
+			oldTier := configuredTierForAccess(rc.Realm, target.RealmRole, target.Roles, target.Groups)
+			wantRole, roleErr := ValidateRealmRole(r.PostFormValue("realm_role"))
+			wantRoles, rErr := parseCombinedRBACSlugs(r.PostForm["roles"], r.PostFormValue("new_role"))
+			wantGroups, gErr := parseCombinedRBACSlugs(r.PostForm["groups"], r.PostFormValue("new_group"))
+			if roleErr == nil && rErr == nil && gErr == nil {
+				if configuredTierForAccess(rc.Realm, wantRole, wantRoles, wantGroups) != oldTier {
+					return true
+				}
+			}
+		}
+	case "create_invite":
+		wantRole, roleErr := ValidateRealmRole(r.PostFormValue("realm_role"))
+		wantRoles, rErr := parseCombinedRBACSlugs(r.PostForm["roles"], r.PostFormValue("new_role"))
+		wantGroups, gErr := parseCombinedRBACSlugs(r.PostForm["groups"], r.PostFormValue("new_group"))
+		if roleErr == nil && rErr == nil && gErr == nil {
+			if configuredTierForAccess(rc.Realm, wantRole, wantRoles, wantGroups) != RealmRoleMember {
+				return true
+			}
+		}
+	case "upsert_group":
+		if gName, err := ValidateRBACSlug(r.PostFormValue("name")); err == nil {
+			if configuredTierForAccess(rc.Realm, "", nil, []string{gName}) != RealmRoleMember {
+				return true
+			}
+			wantRoles, rErr := normalizeUniqueSlugs(r.PostForm["roles"])
+			wantInc, iErr := normalizeUniqueSlugs(r.PostForm["included_groups"])
+			if rErr == nil && iErr == nil && configuredTierForAccess(rc.Realm, "", wantRoles, wantInc) != RealmRoleMember {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func adminActionView(action string) string {
+	switch action {
+	case "create_invite", "revoke_invite":
+		return "invites"
+	case "upsert_role", "delete_role", "upsert_group", "delete_group":
+		return "roles"
+	default:
+		return "users"
+	}
+}
+
+func adminActionSummary(action string) string {
+	switch action {
+	case "create_invite":
+		return "Create invite link"
+	case "update_user":
+		return "Update account"
+	case "delete_user":
+		return "Delete account"
+	case "reset_mfa":
+		return "Reset 2FA & passkeys"
+	case "mint_reset_link":
+		return "Create password reset link"
+	case "delete_role":
+		return "Delete role"
+	case "upsert_group":
+		return "Update group"
+	case "delete_group":
+		return "Delete group"
+	default:
+		return "Sensitive realm change"
+	}
+}
+
+func (a *AccountService) adminVerifyPasswordForReAuth(w http.ResponseWriter, r *http.Request, rc *RouteContext, now time.Time) (int, string) {
+	ip := loginClientIP(r)
+	acctKey := "reauth_acct|" + rc.Realm.Id + "|" + rc.User.Id
+	ipKey := "reauth_ip|" + ip + "|" + rc.Realm.Id
+	if rc.Middleware.limiter.check(acctKey, now) || rc.Middleware.limiter.check(ipKey, now) {
+		w.Header().Set("Retry-After", "900")
+		return http.StatusTooManyRequests, "Too many re-authentication attempts. Try again later."
+	}
+	if rc.User.PasswordDisabled || len(rc.User.PasswordHash) == 0 {
+		return http.StatusBadRequest, "Password sign-in is not enabled on this account."
+	}
+	curPW := r.PostFormValue("current_password")
+	if curPW == "" {
+		curPW = r.Header.Get(headerCurrentPassword)
+	}
+	if curPW == "" || len(curPW) > acctMaxPasswordBytes || bcrypt.CompareHashAndPassword(rc.User.PasswordHash, []byte(curPW)) != nil {
+		rc.Middleware.limiter.record(acctKey, now)
+		rc.Middleware.limiter.record(ipKey, now)
+		EmitAudit(rc.Middleware, r, rc, AuditEventPasswordReAuth, "failed", "admin_portal")
+		return http.StatusForbidden, "Current password is incorrect."
+	}
+	SetReAuthCookie(w, r, rc.Config, rc.Realm, ReAuthState{
+		RealmID:      rc.Realm.Id,
+		Host:         rc.Host,
+		UserID:       rc.User.Id,
+		SessionEpoch: rc.User.SessionEpoch,
+		AMR:          "pwd",
+		IssuedAtUnix: now.Unix(),
+	}, effectiveSigningKey(rc.Config, rc.Realm), now)
+	EmitAudit(rc.Middleware, r, rc, AuditEventPasswordReAuth, "success", "admin_portal")
+	return 0, ""
+}
+
+func (a *AccountService) adminHandleReAuthPassword(w http.ResponseWriter, r *http.Request, rc *RouteContext, now time.Time) {
+	if status, msg := a.adminVerifyPasswordForReAuth(w, r, rc, now); status != 0 {
+		a.renderAdminPortal(w, r, rc, status, adminExtras{errMsg: msg})
+		return
+	}
+	a.renderAdminPortal(w, r, rc, http.StatusOK, adminExtras{
+		successMsg:  "Identity verified for 30 minutes.",
+		reAuthFresh: true,
+	})
+}
+
+func (a *AccountService) adminHandleConfirmPendingPassword(w http.ResponseWriter, r *http.Request, rc *RouteContext, mut Mutator, callerIsOwner bool, now time.Time, signingKey []byte) {
+	pa, perr := ReadAdminPendingActionCookie(r, rc.Config, rc.Realm, rc.Host, rc.User.Id, rc.User.SessionEpoch, signingKey, now)
+	if perr != nil {
+		ClearAdminPendingActionCookie(w, r, rc.Config, rc.Realm)
+		a.renderAdminPortal(w, r, rc, http.StatusBadRequest, adminExtras{errMsg: "Your saved action expired. Please submit again."})
+		return
+	}
+	if status, msg := a.adminVerifyPasswordForReAuth(w, r, rc, now); status != 0 {
+		a.renderAdminPortal(w, r, rc, status, adminExtras{
+			viewOverride:  pa.View,
+			errMsg:        msg,
+			pendingAction: &PageAdminPendingAction{Summary: pa.Summary, ReadyToResume: false},
+		})
+		return
+	}
+	ClearAdminPendingActionCookie(w, r, rc.Config, rc.Realm)
+	r.PostForm = url.Values(pa.Values)
+	a.dispatchAdminAction(w, r, rc, mut, callerIsOwner, pa.Action)
+}
+
+func (a *AccountService) adminHandleResumePending(w http.ResponseWriter, r *http.Request, rc *RouteContext, mut Mutator, callerIsOwner bool, now time.Time, signingKey []byte) {
+	pa, perr := ReadAdminPendingActionCookie(r, rc.Config, rc.Realm, rc.Host, rc.User.Id, rc.User.SessionEpoch, signingKey, now)
+	if perr != nil {
+		ClearAdminPendingActionCookie(w, r, rc.Config, rc.Realm)
+		a.renderAdminPortal(w, r, rc, http.StatusBadRequest, adminExtras{errMsg: "Your saved action expired. Please submit again."})
+		return
+	}
+	if !adminHasRecentAuth(w, r, rc) {
+		a.renderAdminPortal(w, r, rc, http.StatusForbidden, adminExtras{
+			viewOverride:  pa.View,
+			errMsg:        "Please confirm your identity before finishing this action.",
+			pendingAction: &PageAdminPendingAction{Summary: pa.Summary, ReadyToResume: false},
+		})
+		return
+	}
+	ClearAdminPendingActionCookie(w, r, rc.Config, rc.Realm)
+	r.PostForm = url.Values(pa.Values)
+	a.dispatchAdminAction(w, r, rc, mut, callerIsOwner, pa.Action)
+}
+
+func adminHasRecentAuthReadOnly(r *http.Request, rc *RouteContext) bool {
+	if rc == nil || rc.User == nil || rc.Realm == nil || rc.Middleware == nil {
+		return false
+	}
 	now := rc.Middleware.Now()
 	signingKey := effectiveSigningKey(rc.Config, rc.Realm)
-	if len(signingKey) >= minSigningKeyLen && consumeOIDCReauthOKCookie(w, r, rc.Config, rc.Realm, signingKey, now) {
-		return true
+	if len(signingKey) >= minSigningKeyLen && r != nil {
+		if _, ok := ReadReAuthCookie(r, rc.Config, rc.Realm, rc.Host, rc.User.Id, rc.User.SessionEpoch, signingKey, now); ok {
+			return true
+		}
 	}
 	if rc.Session != nil && !rc.Session.IssuedAt.IsZero() {
 		age := now.Sub(rc.Session.IssuedAt)
 		return age >= 0 && age <= adminRecentAuthWindow
 	}
 	return false
+}
+
+func adminHasRecentAuth(w http.ResponseWriter, r *http.Request, rc *RouteContext) bool {
+	now := rc.Middleware.Now()
+	signingKey := effectiveSigningKey(rc.Config, rc.Realm)
+	if len(signingKey) >= minSigningKeyLen && consumeOIDCReauthOKCookie(w, r, rc.Config, rc.Realm, signingKey, now) {
+		return true
+	}
+	return adminHasRecentAuthReadOnly(r, rc)
 }
 
 func (a *AccountService) adminUpdateUser(w http.ResponseWriter, r *http.Request, rc *RouteContext, mut Mutator, callerIsOwner bool) {
@@ -992,9 +1192,8 @@ func (a *AccountService) renderAdminForbidden(w http.ResponseWriter, r *http.Req
 }
 
 func (a *AccountService) renderAdminPortal(w http.ResponseWriter, r *http.Request, rc *RouteContext, status int, ex adminExtras) {
-	csrf := GenerateCSRFToken()
+	csrf := ensureCSRFCookie(w, r, rc.Config)
 	nonce := GenerateCSPNonce()
-	SetCSRFCookie(w, r, rc.Config, csrf, 600)
 
 	view := ex.viewOverride
 	if view == "" {
@@ -1249,6 +1448,12 @@ func (a *AccountService) renderAdminPortal(w http.ResponseWriter, r *http.Reques
 	data.ReturnTo = returnTo
 	data.ReturnToParam = returnToParam
 	data.ReturnToHost = returnToHost
+	data.ReAuthFresh = ex.reAuthFresh || adminHasRecentAuthReadOnly(r, rc)
+	data.DeviceApprovalEnabled = deviceApprovalEnabled(rc.Realm)
+	data.Passkeys = acctBuildPasskeyViews(rc.User)
+	data.UserProfile = acctBuildUserProfileView(rc.Realm, rc.User)
+	data.AllowedMethods = buildAllowedMethods(rc.Realm.AuthPolicy)
+	data.Links.DeviceURL = EndpointDevice
 	if returnToParam != "" {
 		data.Links.AccountURL = EndpointAccount + "?return_to=" + url.QueryEscape(returnToParam)
 	}
@@ -1262,6 +1467,7 @@ func (a *AccountService) renderAdminPortal(w http.ResponseWriter, r *http.Reques
 		OneTimeLabel:     ex.oneTimeLabel,
 		OneTimeLink:      ex.oneTimeLink,
 		OneTimeExpires:   ex.oneTimeExpires,
+		PendingAction:    ex.pendingAction,
 		Users:            userRows,
 		EditUser:         editUserRow,
 		Invites:          inviteRows,
