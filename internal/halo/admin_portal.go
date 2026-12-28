@@ -1099,6 +1099,16 @@ func (a *AccountService) renderAdminPortal(w http.ResponseWriter, r *http.Reques
 		if tok.ExpiresAtUnix > 0 && tok.ExpiresAtUnix <= nowUnix {
 			continue
 		}
+		for _, rn := range tok.Roles {
+			if norm := strings.ToLower(strings.TrimSpace(rn)); norm != "" {
+				roleNameSet[norm] = struct{}{}
+			}
+		}
+		for _, gn := range tok.Groups {
+			if norm := strings.ToLower(strings.TrimSpace(gn)); norm != "" {
+				groupNameSet[norm] = struct{}{}
+			}
+		}
 		ro := !callerIsOwner && (tok.RealmRole == RealmRoleOwner || GrantsOwnerRole(rc.Realm, tok.Roles, tok.Groups))
 		inviteRows = append(inviteRows, PageAdminInviteRow{
 			TokenHash:    tok.TokenHash,
@@ -1121,10 +1131,12 @@ func (a *AccountService) renderAdminPortal(w http.ResponseWriter, r *http.Reques
 	}
 	var roleRows []PageAdminRoleRow
 	var editRoleRow *PageAdminRoleRow
+	definedRoles := make(map[string]bool)
 	for _, d := range rc.Realm.RoleDefinitions {
 		if d == nil {
 			continue
 		}
+		definedRoles[strings.ToLower(strings.TrimSpace(d.Name))] = true
 		deleg := ""
 		if slices.ContainsFunc(rc.Realm.RealmOwnerRoles, func(s string) bool { return strings.EqualFold(s, d.Name) }) {
 			deleg = RealmRoleOwner
@@ -1146,16 +1158,42 @@ func (a *AccountService) renderAdminPortal(w http.ResponseWriter, r *http.Reques
 		roleRows = append(roleRows, row)
 	}
 
+	allRoleNames := sortedKeys(roleNameSet)
+	for _, rn := range allRoleNames {
+		if definedRoles[rn] {
+			continue
+		}
+		deleg := ""
+		if slices.ContainsFunc(rc.Realm.RealmOwnerRoles, func(s string) bool { return strings.EqualFold(s, rn) }) {
+			deleg = RealmRoleOwner
+		} else if slices.ContainsFunc(rc.Realm.RealmAdminRoles, func(s string) bool { return strings.EqualFold(s, rn) }) {
+			deleg = RealmRoleAdmin
+		}
+		row := PageAdminRoleRow{
+			Name:        rn,
+			MemberCount: roleCounts[rn],
+			Delegation:  deleg,
+			ReadOnly:    !callerIsOwner && deleg == RealmRoleOwner,
+		}
+		if editRoleName != "" && rn == editRoleName {
+			cp := row
+			editRoleRow = &cp
+		}
+		roleRows = append(roleRows, row)
+	}
+
 	editGroupName := ex.editGroupName
 	if editGroupName == "" {
 		editGroupName = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("edit_group")))
 	}
 	var groupRows []PageAdminGroupRow
 	var editGroupRow *PageAdminGroupRow
+	definedGroups := make(map[string]bool)
 	for _, g := range rc.Realm.GroupDefinitions {
 		if g == nil {
 			continue
 		}
+		definedGroups[strings.ToLower(strings.TrimSpace(g.Name))] = true
 		effR, _ := ResolveEffectiveRolesAndGroups(rc.Realm, nil, []string{g.Name})
 		grantsOwner := GroupGrantsOwnerTransitively(rc.Realm, g.Name)
 		row := PageAdminGroupRow{
@@ -1176,8 +1214,26 @@ func (a *AccountService) renderAdminPortal(w http.ResponseWriter, r *http.Reques
 		groupRows = append(groupRows, row)
 	}
 
-	allRoleNames := sortedKeys(roleNameSet)
 	allGroupNames := sortedKeys(groupNameSet)
+	for _, gn := range allGroupNames {
+		if definedGroups[gn] {
+			continue
+		}
+		effR, _ := ResolveEffectiveRolesAndGroups(rc.Realm, nil, []string{gn})
+		grantsOwner := GroupGrantsOwnerTransitively(rc.Realm, gn)
+		row := PageAdminGroupRow{
+			Name:           gn,
+			EffectiveRoles: effR,
+			MemberCount:    groupCounts[gn],
+			GrantsOwner:    grantsOwner,
+			ReadOnly:       !callerIsOwner && grantsOwner,
+		}
+		if editGroupName != "" && gn == editGroupName {
+			cp := row
+			editGroupRow = &cp
+		}
+		groupRows = append(groupRows, row)
+	}
 
 	realmName := rc.Realm.DisplayName
 	if realmName == "" {

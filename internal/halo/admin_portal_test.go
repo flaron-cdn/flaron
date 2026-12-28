@@ -561,3 +561,79 @@ func TestAdminPortal_ReturnToSingleEncoded(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminPortal_PlainLanguageRedesignZeroSelect(t *testing.T) {
+	env := newPortalTestEnv(t)
+	owner := env.addUser("u-owner", "owner1", "owner@example.com", "owner", nil, nil)
+	admin := env.addUser("u-admin", "admin1", "admin@example.com", "admin", nil, nil)
+	env.addUser("u-member", "member1", "member@example.com", "", []string{"adhoc_role"}, []string{"staff", "adhoc_grp"})
+	env.store.SyncToken(&pb.HaloTokenRecord{
+		RealmId:       env.realm.Id,
+		TokenHash:     "inv-adhoc-1",
+		Purpose:       TokenPurposeInvite,
+		Roles:         []string{"inv_role"},
+		Groups:        []string{"inv_grp"},
+		ExpiresAtUnix: env.now.Add(24 * time.Hour).Unix(),
+		CreatedAtUnix: env.now.Unix(),
+	})
+
+	ownSess := env.cookieFor(owner, env.now)
+	admSess := env.cookieFor(admin, env.now)
+
+	getView := func(sess *http.Cookie, query string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "https://portal.example.com"+EndpointAdmin+query, nil)
+		req.Header.Set("Accept", "text/html")
+		req.AddCookie(sess)
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s%s = %d: %s", EndpointAdmin, query, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+
+	// Zero <select> across users (including edit), invites, and roles views.
+	for _, q := range []string{"?view=users", "?view=users&edit=u-member", "?view=invites", "?view=roles"} {
+		body := getView(ownSess, q)
+		if strings.Contains(strings.ToLower(body), "<select") {
+			t.Fatalf("admin view %s must contain zero native <select> elements", q)
+		}
+	}
+
+	// Radio cards: Owner sees Member/Admin/Owner; Admin sees ONLY Member/Admin (no Owner radio).
+	for _, q := range []string{"?view=invites", "?view=users&edit=u-member"} {
+		ownBody := getView(ownSess, q)
+		for _, want := range []string{
+			`type="radio" name="realm_role" value=""`,
+			`type="radio" name="realm_role" value="admin"`,
+			`type="radio" name="realm_role" value="owner"`,
+			`Grants: editor`,
+			`Editor`,
+			`@staff`,
+			`adhoc_role`,
+			`adhoc_grp`,
+			`inv_role`,
+			`inv_grp`,
+		} {
+			if !strings.Contains(ownBody, want) {
+				t.Fatalf("owner view %s missing %q", q, want)
+			}
+		}
+		admBody := getView(admSess, q)
+		if strings.Contains(admBody, `value="owner"`) {
+			t.Fatalf("admin view %s must NOT expose owner radio card", q)
+		}
+		if !strings.Contains(admBody, `type="radio" name="realm_role" value="admin"`) {
+			t.Fatalf("admin view %s missing admin radio card", q)
+		}
+	}
+
+	// Plain-language headings/explainers check.
+	rolesBody := getView(ownSess, "?view=roles")
+	for _, want := range []string{"Roles are individual permissions", "Roles in this group", "Also includes groups", "Total permissions"} {
+		if !strings.Contains(rolesBody, want) {
+			t.Fatalf("roles view missing plain-language copy %q", want)
+		}
+	}
+}

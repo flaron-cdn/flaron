@@ -954,6 +954,31 @@ table.adm-tbl th { font-size: 0.75rem; text-transform: uppercase; letter-spacing
 .search-bar { display: flex; gap: 0.5rem; margin-bottom: 0.75rem; }
 .search-bar input { flex: 1; padding: 0.45rem 0.65rem; border-radius: 3px; font-size: 0.85rem; }
 details.adm-details summary { cursor: pointer; font-weight: 600; font-size: 0.9rem; margin-bottom: 0.5rem; }
+.adm-section { border: 1px solid var(--border); border-radius: 5px; padding: 0.85rem 0.95rem; margin: 0 0 0.85rem; background: var(--card); }
+.adm-section-title { margin: 0 0 0.2rem; font-size: 0.9rem; font-weight: 600; color: var(--text); }
+.adm-hint { font-size: 0.78rem; color: var(--muted); margin: 0.2rem 0 0.55rem; }
+.adm-num-input { width: 110px; padding: 0.4rem 0.55rem; border: 1px solid var(--border); border-radius: 3px; background: var(--input-bg); color: var(--text); font-size: 0.85rem; }
+.tier-fieldset { border: none; margin: 0; padding: 0; }
+.tier-fieldset legend { font-size: 0.85rem; font-weight: 600; color: var(--text); margin-bottom: 0.45rem; padding: 0; }
+.tier-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.55rem; }
+.tier-card { display: flex; align-items: flex-start; gap: 0.5rem; border: 1px solid var(--border); border-radius: 5px; padding: 0.65rem 0.75rem; background: var(--card); cursor: pointer; margin: 0; font-weight: 400; }
+.tier-card input[type="radio"] { width: auto; margin: 0.2rem 0 0; accent-color: var(--accent); flex-shrink: 0; }
+.tier-card:has(input:checked) { border-color: var(--accent); background: var(--info-bg); }
+.tier-card:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tier-title { display: block; font-size: 0.875rem; font-weight: 600; color: var(--text); }
+.tier-desc { display: block; font-size: 0.78rem; color: var(--muted); margin-top: 0.1rem; line-height: 1.35; }
+.pick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 0.45rem; margin: 0.35rem 0 0.5rem; }
+.pick-card { display: flex; align-items: flex-start; gap: 0.5rem; border: 1px solid var(--border); border-radius: 5px; padding: 0.55rem 0.65rem; background: var(--bg); cursor: pointer; margin: 0; font-weight: 400; }
+.pick-card input[type="checkbox"] { width: auto; margin: 0.2rem 0 0; accent-color: var(--accent); flex-shrink: 0; }
+.pick-card:has(input:checked) { border-color: var(--accent); background: var(--info-bg); }
+.pick-card:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.pick-body { min-width: 0; flex: 1; }
+.pick-title { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; font-size: 0.84rem; font-weight: 600; color: var(--text); }
+.pick-desc { display: block; font-size: 0.75rem; color: var(--muted); margin-top: 0.15rem; line-height: 1.35; }
+details.adm-disclosure { margin-top: 0.45rem; }
+details.adm-disclosure summary { cursor: pointer; font-size: 0.82rem; font-weight: 500; color: var(--accent); list-style-position: inside; }
+details.adm-disclosure[open] summary { margin-bottom: 0.45rem; }
+details.adm-disclosure-danger summary { color: var(--danger-text); }
 .pw-hint { margin: 0.35rem 0 0; font-size: 0.78rem; color: var(--muted); }
 .pw-meter { margin-top: 0.45rem; }
 .pw-bar { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin: 0.45rem 0 0.35rem; }
@@ -2036,7 +2061,7 @@ var defaultPageTemplates = map[string]string{
   {{if .Admin.CallerIsOwner}}<span class="pill pill-owner">Owner</span>{{else}}<span class="pill pill-admin">Admin</span>{{end}}
 </div>
 <h1>{{.Admin.RealmName}}</h1>
-<p class="sub">Delegated realm administration</p>
+<p class="sub">Manage accounts, invites, and access</p>
 
 {{if .Admin.OneTimeLink}}
 <div class="alert alert-ok" role="status">
@@ -2063,103 +2088,156 @@ var defaultPageTemplates = map[string]string{
       <a class="btn-inline" href="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}">Close</a>
     </div>
     {{if .Admin.EditUser.IsSelf}}
-    <div class="alert alert-info" role="note">You are editing your own account. Disabling yourself or lowering your tier will immediately end your access to this portal.</div>
+    <div class="alert alert-info" role="note">You are editing your own account. Disabling yourself or lowering your access level will immediately end your access to this portal.</div>
     {{end}}
     <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="update_user">
       <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
       {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
-      <div class="grid-2">
-        <div class="field">
-          <label for="ed_display_name">Display name</label>
-          <input id="ed_display_name" name="display_name" type="text" value="{{.Admin.EditUser.DisplayName}}">
+
+      <div class="adm-section">
+        <p class="adm-section-title">Profile</p>
+        <div class="grid-2">
+          <div class="field">
+            <label for="ed_display_name">Display name</label>
+            <input id="ed_display_name" name="display_name" type="text" value="{{.Admin.EditUser.DisplayName}}">
+          </div>
+          <div class="field">
+            <label for="ed_email">Email address</label>
+            <input id="ed_email" name="email" type="email" value="{{.Admin.EditUser.Email}}">
+          </div>
         </div>
-        <div class="field">
-          <label for="ed_email">Email address</label>
-          <input id="ed_email" name="email" type="email" value="{{.Admin.EditUser.Email}}">
-        </div>
+        <label class="check-item"><input type="checkbox" name="disabled" value="1"{{if .Admin.EditUser.Disabled}} checked{{end}}> Account disabled</label>
       </div>
-      <div class="grid-2">
+
+      <div class="adm-section">
+        <p class="adm-section-title">App access</p>
         <div class="field">
-          <label for="ed_realm_role">Realm tier</label>
-          <select id="ed_realm_role" name="realm_role">
-            <option value=""{{if eq .Admin.EditUser.RealmRole ""}} selected{{end}}>Member</option>
-            <option value="admin"{{if eq .Admin.EditUser.RealmRole "admin"}} selected{{end}}>Admin</option>
-            {{if .Admin.CallerIsOwner}}<option value="owner"{{if eq .Admin.EditUser.RealmRole "owner"}} selected{{end}}>Owner</option>{{end}}
-          </select>
-        </div>
-        <div class="field" style="display:flex;align-items:flex-end;">
-          <label class="check-item"><input type="checkbox" name="disabled" value="1"{{if .Admin.EditUser.Disabled}} checked{{end}}> Account disabled</label>
-        </div>
-      </div>
-      <div class="field">
-        <label>Direct roles</label>
-        <div class="check-grid">
+          <label>Groups</label>
+          <p class="adm-hint">Bundles of permissions — pick a group to grant all of its roles at once.</p>
           {{$eu := .Admin.EditUser}}
-          {{range .Admin.AllRoleNames}}
-          {{$rn := .}}
-          <label class="check-item"><input type="checkbox" name="roles" value="{{$rn}}"{{range $eu.Roles}}{{if eq . $rn}} checked{{end}}{{end}}> <span class="pill">{{$rn}}</span></label>
+          {{if .Admin.Groups}}
+          <div class="pick-grid">
+            {{range .Admin.Groups}}
+            {{$g := .}}
+            <label class="pick-card">
+              <input type="checkbox" name="groups" value="{{$g.Name}}"{{range $eu.Groups}}{{if eq . $g.Name}} checked{{end}}{{end}}>
+              <span class="pick-body">
+                <span class="pick-title">{{if $g.Label}}{{$g.Label}} <span class="pill pill-muted">@{{$g.Name}}</span>{{else}}@{{$g.Name}}{{end}}</span>
+                {{if $g.EffectiveRoles}}<span class="pick-desc">Grants: {{range $i, $r := $g.EffectiveRoles}}{{if $i}}, {{end}}{{$r}}{{end}}</span>{{else if $g.Description}}<span class="pick-desc">{{$g.Description}}</span>{{end}}
+              </span>
+            </label>
+            {{end}}
+          </div>
           {{end}}
+          <details class="adm-disclosure">
+            <summary>+ Add new group</summary>
+            <input type="text" name="new_group" placeholder="e.g. moderators, support" class="mono-input">
+            <p class="adm-hint">Comma-separated IDs (lowercase letters, numbers, hyphens).</p>
+          </details>
         </div>
-        <input type="text" name="new_role" placeholder="Add new role(s): slug1, slug2" class="mono-input">
-      </div>
-      <div class="field">
-        <label>Direct groups</label>
-        <div class="check-grid">
-          {{$eu := .Admin.EditUser}}
-          {{range .Admin.AllGroupNames}}
-          {{$gn := .}}
-          <label class="check-item"><input type="checkbox" name="groups" value="{{$gn}}"{{range $eu.Groups}}{{if eq . $gn}} checked{{end}}{{end}}> <span class="pill">@{{$gn}}</span></label>
+
+        <div class="field" style="margin-bottom:0;">
+          <label>Extra roles</label>
+          <p class="adm-hint">Individual permissions passed to connected apps.</p>
+          {{if .Admin.Roles}}
+          <div class="pick-grid">
+            {{range .Admin.Roles}}
+            {{$r := .}}
+            <label class="pick-card">
+              <input type="checkbox" name="roles" value="{{$r.Name}}"{{range $eu.Roles}}{{if eq . $r.Name}} checked{{end}}{{end}}>
+              <span class="pick-body">
+                <span class="pick-title">{{if $r.Label}}{{$r.Label}} <span class="pill pill-muted">{{$r.Name}}</span>{{else}}{{$r.Name}}{{end}}</span>
+                {{if $r.Description}}<span class="pick-desc">{{$r.Description}}</span>{{end}}
+              </span>
+            </label>
+            {{end}}
+          </div>
           {{end}}
+          <details class="adm-disclosure">
+            <summary>+ Add new role</summary>
+            <input type="text" name="new_role" placeholder="e.g. moderator, reviewer" class="mono-input">
+            <p class="adm-hint">Comma-separated IDs (lowercase letters, numbers, hyphens).</p>
+          </details>
         </div>
-        <input type="text" name="new_group" placeholder="Add new group(s): slug1, slug2" class="mono-input">
+
+        {{if or .Admin.EditUser.InheritedRoles .Admin.EditUser.InheritedGroups}}
+        <p class="adm-hint" style="margin-top:0.65rem;margin-bottom:0;">From groups: {{range .Admin.EditUser.InheritedRoles}}<span class="pill pill-muted">{{.}}</span>{{end}}{{range .Admin.EditUser.InheritedGroups}}<span class="pill pill-muted">@{{.}}</span>{{end}}</p>
+        {{end}}
       </div>
-      {{if or .Admin.EditUser.InheritedRoles .Admin.EditUser.InheritedGroups}}
-      <p class="muted">Inherited: {{range .Admin.EditUser.InheritedRoles}}<span class="pill pill-muted">{{.}}</span>{{end}}{{range .Admin.EditUser.InheritedGroups}}<span class="pill pill-muted">@{{.}}</span>{{end}}</p>
-      {{end}}
+
+      <div class="adm-section">
+        <fieldset class="tier-fieldset">
+          <legend>Can they manage accounts here?</legend>
+          <div class="tier-grid">
+            <label class="tier-card">
+              <input type="radio" name="realm_role" value=""{{if eq .Admin.EditUser.RealmRole ""}} checked{{end}}>
+              <span><span class="tier-title">Member</span><span class="tier-desc">Uses connected apps only. Cannot open this admin portal.</span></span>
+            </label>
+            <label class="tier-card">
+              <input type="radio" name="realm_role" value="admin"{{if eq .Admin.EditUser.RealmRole "admin"}} checked{{end}}>
+              <span><span class="tier-title">Admin</span><span class="tier-desc">Can invite people and manage members and admins here.</span></span>
+            </label>
+            {{if .Admin.CallerIsOwner}}
+            <label class="tier-card">
+              <input type="radio" name="realm_role" value="owner"{{if eq .Admin.EditUser.RealmRole "owner"}} checked{{end}}>
+              <span><span class="tier-title">Owner</span><span class="tier-desc">Full control here, including managing other owners.</span></span>
+            </label>
+            {{end}}
+          </div>
+        </fieldset>
+      </div>
+
       <button type="submit" class="btn-inline btn-primary-sm">Save changes</button>
     </form>
+
     <div class="section">
       <h3>Account actions</h3>
-      <div class="actions-row" style="margin-bottom:0.75rem;">
+      <div class="actions-row" style="margin-bottom:0.6rem;">
         <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}">
           <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
           <input type="hidden" name="action" value="revoke_sessions">
           <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
           {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
-          <button type="submit" class="btn-inline">Revoke sessions</button>
+          <button type="submit" class="btn-inline">Sign out everywhere</button>
         </form>
         <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}">
           <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
           <input type="hidden" name="action" value="reset_mfa">
           <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
           {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
-          <button type="submit" class="btn-inline">Reset MFA &amp; passkeys</button>
+          <button type="submit" class="btn-inline">Reset 2FA &amp; passkeys</button>
         </form>
       </div>
-      <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}" class="panel">
-        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-        <input type="hidden" name="action" value="mint_reset_link">
-        <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
-        {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
-        <div class="actions-row">
-          <label for="rst_ttl" class="muted">Reset link TTL (min):</label>
-          <input id="rst_ttl" name="ttl_minutes" type="number" min="5" max="1440" value="30" style="width:90px;padding:0.3rem 0.5rem;border-radius:3px;">
-          <label class="check-item"><input type="checkbox" name="clear_mfa" value="1"> Clear MFA &amp; passkeys</label>
-          <button type="submit" class="btn-inline btn-primary-sm">Mint reset link</button>
-        </div>
-      </form>
-      <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}" class="panel">
-        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-        <input type="hidden" name="action" value="delete_user">
-        <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
-        {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
-        <div class="actions-row">
-          <label class="check-item"><input type="checkbox" name="confirm_delete" value="1" required> Confirm permanent deletion</label>
-          <button type="submit" class="btn-inline btn-danger-sm">Delete user</button>
-        </div>
-      </form>
+      <details class="adm-disclosure">
+        <summary>Create password reset link</summary>
+        <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}" class="adm-section">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="action" value="mint_reset_link">
+          <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
+          {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
+          <div class="actions-row">
+            <label for="rst_ttl" class="muted">Expires in (minutes):</label>
+            <input id="rst_ttl" name="ttl_minutes" type="number" min="5" max="1440" value="30" class="adm-num-input">
+            <label class="check-item"><input type="checkbox" name="clear_mfa" value="1"> Also clear 2FA &amp; passkeys</label>
+            <button type="submit" class="btn-inline btn-primary-sm">Create reset link</button>
+          </div>
+        </form>
+      </details>
+      <details class="adm-disclosure adm-disclosure-danger">
+        <summary>Delete account</summary>
+        <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}" class="adm-section">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="action" value="delete_user">
+          <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
+          {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
+          <div class="actions-row">
+            <label class="check-item"><input type="checkbox" name="confirm_delete" value="1" required> Confirm permanent deletion</label>
+            <button type="submit" class="btn-inline btn-danger-sm">Delete account</button>
+          </div>
+        </form>
+      </details>
     </div>
   </section>
   {{end}}
@@ -2172,7 +2250,7 @@ var defaultPageTemplates = map[string]string{
   </form>
   <div class="table-wrap">
     <table class="adm-tbl">
-      <thead><tr><th>User</th><th>Roles &amp; Groups</th><th>Status</th><th>Actions</th></tr></thead>
+      <thead><tr><th>User</th><th>Access</th><th>Status</th><th>Actions</th></tr></thead>
       <tbody>
       {{range .Admin.Users}}
       <tr>
@@ -2197,7 +2275,7 @@ var defaultPageTemplates = map[string]string{
               <input type="hidden" name="action" value="revoke_sessions">
               <input type="hidden" name="user_id" value="{{.ID}}">
               {{if $.ReturnToParam}}<input type="hidden" name="return_to" value="{{$.ReturnToParam}}">{{end}}
-              <button type="submit" class="btn-inline">Revoke</button>
+              <button type="submit" class="btn-inline">Sign out</button>
             </form>
           </div>
           {{end}}
@@ -2217,62 +2295,116 @@ var defaultPageTemplates = map[string]string{
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="create_invite">
       {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
-      <div class="grid-2">
-        <div class="field">
-          <label for="inv_username">Username (optional)</label>
-          <input id="inv_username" name="username" type="text" placeholder="alice">
+
+      <div class="adm-section">
+        <p class="adm-section-title">Recipient <span class="muted" style="font-weight:400;">(optional)</span></p>
+        <div class="grid-2">
+          <div class="field">
+            <label for="inv_username">Username</label>
+            <input id="inv_username" name="username" type="text" placeholder="alice">
+          </div>
+          <div class="field">
+            <label for="inv_display_name">Display name</label>
+            <input id="inv_display_name" name="display_name" type="text">
+          </div>
         </div>
-        <div class="field" style="display:flex;align-items:flex-end;">
-          <label class="check-item"><input type="checkbox" name="lock_username" value="1"> Lock username</label>
-        </div>
-      </div>
-      <div class="grid-2">
         <div class="field">
-          <label for="inv_display_name">Display name (optional)</label>
-          <input id="inv_display_name" name="display_name" type="text">
-        </div>
-        <div class="field">
-          <label for="inv_email">Email (optional)</label>
+          <label for="inv_email">Email</label>
           <input id="inv_email" name="email" type="email" placeholder="alice@example.com">
         </div>
-      </div>
-      <div class="grid-2">
-        <div class="field">
-          <label for="inv_realm_role">Realm tier</label>
-          <select id="inv_realm_role" name="realm_role">
-            <option value="">Member</option>
-            <option value="admin">Admin</option>
-            {{if .Admin.CallerIsOwner}}<option value="owner">Owner</option>{{end}}
-          </select>
+        <div class="actions-row" style="gap:1rem;">
+          <label class="check-item"><input type="checkbox" name="lock_username" value="1"> Lock username so they can't change it</label>
+          {{if .Admin.HasEmailProvider}}
+          <label class="check-item"><input type="checkbox" name="send_email" value="1"> Email invite link automatically</label>
+          {{end}}
         </div>
+      </div>
+
+      <div class="adm-section">
+        <p class="adm-section-title">App access</p>
         <div class="field">
+          <label>Groups</label>
+          <p class="adm-hint">Bundles of permissions — pick a group to grant all of its roles at once.</p>
+          {{if .Admin.Groups}}
+          <div class="pick-grid">
+            {{range .Admin.Groups}}
+            <label class="pick-card">
+              <input type="checkbox" name="groups" value="{{.Name}}">
+              <span class="pick-body">
+                <span class="pick-title">{{if .Label}}{{.Label}} <span class="pill pill-muted">@{{.Name}}</span>{{else}}@{{.Name}}{{end}}</span>
+                {{if .EffectiveRoles}}<span class="pick-desc">Grants: {{range $i, $r := .EffectiveRoles}}{{if $i}}, {{end}}{{$r}}{{end}}</span>{{else if .Description}}<span class="pick-desc">{{.Description}}</span>{{end}}
+              </span>
+            </label>
+            {{end}}
+          </div>
+          {{end}}
+          <details class="adm-disclosure">
+            <summary>+ Add new group</summary>
+            <input type="text" name="new_group" placeholder="e.g. moderators, support" class="mono-input">
+            <p class="adm-hint">Comma-separated IDs (lowercase letters, numbers, hyphens).</p>
+          </details>
+        </div>
+
+        <div class="field" style="margin-bottom:0;">
+          <label>Roles</label>
+          <p class="adm-hint">Individual permissions passed to connected apps.</p>
+          {{if .Admin.Roles}}
+          <div class="pick-grid">
+            {{range .Admin.Roles}}
+            <label class="pick-card">
+              <input type="checkbox" name="roles" value="{{.Name}}">
+              <span class="pick-body">
+                <span class="pick-title">{{if .Label}}{{.Label}} <span class="pill pill-muted">{{.Name}}</span>{{else}}{{.Name}}{{end}}</span>
+                {{if .Description}}<span class="pick-desc">{{.Description}}</span>{{end}}
+              </span>
+            </label>
+            {{end}}
+          </div>
+          {{end}}
+          <details class="adm-disclosure">
+            <summary>+ Add new role</summary>
+            <input type="text" name="new_role" placeholder="e.g. moderator, reviewer" class="mono-input">
+            <p class="adm-hint">Comma-separated IDs (lowercase letters, numbers, hyphens).</p>
+          </details>
+        </div>
+      </div>
+
+      <div class="adm-section">
+        <fieldset class="tier-fieldset">
+          <legend>Can they manage accounts here?</legend>
+          <div class="tier-grid">
+            <label class="tier-card">
+              <input type="radio" name="realm_role" value="" checked>
+              <span><span class="tier-title">Member</span><span class="tier-desc">Uses connected apps only. Cannot open this admin portal.</span></span>
+            </label>
+            <label class="tier-card">
+              <input type="radio" name="realm_role" value="admin">
+              <span><span class="tier-title">Admin</span><span class="tier-desc">Can invite people and manage members and admins here.</span></span>
+            </label>
+            {{if .Admin.CallerIsOwner}}
+            <label class="tier-card">
+              <input type="radio" name="realm_role" value="owner">
+              <span><span class="tier-title">Owner</span><span class="tier-desc">Full control here, including managing other owners.</span></span>
+            </label>
+            {{end}}
+          </div>
+        </fieldset>
+      </div>
+
+      <details class="adm-disclosure" style="margin-bottom:0.85rem;">
+        <summary>Link expiry (default: 72 hours)</summary>
+        <div class="field" style="margin-bottom:0;">
           <label for="inv_ttl">Expires in (hours)</label>
-          <input id="inv_ttl" name="ttl_hours" type="number" min="1" max="168" value="72" style="width:100%;padding:0.45rem 0.6rem;border:1px solid var(--border);border-radius:3px;">
+          <input id="inv_ttl" name="ttl_hours" type="number" min="1" max="168" value="72" class="adm-num-input">
         </div>
-      </div>
-      {{if .Admin.HasEmailProvider}}
-      <div class="field"><label class="check-item"><input type="checkbox" name="send_email" value="1"> Send invite email (when email is provided)</label></div>
-      {{end}}
-      <div class="field">
-        <label>Roles</label>
-        <div class="check-grid">
-          {{range .Admin.AllRoleNames}}<label class="check-item"><input type="checkbox" name="roles" value="{{.}}"> <span class="pill">{{.}}</span></label>{{end}}
-        </div>
-        <input type="text" name="new_role" placeholder="Add new role(s): slug1, slug2" class="mono-input">
-      </div>
-      <div class="field">
-        <label>Groups</label>
-        <div class="check-grid">
-          {{range .Admin.AllGroupNames}}<label class="check-item"><input type="checkbox" name="groups" value="{{.}}"> <span class="pill">@{{.}}</span></label>{{end}}
-        </div>
-        <input type="text" name="new_group" placeholder="Add new group(s): slug1, slug2" class="mono-input">
-      </div>
+      </details>
+
       <button type="submit" class="btn-inline btn-primary-sm">Create invite link</button>
     </form>
   </details>
   <div class="table-wrap">
     <table class="adm-tbl">
-      <thead><tr><th>Recipient</th><th>Tier &amp; Roles</th><th>Created by</th><th>Expires</th><th>Actions</th></tr></thead>
+      <thead><tr><th>Recipient</th><th>Access</th><th>Created by</th><th>Expires</th><th>Actions</th></tr></thead>
       <tbody>
       {{range .Admin.Invites}}
       <tr>
@@ -2308,6 +2440,8 @@ var defaultPageTemplates = map[string]string{
   </div>
 
 {{else if eq .Admin.View "roles"}}
+  <div class="alert alert-info" role="note">Roles are individual permissions sent to connected apps. Groups bundle roles together so you can grant a whole team's permissions at once.</div>
+
   <h2>Roles</h2>
   <div class="table-wrap">
     <table class="adm-tbl">
@@ -2330,15 +2464,22 @@ var defaultPageTemplates = map[string]string{
       </tbody>
     </table>
   </div>
-  <section class="panel">
-    <h3>{{if .Admin.EditRole}}Edit role {{.Admin.EditRole.Name}}{{else}}Add role{{end}}</h3>
+  <details class="panel adm-details"{{if or .Admin.EditRole (not .Admin.Roles)}} open{{end}}>
+    <summary>{{if .Admin.EditRole}}Edit role {{.Admin.EditRole.Name}}{{else}}Add role{{end}}</summary>
     <form method="post" action="{{.ActionURL}}?view=roles{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="upsert_role">
       {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
       <div class="grid-2">
-        <div class="field"><label for="rl_name">Slug</label><input id="rl_name" name="name" type="text" value="{{if .Admin.EditRole}}{{.Admin.EditRole.Name}}{{end}}"{{if .Admin.EditRole}} readonly{{end}} required placeholder="editor"></div>
-        <div class="field"><label for="rl_label">Label</label><input id="rl_label" name="label" type="text" value="{{if .Admin.EditRole}}{{.Admin.EditRole.Label}}{{end}}" placeholder="Content Editor"></div>
+        <div class="field">
+          <label for="rl_name">ID</label>
+          <input id="rl_name" name="name" type="text" value="{{if .Admin.EditRole}}{{.Admin.EditRole.Name}}{{end}}"{{if .Admin.EditRole}} readonly{{end}} required placeholder="editor">
+          <p class="adm-hint">Lowercase letters, numbers, hyphens</p>
+        </div>
+        <div class="field">
+          <label for="rl_label">Display name</label>
+          <input id="rl_label" name="label" type="text" value="{{if .Admin.EditRole}}{{.Admin.EditRole.Label}}{{end}}" placeholder="Content Editor">
+        </div>
       </div>
       <div class="field"><label for="rl_desc">Description</label><input id="rl_desc" name="description" type="text" value="{{if .Admin.EditRole}}{{.Admin.EditRole.Description}}{{end}}"></div>
       <button type="submit" class="btn-inline btn-primary-sm">Save role</button>
@@ -2355,12 +2496,12 @@ var defaultPageTemplates = map[string]string{
       </div>
     </form>
     {{end}}
-  </section>
+  </details>
 
   <h2>Groups</h2>
   <div class="table-wrap">
     <table class="adm-tbl">
-      <thead><tr><th>Group</th><th>Direct roles</th><th>Inherits</th><th>Effective roles</th><th>Members</th><th>Actions</th></tr></thead>
+      <thead><tr><th>Group</th><th>Roles in this group</th><th>Also includes groups</th><th>Total permissions</th><th>Members</th><th>Actions</th></tr></thead>
       <tbody>
       {{range .Admin.Groups}}
       <tr>
@@ -2381,35 +2522,54 @@ var defaultPageTemplates = map[string]string{
       </tbody>
     </table>
   </div>
-  <section class="panel">
-    <h3>{{if .Admin.EditGroup}}Edit group @{{.Admin.EditGroup.Name}}{{else}}Add group{{end}}</h3>
+  <details class="panel adm-details"{{if or .Admin.EditGroup (not .Admin.Groups)}} open{{end}}>
+    <summary>{{if .Admin.EditGroup}}Edit group @{{.Admin.EditGroup.Name}}{{else}}Add group{{end}}</summary>
     <form method="post" action="{{.ActionURL}}?view=roles{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="upsert_group">
       {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
       <div class="grid-2">
-        <div class="field"><label for="gr_name">Slug</label><input id="gr_name" name="name" type="text" value="{{if .Admin.EditGroup}}{{.Admin.EditGroup.Name}}{{end}}"{{if .Admin.EditGroup}} readonly{{end}} required placeholder="engineering"></div>
-        <div class="field"><label for="gr_label">Label</label><input id="gr_label" name="label" type="text" value="{{if .Admin.EditGroup}}{{.Admin.EditGroup.Label}}{{end}}" placeholder="Engineering"></div>
+        <div class="field">
+          <label for="gr_name">ID</label>
+          <input id="gr_name" name="name" type="text" value="{{if .Admin.EditGroup}}{{.Admin.EditGroup.Name}}{{end}}"{{if .Admin.EditGroup}} readonly{{end}} required placeholder="engineering">
+          <p class="adm-hint">Lowercase letters, numbers, hyphens</p>
+        </div>
+        <div class="field">
+          <label for="gr_label">Display name</label>
+          <input id="gr_label" name="label" type="text" value="{{if .Admin.EditGroup}}{{.Admin.EditGroup.Label}}{{end}}" placeholder="Engineering">
+        </div>
       </div>
       <div class="field"><label for="gr_desc">Description</label><input id="gr_desc" name="description" type="text" value="{{if .Admin.EditGroup}}{{.Admin.EditGroup.Description}}{{end}}"></div>
       <div class="field">
-        <label>Direct roles</label>
-        <div class="check-grid">
+        <label>Roles in this group</label>
+        <div class="pick-grid">
           {{$eg := .Admin.EditGroup}}
-          {{range .Admin.AllRoleNames}}
-          {{$rn := .}}
-          <label class="check-item"><input type="checkbox" name="roles" value="{{$rn}}"{{if $eg}}{{range $eg.Roles}}{{if eq . $rn}} checked{{end}}{{end}}{{end}}> <span class="pill">{{$rn}}</span></label>
+          {{range .Admin.Roles}}
+          {{$r := .}}
+          <label class="pick-card">
+            <input type="checkbox" name="roles" value="{{$r.Name}}"{{if $eg}}{{range $eg.Roles}}{{if eq . $r.Name}} checked{{end}}{{end}}{{end}}>
+            <span class="pick-body">
+              <span class="pick-title">{{if $r.Label}}{{$r.Label}} <span class="pill pill-muted">{{$r.Name}}</span>{{else}}{{$r.Name}}{{end}}</span>
+              {{if $r.Description}}<span class="pick-desc">{{$r.Description}}</span>{{end}}
+            </span>
+          </label>
           {{end}}
         </div>
       </div>
       <div class="field">
-        <label>Included groups</label>
-        <div class="check-grid">
+        <label>Also includes groups</label>
+        <div class="pick-grid">
           {{$eg := .Admin.EditGroup}}
-          {{range .Admin.AllGroupNames}}
-          {{$gn := .}}
-          {{if or (not $eg) (ne $eg.Name $gn)}}
-          <label class="check-item"><input type="checkbox" name="included_groups" value="{{$gn}}"{{if $eg}}{{range $eg.IncludedGroups}}{{if eq . $gn}} checked{{end}}{{end}}{{end}}> <span class="pill">@{{$gn}}</span></label>
+          {{range .Admin.Groups}}
+          {{$g := .}}
+          {{if or (not $eg) (ne $eg.Name $g.Name)}}
+          <label class="pick-card">
+            <input type="checkbox" name="included_groups" value="{{$g.Name}}"{{if $eg}}{{range $eg.IncludedGroups}}{{if eq . $g.Name}} checked{{end}}{{end}}{{end}}>
+            <span class="pick-body">
+              <span class="pick-title">{{if $g.Label}}{{$g.Label}} <span class="pill pill-muted">@{{$g.Name}}</span>{{else}}@{{$g.Name}}{{end}}</span>
+              {{if $g.EffectiveRoles}}<span class="pick-desc">Grants: {{range $i, $r := $g.EffectiveRoles}}{{if $i}}, {{end}}{{$r}}{{end}}</span>{{else if $g.Description}}<span class="pick-desc">{{$g.Description}}</span>{{end}}
+            </span>
+          </label>
           {{end}}
           {{end}}
         </div>
@@ -2428,7 +2588,7 @@ var defaultPageTemplates = map[string]string{
       </div>
     </form>
     {{end}}
-  </section>
+  </details>
 {{end}}
 </main>
 {{if .Admin.OneTimeLink}}
