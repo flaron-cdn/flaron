@@ -430,12 +430,67 @@ func TestAdminPortal_ReturnToSingleEncoded(t *testing.T) {
 	env := newPortalTestEnv(t)
 	owner := env.addUser("u-owner", "owner1", "owner@example.com", "owner", nil, nil)
 	env.addUser("u-member", "member1", "member@example.com", "", nil, []string{"staff"})
-	env.realm.DefaultReturnUrl = "https://app.example.com/admin"
+	const defaultTarget = "https://app.example.com/admin"
+	env.realm.DefaultReturnUrl = defaultTarget
 	env.store.SyncRealm(env.realm)
+	// Register a non-default .onion OIDC origin to verify non-default overrides are still propagated.
+	env.store.SyncOIDCClients([]*pb.HaloOIDCClient{{
+		ClientId:     "onion-hub",
+		RealmId:      env.realm.Id,
+		Enabled:      true,
+		RedirectUris: []string{"http://exampleonion12345678901234567890123456789012345678901234.onion/callback"},
+	}})
 
 	ownSess := env.cookieFor(owner, env.now)
-	target := "https://app.example.com/admin"
-	escaped := url.QueryEscape(target)
+
+	// Case A: return_to matches realm DefaultReturnUrl -> omit from internal links/forms, keep visible Back link.
+	defaultEscaped := url.QueryEscape(defaultTarget)
+	for _, view := range []string{"users", "invites", "roles"} {
+		req := httptest.NewRequest(http.MethodGet, "https://portal.example.com"+EndpointAdmin+"?view="+view+"&return_to="+defaultEscaped, nil)
+		req.Header.Set("Accept", "text/html")
+		req.AddCookie(ownSess)
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("default GET admin view=%s status=%d", view, rec.Code)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, `href="`+defaultTarget+`"`) {
+			t.Fatalf("default view=%s missing visible Back link to %s", view, defaultTarget)
+		}
+		for _, want := range []string{
+			`href="` + EndpointAdmin + `?view=users"`,
+			`href="` + EndpointAdmin + `?view=invites"`,
+			`href="` + EndpointAdmin + `?view=roles"`,
+			`href="` + EndpointAccount + `"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("default view=%s missing clean link %s", view, want)
+			}
+		}
+		if strings.Contains(body, "return_to=") || strings.Contains(body, `name="return_to"`) {
+			t.Fatalf("default view=%s unexpectedly kept redundant return_to param/input", view)
+		}
+	}
+	reqAcctDef := httptest.NewRequest(http.MethodGet, "https://portal.example.com"+EndpointAccount+"?return_to="+defaultEscaped, nil)
+	reqAcctDef.Header.Set("Accept", "text/html")
+	reqAcctDef.AddCookie(ownSess)
+	recAcctDef := httptest.NewRecorder()
+	env.handler.ServeHTTP(recAcctDef, reqAcctDef)
+	if recAcctDef.Code != http.StatusOK {
+		t.Fatalf("default GET account status=%d", recAcctDef.Code)
+	}
+	acctDefBody := recAcctDef.Body.String()
+	if !strings.Contains(acctDefBody, `href="`+defaultTarget+`"`) {
+		t.Fatalf("default account missing visible Back link to %s", defaultTarget)
+	}
+	if !strings.Contains(acctDefBody, `href="`+EndpointAdmin+`"`) || strings.Contains(acctDefBody, "return_to=") || strings.Contains(acctDefBody, `name="return_to"`) {
+		t.Fatalf("default account unexpectedly kept redundant return_to param/input")
+	}
+
+	// Case B: non-default .onion return_to -> propagate single-encoded return_to across all links/forms.
+	onionTarget := "http://exampleonion12345678901234567890123456789012345678901234.onion/admin"
+	escaped := url.QueryEscape(onionTarget)
 	// Go html/template's URL query-value escaper emits lowercase hex (%3a/%2f).
 	escapedLower := strings.ToLower(escaped)
 
@@ -446,7 +501,7 @@ func TestAdminPortal_ReturnToSingleEncoded(t *testing.T) {
 		rec := httptest.NewRecorder()
 		env.handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("GET admin view=%s status=%d", view, rec.Code)
+			t.Fatalf("onion GET admin view=%s status=%d", view, rec.Code)
 		}
 		body := rec.Body.String()
 		for _, want := range []string{
@@ -455,53 +510,54 @@ func TestAdminPortal_ReturnToSingleEncoded(t *testing.T) {
 			`href="` + EndpointAdmin + `?view=roles&amp;return_to=` + escapedLower + `"`,
 		} {
 			if !strings.Contains(body, want) {
-				t.Fatalf("view=%s missing expected single-encoded link %s", view, want)
+				t.Fatalf("onion view=%s missing expected single-encoded link %s", view, want)
 			}
 		}
 		if view == "invites" {
 			wantAction := `action="` + EndpointAdmin + `?view=invites&amp;return_to=` + escapedLower + `"`
 			if !strings.Contains(body, wantAction) {
-				t.Fatalf("view=invites missing expected single-encoded form action %s", wantAction)
+				t.Fatalf("onion view=invites missing expected single-encoded form action %s", wantAction)
 			}
 		}
 		if view == "roles" {
 			wantEditRole := `href="` + EndpointAdmin + `?view=roles&amp;edit_role=editor&amp;return_to=` + escapedLower + `"`
 			wantEditGroup := `href="` + EndpointAdmin + `?view=roles&amp;edit_group=staff&amp;return_to=` + escapedLower + `"`
 			if !strings.Contains(body, wantEditRole) || !strings.Contains(body, wantEditGroup) {
-				t.Fatalf("view=roles missing expected single-encoded edit links")
+				t.Fatalf("onion view=roles missing expected single-encoded edit links")
 			}
 		}
 		if view == "users" {
 			wantEditUser := `href="` + EndpointAdmin + `?view=users&amp;edit=u-member&amp;return_to=` + escapedLower + `"`
 			if !strings.Contains(body, wantEditUser) {
-				t.Fatalf("view=users missing expected single-encoded edit user link %s", wantEditUser)
+				t.Fatalf("onion view=users missing expected single-encoded edit user link %s", wantEditUser)
 			}
 		}
 		lowerBody := strings.ToLower(body)
 		for _, bad := range []string{"%26", "%3d", "%253a", "%252f"} {
 			if strings.Contains(lowerBody, bad) {
-				t.Fatalf("view=%s contains double-encoded sequence %q", view, bad)
+				t.Fatalf("onion view=%s contains double-encoded sequence %q", view, bad)
 			}
 		}
 	}
 
-	// Verify Account page's "Manage Realm Users" link is also single-encoded.
+	// Verify Account page's "Manage Realm Users" link is also single-encoded for non-default return_to.
 	reqAcct := httptest.NewRequest(http.MethodGet, "https://portal.example.com"+EndpointAccount+"?return_to="+escaped, nil)
 	reqAcct.Header.Set("Accept", "text/html")
 	reqAcct.AddCookie(ownSess)
 	recAcct := httptest.NewRecorder()
 	env.handler.ServeHTTP(recAcct, reqAcct)
 	if recAcct.Code != http.StatusOK {
-		t.Fatalf("GET account status=%d", recAcct.Code)
+		t.Fatalf("onion GET account status=%d", recAcct.Code)
 	}
 	acctBody := recAcct.Body.String()
 	wantAdminLink := `href="` + EndpointAdmin + `?return_to=` + escaped + `"`
 	if !strings.Contains(acctBody, wantAdminLink) {
-		t.Fatalf("account missing expected link %s", wantAdminLink)
+		t.Fatalf("onion account missing expected link %s", wantAdminLink)
 	}
-	for _, bad := range []string{"%26", "%3d", "%3D", "%253A", "%252F"} {
-		if strings.Contains(acctBody, bad) {
-			t.Fatalf("account contains double-encoded sequence %q", bad)
+	lowerAcct := strings.ToLower(acctBody)
+	for _, bad := range []string{"%26", "%3d", "%253a", "%252f"} {
+		if strings.Contains(lowerAcct, bad) {
+			t.Fatalf("onion account contains double-encoded sequence %q", bad)
 		}
 	}
 }

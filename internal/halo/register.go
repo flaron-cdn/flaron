@@ -105,6 +105,7 @@ func (h *FlowHandler) handleRegister(w http.ResponseWriter, r *http.Request, rc 
 		h.renderPage(w, r, rc, http.StatusOK, "register", PageData{
 			NextURL:       nextURL,
 			ReturnTo:      inviteReturnTo,
+			ReturnToParam: explicitNonDefaultReturnTo(inviteReturnTo, rc.Realm),
 			Username:      prefillUsername,
 			LockUsername:  lockUsername,
 			Email:         prefillEmail,
@@ -155,6 +156,7 @@ func (h *FlowHandler) handleRegister(w http.ResponseWriter, r *http.Request, rc 
 		h.renderPage(w, r, rc, status, "register", PageData{
 			NextURL:       nextURL,
 			ReturnTo:      inviteReturnTo,
+			ReturnToParam: explicitNonDefaultReturnTo(inviteReturnTo, rc.Realm),
 			Username:      username,
 			LockUsername:  lockUsername,
 			Email:         emailVal,

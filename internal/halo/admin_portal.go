@@ -49,7 +49,19 @@ func (a *AccountService) HandleAdminPortal(w http.ResponseWriter, r *http.Reques
 	if rc.User == nil || rc.User.Disabled {
 		if wantsHTML(r) {
 			loginTarget := resolveLoginActionPath(rc.Config)
-			http.Redirect(w, r, loginTarget+"?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+			nextURI := r.URL.RequestURI()
+			if rawRT := r.URL.Query().Get("return_to"); rawRT != "" {
+				if rt := ValidateAccountReturnTo(rawRT, rc.Realm, rc.Middleware.Store(), rc.Host); rt != "" && explicitNonDefaultReturnTo(rt, rc.Realm) == "" {
+					q := r.URL.Query()
+					q.Del("return_to")
+					if enc := q.Encode(); enc != "" {
+						nextURI = r.URL.Path + "?" + enc
+					} else {
+						nextURI = r.URL.Path
+					}
+				}
+			}
+			http.Redirect(w, r, loginTarget+"?next="+url.QueryEscape(nextURI), http.StatusSeeOther)
 			return
 		}
 		writeHaloJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
@@ -593,7 +605,7 @@ func (a *AccountService) adminCreateInvite(w http.ResponseWriter, r *http.Reques
 	}
 	displayName := strings.TrimSpace(r.PostFormValue("display_name"))
 	var metaJSON string
-	if rt := extractPortalReturnTo(r, rc); rt != "" {
+	if rt := explicitNonDefaultReturnTo(extractPortalReturnTo(r, rc), rc.Realm); rt != "" {
 		if mb, merr := json.Marshal(struct {
 			ReturnTo string `json:"return_to,omitempty"`
 		}{ReturnTo: rt}); merr == nil {
@@ -1177,10 +1189,12 @@ func (a *AccountService) renderAdminPortal(w http.ResponseWriter, r *http.Reques
 	data.Error = ex.errMsg
 	data.Success = ex.successMsg
 	data.Notice = ex.noticeMsg
+	returnToParam := explicitNonDefaultReturnTo(returnTo, rc.Realm)
 	data.ReturnTo = returnTo
+	data.ReturnToParam = returnToParam
 	data.ReturnToHost = returnToHost
-	if returnTo != "" {
-		data.Links.AccountURL = EndpointAccount + "?return_to=" + url.QueryEscape(returnTo)
+	if returnToParam != "" {
+		data.Links.AccountURL = EndpointAccount + "?return_to=" + url.QueryEscape(returnToParam)
 	}
 	data.Admin = &PageAdminView{
 		RealmName:        realmName,

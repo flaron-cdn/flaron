@@ -91,7 +91,7 @@ func (a *AccountService) HandleAccount(w http.ResponseWriter, r *http.Request, r
 			loginTarget := resolveLoginActionPath(rc.Config)
 			acctPath := waResolveRoutePath(rc.Config, EndpointAccount, "/account", func(c *pb.HaloConfig) string { return c.AccountPath })
 			nextTarget := acctPath
-			if rt := ValidateAccountReturnTo(r.URL.Query().Get("return_to"), rc.Realm, rc.Middleware.Store(), rc.Host); rt != "" {
+			if rt := explicitNonDefaultReturnTo(ValidateAccountReturnTo(r.URL.Query().Get("return_to"), rc.Realm, rc.Middleware.Store(), rc.Host), rc.Realm); rt != "" {
 				nextTarget = acctPath + "?return_to=" + url.QueryEscape(rt)
 			}
 			http.Redirect(w, r, loginTarget+"?next="+url.QueryEscape(nextTarget), http.StatusSeeOther)
@@ -825,7 +825,9 @@ func (a *AccountService) renderAccountPage(w http.ResponseWriter, r *http.Reques
 	data.ProfileFields = BuildProfileFieldDescriptors(rc.Realm.AuthPolicy, user, true)
 	data.Passkeys = acctBuildPasskeyViews(user)
 	data.UserProfile = acctBuildUserProfileView(rc.Realm, user)
+	returnToParam := explicitNonDefaultReturnTo(returnTo, rc.Realm)
 	data.ReturnTo = returnTo
+	data.ReturnToParam = returnToParam
 	data.ReturnToHost = returnToHost
 	data.SetupMode = r.URL.Query().Get("setup") == "1"
 	data.ReAuthFresh = ex.reAuthFresh || acctHasFreshReAuth(r, rc, rc.Middleware.Now())
@@ -837,8 +839,8 @@ func (a *AccountService) renderAccountPage(w http.ResponseWriter, r *http.Reques
 	data.PasswordPolicyJSON = pwstrength.PolicyJSON(pwPolicy)
 	if EffectiveRealmRole(rc.Realm, user) != RealmRoleMember {
 		adminURL := EndpointAdmin
-		if returnTo != "" {
-			adminURL += "?return_to=" + url.QueryEscape(returnTo)
+		if returnToParam != "" {
+			adminURL += "?return_to=" + url.QueryEscape(returnToParam)
 		}
 		data.Links.AdminURL = adminURL
 	}
@@ -1187,6 +1189,34 @@ func resolveAccountReturnTo(r *http.Request, rc *RouteContext) string {
 		}
 	}
 	return ValidateAccountReturnTo(rc.Realm.DefaultReturnUrl, rc.Realm, store, rc.Host)
+}
+
+func sameReturnURL(a, b string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) &&
+		strings.EqualFold(ua.Host, ub.Host) &&
+		ua.Path == ub.Path &&
+		ua.RawQuery == ub.RawQuery &&
+		ua.Fragment == ub.Fragment
+}
+
+// explicitNonDefaultReturnTo returns "" when returnTo matches the realm's
+// configured DefaultReturnUrl so internal links and forms stay clean while
+// still displaying the visible "Back to <host>" link. Non-default destinations
+// (such as .onion origins or other apps) are preserved verbatim.
+func explicitNonDefaultReturnTo(returnTo string, realm *pb.HaloRealm) string {
+	returnTo = strings.TrimSpace(returnTo)
+	if returnTo == "" || realm == nil {
+		return returnTo
+	}
+	if def, err := ValidateDefaultReturnURL(realm.DefaultReturnUrl); err == nil && def != "" && sameReturnURL(returnTo, def) {
+		return ""
+	}
+	return returnTo
 }
 
 // ValidateAccountReturnTo validates an optional return_to URL for /.edge/account

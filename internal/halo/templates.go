@@ -279,6 +279,7 @@ type PageData struct {
 	Email                 string
 	EmailLocked           bool
 	ReturnTo              string
+	ReturnToParam         string
 	ReturnToHost          string
 	SetupMode             bool
 	PasswordPolicySummary string
@@ -1216,7 +1217,7 @@ var defaultPageTemplates = map[string]string{
 <form method="post" action="{{.ActionURL}}">
   <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
   {{if .NextURL}}<input type="hidden" name="next" value="{{.NextURL}}">{{end}}
-  {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+  {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
   <div class="field">
     <label for="username">Username</label>
     <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username"{{if .LockUsername}} readonly{{end}} required autofocus>
@@ -1368,7 +1369,7 @@ var defaultPageTemplates = map[string]string{
   <form method="post" action="{{.ActionURL}}" style="margin-top:1rem;">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <input type="hidden" name="action" value="confirm_totp">
-    {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+    {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
     <div class="field">
       <label for="totp_code">6-digit code</label>
       <input id="totp_code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
@@ -1411,7 +1412,7 @@ var defaultPageTemplates = map[string]string{
   <form method="post" action="{{.ActionURL}}" style="margin-top:0.85rem;">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <input type="hidden" name="action" value="reauth_password">
-    {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+    {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
     <div class="field" style="margin-bottom:0.55rem;">
       <label for="reauth_current_password">Confirm with password</label>
       <input id="reauth_current_password" name="current_password" type="password" autocomplete="current-password" required style="border-radius:3px;">
@@ -1438,7 +1439,7 @@ var defaultPageTemplates = map[string]string{
           <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
           <input type="hidden" name="action" value="rename_passkey">
           <input type="hidden" name="passkey_id" value="{{$pk.ID}}">
-          {{if $.ReturnTo}}<input type="hidden" name="return_to" value="{{$.ReturnTo}}">{{end}}
+          {{if $.ReturnToParam}}<input type="hidden" name="return_to" value="{{$.ReturnToParam}}">{{end}}
           <div class="field">
             <label for="pk_rename_{{$i}}">New name</label>
             <input id="pk_rename_{{$i}}" name="name" type="text" value="{{$pk.Name}}" maxlength="64" required>
@@ -1452,7 +1453,7 @@ var defaultPageTemplates = map[string]string{
           <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
           <input type="hidden" name="action" value="delete_passkey">
           <input type="hidden" name="passkey_id" value="{{$pk.ID}}">
-          {{if $.ReturnTo}}<input type="hidden" name="return_to" value="{{$.ReturnTo}}">{{end}}
+          {{if $.ReturnToParam}}<input type="hidden" name="return_to" value="{{$.ReturnToParam}}">{{end}}
           {{if and (not $.ReAuthFresh) $.UserProfile $.UserProfile.HasPassword (not $.UserProfile.PasswordDisabled)}}
           <div class="field">
             <label for="pk_del_pw_{{$i}}">Current password</label>
@@ -1501,7 +1502,7 @@ var defaultPageTemplates = map[string]string{
     <form class="acct-inline-form" method="post" action="{{.ActionURL}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="regenerate_recovery">
-      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
       <p class="sub" style="margin-bottom:0.75rem;">Generating new recovery codes invalidates your previous unused codes.</p>
       {{if and (not .ReAuthFresh) .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
       <div class="field">
@@ -1517,7 +1518,7 @@ var defaultPageTemplates = map[string]string{
     <form class="acct-inline-form" method="post" action="{{.ActionURL}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="disable_totp">
-      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
       {{if and (not .ReAuthFresh) .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
       <div class="field">
         <label for="totp_disable_pw">Current password</label>
@@ -1532,7 +1533,7 @@ var defaultPageTemplates = map[string]string{
   <form method="post" action="{{.ActionURL}}">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <input type="hidden" name="action" value="start_totp">
-    {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+    {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
     {{if and (not .ReAuthFresh) .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
     <div class="field">
       <label for="totp_start_pw">Current password</label>
@@ -1562,7 +1563,7 @@ var defaultPageTemplates = map[string]string{
     <form class="acct-inline-form" method="post" action="{{.ActionURL}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="change_password">
-      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
       {{if and (not .ReAuthFresh) .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
       <div class="field">
         <label for="current_password">Current password</label>
@@ -1588,7 +1589,7 @@ var defaultPageTemplates = map[string]string{
     <form class="acct-inline-form" method="post" action="{{.ActionURL}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="disable_password">
-      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
       <p class="sub" style="margin-bottom:0.75rem;">You will sign in using your passkey{{if .AllowedMethods.MagicLink}} or email sign-in link{{end}} instead.</p>
       {{if not .ReAuthFresh}}
       <div class="field">
@@ -1609,7 +1610,7 @@ var defaultPageTemplates = map[string]string{
   <form method="post" action="{{.ActionURL}}">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <input type="hidden" name="action" value="update_profile">
-    {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+    {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
     {{range .ProfileFields}}
     {{$val := .Value}}
     <div class="field">
@@ -2049,9 +2050,9 @@ var defaultPageTemplates = map[string]string{
 {{end}}
 
 <nav class="subnav" aria-label="Realm management">
-  <a href="{{.ActionURL}}?view=users{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}"{{if eq .Admin.View "users"}} aria-current="page"{{end}}>Users</a>
-  <a href="{{.ActionURL}}?view=invites{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}"{{if eq .Admin.View "invites"}} aria-current="page"{{end}}>Invites</a>
-  <a href="{{.ActionURL}}?view=roles{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}"{{if eq .Admin.View "roles"}} aria-current="page"{{end}}>Roles &amp; Groups</a>
+  <a href="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}"{{if eq .Admin.View "users"}} aria-current="page"{{end}}>Users</a>
+  <a href="{{.ActionURL}}?view=invites{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}"{{if eq .Admin.View "invites"}} aria-current="page"{{end}}>Invites</a>
+  <a href="{{.ActionURL}}?view=roles{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}"{{if eq .Admin.View "roles"}} aria-current="page"{{end}}>Roles &amp; Groups</a>
 </nav>
 
 {{if eq .Admin.View "users"}}
@@ -2059,16 +2060,16 @@ var defaultPageTemplates = map[string]string{
   <section class="panel" aria-label="Edit user">
     <div class="top-bar">
       <h2>Edit {{.Admin.EditUser.Username}}</h2>
-      <a class="btn-inline" href="{{.ActionURL}}?view=users{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}">Close</a>
+      <a class="btn-inline" href="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}">Close</a>
     </div>
     {{if .Admin.EditUser.IsSelf}}
     <div class="alert alert-info" role="note">You are editing your own account. Disabling yourself or lowering your tier will immediately end your access to this portal.</div>
     {{end}}
-    <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}">
+    <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="update_user">
       <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
-      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
       <div class="grid-2">
         <div class="field">
           <label for="ed_display_name">Display name</label>
@@ -2122,26 +2123,26 @@ var defaultPageTemplates = map[string]string{
     <div class="section">
       <h3>Account actions</h3>
       <div class="actions-row" style="margin-bottom:0.75rem;">
-        <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}">
+        <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}">
           <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
           <input type="hidden" name="action" value="revoke_sessions">
           <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
-          {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+          {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
           <button type="submit" class="btn-inline">Revoke sessions</button>
         </form>
-        <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}">
+        <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}">
           <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
           <input type="hidden" name="action" value="reset_mfa">
           <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
-          {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+          {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
           <button type="submit" class="btn-inline">Reset MFA &amp; passkeys</button>
         </form>
       </div>
-      <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}" class="panel">
+      <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}" class="panel">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <input type="hidden" name="action" value="mint_reset_link">
         <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
-        {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+        {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
         <div class="actions-row">
           <label for="rst_ttl" class="muted">Reset link TTL (min):</label>
           <input id="rst_ttl" name="ttl_minutes" type="number" min="5" max="1440" value="30" style="width:90px;padding:0.3rem 0.5rem;border-radius:3px;">
@@ -2149,11 +2150,11 @@ var defaultPageTemplates = map[string]string{
           <button type="submit" class="btn-inline btn-primary-sm">Mint reset link</button>
         </div>
       </form>
-      <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}" class="panel">
+      <form method="post" action="{{.ActionURL}}?view=users{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}" class="panel">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <input type="hidden" name="action" value="delete_user">
         <input type="hidden" name="user_id" value="{{.Admin.EditUser.ID}}">
-        {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+        {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
         <div class="actions-row">
           <label class="check-item"><input type="checkbox" name="confirm_delete" value="1" required> Confirm permanent deletion</label>
           <button type="submit" class="btn-inline btn-danger-sm">Delete user</button>
@@ -2165,7 +2166,7 @@ var defaultPageTemplates = map[string]string{
 
   <form method="get" action="{{.ActionURL}}" class="search-bar">
     <input type="hidden" name="view" value="users">
-    {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+    {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
     <input type="text" name="q" value="{{.Admin.Query}}" placeholder="Filter by username, name, or email">
     <button type="submit" class="btn-inline">Filter</button>
   </form>
@@ -2190,12 +2191,12 @@ var defaultPageTemplates = map[string]string{
         <td>
           {{if .ReadOnly}}<span class="muted">Owner (read-only)</span>{{else}}
           <div class="actions-row">
-            <a class="btn-inline" href="{{$.ActionURL}}?view=users&amp;edit={{.ID}}{{if $.ReturnTo}}&amp;return_to={{$.ReturnTo}}{{end}}">Edit</a>
-            <form method="post" action="{{$.ActionURL}}?view=users{{if $.ReturnTo}}&amp;return_to={{$.ReturnTo}}{{end}}">
+            <a class="btn-inline" href="{{$.ActionURL}}?view=users&amp;edit={{.ID}}{{if $.ReturnToParam}}&amp;return_to={{$.ReturnToParam}}{{end}}">Edit</a>
+            <form method="post" action="{{$.ActionURL}}?view=users{{if $.ReturnToParam}}&amp;return_to={{$.ReturnToParam}}{{end}}">
               <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
               <input type="hidden" name="action" value="revoke_sessions">
               <input type="hidden" name="user_id" value="{{.ID}}">
-              {{if $.ReturnTo}}<input type="hidden" name="return_to" value="{{$.ReturnTo}}">{{end}}
+              {{if $.ReturnToParam}}<input type="hidden" name="return_to" value="{{$.ReturnToParam}}">{{end}}
               <button type="submit" class="btn-inline">Revoke</button>
             </form>
           </div>
@@ -2212,10 +2213,10 @@ var defaultPageTemplates = map[string]string{
 {{else if eq .Admin.View "invites"}}
   <details class="panel adm-details"{{if not .Admin.Invites}} open{{end}}>
     <summary>Create invite link</summary>
-    <form method="post" action="{{.ActionURL}}?view=invites{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}">
+    <form method="post" action="{{.ActionURL}}?view=invites{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="create_invite">
-      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
       <div class="grid-2">
         <div class="field">
           <label for="inv_username">Username (optional)</label>
@@ -2289,11 +2290,11 @@ var defaultPageTemplates = map[string]string{
         <td class="muted">{{.ExpiresAt}}</td>
         <td>
           {{if .ReadOnly}}<span class="muted">Owner (read-only)</span>{{else}}
-          <form method="post" action="{{$.ActionURL}}?view=invites{{if $.ReturnTo}}&amp;return_to={{$.ReturnTo}}{{end}}">
+          <form method="post" action="{{$.ActionURL}}?view=invites{{if $.ReturnToParam}}&amp;return_to={{$.ReturnToParam}}{{end}}">
             <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
             <input type="hidden" name="action" value="revoke_invite">
             <input type="hidden" name="token_hash" value="{{.TokenHash}}">
-            {{if $.ReturnTo}}<input type="hidden" name="return_to" value="{{$.ReturnTo}}">{{end}}
+            {{if $.ReturnToParam}}<input type="hidden" name="return_to" value="{{$.ReturnToParam}}">{{end}}
             <button type="submit" class="btn-inline btn-danger-sm">Revoke</button>
           </form>
           {{end}}
@@ -2319,7 +2320,7 @@ var defaultPageTemplates = map[string]string{
         <td>{{.MemberCount}}</td>
         <td>
           {{if .ReadOnly}}<span class="muted">Owner (read-only)</span>{{else}}
-          <a class="btn-inline" href="{{$.ActionURL}}?view=roles&amp;edit_role={{.Name}}{{if $.ReturnTo}}&amp;return_to={{$.ReturnTo}}{{end}}">Edit</a>
+          <a class="btn-inline" href="{{$.ActionURL}}?view=roles&amp;edit_role={{.Name}}{{if $.ReturnToParam}}&amp;return_to={{$.ReturnToParam}}{{end}}">Edit</a>
           {{end}}
         </td>
       </tr>
@@ -2331,10 +2332,10 @@ var defaultPageTemplates = map[string]string{
   </div>
   <section class="panel">
     <h3>{{if .Admin.EditRole}}Edit role {{.Admin.EditRole.Name}}{{else}}Add role{{end}}</h3>
-    <form method="post" action="{{.ActionURL}}?view=roles{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}">
+    <form method="post" action="{{.ActionURL}}?view=roles{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="upsert_role">
-      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
       <div class="grid-2">
         <div class="field"><label for="rl_name">Slug</label><input id="rl_name" name="name" type="text" value="{{if .Admin.EditRole}}{{.Admin.EditRole.Name}}{{end}}"{{if .Admin.EditRole}} readonly{{end}} required placeholder="editor"></div>
         <div class="field"><label for="rl_label">Label</label><input id="rl_label" name="label" type="text" value="{{if .Admin.EditRole}}{{.Admin.EditRole.Label}}{{end}}" placeholder="Content Editor"></div>
@@ -2343,11 +2344,11 @@ var defaultPageTemplates = map[string]string{
       <button type="submit" class="btn-inline btn-primary-sm">Save role</button>
     </form>
     {{if and .Admin.EditRole (not .Admin.EditRole.ReadOnly)}}
-    <form method="post" action="{{.ActionURL}}?view=roles{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}" style="margin-top:0.75rem;">
+    <form method="post" action="{{.ActionURL}}?view=roles{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}" style="margin-top:0.75rem;">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="delete_role">
       <input type="hidden" name="name" value="{{.Admin.EditRole.Name}}">
-      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
       <div class="actions-row">
         <label class="check-item"><input type="checkbox" name="confirm_delete" value="1" required> Confirm delete</label>
         <button type="submit" class="btn-inline btn-danger-sm">Delete role</button>
@@ -2370,7 +2371,7 @@ var defaultPageTemplates = map[string]string{
         <td>{{.MemberCount}}</td>
         <td>
           {{if .ReadOnly}}<span class="muted">Owner (read-only)</span>{{else}}
-          <a class="btn-inline" href="{{$.ActionURL}}?view=roles&amp;edit_group={{.Name}}{{if $.ReturnTo}}&amp;return_to={{$.ReturnTo}}{{end}}">Edit</a>
+          <a class="btn-inline" href="{{$.ActionURL}}?view=roles&amp;edit_group={{.Name}}{{if $.ReturnToParam}}&amp;return_to={{$.ReturnToParam}}{{end}}">Edit</a>
           {{end}}
         </td>
       </tr>
@@ -2382,10 +2383,10 @@ var defaultPageTemplates = map[string]string{
   </div>
   <section class="panel">
     <h3>{{if .Admin.EditGroup}}Edit group @{{.Admin.EditGroup.Name}}{{else}}Add group{{end}}</h3>
-    <form method="post" action="{{.ActionURL}}?view=roles{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}">
+    <form method="post" action="{{.ActionURL}}?view=roles{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="upsert_group">
-      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
       <div class="grid-2">
         <div class="field"><label for="gr_name">Slug</label><input id="gr_name" name="name" type="text" value="{{if .Admin.EditGroup}}{{.Admin.EditGroup.Name}}{{end}}"{{if .Admin.EditGroup}} readonly{{end}} required placeholder="engineering"></div>
         <div class="field"><label for="gr_label">Label</label><input id="gr_label" name="label" type="text" value="{{if .Admin.EditGroup}}{{.Admin.EditGroup.Label}}{{end}}" placeholder="Engineering"></div>
@@ -2416,11 +2417,11 @@ var defaultPageTemplates = map[string]string{
       <button type="submit" class="btn-inline btn-primary-sm">Save group</button>
     </form>
     {{if and .Admin.EditGroup (not .Admin.EditGroup.ReadOnly)}}
-    <form method="post" action="{{.ActionURL}}?view=roles{{if .ReturnTo}}&amp;return_to={{.ReturnTo}}{{end}}" style="margin-top:0.75rem;">
+    <form method="post" action="{{.ActionURL}}?view=roles{{if .ReturnToParam}}&amp;return_to={{.ReturnToParam}}{{end}}" style="margin-top:0.75rem;">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="delete_group">
       <input type="hidden" name="name" value="{{.Admin.EditGroup.Name}}">
-      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      {{if .ReturnToParam}}<input type="hidden" name="return_to" value="{{.ReturnToParam}}">{{end}}
       <div class="actions-row">
         <label class="check-item"><input type="checkbox" name="confirm_delete" value="1" required> Confirm delete</label>
         <button type="submit" class="btn-inline btn-danger-sm">Delete group</button>
