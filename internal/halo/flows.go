@@ -28,9 +28,6 @@ const (
 	TokenPurposeMagicLink   = "magic_link"
 	TokenPurposeEmailChange = "email_change"
 
-	minPasswordLength = 12
-	maxPasswordLength = 72 // bcrypt hard byte limit (prevents bcrypt.ErrPasswordTooLong 500s)
-
 	defaultResetTokenTTL  = 30 * time.Minute
 	defaultMagicTokenTTL  = 15 * time.Minute
 	defaultVerifyTokenTTL = 24 * time.Hour
