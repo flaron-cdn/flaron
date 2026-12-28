@@ -140,7 +140,7 @@ func (h *FlowHandler) ServeRoute(w http.ResponseWriter, r *http.Request, rc *Rou
 }
 
 func (h *FlowHandler) handleRealmLoginRoute(w http.ResponseWriter, r *http.Request, rc *RouteContext) {
-	nextURL := sanitizeFlowNextURL(r.URL.Query().Get("next"))
+	nextURL := sanitizeRealmRedirectTarget(r.URL.Query().Get("next"), rc.Realm, rc.Middleware.Store(), rc.Host)
 	if r.Method == http.MethodGet {
 		h.renderPage(w, r, rc, http.StatusOK, "login", PageData{
 			NextURL:   nextURL,
@@ -176,7 +176,7 @@ func (h *FlowHandler) handleRealmLoginRoute(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if formNext := r.FormValue("next"); formNext != "" {
-		nextURL = sanitizeFlowNextURL(formNext)
+		nextURL = sanitizeRealmRedirectTarget(formNext, rc.Realm, rc.Middleware.Store(), rc.Host)
 	}
 
 	if !verifyFlowCSRF(r, rc.Config) {
@@ -284,7 +284,7 @@ func (h *FlowHandler) handleRealmLoginRoute(w http.ResponseWriter, r *http.Reque
 func (h *FlowHandler) completeFirstFactorSignIn(w http.ResponseWriter, r *http.Request, rc *RouteContext, user *pb.HaloUserRecord, primaryAMR, nextURL string, rememberMe bool) {
 	now := rc.Middleware.Now()
 	signingKey := effectiveSigningKey(rc.Config, rc.Realm)
-	nextURL = sanitizeFlowNextURL(nextURL)
+	nextURL = resolvePostAuthDestination(nextURL, "", rc.Realm, rc.Middleware.Store(), rc.Host, false)
 
 	if userRequiresMFA(rc.Realm.AuthPolicy, user) {
 		stateBytes, _ := json.Marshal(MFAPendingState{
@@ -706,6 +706,40 @@ func buildExternalURL(r *http.Request, cfg *pb.HaloConfig, host, pathAndQuery st
 func sanitizeFlowNextURL(next string) string {
 	if isValidNextURL(next) {
 		return next
+	}
+	return "/"
+}
+
+// sanitizeRealmRedirectTarget accepts safe same-origin relative paths or
+// validated absolute URLs (default_return_url, enabled OIDC origins, realm
+// domains, or current host), falling back to "/".
+func sanitizeRealmRedirectTarget(raw string, realm *pb.HaloRealm, store *Store, host string) string {
+	if isValidNextURL(raw) {
+		return raw
+	}
+	if rt := ValidateAccountReturnTo(raw, realm, store, host); rt != "" {
+		return rt
+	}
+	return "/"
+}
+
+// resolvePostAuthDestination computes the final post-auth redirect target:
+// explicit non-"/" next -> validated invite return_to -> realm default_return_url
+// -> /.edge/account?setup=1 (for invites) -> "/".
+func resolvePostAuthDestination(nextURL, inviteReturnTo string, realm *pb.HaloRealm, store *Store, host string, isInvite bool) string {
+	if sanitized := sanitizeRealmRedirectTarget(nextURL, realm, store, host); sanitized != "/" {
+		return sanitized
+	}
+	if rt := ValidateAccountReturnTo(inviteReturnTo, realm, store, host); rt != "" {
+		return rt
+	}
+	if realm != nil {
+		if rt := ValidateAccountReturnTo(realm.DefaultReturnUrl, realm, store, host); rt != "" {
+			return rt
+		}
+	}
+	if isInvite {
+		return EndpointAccount + "?setup=1"
 	}
 	return "/"
 }

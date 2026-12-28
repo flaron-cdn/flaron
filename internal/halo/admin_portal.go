@@ -1,6 +1,7 @@
 package halo
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -591,6 +592,14 @@ func (a *AccountService) adminCreateInvite(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	displayName := strings.TrimSpace(r.PostFormValue("display_name"))
+	var metaJSON string
+	if rt := extractPortalReturnTo(r, rc); rt != "" {
+		if mb, merr := json.Marshal(struct {
+			ReturnTo string `json:"return_to,omitempty"`
+		}{ReturnTo: rt}); merr == nil {
+			metaJSON = string(mb)
+		}
+	}
 	rec := &pb.HaloTokenRecord{
 		RealmId:       rc.Realm.Id,
 		TokenHash:     hashHex,
@@ -603,6 +612,7 @@ func (a *AccountService) adminCreateInvite(w http.ResponseWriter, r *http.Reques
 		Roles:         roles,
 		Groups:        groups,
 		CreatedBy:     rc.User.Username,
+		MetadataJson:  metaJSON,
 		CreatedAtUnix: now.Unix(),
 		ExpiresAtUnix: expiresAt.Unix(),
 	}
@@ -982,11 +992,7 @@ func (a *AccountService) renderAdminPortal(w http.ResponseWriter, r *http.Reques
 		view = "users"
 	}
 
-	rawReturnTo := r.URL.Query().Get("return_to")
-	if rawReturnTo == "" && r.Method == http.MethodPost {
-		rawReturnTo = r.PostFormValue("return_to")
-	}
-	returnTo := ValidateAccountReturnTo(rawReturnTo, rc.Realm, rc.Middleware.Store(), rc.Host)
+	returnTo := extractPortalReturnTo(r, rc)
 	returnToHost := ""
 	returnToQuery := ""
 	if returnTo != "" {
@@ -1207,6 +1213,10 @@ func (a *AccountService) renderAdminPortal(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	waWriteHTMLPage(w, status, nonce, body)
+}
+
+func extractPortalReturnTo(r *http.Request, rc *RouteContext) string {
+	return resolveAccountReturnTo(r, rc)
 }
 
 func sortedKeys(set map[string]struct{}) []string {

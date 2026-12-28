@@ -237,6 +237,7 @@
 	let formCookieDomain = $state('');
 	let formRpId = $state('');
 	let formRpName = $state('');
+	let formDefaultReturnUrl = $state('');
 	let formMethodPassword = $state(true);
 	let formMethodPasskey = $state(true);
 	let formMethodMagicLink = $state(false);
@@ -499,6 +500,7 @@
 		formCookieDomain = '';
 		formRpId = '';
 		formRpName = '';
+		formDefaultReturnUrl = '';
 		formMethodPassword = true;
 		formMethodPasskey = true;
 		formMethodMagicLink = false;
@@ -559,6 +561,7 @@
 		formCookieDomain = realm.cookie_domain || '';
 		formRpId = realm.rp_id || '';
 		formRpName = realm.rp_name || '';
+		formDefaultReturnUrl = realm.default_return_url || '';
 		formMethodPassword = methods.has('password');
 		formMethodPasskey = methods.has('passkey');
 		formMethodMagicLink = methods.has('magic_link');
@@ -722,6 +725,7 @@
 			jwt_issuer: formJwtIssuer.trim(),
 			jwt_audience: formJwtAudience.trim(),
 			email_provider_id: formEmailProviderId,
+			default_return_url: formDefaultReturnUrl.trim(),
 			sovereignty_group_id: formSovereigntyGroupId,
 			encrypt_users_at_rest: formEncryptUsersAtRest,
 			realm_admin_roles: [...formRealmAdminRoles],
@@ -1137,6 +1141,20 @@
 					/>
 					<p class="field-hint">Registrable domain shared by passkeys (e.g. example.com).</p>
 				</div>
+			</div>
+
+			<div>
+				<label class="label" for="realm-default-return-url">Default Return URL</label>
+				<input
+					id="realm-default-return-url"
+					type="url"
+					class="input rounded-[3px]! font-mono"
+					placeholder="https://app.example.com/admin"
+					bind:value={formDefaultReturnUrl}
+				/>
+				<p class="field-hint">
+					Users land here after accepting an invite or signing in directly, and it powers the “Back to app” link on Account and Admin pages.
+				</p>
 			</div>
 
 			<!-- Login Methods -->

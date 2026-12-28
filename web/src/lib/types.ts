@@ -700,6 +700,7 @@ export interface HaloRealm {
 	auth_policy?: HaloAuthPolicy;
 	theme?: HaloThemeConfig;
 	bound_domains?: string[];
+	default_return_url?: string;
 	created_at_unix?: number;
 	updated_at_unix?: number;
 }

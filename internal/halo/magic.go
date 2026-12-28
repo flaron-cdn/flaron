@@ -21,7 +21,7 @@ func (h *FlowHandler) handleMagic(w http.ResponseWriter, r *http.Request, rc *Ro
 	}
 
 	now := rc.Middleware.Now()
-	nextURL := sanitizeFlowNextURL(r.URL.Query().Get("next"))
+	nextURL := sanitizeRealmRedirectTarget(r.URL.Query().Get("next"), rc.Realm, rc.Middleware.Store(), rc.Host)
 	queryToken := strings.TrimSpace(r.URL.Query().Get("token"))
 
 	if r.Method == http.MethodGet {
@@ -61,7 +61,7 @@ func (h *FlowHandler) handleMagic(w http.ResponseWriter, r *http.Request, rc *Ro
 		return
 	}
 	if formNext := r.FormValue("next"); formNext != "" {
-		nextURL = sanitizeFlowNextURL(formNext)
+		nextURL = sanitizeRealmRedirectTarget(formNext, rc.Realm, rc.Middleware.Store(), rc.Host)
 	}
 
 	if !verifyFlowCSRF(r, rc.Config) {

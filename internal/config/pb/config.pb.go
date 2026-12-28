@@ -3006,6 +3006,7 @@ type HaloRealm struct {
 	RealmOwnerRoles    []string               `protobuf:"bytes,25,rep,name=realm_owner_roles,json=realmOwnerRoles,proto3" json:"realm_owner_roles,omitempty"`
 	RoleDefinitions    []*HaloRoleDef         `protobuf:"bytes,26,rep,name=role_definitions,json=roleDefinitions,proto3" json:"role_definitions,omitempty"`
 	GroupDefinitions   []*HaloGroupDef        `protobuf:"bytes,27,rep,name=group_definitions,json=groupDefinitions,proto3" json:"group_definitions,omitempty"`
+	DefaultReturnUrl   string                 `protobuf:"bytes,28,opt,name=default_return_url,json=defaultReturnUrl,proto3" json:"default_return_url,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -3227,6 +3228,13 @@ func (x *HaloRealm) GetGroupDefinitions() []*HaloGroupDef {
 		return x.GroupDefinitions
 	}
 	return nil
+}
+
+func (x *HaloRealm) GetDefaultReturnUrl() string {
+	if x != nil {
+		return x.DefaultReturnUrl
+	}
+	return ""
 }
 
 type HaloAddress struct {
@@ -13268,7 +13276,7 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x05label\x18\x02 \x01(\tR\x05label\x12 \n" +
 	"\vdescription\x18\x03 \x01(\tR\vdescription\x12\x14\n" +
 	"\x05roles\x18\x04 \x03(\tR\x05roles\x12'\n" +
-	"\x0fincluded_groups\x18\x05 \x03(\tR\x0eincludedGroups\"\x82\t\n" +
+	"\x0fincluded_groups\x18\x05 \x03(\tR\x0eincludedGroups\"\xb0\t\n" +
 	"\tHaloRealm\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12!\n" +
 	"\fdisplay_name\x18\x02 \x01(\tR\vdisplayName\x12\x13\n" +
@@ -13301,7 +13309,8 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x11realm_admin_roles\x18\x18 \x03(\tR\x0frealmAdminRoles\x12*\n" +
 	"\x11realm_owner_roles\x18\x19 \x03(\tR\x0frealmOwnerRoles\x12>\n" +
 	"\x10role_definitions\x18\x1a \x03(\v2\x13.flaron.HaloRoleDefR\x0froleDefinitions\x12A\n" +
-	"\x11group_definitions\x18\x1b \x03(\v2\x14.flaron.HaloGroupDefR\x10groupDefinitions\"\xc1\x01\n" +
+	"\x11group_definitions\x18\x1b \x03(\v2\x14.flaron.HaloGroupDefR\x10groupDefinitions\x12,\n" +
+	"\x12default_return_url\x18\x1c \x01(\tR\x10defaultReturnUrl\"\xc1\x01\n" +
 	"\vHaloAddress\x12\x1c\n" +
 	"\tformatted\x18\x01 \x01(\tR\tformatted\x12%\n" +
 	"\x0estreet_address\x18\x02 \x01(\tR\rstreetAddress\x12\x1a\n" +

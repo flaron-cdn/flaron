@@ -392,6 +392,7 @@ message HaloRealm {
   repeated string realm_owner_roles = 25;
   repeated HaloRoleDef role_definitions = 26;
   repeated HaloGroupDef group_definitions = 27;
+  string default_return_url = 28;
 }
 
 message HaloAddress {

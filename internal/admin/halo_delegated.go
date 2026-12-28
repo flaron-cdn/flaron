@@ -56,6 +56,7 @@ type HaloInviteRequest struct {
 	RealmRole    string   `json:"realm_role,omitempty"`
 	TTLHours     int      `json:"ttl_hours,omitempty"`
 	BaseURL      string   `json:"base_url,omitempty"`
+	ReturnTo     string   `json:"return_to,omitempty"`
 	SendEmail    bool     `json:"send_email,omitempty"`
 }
 
@@ -423,6 +424,29 @@ func (h *Handler) handleCreateHaloRealmInvite(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	var metadataJSON string
+	if rawRT := strings.TrimSpace(req.ReturnTo); rawRT != "" {
+		hs := h.haloStore
+		if hs == nil {
+			hs = halo.NewStore()
+			hs.SyncRealm(realm)
+			for _, d := range h.boundDomainsForRealm(realm.Id) {
+				hs.Sync(d, &pb.HaloConfig{Enabled: true, RealmId: realm.Id})
+			}
+			hs.SyncOIDCClients(h.store.ListHaloOIDCClients(realm.Id))
+		}
+		validRT := halo.ValidateAccountReturnTo(rawRT, realm, hs, "")
+		if validRT == "" {
+			writeError(w, http.StatusBadRequest, "return_to must match an enabled oidc client origin, bound realm domain, or realm default_return_url")
+			return
+		}
+		metaBytes, mErr := json.Marshal(map[string]string{"return_to": validRT})
+		if mErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to encode invite metadata")
+			return
+		}
+		metadataJSON = string(metaBytes)
+	}
 	now := time.Now()
 	exp := now.Add(time.Duration(ttlHours) * time.Hour)
 	if changed, updatedRealm, err := halo.EnsureAdHocDefinitions(realm, roles, groups); err != nil {
@@ -459,6 +483,7 @@ func (h *Handler) handleCreateHaloRealmInvite(w http.ResponseWriter, r *http.Req
 		Groups:        groups,
 		RealmRole:     realmRole,
 		CreatedBy:     info.Username,
+		MetadataJson:  metadataJSON,
 		ExpiresAtUnix: exp.Unix(),
 		CreatedAtUnix: now.Unix(),
 	}

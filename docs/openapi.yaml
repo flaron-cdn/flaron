@@ -2707,6 +2707,9 @@ components:
           type: string
         jwt_audience:
           type: string
+        default_return_url:
+          type: string
+          description: "Optional default HTTPS (or .onion HTTP) redirect URL after invite acceptance or direct login, and fallback Back-to-app link on /.edge/account and /.edge/admin."
         email_provider_id:
           type: string
         auth_policy:
@@ -2906,6 +2909,9 @@ components:
           default: 72
         base_url:
           type: string
+        return_to:
+          type: string
+          description: "Optional validated return URL stored in invite metadata so invitees redirect back after completing registration."
         send_email:
           type: boolean
     HaloInviteResponse:

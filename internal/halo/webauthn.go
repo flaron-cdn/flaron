@@ -194,12 +194,12 @@ func (s *WebAuthnService) HandleMFA(w http.ResponseWriter, r *http.Request, rc *
 	switch r.Method {
 	case http.MethodGet:
 		nextURL := pending.NextURL
-		if qn := r.URL.Query().Get("next"); isValidNextURL(qn) {
-			nextURL = qn
+		if qn := r.URL.Query().Get("next"); qn != "" {
+			if s := sanitizeRealmRedirectTarget(qn, rc.Realm, m.Store(), rc.Host); s != "/" {
+				nextURL = s
+			}
 		}
-		if !isValidNextURL(nextURL) {
-			nextURL = "/"
-		}
+		nextURL = sanitizeRealmRedirectTarget(nextURL, rc.Realm, m.Store(), rc.Host)
 		s.renderMFAPage(w, r, rc, http.StatusOK, nextURL, "")
 
 	case http.MethodPost:
@@ -234,13 +234,11 @@ func (s *WebAuthnService) handleMFAPost(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	nextURL := r.FormValue("next")
-	if !isValidNextURL(nextURL) {
+	nextURL := sanitizeRealmRedirectTarget(r.FormValue("next"), rc.Realm, m.Store(), rc.Host)
+	if nextURL == "/" {
 		nextURL = pending.NextURL
 	}
-	if !isValidNextURL(nextURL) {
-		nextURL = "/"
-	}
+	nextURL = resolvePostAuthDestination(nextURL, "", rc.Realm, m.Store(), rc.Host, false)
 
 	if !waVerifyCSRF(r, rc.Config) {
 		s.mfaError(w, r, rc, http.StatusForbidden, nextURL, "Invalid or expired form token. Please try again.")
@@ -657,12 +655,12 @@ func (s *WebAuthnService) handleLoginFinish(w http.ResponseWriter, r *http.Reque
 	uvPerformed := parsed.Response.AuthenticatorData.Flags.HasUserVerified()
 
 	nextURL := state.NextURL
-	if qn := r.URL.Query().Get("next"); isValidNextURL(qn) {
-		nextURL = qn
+	if qn := r.URL.Query().Get("next"); qn != "" {
+		if s := sanitizeRealmRedirectTarget(qn, rc.Realm, m.Store(), rc.Host); s != "/" {
+			nextURL = s
+		}
 	}
-	if !isValidNextURL(nextURL) {
-		nextURL = "/"
-	}
+	nextURL = resolvePostAuthDestination(nextURL, "", rc.Realm, m.Store(), rc.Host, false)
 
 	var amr []string
 	if state.Kind == "mfa" {

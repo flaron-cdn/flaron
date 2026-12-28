@@ -652,6 +652,7 @@ type HaloRealmDTO struct {
 	JWTHeaderName        string                       `json:"jwt_header_name,omitempty"`
 	JWTIssuer            string                       `json:"jwt_issuer,omitempty"`
 	JWTAudience          string                       `json:"jwt_audience,omitempty"`
+	DefaultReturnURL     string                       `json:"default_return_url,omitempty"`
 	SigningKeys          []HaloSigningKeyDTO          `json:"signing_keys,omitempty"`
 	EmailProviderID      string                       `json:"email_provider_id,omitempty"`
 	AuthPolicy           *HaloAuthPolicyDTO           `json:"auth_policy,omitempty"`
@@ -683,6 +684,7 @@ type HaloRealmRequest struct {
 	JWTHeaderName      string                    `json:"jwt_header_name,omitempty"`
 	JWTIssuer          string                    `json:"jwt_issuer,omitempty"`
 	JWTAudience        string                    `json:"jwt_audience,omitempty"`
+	DefaultReturnURL   *string                   `json:"default_return_url,omitempty"`
 	EmailProviderID    string                    `json:"email_provider_id,omitempty"`
 	AuthPolicy         *HaloAuthPolicyDTO        `json:"auth_policy,omitempty"`
 	Theme              *HaloThemeUpdateDTO       `json:"theme,omitempty"`
@@ -915,6 +917,7 @@ func (h *Handler) haloRealmToDTO(r *pb.HaloRealm) HaloRealmDTO {
 		JWTHeaderName:        r.JwtHeaderName,
 		JWTIssuer:            r.JwtIssuer,
 		JWTAudience:          r.JwtAudience,
+		DefaultReturnURL:     r.DefaultReturnUrl,
 		EmailProviderID:      r.EmailProviderId,
 		BoundDomains:         h.boundDomainsForRealm(r.Id),
 		SovereigntyGroupID:   r.SovereigntyGroupId,
@@ -1674,6 +1677,16 @@ func (h *Handler) handleCreateHaloRealm(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	var defaultReturnURL string
+	if req.DefaultReturnURL != nil {
+		var rErr error
+		defaultReturnURL, rErr = halo.ValidateDefaultReturnURL(*req.DefaultReturnURL)
+		if rErr != nil {
+			writeError(w, http.StatusBadRequest, rErr.Error())
+			return
+		}
+	}
+
 	now := time.Now().Unix()
 	realm := &pb.HaloRealm{
 		Id:                 id,
@@ -1689,6 +1702,7 @@ func (h *Handler) handleCreateHaloRealm(w http.ResponseWriter, r *http.Request) 
 		JwtHeaderName:      jwtHeaderName,
 		JwtIssuer:          strings.TrimSpace(req.JWTIssuer),
 		JwtAudience:        strings.TrimSpace(req.JWTAudience),
+		DefaultReturnUrl:   defaultReturnURL,
 		SigningKeys:        []*pb.HaloSigningKey{signingKey},
 		EmailProviderId:    provID,
 		AuthPolicy:         authPolicy,
@@ -1798,6 +1812,14 @@ func (h *Handler) handleUpdateHaloRealm(w http.ResponseWriter, r *http.Request) 
 	updated.JwtHeaderName = jwtHeaderName
 	updated.JwtIssuer = strings.TrimSpace(req.JWTIssuer)
 	updated.JwtAudience = strings.TrimSpace(req.JWTAudience)
+	if req.DefaultReturnURL != nil {
+		defaultReturnURL, rErr := halo.ValidateDefaultReturnURL(*req.DefaultReturnURL)
+		if rErr != nil {
+			writeError(w, http.StatusBadRequest, rErr.Error())
+			return
+		}
+		updated.DefaultReturnUrl = defaultReturnURL
+	}
 	updated.EmailProviderId = provID
 	if req.AuthPolicy != nil {
 		updated.AuthPolicy = authPolicy

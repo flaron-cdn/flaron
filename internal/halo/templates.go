@@ -1191,7 +1191,9 @@ var defaultPageTemplates = map[string]string{
         return r.json().catch(function(){ return {}; }).then(function(body){
           if (!r.ok) throw new Error((body && body.error) || "Passkey authentication failed.");
           var dest = (body && body.redirect) || next;
-          if (typeof dest !== "string" || dest.charAt(0) !== "/" || dest.charAt(1) === "/" || dest.indexOf("\\") !== -1) {
+          var isRel = typeof dest === "string" && dest.charAt(0) === "/" && dest.charAt(1) !== "/" && dest.indexOf("\\") === -1;
+          var isHTTP = typeof dest === "string" && /^https?:\/\//i.test(dest) && dest.indexOf("\\") === -1;
+          if (!isRel && !isHTTP) {
             dest = "/";
           }
           window.location.assign(dest);
@@ -1214,6 +1216,7 @@ var defaultPageTemplates = map[string]string{
 <form method="post" action="{{.ActionURL}}">
   <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
   {{if .NextURL}}<input type="hidden" name="next" value="{{.NextURL}}">{{end}}
+  {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
   <div class="field">
     <label for="username">Username</label>
     <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username"{{if .LockUsername}} readonly{{end}} required autofocus>
@@ -1345,7 +1348,7 @@ var defaultPageTemplates = map[string]string{
 <p class="sub">Signed in as <strong>{{.UserProfile.Username}}</strong>{{if .UserProfile.Email}} ({{.UserProfile.Email}}){{end}}{{if eq .UserProfile.EffectiveRealmRole "owner"}} <span class="pill pill-owner">Owner</span>{{else if eq .UserProfile.EffectiveRealmRole "admin"}} <span class="pill pill-admin">Admin</span>{{end}}</p>
 {{end}}
 {{if .SetupMode}}
-<div class="alert alert-info" role="status">Welcome! Your account is ready. Finish securing it by adding a Passkey or Authenticator App below.{{if .AllowedMethods.Passkey}} Once a passkey is added, you can optionally disable password sign-in.{{end}}</div>
+<div class="alert alert-info" role="status">Welcome! Your account is ready. Finish securing it by adding a Passkey or Authenticator App below.{{if .AllowedMethods.Passkey}} Once a passkey is added, you can optionally disable password sign-in.{{end}}{{if .ReturnTo}} <a href="{{.ReturnTo}}">Continue to {{if .ReturnToHost}}{{.ReturnToHost}}{{else}}application{{end}} &rarr;</a>{{end}}</div>
 {{end}}
 {{if and .UserProfile (or .UserProfile.Roles .UserProfile.Groups .UserProfile.InheritedRoles .UserProfile.InheritedGroups)}}
 <section class="panel" aria-label="Roles and groups">
@@ -1385,33 +1388,6 @@ var defaultPageTemplates = map[string]string{
 </section>
 {{end}}
 
-{{if .ProfileFields}}
-<section class="section">
-  <h2>Profile</h2>
-  <form method="post" action="{{.ActionURL}}">
-    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-    <input type="hidden" name="action" value="update_profile">
-    {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
-    {{range .ProfileFields}}
-    {{$val := .Value}}
-    <div class="field">
-      <label for="acct_{{.Key}}">{{.Label}}</label>
-      {{if eq .FieldType "select"}}
-      <select id="acct_{{.Key}}" name="field_{{.Key}}"{{if not .Editable}} disabled{{end}}{{if .Required}} required{{end}}>
-        {{range .Options}}<option value="{{.}}"{{if eq $val .}} selected{{end}}>{{.}}</option>{{end}}
-      </select>
-      {{else if eq .FieldType "boolean"}}
-      <input id="acct_{{.Key}}" name="field_{{.Key}}" type="checkbox" value="true"{{if eq $val "true"}} checked{{end}}{{if not .Editable}} disabled{{end}}{{if .Required}} required{{end}}>
-      {{else}}
-      <input id="acct_{{.Key}}" name="field_{{.Key}}" type="{{if .FieldType}}{{.FieldType}}{{else}}text{{end}}" value="{{.Value}}"{{if not .Editable}} disabled{{end}}{{if .Required}} required{{end}}>
-      {{end}}
-    </div>
-    {{end}}
-    <button class="btn" type="submit">Save profile</button>
-  </form>
-</section>
-{{end}}
-
 {{if .ReAuthFresh}}
 <div class="verified-banner" role="status">Identity verified — security actions are unlocked.</div>
 {{else if or (and .Passkeys .AllowedMethods.Passkey) .DeviceApprovalEnabled (and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled))}}
@@ -1442,52 +1418,6 @@ var defaultPageTemplates = map[string]string{
     </div>
     <button class="btn-inline btn-primary-sm" type="submit">Unlock for 10 minutes</button>
   </form>
-  {{end}}
-</section>
-{{end}}
-
-{{if .AllowedMethods.Password}}
-<section class="section">
-  <h2>Password</h2>
-  <form method="post" action="{{.ActionURL}}">
-    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-    <input type="hidden" name="action" value="change_password">
-    {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
-    {{if and (not .ReAuthFresh) .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
-    <div class="field">
-      <label for="current_password">Current password</label>
-      <input id="current_password" name="current_password" type="password" autocomplete="current-password" required>
-    </div>
-    {{end}}
-    <div class="field">
-      <label for="new_password">New password</label>
-      <input id="new_password" name="new_password" type="password" autocomplete="new-password"{{if .PasswordPolicySummary}} aria-describedby="pw-policy-hint"{{end}} required>
-      {{if .PasswordPolicySummary}}<p id="pw-policy-hint" class="pw-hint">{{.PasswordPolicySummary}}</p>{{end}}
-      <div class="pw-meter" data-pw-meter data-input="new_password" data-policy="{{.PasswordPolicyJSON}}" hidden></div>
-    </div>
-    <div class="field">
-      <label for="password_confirm">Confirm new password</label>
-      <input id="password_confirm" name="password_confirm" type="password" autocomplete="new-password" required>
-    </div>
-    <button class="btn" type="submit">Update password</button>
-  </form>
-  {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled) .Passkeys}}
-  <details class="adm-details acct-details acct-details-danger">
-    <summary>Disable password sign-in</summary>
-    <form class="acct-inline-form" method="post" action="{{.ActionURL}}">
-      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-      <input type="hidden" name="action" value="disable_password">
-      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
-      <p class="sub" style="margin-bottom:0.75rem;">You will sign in using your passkey{{if .AllowedMethods.MagicLink}} or email sign-in link{{end}} instead.</p>
-      {{if not .ReAuthFresh}}
-      <div class="field">
-        <label for="disable_pw_current_password">Current password</label>
-        <input id="disable_pw_current_password" name="current_password" type="password" autocomplete="current-password" required>
-      </div>
-      {{end}}
-      <button class="btn-inline btn-danger-sm" type="submit">Disable password</button>
-    </form>
-  </details>
   {{end}}
 </section>
 {{end}}
@@ -1612,6 +1542,91 @@ var defaultPageTemplates = map[string]string{
     <button class="btn" type="submit">Set up authenticator app</button>
   </form>
   {{end}}
+</section>
+{{end}}
+
+{{if .AllowedMethods.Password}}
+<section class="section">
+  <h2>Password</h2>
+  <div class="acct-status-row">
+    {{if and .UserProfile (or .UserProfile.PasswordDisabled (not .UserProfile.HasPassword))}}
+    <span class="pill pill-muted">Disabled</span>
+    <span class="muted">You sign in with passkeys or other methods.</span>
+    {{else}}
+    <span class="pill pill-admin">Enabled</span>
+    <span class="muted">Password sign-in is active on your account.</span>
+    {{end}}
+  </div>
+  <details class="adm-details acct-details">
+    <summary>Change password</summary>
+    <form class="acct-inline-form" method="post" action="{{.ActionURL}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="change_password">
+      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      {{if and (not .ReAuthFresh) .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
+      <div class="field">
+        <label for="current_password">Current password</label>
+        <input id="current_password" name="current_password" type="password" autocomplete="current-password" required>
+      </div>
+      {{end}}
+      <div class="field">
+        <label for="new_password">New password</label>
+        <input id="new_password" name="new_password" type="password" autocomplete="new-password"{{if .PasswordPolicySummary}} aria-describedby="pw-policy-hint"{{end}} required>
+        {{if .PasswordPolicySummary}}<p id="pw-policy-hint" class="pw-hint">{{.PasswordPolicySummary}}</p>{{end}}
+        <div class="pw-meter" data-pw-meter data-input="new_password" data-policy="{{.PasswordPolicyJSON}}" hidden></div>
+      </div>
+      <div class="field">
+        <label for="password_confirm">Confirm new password</label>
+        <input id="password_confirm" name="password_confirm" type="password" autocomplete="new-password" required>
+      </div>
+      <button class="btn-inline btn-primary-sm" type="submit">Update password</button>
+    </form>
+  </details>
+  {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled) .Passkeys}}
+  <details class="adm-details acct-details acct-details-danger">
+    <summary>Disable password sign-in</summary>
+    <form class="acct-inline-form" method="post" action="{{.ActionURL}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="disable_password">
+      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      <p class="sub" style="margin-bottom:0.75rem;">You will sign in using your passkey{{if .AllowedMethods.MagicLink}} or email sign-in link{{end}} instead.</p>
+      {{if not .ReAuthFresh}}
+      <div class="field">
+        <label for="disable_pw_current_password">Current password</label>
+        <input id="disable_pw_current_password" name="current_password" type="password" autocomplete="current-password" required>
+      </div>
+      {{end}}
+      <button class="btn-inline btn-danger-sm" type="submit">Disable password</button>
+    </form>
+  </details>
+  {{end}}
+</section>
+{{end}}
+
+{{if .ProfileFields}}
+<section class="section">
+  <h2>Profile</h2>
+  <form method="post" action="{{.ActionURL}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="update_profile">
+    {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+    {{range .ProfileFields}}
+    {{$val := .Value}}
+    <div class="field">
+      <label for="acct_{{.Key}}">{{.Label}}</label>
+      {{if eq .FieldType "select"}}
+      <select id="acct_{{.Key}}" name="field_{{.Key}}"{{if not .Editable}} disabled{{end}}{{if .Required}} required{{end}}>
+        {{range .Options}}<option value="{{.}}"{{if eq $val .}} selected{{end}}>{{.}}</option>{{end}}
+      </select>
+      {{else if eq .FieldType "boolean"}}
+      <input id="acct_{{.Key}}" name="field_{{.Key}}" type="checkbox" value="true"{{if eq $val "true"}} checked{{end}}{{if not .Editable}} disabled{{end}}{{if .Required}} required{{end}}>
+      {{else}}
+      <input id="acct_{{.Key}}" name="field_{{.Key}}" type="{{if .FieldType}}{{.FieldType}}{{else}}text{{end}}" value="{{.Value}}"{{if not .Editable}} disabled{{end}}{{if .Required}} required{{end}}>
+      {{end}}
+    </div>
+    {{end}}
+    <button class="btn" type="submit">Save profile</button>
+  </form>
 </section>
 {{end}}
 

@@ -453,3 +453,66 @@ func jsonNumber(i int) string {
 	b, _ := json.Marshal(i)
 	return string(b)
 }
+
+func TestHalo_DefaultReturnURL_And_InviteReturnTo(t *testing.T) {
+	store := config.NewStore()
+	proposer := &mockRaftProposer{isLeader: true}
+	h := admin.NewHandler(store, proposer)
+	routes := h.Routes()
+
+	// Invalid default_return_url rejected on create.
+	for _, bad := range []string{"javascript:alert(1)", "http://evil.example.com/app", "https://user:pass@app.example.com/app", "https://app.example.com\\evil"} {
+		b, _ := json.Marshal(map[string]any{"id": "bad-ret", "default_return_url": bad})
+		if w := doRequest(t, routes, "POST", "/api/v1/halo/realms", string(b), adminAuth()); w.Code != http.StatusBadRequest {
+			t.Errorf("default_return_url %q: want 400, got %d (%s)", bad, w.Code, w.Body.String())
+		}
+	}
+
+	// Valid default_return_url round-trips on create, get, and update.
+	wCreate := doRequest(t, routes, "POST", "/api/v1/halo/realms", `{
+		"id": "ret-realm",
+		"display_name": "Return Realm",
+		"default_return_url": "https://app.example.com/admin"
+	}`, adminAuth())
+	if wCreate.Code != http.StatusCreated {
+		t.Fatalf("POST realm default_return_url: want 201, got %d (%s)", wCreate.Code, wCreate.Body.String())
+	}
+	var createdDTO admin.HaloRealmDTO
+	_ = json.Unmarshal(wCreate.Body.Bytes(), &createdDTO)
+	if createdDTO.DefaultReturnURL != "https://app.example.com/admin" {
+		t.Fatalf("expected default_return_url round-trip, got %q", createdDTO.DefaultReturnURL)
+	}
+	var pbRealm pb.HaloRealm
+	_ = proto.Unmarshal(proposer.appliedEntries()[0].Payload, &pbRealm)
+	store.SetHaloRealm(&pbRealm)
+
+	// Invalid return_to rejected on invite create (does not match default_return_url / OIDC / bound domain).
+	if w := doRequest(t, routes, "POST", "/api/v1/halo/realms/ret-realm/invites", `{"username":"alice","return_to":"https://evil.example.net/cb"}`, haloWriteKeyAuth("ret-realm")); w.Code != http.StatusBadRequest {
+		t.Fatalf("untrusted invite return_to: want 400, got %d (%s)", w.Code, w.Body.String())
+	}
+
+	// Valid return_to matching realm default_return_url origin is stored in MetadataJson.
+	before := len(proposer.appliedEntries())
+	wInv := doRequest(t, routes, "POST", "/api/v1/halo/realms/ret-realm/invites", `{"username":"alice","return_to":"https://app.example.com/settings"}`, haloWriteKeyAuth("ret-realm"))
+	if wInv.Code != http.StatusCreated {
+		t.Fatalf("valid invite return_to: want 201, got %d (%s)", wInv.Code, wInv.Body.String())
+	}
+	var tok pb.HaloTokenRecord
+	_ = proto.Unmarshal(proposer.appliedEntries()[before].Payload, &tok)
+	if !strings.Contains(tok.MetadataJson, `"return_to":"https://app.example.com/settings"`) {
+		t.Fatalf("expected MetadataJson with return_to, got %q", tok.MetadataJson)
+	}
+
+	// PUT invalid default_return_url rejected; PUT valid update succeeds; PUT "" clears it.
+	if w := doRequest(t, routes, "PUT", "/api/v1/halo/realms/ret-realm", `{"default_return_url":"ftp://app.example.com"}`, adminAuth()); w.Code != http.StatusBadRequest {
+		t.Fatalf("PUT invalid default_return_url: want 400, got %d", w.Code)
+	}
+	wUpd := doRequest(t, routes, "PUT", "/api/v1/halo/realms/ret-realm", `{"default_return_url":"https://app.example.com/home"}`, adminAuth())
+	if wUpd.Code != http.StatusOK || !strings.Contains(wUpd.Body.String(), `"default_return_url":"https://app.example.com/home"`) {
+		t.Fatalf("PUT valid default_return_url: status=%d body=%s", wUpd.Code, wUpd.Body.String())
+	}
+	wClr := doRequest(t, routes, "PUT", "/api/v1/halo/realms/ret-realm", `{"default_return_url":""}`, adminAuth())
+	if wClr.Code != http.StatusOK || strings.Contains(wClr.Body.String(), `"default_return_url"`) {
+		t.Fatalf("PUT clear default_return_url: status=%d body=%s", wClr.Code, wClr.Body.String())
+	}
+}

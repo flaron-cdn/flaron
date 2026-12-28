@@ -2,6 +2,7 @@ package halo
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/mail"
@@ -64,7 +65,19 @@ func (h *FlowHandler) handleRegister(w http.ResponseWriter, r *http.Request, rc 
 		}
 	}
 
-	nextURL := sanitizeFlowNextURL(r.URL.Query().Get("next"))
+	nextURL := sanitizeRealmRedirectTarget(r.URL.Query().Get("next"), rc.Realm, rc.Middleware.Store(), rc.Host)
+	inviteReturnTo := ""
+	if inviteRec != nil && strings.TrimSpace(inviteRec.MetadataJson) != "" {
+		var im struct {
+			ReturnTo string `json:"return_to,omitempty"`
+		}
+		if err := json.Unmarshal([]byte(inviteRec.MetadataJson), &im); err == nil {
+			inviteReturnTo = ValidateAccountReturnTo(im.ReturnTo, rc.Realm, rc.Middleware.Store(), rc.Host)
+		}
+	}
+	if inviteReturnTo == "" {
+		inviteReturnTo = ValidateAccountReturnTo(r.URL.Query().Get("return_to"), rc.Realm, rc.Middleware.Store(), rc.Host)
+	}
 	fields := BuildProfileFieldDescriptors(policy, nil, false)
 	prefillEmail := ""
 	prefillUsername := ""
@@ -91,6 +104,7 @@ func (h *FlowHandler) handleRegister(w http.ResponseWriter, r *http.Request, rc 
 	if r.Method == http.MethodGet {
 		h.renderPage(w, r, rc, http.StatusOK, "register", PageData{
 			NextURL:       nextURL,
+			ReturnTo:      inviteReturnTo,
 			Username:      prefillUsername,
 			LockUsername:  lockUsername,
 			Email:         prefillEmail,
@@ -129,12 +143,18 @@ func (h *FlowHandler) handleRegister(w http.ResponseWriter, r *http.Request, rc 
 		return
 	}
 	if formNext := r.FormValue("next"); formNext != "" {
-		nextURL = sanitizeFlowNextURL(formNext)
+		nextURL = sanitizeRealmRedirectTarget(formNext, rc.Realm, rc.Middleware.Store(), rc.Host)
+	}
+	if inviteReturnTo == "" {
+		if formRT := r.FormValue("return_to"); formRT != "" {
+			inviteReturnTo = ValidateAccountReturnTo(formRT, rc.Realm, rc.Middleware.Store(), rc.Host)
+		}
 	}
 
 	renderErr := func(status int, username, emailVal, msg string) {
 		h.renderPage(w, r, rc, status, "register", PageData{
 			NextURL:       nextURL,
+			ReturnTo:      inviteReturnTo,
 			Username:      username,
 			LockUsername:  lockUsername,
 			Email:         emailVal,
@@ -328,9 +348,7 @@ func (h *FlowHandler) handleRegister(w http.ResponseWriter, r *http.Request, rc 
 		return
 	}
 
-	if inviteRec != nil && nextURL == "/" {
-		nextURL = EndpointAccount + "?setup=1"
-	}
+	nextURL = resolvePostAuthDestination(nextURL, inviteReturnTo, rc.Realm, store, rc.Host, inviteRec != nil)
 	h.completeFirstFactorSignIn(w, r, rc, user, "pwd", nextURL, parseRememberMe(r.FormValue("remember_me")))
 }
 

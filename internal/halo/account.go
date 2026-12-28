@@ -805,11 +805,7 @@ func (a *AccountService) renderAccountPage(w http.ResponseWriter, r *http.Reques
 	nonce := GenerateCSPNonce()
 	SetCSRFCookie(w, r, rc.Config, csrf, 600)
 
-	rawReturnTo := r.URL.Query().Get("return_to")
-	if rawReturnTo == "" && r.Method == http.MethodPost {
-		rawReturnTo = r.FormValue("return_to")
-	}
-	returnTo := ValidateAccountReturnTo(rawReturnTo, rc.Realm, rc.Middleware.Store(), rc.Host)
+	returnTo := resolveAccountReturnTo(r, rc)
 	returnToHost := ""
 	if returnTo != "" {
 		if u, err := url.Parse(returnTo); err == nil {
@@ -1137,9 +1133,66 @@ func acctBuildPasskeyViews(u *pb.HaloUserRecord) []PagePasskeyView {
 	return out
 }
 
+// ValidateDefaultReturnURL validates a realm's default_return_url config value.
+// Empty string is permitted; otherwise it must be a strict https:// URL (or
+// http:// on a Tor .onion host) with no userinfo, control chars, or backslashes.
+func ValidateDefaultReturnURL(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if len(s) > 2048 {
+		return "", fmt.Errorf("default_return_url must be at most 2048 characters")
+	}
+	if strings.Contains(s, "\\") {
+		return "", fmt.Errorf("default_return_url must not contain backslashes")
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return "", fmt.Errorf("default_return_url must not contain control characters")
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("default_return_url must be a valid absolute url")
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("default_return_url must not contain userinfo")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	hostname := strings.ToLower(u.Hostname())
+	if scheme == "https" {
+		return s, nil
+	}
+	if scheme == "http" && strings.HasSuffix(hostname, ".onion") {
+		return s, nil
+	}
+	return "", fmt.Errorf("default_return_url must use https (or http on a .onion host)")
+}
+
+// resolveAccountReturnTo returns the validated return_to from query/form,
+// falling back to the realm's validated default_return_url when configured.
+func resolveAccountReturnTo(r *http.Request, rc *RouteContext) string {
+	if rc == nil || rc.Realm == nil || rc.Middleware == nil {
+		return ""
+	}
+	store := rc.Middleware.Store()
+	if r != nil {
+		raw := r.URL.Query().Get("return_to")
+		if raw == "" && r.Method == http.MethodPost {
+			raw = r.PostFormValue("return_to")
+		}
+		if rt := ValidateAccountReturnTo(raw, rc.Realm, store, rc.Host); rt != "" {
+			return rt
+		}
+	}
+	return ValidateAccountReturnTo(rc.Realm.DefaultReturnUrl, rc.Realm, store, rc.Host)
+}
+
 // ValidateAccountReturnTo validates an optional return_to URL for /.edge/account
-// and /.edge/admin strictly against enabled OIDC client origins in realm, domains
-// bound to realm in store, or currentHost. Returns "" when invalid or disallowed.
+// and /.edge/admin strictly against realm.DefaultReturnUrl, enabled OIDC client
+// origins in realm, domains bound to realm in store, or currentHost. Returns ""
+// when invalid or disallowed.
 func ValidateAccountReturnTo(raw string, realm *pb.HaloRealm, store *Store, currentHost string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" || len(s) > 2048 || realm == nil || strings.Contains(s, "\\") {
@@ -1163,6 +1216,17 @@ func ValidateAccountReturnTo(raw string, realm *pb.HaloRealm, store *Store, curr
 
 	hostname := strings.ToLower(u.Hostname())
 	isOnion := strings.HasSuffix(hostname, ".onion")
+
+	// Allow URLs matching realm.DefaultReturnUrl scheme+host when valid.
+	if defURL, derr := ValidateDefaultReturnURL(realm.DefaultReturnUrl); derr == nil && defURL != "" {
+		if du, perr := url.Parse(defURL); perr == nil && du.Host != "" {
+			ds := strings.ToLower(du.Scheme)
+			dh := strings.ToLower(du.Host)
+			if ds == scheme && (dh == host || (du.Port() == "" && hostMatchesAllowlist(scheme, host, du.Hostname()))) {
+				return s
+			}
+		}
+	}
 
 	// Check enabled OIDC client origins first (loopback HTTP is permitted only here).
 	oidcAllowed := false

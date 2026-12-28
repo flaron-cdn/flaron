@@ -165,11 +165,14 @@ func deviceNextDefault(mode string) string {
 	return "/"
 }
 
-func sanitizeDeviceNextURL(mode, next string) string {
-	if isValidNextURL(next) {
-		return next
+func sanitizeDeviceNextURL(mode, next string, realm *pb.HaloRealm, store *Store, host string) string {
+	if mode == "reauth" {
+		if isValidNextURL(next) {
+			return next
+		}
+		return EndpointAccount
 	}
-	return deviceNextDefault(mode)
+	return sanitizeRealmRedirectTarget(next, realm, store, host)
 }
 
 func deviceScheme(r *http.Request, cfg *pb.HaloConfig) string {
@@ -300,7 +303,7 @@ func (h *FlowHandler) handleDeviceRequesterGET(w http.ResponseWriter, r *http.Re
 	if mode != "reauth" {
 		mode = "login"
 	}
-	nextURL := sanitizeDeviceNextURL(mode, r.URL.Query().Get("next"))
+	nextURL := sanitizeDeviceNextURL(mode, r.URL.Query().Get("next"), rc.Realm, rc.Middleware.Store(), rc.Host)
 	if mode == "reauth" && (rc.User == nil || rc.User.Disabled) {
 		http.Redirect(w, r, resolveLoginActionPath(rc.Config)+"?next="+url.QueryEscape(EndpointDevice+"?mode=reauth"), http.StatusSeeOther)
 		return
@@ -328,7 +331,7 @@ func (h *FlowHandler) handleDeviceRequesterGET(w http.ResponseWriter, r *http.Re
 					}
 					h.renderDevicePage(w, r, rc, http.StatusOK, "device", PageData{
 						ActionURL: EndpointDevice,
-						NextURL:   sanitizeDeviceNextURL(mode, st.NextURL),
+						NextURL:   sanitizeDeviceNextURL(mode, st.NextURL, rc.Realm, rc.Middleware.Store(), rc.Host),
 						Notice:    notice,
 						Device: &PageDeviceView{
 							Active:      true,
@@ -426,7 +429,7 @@ func (h *FlowHandler) handleDeviceStart(w http.ResponseWriter, r *http.Request, 
 	if mode != "reauth" {
 		mode = "login"
 	}
-	nextURL := sanitizeDeviceNextURL(mode, r.FormValue("next"))
+	nextURL := sanitizeDeviceNextURL(mode, r.FormValue("next"), rc.Realm, rc.Middleware.Store(), rc.Host)
 	targetUserID := ""
 	if mode == "reauth" {
 		if rc.User == nil || rc.User.Disabled {
@@ -800,7 +803,10 @@ func (h *FlowHandler) handleDeviceClaim(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	nextURL := sanitizeDeviceNextURL(st.Mode, st.NextURL)
+	nextURL := sanitizeDeviceNextURL(st.Mode, st.NextURL, rc.Realm, store, rc.Host)
+	if st.Mode == "login" {
+		nextURL = resolvePostAuthDestination(st.NextURL, "", rc.Realm, store, rc.Host, false)
+	}
 	if st.Mode == "reauth" {
 		if rc.User == nil || rc.User.Disabled || rc.User.Id != user.Id {
 			ClearDevicePendingCookie(w, r, rc.Config, rc.Realm)

@@ -135,6 +135,7 @@ export interface HaloRealmDTO {
 	jwt_audience?: string;
 	signing_keys?: HaloSigningKeyDTO[];
 	email_provider_id?: string;
+	default_return_url?: string;
 	auth_policy?: HaloAuthPolicyDTO;
 	theme?: HaloThemeConfigDTO;
 	bound_domains?: string[];
@@ -165,6 +166,7 @@ export interface HaloRealmRequest {
 	jwt_issuer?: string;
 	jwt_audience?: string;
 	email_provider_id?: string;
+	default_return_url?: string;
 	auth_policy: HaloAuthPolicyDTO;
 	theme?: HaloThemeConfigDTO;
 	sovereignty_group_id?: string;
