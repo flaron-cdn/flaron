@@ -114,6 +114,7 @@ type PageUserProfile struct {
 	Locale             string
 	Timezone           string
 	TOTPEnabled        bool
+	HasPassword        bool
 	PasswordDisabled   bool
 	Roles              []string
 	Groups             []string
@@ -934,6 +935,20 @@ details.adm-details summary { cursor: pointer; font-weight: 600; font-size: 0.9r
 .pw-chip-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); }
 .pw-or { font-size: 0.7rem; font-weight: 600; color: var(--muted); padding: 0 0.15rem; }
 .pw-tip { margin: 0.3rem 0 0; font-size: 0.78rem; color: var(--muted); }
+.acct-item { border: 1px solid var(--border); border-radius: 5px; padding: 0.75rem 0.9rem; margin-bottom: 0.65rem; background: var(--bg); }
+.acct-item-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; }
+.acct-details { margin-top: 0.65rem; }
+.acct-details summary { font-weight: 500; font-size: 0.85rem; color: var(--accent); margin-bottom: 0; }
+.acct-details[open] summary { margin-bottom: 0.55rem; }
+.acct-details-danger summary { color: var(--danger-text); }
+.acct-inline-form { border: 1px solid var(--border); border-radius: 5px; padding: 0.85rem; background: var(--card); margin-top: 0.35rem; }
+.acct-inline-form input[type="text"], .acct-inline-form input[type="password"] { border-radius: 3px; }
+.acct-panel { border: 1px solid var(--border); border-radius: 5px; padding: 0.9rem; margin-top: 0.85rem; background: var(--bg); }
+.acct-panel h3 { margin: 0 0 0.55rem; font-size: 0.95rem; font-weight: 600; }
+.acct-panel input[type="text"], .acct-panel input[type="password"] { border-radius: 3px; }
+.acct-panel .btn { border-radius: 3px; }
+.acct-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.65rem; }
+.acct-status-row { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
 `
 
 const pageShellStart = `<!DOCTYPE html>
@@ -1344,7 +1359,7 @@ var defaultPageTemplates = map[string]string{
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <input type="hidden" name="action" value="change_password">
     {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
-    {{if and .UserProfile (not .UserProfile.PasswordDisabled)}}
+    {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
     <div class="field">
       <label for="current_password">Current password</label>
       <input id="current_password" name="current_password" type="password" autocomplete="current-password" required>
@@ -1362,28 +1377,147 @@ var defaultPageTemplates = map[string]string{
     </div>
     <button class="btn" type="submit">Update password</button>
   </form>
+  {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled) .Passkeys}}
+  <details class="adm-details acct-details acct-details-danger">
+    <summary>Disable password sign-in</summary>
+    <form class="acct-inline-form" method="post" action="{{.ActionURL}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="disable_password">
+      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      <p class="sub" style="margin-bottom:0.75rem;">You will sign in using your passkey{{if .AllowedMethods.MagicLink}} or email sign-in link{{end}} instead.</p>
+      <div class="field">
+        <label for="disable_pw_current_password">Current password</label>
+        <input id="disable_pw_current_password" name="current_password" type="password" autocomplete="current-password" required>
+      </div>
+      <button class="btn-inline btn-danger-sm" type="submit">Disable password</button>
+    </form>
+  </details>
+  {{end}}
 </section>
 {{end}}
 
+{{if or .AllowedMethods.Passkey .Passkeys}}
 <section class="section">
   <h2>Passkeys</h2>
   {{if .Passkeys}}
-    {{range .Passkeys}}
-    <div class="row">
-      <span>{{.Name}}</span>
-      <form method="post" action="{{$.ActionURL}}">
-        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-        <input type="hidden" name="action" value="delete_passkey">
-        <input type="hidden" name="passkey_id" value="{{.ID}}">
-        {{if $.ReturnTo}}<input type="hidden" name="return_to" value="{{$.ReturnTo}}">{{end}}
-        <button class="btn btn-secondary" type="submit">Remove</button>
-      </form>
+    {{range $i, $pk := .Passkeys}}
+    <div class="acct-item">
+      <div class="acct-item-head">
+        <strong>{{$pk.Name}}</strong>
+        {{if $pk.CreatedAt}}<span class="muted">Added {{$pk.CreatedAt}}</span>{{end}}
+      </div>
+      <details class="adm-details acct-details">
+        <summary>Rename</summary>
+        <form class="acct-inline-form" method="post" action="{{$.ActionURL}}">
+          <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+          <input type="hidden" name="action" value="rename_passkey">
+          <input type="hidden" name="passkey_id" value="{{$pk.ID}}">
+          {{if $.ReturnTo}}<input type="hidden" name="return_to" value="{{$.ReturnTo}}">{{end}}
+          <div class="field">
+            <label for="pk_rename_{{$i}}">New name</label>
+            <input id="pk_rename_{{$i}}" name="name" type="text" value="{{$pk.Name}}" maxlength="64" required>
+          </div>
+          <button class="btn-inline btn-primary-sm" type="submit">Save name</button>
+        </form>
+      </details>
+      <details class="adm-details acct-details acct-details-danger">
+        <summary>Remove</summary>
+        <form class="acct-inline-form" method="post" action="{{$.ActionURL}}">
+          <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+          <input type="hidden" name="action" value="delete_passkey">
+          <input type="hidden" name="passkey_id" value="{{$pk.ID}}">
+          {{if $.ReturnTo}}<input type="hidden" name="return_to" value="{{$.ReturnTo}}">{{end}}
+          {{if and $.UserProfile $.UserProfile.HasPassword (not $.UserProfile.PasswordDisabled)}}
+          <div class="field">
+            <label for="pk_del_pw_{{$i}}">Current password</label>
+            <input id="pk_del_pw_{{$i}}" name="current_password" type="password" autocomplete="current-password" required>
+          </div>
+          {{end}}
+          <button class="btn-inline btn-danger-sm" type="submit">Remove passkey</button>
+        </form>
+      </details>
     </div>
     {{end}}
   {{else}}
     <p class="sub">No passkeys registered yet.</p>
   {{end}}
+  {{if .AllowedMethods.Passkey}}
+  <div class="acct-panel">
+    <h3>Add a passkey</h3>
+    <div id="passkey-reg-err" class="alert alert-err" role="alert" hidden></div>
+    <div class="field">
+      <label for="passkey_name">Passkey name <span class="muted">(optional)</span></label>
+      <input id="passkey_name" type="text" maxlength="64" placeholder="e.g. Laptop or Security Key">
+    </div>
+    {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
+    <div class="field">
+      <label for="passkey_current_password">Current password</label>
+      <input id="passkey_current_password" type="password" autocomplete="current-password">
+    </div>
+    {{end}}
+    <button id="passkey-register-btn" class="btn" type="button" data-begin="/.edge/webauthn/register/begin" data-finish="/.edge/webauthn/register/finish" data-csrf="{{.CSRFToken}}">Add passkey</button>
+    <noscript><p class="sub" style="margin:0.6rem 0 0;">Adding a passkey requires a WebAuthn-capable browser with JavaScript enabled.</p></noscript>
+  </div>
+  {{end}}
 </section>
+{{end}}
+
+{{if and (not .QRSVG) (or .AllowedMethods.TOTP (and .UserProfile .UserProfile.TOTPEnabled))}}
+<section class="section">
+  <h2>Authenticator app</h2>
+  {{if and .UserProfile .UserProfile.TOTPEnabled (not .QRSVG)}}
+  <div class="acct-status-row">
+    <span class="pill pill-admin">Enabled</span>
+    <span class="muted">6-digit verification codes are active on your account.</span>
+  </div>
+  <details class="adm-details acct-details">
+    <summary>Regenerate recovery codes</summary>
+    <form class="acct-inline-form" method="post" action="{{.ActionURL}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="regenerate_recovery">
+      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      <p class="sub" style="margin-bottom:0.75rem;">Generating new recovery codes invalidates your previous unused codes.</p>
+      {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
+      <div class="field">
+        <label for="totp_regen_pw">Current password</label>
+        <input id="totp_regen_pw" name="current_password" type="password" autocomplete="current-password" required>
+      </div>
+      {{end}}
+      <button class="btn-inline btn-primary-sm" type="submit">Generate new codes</button>
+    </form>
+  </details>
+  <details class="adm-details acct-details acct-details-danger">
+    <summary>Disable authenticator app</summary>
+    <form class="acct-inline-form" method="post" action="{{.ActionURL}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="disable_totp">
+      {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
+      <div class="field">
+        <label for="totp_disable_pw">Current password</label>
+        <input id="totp_disable_pw" name="current_password" type="password" autocomplete="current-password" required>
+      </div>
+      {{end}}
+      <button class="btn-inline btn-danger-sm" type="submit">Disable authenticator app</button>
+    </form>
+  </details>
+  {{else if and .AllowedMethods.TOTP (not .QRSVG)}}
+  <p class="sub">Protect your account with time-based 6-digit verification codes.</p>
+  <form method="post" action="{{.ActionURL}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="start_totp">
+    {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+    {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
+    <div class="field">
+      <label for="totp_start_pw">Current password</label>
+      <input id="totp_start_pw" name="current_password" type="password" autocomplete="current-password" required>
+    </div>
+    {{end}}
+    <button class="btn" type="submit">Set up authenticator app</button>
+  </form>
+  {{end}}
+</section>
+{{end}}
 
 <section class="section">
   <h2>Sessions</h2>
@@ -1396,6 +1530,118 @@ var defaultPageTemplates = map[string]string{
 </section>
 </main>
 {{if .AllowedMethods.Password}}<script src="/.edge/pw-meter.js" nonce="{{.CSPNonce}}" defer></script>{{end}}
+{{if .AllowedMethods.Passkey}}
+<script nonce="{{.CSPNonce}}">
+(function(){
+  var btn = document.getElementById("passkey-register-btn");
+  var errBox = document.getElementById("passkey-reg-err");
+  var nameInput = document.getElementById("passkey_name");
+  var pwInput = document.getElementById("passkey_current_password");
+  if (!btn) return;
+  function showErr(msg) {
+    if (!errBox) return;
+    errBox.textContent = msg || "Could not add passkey. Please try again.";
+    errBox.hidden = false;
+  }
+  function clearPw() {
+    if (pwInput) pwInput.value = "";
+  }
+  function b64uToBuf(s) {
+    var pad = s.replace(/-/g, "+").replace(/_/g, "/");
+    while (pad.length % 4) pad += "=";
+    var bin = atob(pad);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function bufToB64u(buf) {
+    var bytes = new Uint8Array(buf);
+    var bin = "";
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  }
+  if (!window.PublicKeyCredential || !navigator.credentials || !navigator.credentials.create) {
+    btn.disabled = true;
+    showErr("This browser does not support WebAuthn passkey registration.");
+    return;
+  }
+  btn.addEventListener("click", function() {
+    if (errBox) { errBox.hidden = true; errBox.textContent = ""; }
+    if (pwInput && !pwInput.value) {
+      showErr("Please enter your current password to add a passkey.");
+      pwInput.focus();
+      return;
+    }
+    btn.disabled = true;
+    var csrf = btn.dataset.csrf || "";
+    var reqBody = {
+      name: nameInput ? nameInput.value : "",
+      current_password: pwInput ? pwInput.value : ""
+    };
+    fetch(btn.dataset.begin, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Halo-CSRF": csrf },
+      body: JSON.stringify(reqBody)
+    })
+      .then(function(r){
+        return r.json().catch(function(){ return {}; }).then(function(body){
+          if (!r.ok) throw new Error((body && body.error) || "Could not start passkey registration.");
+          return body;
+        });
+      })
+      .then(function(opts){
+        if (!opts || !opts.publicKey || !opts.publicKey.challenge || !opts.publicKey.user || !opts.publicKey.user.id) {
+          throw new Error("Passkey registration options unavailable.");
+        }
+        var pk = opts.publicKey;
+        pk.challenge = b64uToBuf(pk.challenge);
+        pk.user = Object.assign({}, pk.user, { id: b64uToBuf(pk.user.id) });
+        if (Array.isArray(pk.excludeCredentials)) {
+          pk.excludeCredentials = pk.excludeCredentials.map(function(c){
+            return Object.assign({}, c, { id: b64uToBuf(c.id) });
+          });
+        }
+        return navigator.credentials.create({ publicKey: pk });
+      })
+      .then(function(cred){
+        if (!cred || !cred.response) throw new Error("Passkey creation was cancelled.");
+        var transports = (cred.response.getTransports && cred.response.getTransports()) || [];
+        var payload = {
+          id: cred.id,
+          rawId: bufToB64u(cred.rawId),
+          type: cred.type,
+          response: {
+            attestationObject: bufToB64u(cred.response.attestationObject),
+            clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+            transports: transports
+          }
+        };
+        return fetch(btn.dataset.finish, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "X-Halo-CSRF": csrf },
+          body: JSON.stringify(payload)
+        });
+      })
+      .then(function(r){
+        return r.json().catch(function(){ return {}; }).then(function(body){
+          if (!r.ok) throw new Error((body && body.error) || "Passkey registration failed.");
+          clearPw();
+          var target = new URL(window.location.href);
+          target.searchParams.delete("setup");
+          window.location.assign(target.pathname + target.search);
+        });
+      })
+      .catch(function(e){
+        clearPw();
+        showErr(e && e.name === "NotAllowedError" ? "Passkey registration was cancelled or timed out." : (e && e.message));
+        btn.disabled = false;
+      });
+  });
+})();
+</script>
+{{end}}
 ` + pageShellEnd,
 
 	"consent": pageShellStart + `<main class="oidc-card">

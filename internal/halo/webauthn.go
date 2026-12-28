@@ -39,16 +39,17 @@ func WriteMFAPendingCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloC
 }
 
 type waPendingState struct {
-	Kind          string               `json:"kind"` // "login" | "mfa" | "register"
-	RealmID       string               `json:"realm_id"`
-	Host          string               `json:"host"`
-	UserID        string               `json:"user_id,omitempty"`
-	ChallengeHash string               `json:"challenge_hash"`
-	NextURL       string               `json:"next,omitempty"`
-	PasskeyName   string               `json:"name,omitempty"`
-	BaseAMR       []string             `json:"base_amr,omitempty"`
-	RememberMe    bool                 `json:"remember_me,omitempty"`
-	Session       webauthn.SessionData `json:"session"`
+	Kind           string               `json:"kind"` // "login" | "mfa" | "register"
+	RealmID        string               `json:"realm_id"`
+	Host           string               `json:"host"`
+	UserID         string               `json:"user_id,omitempty"`
+	ChallengeHash  string               `json:"challenge_hash"`
+	NextURL        string               `json:"next,omitempty"`
+	PasskeyName    string               `json:"name,omitempty"`
+	BaseAMR        []string             `json:"base_amr,omitempty"`
+	RememberMe     bool                 `json:"remember_me,omitempty"`
+	ReAuthVerified bool                 `json:"reauth_verified,omitempty"`
+	Session        webauthn.SessionData `json:"session"`
 }
 
 // haloWAUser adapts *pb.HaloUserRecord to go-webauthn's webauthn.User interface.
@@ -826,13 +827,14 @@ func (s *WebAuthnService) handleRegisterBegin(w http.ResponseWriter, r *http.Req
 	}
 
 	state := waPendingState{
-		Kind:          "register",
-		RealmID:       rc.Realm.Id,
-		Host:          rc.Host,
-		UserID:        rc.User.Id,
-		ChallengeHash: challengeHash,
-		PasskeyName:   name,
-		Session:       *session,
+		Kind:           "register",
+		RealmID:        rc.Realm.Id,
+		Host:           rc.Host,
+		UserID:         rc.User.Id,
+		ChallengeHash:  challengeHash,
+		PasskeyName:    name,
+		ReAuthVerified: true,
+		Session:        *session,
 	}
 	rawState, err := json.Marshal(state)
 	if err != nil {
@@ -865,11 +867,6 @@ func (s *WebAuthnService) handleRegisterFinish(w http.ResponseWriter, r *http.Re
 		return
 	}
 	now := m.Now()
-	if status, msg := acctVerifyReAuthWithPassword(r, rc, now, r.Header.Get(headerCurrentPassword)); status != 0 {
-		writeHaloJSON(w, status, map[string]string{"error": msg})
-		return
-	}
-
 	signingKey := effectiveSigningKey(rc.Config, rc.Realm)
 	rawState, err := ReadWebAuthnChallengeCookie(r, rc.Config, signingKey, now)
 	ClearWebAuthnChallengeCookie(w, r, rc.Config)
@@ -886,6 +883,13 @@ func (s *WebAuthnService) handleRegisterFinish(w http.ResponseWriter, r *http.Re
 	if rc.Realm.CookieDomain == "" && !strings.EqualFold(state.Host, rc.Host) {
 		writeHaloJSON(w, http.StatusBadRequest, map[string]string{"error": "registration challenge host mismatch"})
 		return
+	}
+
+	if !state.ReAuthVerified {
+		if status, msg := acctVerifyReAuthWithPassword(r, rc, now, r.Header.Get(headerCurrentPassword)); status != 0 {
+			writeHaloJSON(w, status, map[string]string{"error": msg})
+			return
+		}
 	}
 
 	if _, err := mut.ConsumeToken(r.Context(), rc.Realm.Id, TokenPurposeWebAuthn, state.ChallengeHash, now.Unix()); err != nil {

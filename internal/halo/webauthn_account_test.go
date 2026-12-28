@@ -1127,3 +1127,193 @@ func TestSecurity_P1_SyncedPasskeyChallengeReplayAndCrossUserIndex(t *testing.T)
 		t.Fatalf("UTF-8 rune truncation len = %d, want %d", len([]rune(captured.Detail)), maxAuditDetailLen)
 	}
 }
+
+func TestAccountTemplate_SecurityControlsAndUnicodeWebAuthnReAuth(t *testing.T) {
+	const host = "app.example.com"
+	f := newM4Fixture(t, host)
+	unicodePW := "cobalt-café-lantern-99"
+	pwHash, err := bcrypt.GenerateFromPassword([]byte(unicodePW), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt: %v", err)
+	}
+	f.user.PasswordHash = pwHash
+	f.store.SyncUser(f.user)
+	handler := f.mw.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	sess := f.sessionCookieFor(f.user, host, []string{"pwd"}, f.now)
+	csrfVal := "csrf-acct-sec-1"
+	csrfCookie := &http.Cookie{Name: csrfCookieName, Value: csrfVal, Path: "/", Secure: true, HttpOnly: true}
+
+	// 1. Account HTML renders Add passkey panel + CSP-nonced script + TOTP setup (before enrollment).
+	getAcct := func() string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "https://"+host+EndpointAccount, nil)
+		req.Header.Set("Accept", "text/html")
+		req.AddCookie(sess)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d: %s", EndpointAccount, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+
+	html1 := getAcct()
+	for _, want := range []string{
+		`id="passkey-register-btn"`,
+		`navigator.credentials.create`,
+		`X-Halo-CSRF`,
+		`id="passkey_current_password"`,
+		`value="start_totp"`,
+		`id="totp_start_pw"`,
+		`value="change_password"`,
+	} {
+		if !strings.Contains(html1, want) {
+			t.Fatalf("account HTML (pre-enrollment) missing %q", want)
+		}
+	}
+	if strings.Contains(html1, `value="disable_password"`) {
+		t.Fatal("disable_password should stay hidden before any passkey is registered")
+	}
+
+	// 2. Wrong password at WebAuthn register/begin is rejected (403).
+	badBegin := httptest.NewRequest(http.MethodPost, "https://"+host+EndpointWebAuthnRegisterBegin,
+		strings.NewReader(`{"name":"Laptop","current_password":"wrong-password"}`))
+	badBegin.Header.Set("Content-Type", "application/json")
+	badBegin.Header.Set(csrfHeaderName, csrfVal)
+	badBegin.AddCookie(sess)
+	badBegin.AddCookie(csrfCookie)
+	recBad := httptest.NewRecorder()
+	handler.ServeHTTP(recBad, badBegin)
+	if recBad.Code != http.StatusForbidden {
+		t.Fatalf("register/begin with wrong password = %d, want 403: %s", recBad.Code, recBad.Body.String())
+	}
+
+	// 3. Unicode current_password in JSON begin -> finish with NO X-Halo-Current-Password header succeeds via signed state.ReAuthVerified.
+	beginBody, _ := json.Marshal(map[string]string{
+		"name":             "Laptop Key",
+		"current_password": unicodePW,
+	})
+	reqBegin := httptest.NewRequest(http.MethodPost, "https://"+host+EndpointWebAuthnRegisterBegin, bytes.NewReader(beginBody))
+	reqBegin.Header.Set("Content-Type", "application/json")
+	reqBegin.Header.Set(csrfHeaderName, csrfVal)
+	reqBegin.AddCookie(sess)
+	reqBegin.AddCookie(csrfCookie)
+	recBegin := httptest.NewRecorder()
+	handler.ServeHTTP(recBegin, reqBegin)
+	if recBegin.Code != http.StatusOK {
+		t.Fatalf("register/begin (unicode password) = %d: %s", recBegin.Code, recBegin.Body.String())
+	}
+	var regOpts struct {
+		PublicKey struct{ Challenge string } `json:"publicKey"`
+	}
+	if err := json.Unmarshal(recBegin.Body.Bytes(), &regOpts); err != nil {
+		t.Fatalf("unmarshal begin opts: %v", err)
+	}
+	var waCookie *http.Cookie
+	for _, c := range recBegin.Result().Cookies() {
+		if c.Name == waCookieName {
+			waCookie = c
+		}
+	}
+	if waCookie == nil {
+		t.Fatal("register/begin did not set wa challenge cookie")
+	}
+
+	va := newVirtualAuthenticator(t)
+	attBody := va.makeAttestationBody(t, host, "https://"+host, regOpts.PublicKey.Challenge, 0, true)
+	reqFinish := httptest.NewRequest(http.MethodPost, "https://"+host+EndpointWebAuthnRegisterFinish, bytes.NewReader(attBody))
+	reqFinish.Header.Set("Content-Type", "application/json")
+	reqFinish.Header.Set(csrfHeaderName, csrfVal)
+	// Intentionally omit headerCurrentPassword to verify signed ReAuthVerified flow!
+	reqFinish.AddCookie(sess)
+	reqFinish.AddCookie(csrfCookie)
+	reqFinish.AddCookie(waCookie)
+	recFinish := httptest.NewRecorder()
+	handler.ServeHTTP(recFinish, reqFinish)
+	if recFinish.Code != http.StatusOK {
+		t.Fatalf("register/finish without X-Halo-Current-Password = %d: %s", recFinish.Code, recFinish.Body.String())
+	}
+
+	// 4. Browser TOTP flow: start_totp (with current_password) renders QR without empty bottom heading,
+	// and confirm_totp (code ONLY, no current_password) succeeds via signed ReAuthVerified state.
+	startForm := url.Values{"csrf_token": {csrfVal}, "action": {"start_totp"}, "current_password": {unicodePW}}
+	reqStart := httptest.NewRequest(http.MethodPost, "https://"+host+EndpointAccount, strings.NewReader(startForm.Encode()))
+	reqStart.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqStart.Header.Set("Accept", "text/html")
+	reqStart.AddCookie(sess)
+	reqStart.AddCookie(csrfCookie)
+	recStart := httptest.NewRecorder()
+	handler.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusOK {
+		t.Fatalf("start_totp = %d: %s", recStart.Code, recStart.Body.String())
+	}
+	if strings.Contains(recStart.Body.String(), "<h2>Authenticator app</h2>") {
+		t.Fatal("bottom empty Authenticator app heading should be hidden while QRSVG enrollment is active")
+	}
+	var totpCookie *http.Cookie
+	for _, c := range recStart.Result().Cookies() {
+		if c.Name == acctTOTPCookieName {
+			totpCookie = c
+		}
+	}
+	if totpCookie == nil {
+		t.Fatal("start_totp did not set pending totp_enroll cookie")
+	}
+	rawTOTP, err := ValidatePendingCookie("totp_enroll", totpCookie.Value, f.signingKey, f.now)
+	if err != nil {
+		t.Fatalf("decode pending totp cookie: %v", err)
+	}
+	var totpState acctPendingTOTPState
+	if err := json.Unmarshal(rawTOTP, &totpState); err != nil || !totpState.ReAuthVerified {
+		t.Fatalf("expected ReAuthVerified=true in pending totp state, err=%v state=%+v", err, totpState)
+	}
+	// Intentionally omit current_password on confirm_totp to verify browser flow!
+	confForm := url.Values{"csrf_token": {csrfVal}, "action": {"confirm_totp"}, "code": {ComputeTOTP(totpState.Secret, f.now)}}
+	reqConf := httptest.NewRequest(http.MethodPost, "https://"+host+EndpointAccount, strings.NewReader(confForm.Encode()))
+	reqConf.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqConf.Header.Set("Accept", "text/html")
+	reqConf.AddCookie(sess)
+	reqConf.AddCookie(csrfCookie)
+	reqConf.AddCookie(totpCookie)
+	recConf := httptest.NewRecorder()
+	handler.ServeHTTP(recConf, reqConf)
+	if recConf.Code != http.StatusOK || !strings.Contains(recConf.Body.String(), "Save your recovery codes") {
+		t.Fatalf("confirm_totp without current_password = %d: %s", recConf.Code, recConf.Body.String())
+	}
+
+	// 5. Verify rename/remove passkey, regenerate/disable TOTP, and disable_password controls render post-enrollment.
+	u, _ := f.store.GetUserByID(f.realm.Id, f.user.Id)
+	updated := proto.Clone(u).(*pb.HaloUserRecord)
+
+	html2 := getAcct()
+	for _, want := range []string{
+		`value="rename_passkey"`,
+		`value="delete_passkey"`,
+		`name="current_password"`,
+		`value="regenerate_recovery"`,
+		`value="disable_totp"`,
+		`value="disable_password"`,
+		`Laptop Key`,
+	} {
+		if !strings.Contains(html2, want) {
+			t.Fatalf("account HTML (post-enrollment) missing %q", want)
+		}
+	}
+	if strings.Contains(html2, `value="start_totp"`) {
+		t.Fatal("start_totp should not appear when TOTP is already enabled")
+	}
+
+	// 5. Passwordless account must NOT be prompted for current_password.
+	pwless := proto.Clone(updated).(*pb.HaloUserRecord)
+	pwless.PasswordHash = nil
+	pwless.PasswordDisabled = true
+	f.store.SyncUser(pwless)
+	sess = f.sessionCookieFor(pwless, host, []string{"hwk", "uv"}, f.now)
+	html3 := getAcct()
+	if strings.Contains(html3, `id="passkey_current_password"`) || strings.Contains(html3, `name="current_password"`) {
+		t.Fatal("passwordless account must not render current_password inputs")
+	}
+}

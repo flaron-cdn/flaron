@@ -34,10 +34,11 @@ const (
 )
 
 type acctPendingTOTPState struct {
-	RealmID string `json:"realm_id"`
-	UserID  string `json:"user_id"`
-	Host    string `json:"host"`
-	Secret  []byte `json:"secret"`
+	RealmID        string `json:"realm_id"`
+	UserID         string `json:"user_id"`
+	Host           string `json:"host"`
+	Secret         []byte `json:"secret"`
+	ReAuthVerified bool   `json:"reauth_verified,omitempty"`
 }
 
 // AccountEmailSenderFactory creates an HTTP transactional email.Sender from ProviderConfig.
@@ -595,7 +596,7 @@ func (a *AccountService) handleStartTOTP(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	acctSetPendingTOTPCookie(w, r, rc, secret, now)
+	acctSetPendingTOTPCookie(w, r, rc, secret, true, now)
 
 	formattedSecret := FormatTOTPSecret(secret)
 	if !wantsHTML(r) && strings.Contains(r.Header.Get("Accept"), "application/json") {
@@ -628,16 +629,18 @@ func (a *AccountService) handleConfirmTOTP(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if status, msg := acctVerifyReAuth(r, rc, now); status != 0 {
-		a.respondError(w, r, rc, rc.User, status, msg)
-		return
-	}
-
-	secret, err := acctReadPendingTOTPCookie(r, rc, now)
-	if err != nil || len(secret) == 0 {
+	st, err := acctReadPendingTOTPCookie(r, rc, now)
+	if err != nil || st == nil || len(st.Secret) == 0 {
 		a.respondError(w, r, rc, rc.User, http.StatusBadRequest, "Authenticator setup expired. Please start again.")
 		return
 	}
+	if !st.ReAuthVerified {
+		if status, msg := acctVerifyReAuth(r, rc, now); status != 0 {
+			a.respondError(w, r, rc, rc.User, status, msg)
+			return
+		}
+	}
+	secret := st.Secret
 
 	code := strings.TrimSpace(r.FormValue("code"))
 	matchedStep, ok := VerifyTOTP(secret, code, now, 0)
@@ -1194,6 +1197,7 @@ func acctBuildUserProfileView(realm *pb.HaloRealm, u *pb.HaloUserRecord) *PageUs
 		Locale:             u.Locale,
 		Timezone:           u.Timezone,
 		TOTPEnabled:        u.Totp != nil && u.Totp.Enabled,
+		HasPassword:        len(u.PasswordHash) > 0,
 		PasswordDisabled:   u.PasswordDisabled,
 		Roles:              append([]string(nil), u.Roles...),
 		Groups:             append([]string(nil), u.Groups...),
@@ -1241,13 +1245,14 @@ func acctTOTPCookieParams(r *http.Request, cfg *pb.HaloConfig) (string, bool) {
 	return acctTOTPCookieName, true
 }
 
-func acctSetPendingTOTPCookie(w http.ResponseWriter, r *http.Request, rc *RouteContext, secret []byte, now time.Time) {
+func acctSetPendingTOTPCookie(w http.ResponseWriter, r *http.Request, rc *RouteContext, secret []byte, reAuthVerified bool, now time.Time) {
 	name, secure := acctTOTPCookieParams(r, rc.Config)
 	raw, err := json.Marshal(acctPendingTOTPState{
-		RealmID: rc.Realm.Id,
-		UserID:  rc.User.Id,
-		Host:    rc.Host,
-		Secret:  secret,
+		RealmID:        rc.Realm.Id,
+		UserID:         rc.User.Id,
+		Host:           rc.Host,
+		Secret:         secret,
+		ReAuthVerified: reAuthVerified,
 	})
 	if err != nil {
 		return
@@ -1264,7 +1269,7 @@ func acctSetPendingTOTPCookie(w http.ResponseWriter, r *http.Request, rc *RouteC
 	})
 }
 
-func acctReadPendingTOTPCookie(r *http.Request, rc *RouteContext, now time.Time) ([]byte, error) {
+func acctReadPendingTOTPCookie(r *http.Request, rc *RouteContext, now time.Time) (*acctPendingTOTPState, error) {
 	name, _ := acctTOTPCookieParams(r, rc.Config)
 	c, err := r.Cookie(name)
 	if err != nil {
@@ -1284,7 +1289,7 @@ func acctReadPendingTOTPCookie(r *http.Request, rc *RouteContext, now time.Time)
 	if rc.Realm.CookieDomain == "" && !strings.EqualFold(st.Host, rc.Host) {
 		return nil, fmt.Errorf("totp enrollment host mismatch")
 	}
-	return st.Secret, nil
+	return &st, nil
 }
 
 func acctClearPendingTOTPCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig) {
