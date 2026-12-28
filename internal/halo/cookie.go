@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -27,6 +28,10 @@ const (
 	onionOIDCReauthR  = "halo_oidc_rr"
 	oidcReauthOKName  = "__Host-halo-oidc-ro"
 	onionOIDCReauthOK = "halo_oidc_ro"
+	reauthCookieName  = "__Host-halo-reauth"
+	onionReauthCookie = "halo_reauth"
+	deviceCookieName  = "__Host-halo-dev"
+	onionDeviceCookie = "halo_dev"
 
 	payloadParts   = 4 // v1: domain|username|hash_derivative|issued_at
 	payloadV2Parts = 8 // v2: v2|realm_id|host|user_id|session_epoch|amr_csv|issued_at|hash_deriv
@@ -34,6 +39,7 @@ const (
 
 	pendingCookieTTL = 5 * time.Minute
 	oidcReauthOKTTL  = 2 * time.Minute
+	deviceCookieTTL  = 240 * time.Second
 )
 
 // SessionClaimsV2 holds the verified fields extracted from a Halo AAA v2 session cookie.
@@ -143,6 +149,16 @@ func resolveCookieParams(r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloReal
 			return onionOIDCReauthOK, "", false
 		}
 		return oidcReauthOKName, "", true
+	case "reauth":
+		if onion {
+			return onionReauthCookie, "", false
+		}
+		return reauthCookieName, "", true
+	case "device":
+		if onion {
+			return onionDeviceCookie, "", false
+		}
+		return deviceCookieName, "", true
 	default: // "session"
 		base := ""
 		if realm != nil && realm.CookieName != "" {
@@ -591,6 +607,168 @@ func ReadWebAuthnChallengeCookie(r *http.Request, cfg *pb.HaloConfig, signingKey
 // ClearWebAuthnChallengeCookie expires the WebAuthn challenge cookie.
 func ClearWebAuthnChallengeCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig) {
 	name, _, secure := resolveCookieParams(r, cfg, nil, "webauthn")
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// ReAuthState captures a short-lived step-up identity verification grant bound
+// to a specific realm, host, user, and session epoch.
+type ReAuthState struct {
+	RealmID      string `json:"realm_id"`
+	Host         string `json:"host"`
+	UserID       string `json:"user_id"`
+	SessionEpoch uint64 `json:"session_epoch"`
+	AMR          string `json:"amr,omitempty"`
+	IssuedAtUnix int64  `json:"issued_at_unix"`
+}
+
+// SetReAuthCookie writes a signed 10-minute re-authentication cookie.
+func SetReAuthCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm, state ReAuthState, signingKey []byte, now time.Time) {
+	if state.IssuedAtUnix == 0 {
+		state.IssuedAtUnix = now.Unix()
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		return
+	}
+	name, _, secure := resolveCookieParams(r, cfg, realm, "reauth")
+	val := SignPendingCookie("reauth", raw, signingKey, now, acctRecentAuthWindow)
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    val,
+		Path:     "/",
+		MaxAge:   int(acctRecentAuthWindow.Seconds()),
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// ReadReAuthCookie verifies the signed re-authentication cookie against realm,
+// host, user, session_epoch, and a non-negative age within acctRecentAuthWindow.
+func ReadReAuthCookie(r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm, host, userID string, sessionEpoch uint64, signingKey []byte, now time.Time) (ReAuthState, bool) {
+	if r == nil || realm == nil || userID == "" {
+		return ReAuthState{}, false
+	}
+	name, _, _ := resolveCookieParams(r, cfg, realm, "reauth")
+	c, err := r.Cookie(name)
+	if err != nil || c.Value == "" {
+		return ReAuthState{}, false
+	}
+	raw, err := ValidatePendingCookie("reauth", c.Value, signingKey, now)
+	if err != nil {
+		return ReAuthState{}, false
+	}
+	var st ReAuthState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return ReAuthState{}, false
+	}
+	if st.RealmID != realm.Id || st.UserID != userID || st.SessionEpoch != sessionEpoch {
+		return ReAuthState{}, false
+	}
+	hostOK := strings.EqualFold(st.Host, host)
+	if !hostOK && realm.CookieDomain != "" {
+		hostOK = hostMatchesCookieDomain(host, realm.CookieDomain) && hostMatchesCookieDomain(st.Host, realm.CookieDomain)
+	}
+	if !hostOK {
+		return ReAuthState{}, false
+	}
+	age := now.Sub(time.Unix(st.IssuedAtUnix, 0))
+	if age < 0 || age > acctRecentAuthWindow {
+		return ReAuthState{}, false
+	}
+	return st, true
+}
+
+// ClearReAuthCookie expires the signed re-authentication cookie.
+func ClearReAuthCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm) {
+	name, _, secure := resolveCookieParams(r, cfg, realm, "reauth")
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// DevicePendingState binds a requesting browser session to its in-flight
+// cross-device approval request.
+type DevicePendingState struct {
+	RealmID         string `json:"realm_id"`
+	Host            string `json:"host"`
+	ApprovalToken   string `json:"approval_token"`
+	RequesterSecret string `json:"requester_secret"`
+	Mode            string `json:"mode"` // "login" | "reauth"
+	NextURL         string `json:"next_url,omitempty"`
+	RememberMe      bool   `json:"remember_me,omitempty"`
+	ExpiresAtUnix   int64  `json:"expires_at_unix"`
+}
+
+// SetDevicePendingCookie writes a signed 4-minute cross-device pending cookie.
+func SetDevicePendingCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm, state DevicePendingState, signingKey []byte, now time.Time) {
+	if state.ExpiresAtUnix == 0 {
+		state.ExpiresAtUnix = now.Add(deviceCookieTTL).Unix()
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		return
+	}
+	name, _, secure := resolveCookieParams(r, cfg, realm, "device")
+	val := SignPendingCookie("device", raw, signingKey, now, deviceCookieTTL)
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    val,
+		Path:     "/",
+		MaxAge:   int(deviceCookieTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// ReadDevicePendingCookie verifies the signed cross-device pending cookie.
+func ReadDevicePendingCookie(r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm, host string, signingKey []byte, now time.Time) (DevicePendingState, error) {
+	if r == nil || realm == nil {
+		return DevicePendingState{}, fmt.Errorf("missing request or realm")
+	}
+	name, _, _ := resolveCookieParams(r, cfg, realm, "device")
+	c, err := r.Cookie(name)
+	if err != nil || c.Value == "" {
+		return DevicePendingState{}, fmt.Errorf("missing device pending cookie")
+	}
+	raw, err := ValidatePendingCookie("device", c.Value, signingKey, now)
+	if err != nil {
+		return DevicePendingState{}, err
+	}
+	var st DevicePendingState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return DevicePendingState{}, fmt.Errorf("malformed device pending state")
+	}
+	if st.RealmID != realm.Id || st.ApprovalToken == "" || st.RequesterSecret == "" {
+		return DevicePendingState{}, fmt.Errorf("device pending state mismatch")
+	}
+	if !strings.EqualFold(st.Host, host) {
+		return DevicePendingState{}, fmt.Errorf("device pending host mismatch")
+	}
+	if st.ExpiresAtUnix > 0 && now.Unix() > st.ExpiresAtUnix {
+		return DevicePendingState{}, fmt.Errorf("device pending cookie expired")
+	}
+	return st, nil
+}
+
+// ClearDevicePendingCookie expires the cross-device pending cookie.
+func ClearDevicePendingCookie(w http.ResponseWriter, r *http.Request, cfg *pb.HaloConfig, realm *pb.HaloRealm) {
+	name, _, secure := resolveCookieParams(r, cfg, realm, "device")
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
 		Value:    "",

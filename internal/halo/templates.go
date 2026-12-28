@@ -30,17 +30,19 @@ const (
 // Supported page and email template identifiers.
 var (
 	validPageTemplateNames = map[string]struct{}{
-		"login":       {},
-		"register":    {},
-		"mfa":         {},
-		"forgot":      {},
-		"reset":       {},
-		"magic":       {},
-		"account":     {},
-		"consent":     {},
-		"oidc_denied": {},
-		"oidc_logout": {},
-		"admin":       {},
+		"login":          {},
+		"register":       {},
+		"mfa":            {},
+		"forgot":         {},
+		"reset":          {},
+		"magic":          {},
+		"account":        {},
+		"consent":        {},
+		"oidc_denied":    {},
+		"oidc_logout":    {},
+		"admin":          {},
+		"device":         {},
+		"device_approve": {},
 	}
 	validEmailTemplateNames = map[string]struct{}{
 		"invite":              {},
@@ -54,13 +56,15 @@ var (
 
 // PageLinks holds relative navigation URLs for Halo self-service pages.
 type PageLinks struct {
-	LoginURL    string
-	RegisterURL string
-	ForgotURL   string
-	MagicURL    string
-	LogoutURL   string
-	AccountURL  string
-	AdminURL    string
+	LoginURL        string
+	RegisterURL     string
+	ForgotURL       string
+	MagicURL        string
+	LogoutURL       string
+	AccountURL      string
+	AdminURL        string
+	DeviceURL       string
+	DeviceReAuthURL string
 }
 
 // PageAllowedMethods controls which sign-in methods are offered in the UI.
@@ -229,6 +233,30 @@ type PageOIDCView struct {
 	LoggedOutNotice string
 }
 
+// PageDeviceView holds safe view-only data for the cross-device requester page.
+type PageDeviceView struct {
+	Active      bool
+	Mode        string // "login" | "reauth"
+	VerifyCode  string
+	ApprovalURL string
+	QRSVG       htmltmpl.HTML
+	ExpiresIn   int
+	BackURL     string
+	StatusURL   string
+	ClaimURL    string
+}
+
+// PageDeviceApproveView holds safe view-only data for the cross-device approver page.
+type PageDeviceApproveView struct {
+	Done          bool
+	Token         string
+	Mode          string
+	DeviceSummary string
+	ClientIP      string
+	Choices       []string
+	UserDisplay   string
+}
+
 // PageData is the strict value-only view model passed to Halo HTML page
 // templates. It intentionally excludes *http.Request, secrets, and raw configs.
 type PageData struct {
@@ -268,6 +296,10 @@ type PageData struct {
 	UserProfile           *PageUserProfile
 	Admin                 *PageAdminView
 	OIDC                  *PageOIDCView
+	ReAuthFresh           bool
+	DeviceApprovalEnabled bool
+	Device                *PageDeviceView
+	DeviceApprove         *PageDeviceApproveView
 	IsOnion               bool
 }
 
@@ -949,6 +981,25 @@ details.adm-details summary { cursor: pointer; font-weight: 600; font-size: 0.9r
 .acct-panel .btn { border-radius: 3px; }
 .acct-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.65rem; }
 .acct-status-row { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
+.verify-card { border: 1px solid var(--info-border); background: var(--info-bg); border-radius: 5px; padding: 1rem; margin: 1rem 0; }
+.verify-card .btn { border-radius: 3px; }
+.verify-card h2 { margin: 0 0 0.3rem; font-size: 1rem; }
+.verify-card .sub { margin-bottom: 0.85rem; }
+.verified-banner { border: 1px solid var(--ok-border); background: var(--ok-bg); color: var(--ok-text); border-radius: 5px; padding: 0.65rem 0.85rem; margin: 1rem 0; font-size: 0.875rem; }
+.device-qr-wrap { display: flex; justify-content: center; margin: 1rem 0; }
+.device-qr { background: #ffffff; padding: 12px; border: 1px solid var(--border); border-radius: 5px; display: inline-flex; }
+.device-qr svg { width: 196px; height: 196px; display: block; }
+.device-code-box { border: 1px solid var(--border); background: var(--bg); border-radius: 5px; padding: 0.75rem; text-align: center; margin: 0.85rem 0; }
+.device-code-label { font-size: 0.78rem; color: var(--muted); display: block; margin-bottom: 0.25rem; }
+.device-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 2rem; font-weight: 700; letter-spacing: 0.14em; color: var(--text); }
+.device-choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.5rem; margin: 0.9rem 0; }
+.device-choice-btn { width: 100%; padding: 0.8rem 0.5rem; border: 1px solid var(--border); border-radius: 3px; background: var(--bg); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1.35rem; font-weight: 700; cursor: pointer; }
+.device-choice-btn:hover { border-color: var(--accent); background: var(--card); }
+.device-meta { border: 1px solid var(--border); border-radius: 5px; background: var(--bg); padding: 0.75rem 0.9rem; margin: 0.85rem 0; font-size: 0.875rem; }
+.device-meta div { display: flex; justify-content: space-between; gap: 0.5rem; padding: 0.2rem 0; }
+.device-meta span.k { color: var(--muted); }
+.device-link-input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; width: 100%; padding: 0.45rem 0.6rem; border: 1px solid var(--border); border-radius: 3px; background: var(--input-bg); color: var(--text); }
+#passkey-err { margin-top: 0.6rem; margin-bottom: 0; }
 `
 
 const pageShellStart = `<!DOCTYPE html>
@@ -1038,7 +1089,16 @@ var defaultPageTemplates = map[string]string{
 </label>
 {{end}}
 <div id="passkey-err" class="alert alert-err" role="alert" hidden></div>
-<button id="passkey-login-btn" class="btn btn-secondary" type="button" data-begin="/.edge/webauthn/login/begin" data-finish="/.edge/webauthn/login/finish" data-next="{{.NextURL}}">Sign in with a passkey</button>
+<button id="passkey-login-btn" class="btn btn-secondary" style="border-radius:3px;margin-top:0.6rem;" type="button" data-begin="/.edge/webauthn/login/begin" data-finish="/.edge/webauthn/login/finish" data-next="{{.NextURL}}">Sign in with a passkey</button>
+{{end}}
+{{if and .DeviceApprovalEnabled .Links.DeviceURL}}
+<form method="post" action="{{.Links.DeviceURL}}">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  <input type="hidden" name="action" value="start">
+  <input type="hidden" name="mode" value="login">
+  {{if .NextURL}}<input type="hidden" name="next" value="{{.NextURL}}">{{end}}
+  <button class="btn btn-secondary" style="border-radius:3px;margin-top:0.6rem;" type="submit">Sign in with another device</button>
+</form>
 {{end}}
 <p class="cookie-note">Signing in uses a cookie{{if .PrivacyURL}} (See <a href="{{.PrivacyURL}}" rel="noopener noreferrer">Privacy Notice</a>){{else}}.{{end}}</p>
 <div class="links">
@@ -1352,6 +1412,40 @@ var defaultPageTemplates = map[string]string{
 </section>
 {{end}}
 
+{{if .ReAuthFresh}}
+<div class="verified-banner" role="status">Identity verified — security actions are unlocked.</div>
+{{else if or (and .Passkeys .AllowedMethods.Passkey) .DeviceApprovalEnabled (and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled))}}
+<section class="verify-card" aria-label="Verify it is you">
+  <h2>Verify it's you</h2>
+  <p class="sub">Confirm your identity once to unlock security changes for 10 minutes.</p>
+  {{if and .Passkeys .AllowedMethods.Passkey}}
+  <div id="passkey-reauth-err" class="alert alert-err" role="alert" hidden></div>
+  <button id="passkey-reauth-btn" class="btn" type="button" data-begin="/.edge/webauthn-reauth-begin" data-finish="/.edge/webauthn-reauth-finish" data-csrf="{{.CSRFToken}}">Verify with existing passkey</button>
+  {{end}}
+  {{if and .DeviceApprovalEnabled .Links.DeviceURL}}
+  <form method="post" action="{{.Links.DeviceURL}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="start">
+    <input type="hidden" name="mode" value="reauth">
+    <input type="hidden" name="next" value="{{.ActionURL}}">
+    <button class="btn btn-secondary" type="submit">Approve with another device</button>
+  </form>
+  {{end}}
+  {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
+  <form method="post" action="{{.ActionURL}}" style="margin-top:0.85rem;">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="reauth_password">
+    {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+    <div class="field" style="margin-bottom:0.55rem;">
+      <label for="reauth_current_password">Confirm with password</label>
+      <input id="reauth_current_password" name="current_password" type="password" autocomplete="current-password" required style="border-radius:3px;">
+    </div>
+    <button class="btn-inline btn-primary-sm" type="submit">Unlock for 10 minutes</button>
+  </form>
+  {{end}}
+</section>
+{{end}}
+
 {{if .AllowedMethods.Password}}
 <section class="section">
   <h2>Password</h2>
@@ -1359,7 +1453,7 @@ var defaultPageTemplates = map[string]string{
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <input type="hidden" name="action" value="change_password">
     {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
-    {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
+    {{if and (not .ReAuthFresh) .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
     <div class="field">
       <label for="current_password">Current password</label>
       <input id="current_password" name="current_password" type="password" autocomplete="current-password" required>
@@ -1385,10 +1479,12 @@ var defaultPageTemplates = map[string]string{
       <input type="hidden" name="action" value="disable_password">
       {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
       <p class="sub" style="margin-bottom:0.75rem;">You will sign in using your passkey{{if .AllowedMethods.MagicLink}} or email sign-in link{{end}} instead.</p>
+      {{if not .ReAuthFresh}}
       <div class="field">
         <label for="disable_pw_current_password">Current password</label>
         <input id="disable_pw_current_password" name="current_password" type="password" autocomplete="current-password" required>
       </div>
+      {{end}}
       <button class="btn-inline btn-danger-sm" type="submit">Disable password</button>
     </form>
   </details>
@@ -1427,7 +1523,7 @@ var defaultPageTemplates = map[string]string{
           <input type="hidden" name="action" value="delete_passkey">
           <input type="hidden" name="passkey_id" value="{{$pk.ID}}">
           {{if $.ReturnTo}}<input type="hidden" name="return_to" value="{{$.ReturnTo}}">{{end}}
-          {{if and $.UserProfile $.UserProfile.HasPassword (not $.UserProfile.PasswordDisabled)}}
+          {{if and (not $.ReAuthFresh) $.UserProfile $.UserProfile.HasPassword (not $.UserProfile.PasswordDisabled)}}
           <div class="field">
             <label for="pk_del_pw_{{$i}}">Current password</label>
             <input id="pk_del_pw_{{$i}}" name="current_password" type="password" autocomplete="current-password" required>
@@ -1449,7 +1545,7 @@ var defaultPageTemplates = map[string]string{
       <label for="passkey_name">Passkey name <span class="muted">(optional)</span></label>
       <input id="passkey_name" type="text" maxlength="64" placeholder="e.g. Laptop or Security Key">
     </div>
-    {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
+    {{if and (not .ReAuthFresh) .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
     <div class="field">
       <label for="passkey_current_password">Current password</label>
       <input id="passkey_current_password" type="password" autocomplete="current-password">
@@ -1477,7 +1573,7 @@ var defaultPageTemplates = map[string]string{
       <input type="hidden" name="action" value="regenerate_recovery">
       {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
       <p class="sub" style="margin-bottom:0.75rem;">Generating new recovery codes invalidates your previous unused codes.</p>
-      {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
+      {{if and (not .ReAuthFresh) .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
       <div class="field">
         <label for="totp_regen_pw">Current password</label>
         <input id="totp_regen_pw" name="current_password" type="password" autocomplete="current-password" required>
@@ -1492,7 +1588,7 @@ var defaultPageTemplates = map[string]string{
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="disable_totp">
       {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
-      {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
+      {{if and (not .ReAuthFresh) .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
       <div class="field">
         <label for="totp_disable_pw">Current password</label>
         <input id="totp_disable_pw" name="current_password" type="password" autocomplete="current-password" required>
@@ -1507,7 +1603,7 @@ var defaultPageTemplates = map[string]string{
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <input type="hidden" name="action" value="start_totp">
     {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
-    {{if and .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
+    {{if and (not .ReAuthFresh) .UserProfile .UserProfile.HasPassword (not .UserProfile.PasswordDisabled)}}
     <div class="field">
       <label for="totp_start_pw">Current password</label>
       <input id="totp_start_pw" name="current_password" type="password" autocomplete="current-password" required>
@@ -1562,6 +1658,8 @@ var defaultPageTemplates = map[string]string{
   }
   if (!window.PublicKeyCredential || !navigator.credentials || !navigator.credentials.create) {
     btn.disabled = true;
+    var earlyReauthBtn = document.getElementById("passkey-reauth-btn");
+    if (earlyReauthBtn) earlyReauthBtn.disabled = true;
     showErr("This browser does not support WebAuthn passkey registration.");
     return;
   }
@@ -1639,9 +1737,206 @@ var defaultPageTemplates = map[string]string{
         btn.disabled = false;
       });
   });
+
+  var reauthBtn = document.getElementById("passkey-reauth-btn");
+  var reauthErr = document.getElementById("passkey-reauth-err");
+  if (reauthBtn) {
+    function showReauthErr(msg) {
+      if (!reauthErr) return;
+      reauthErr.textContent = msg || "Passkey verification failed. Please try again.";
+      reauthErr.hidden = false;
+    }
+    if (!window.PublicKeyCredential || !navigator.credentials || !navigator.credentials.get) {
+      reauthBtn.disabled = true;
+    } else {
+      reauthBtn.addEventListener("click", function() {
+        if (reauthErr) { reauthErr.hidden = true; reauthErr.textContent = ""; }
+        reauthBtn.disabled = true;
+        var rcsrf = reauthBtn.dataset.csrf || "";
+        fetch(reauthBtn.dataset.begin, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "X-Halo-CSRF": rcsrf },
+          body: "{}"
+        })
+          .then(function(r){
+            return r.json().catch(function(){ return {}; }).then(function(body){
+              if (!r.ok) throw new Error((body && body.error) || "Could not start passkey verification.");
+              return body;
+            });
+          })
+          .then(function(opts){
+            if (!opts || !opts.publicKey || !opts.publicKey.challenge) {
+              throw new Error("Passkey verification challenge unavailable.");
+            }
+            var pk = opts.publicKey;
+            pk.challenge = b64uToBuf(pk.challenge);
+            if (Array.isArray(pk.allowCredentials)) {
+              pk.allowCredentials = pk.allowCredentials.map(function(c){
+                return Object.assign({}, c, { id: b64uToBuf(c.id) });
+              });
+            }
+            return navigator.credentials.get({ publicKey: pk });
+          })
+          .then(function(cred){
+            if (!cred || !cred.response) throw new Error("Passkey verification was cancelled.");
+            var payload = {
+              id: cred.id,
+              rawId: bufToB64u(cred.rawId),
+              type: cred.type,
+              response: {
+                authenticatorData: bufToB64u(cred.response.authenticatorData),
+                clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+                signature: bufToB64u(cred.response.signature)
+              }
+            };
+            if (cred.response.userHandle && cred.response.userHandle.byteLength) {
+              payload.response.userHandle = bufToB64u(cred.response.userHandle);
+            }
+            return fetch(reauthBtn.dataset.finish, {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json", "X-Halo-CSRF": rcsrf },
+              body: JSON.stringify(payload)
+            });
+          })
+          .then(function(r){
+            return r.json().catch(function(){ return {}; }).then(function(body){
+              if (!r.ok) throw new Error((body && body.error) || "Passkey verification failed.");
+              window.location.reload();
+            });
+          })
+          .catch(function(e){
+            showReauthErr(e && e.name === "NotAllowedError" ? "Passkey verification was cancelled or timed out." : (e && e.message));
+            reauthBtn.disabled = false;
+          });
+      });
+    }
+  }
 })();
 </script>
 {{end}}
+` + pageShellEnd,
+
+	"device": pageShellStart + `<main class="card" style="border-radius:5px;">
+` + pageHeaderHTML + `
+{{if and .Device .Device.Active}}
+  <h1>{{if eq .Device.Mode "reauth"}}Approve security verification{{else}}Sign in with another device{{end}}</h1>
+  <p class="sub">Scan this QR code or open the link on a device where you are already signed in, then select the matching number below.</p>
+  {{if .Device.QRSVG}}
+  <div class="device-qr-wrap"><div class="device-qr">{{.Device.QRSVG}}</div></div>
+  {{end}}
+  <div class="device-code-box">
+    <span class="device-code-label">Verification number</span>
+    <span class="device-code">{{.Device.VerifyCode}}</span>
+  </div>
+  <div class="field">
+    <label for="device-link">Or open this link on your other device</label>
+    <input id="device-link" class="device-link-input" type="text" readonly value="{{.Device.ApprovalURL}}">
+  </div>
+  <p id="device-countdown" class="sub" style="text-align:center;margin-bottom:0.75rem;">Expires in {{.Device.ExpiresIn}} seconds.</p>
+  <form id="device-claim-form" method="post" action="{{.Device.ClaimURL}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <button class="btn" style="border-radius:3px;" type="submit">Check approval</button>
+  </form>
+  <form method="post" action="{{.ActionURL}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="cancel">
+    <input type="hidden" name="mode" value="{{.Device.Mode}}">
+    <button class="btn btn-secondary" style="border-radius:3px;" type="submit">Cancel</button>
+  </form>
+  {{if not .IsOnion}}
+  <script nonce="{{.CSPNonce}}">
+  (function(){
+    var statusURL = "{{.Device.StatusURL}}";
+    var claimForm = document.getElementById("device-claim-form");
+    var cdEl = document.getElementById("device-countdown");
+    var remaining = {{.Device.ExpiresIn}};
+    var stopped = false;
+    function tick() {
+      if (stopped) return;
+      if (cdEl && remaining > 0) {
+        cdEl.textContent = "Expires in " + remaining + " seconds.";
+        remaining = Math.max(0, remaining - 2);
+      }
+      fetch(statusURL, { credentials: "same-origin", cache: "no-store" })
+        .then(function(r){ return r.json(); })
+        .then(function(body){
+          if (!body || !body.status) return;
+          if (body.status === "approved" && claimForm) {
+            stopped = true;
+            claimForm.submit();
+          } else if (body.status === "denied") {
+            stopped = true;
+            if (cdEl) cdEl.textContent = "This request was denied or cancelled.";
+          } else if (body.status === "expired") {
+            stopped = true;
+            if (cdEl) cdEl.textContent = "This request has expired. Please start a new one.";
+          } else if (typeof body.expires_in === "number") {
+            remaining = body.expires_in;
+          }
+        })
+        .catch(function(){});
+    }
+    setInterval(tick, 2000);
+  })();
+  </script>
+  {{end}}
+{{else}}
+  <h1>{{if and .Device (eq .Device.Mode "reauth")}}Approve with another device{{else}}Sign in with another device{{end}}</h1>
+  <p class="sub">Generate a one-time QR code and link to approve this request from another device where you are already signed in.</p>
+  <form method="post" action="{{.ActionURL}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="start">
+    <input type="hidden" name="mode" value="{{if .Device}}{{.Device.Mode}}{{else}}login{{end}}">
+    {{if .NextURL}}<input type="hidden" name="next" value="{{.NextURL}}">{{end}}
+    <button class="btn" style="border-radius:3px;" type="submit">Generate QR code &amp; link</button>
+  </form>
+  <div class="links">
+    <a href="{{if .Device}}{{.Device.BackURL}}{{else}}{{.Links.LoginURL}}{{end}}">Back</a>
+  </div>
+{{end}}
+</main>
+` + pageShellEnd,
+
+	"device_approve": pageShellStart + `<main class="card" style="border-radius:5px;">
+` + pageHeaderHTML + `
+{{if and .DeviceApprove .DeviceApprove.Done}}
+  <h1>{{if eq .DeviceApprove.Mode "reauth"}}Verification approved{{else}}Sign-in approved{{end}}</h1>
+  <p class="sub">You may close this tab and return to your other device.</p>
+  <div class="links">
+    <a href="{{.Links.AccountURL}}">Go to account</a>
+  </div>
+{{else if .DeviceApprove}}
+  <h1>{{if eq .DeviceApprove.Mode "reauth"}}Approve security verification?{{else}}Approve sign-in?{{end}}</h1>
+  <p class="sub">Signed in as <strong>{{.DeviceApprove.UserDisplay}}</strong>. Select the matching 2-digit number shown on the other device.</p>
+  <div class="device-meta">
+    <div><span class="k">Device</span><strong>{{.DeviceApprove.DeviceSummary}}</strong></div>
+    <div><span class="k">Origin</span><strong>{{.DeviceApprove.ClientIP}}</strong></div>
+  </div>
+  <form method="post" action="{{.ActionURL}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="approve">
+    <input type="hidden" name="t" value="{{.DeviceApprove.Token}}">
+    <div class="device-choices">
+      {{range .DeviceApprove.Choices}}
+      <button class="device-choice-btn" type="submit" name="choice" value="{{.}}">{{.}}</button>
+      {{end}}
+    </div>
+  </form>
+  <form method="post" action="{{.ActionURL}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="deny">
+    <input type="hidden" name="t" value="{{.DeviceApprove.Token}}">
+    <button class="btn btn-secondary" style="border-radius:3px;" type="submit">Deny request</button>
+  </form>
+{{else}}
+  <h1>Device approval</h1>
+  <div class="links">
+    <a href="{{.Links.LoginURL}}">Back to sign in</a>
+  </div>
+{{end}}
+</main>
 ` + pageShellEnd,
 
 	"consent": pageShellStart + `<main class="oidc-card">

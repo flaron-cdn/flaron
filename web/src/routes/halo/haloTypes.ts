@@ -66,6 +66,7 @@ export interface HaloAuthPolicyDTO {
 	allowed_login_methods: HaloLoginMethod[];
 	mfa_policy: HaloMFAPolicy;
 	check_breached_passwords: boolean;
+	disable_device_approval?: boolean;
 	password_policy?: HaloPasswordPolicyDTO;
 	require_form_gate: boolean;
 	pow_difficulty: number;
@@ -463,7 +464,7 @@ export function defaultAuthPolicy(): HaloAuthPolicyDTO {
 	return {
 		registration_mode: 'invite_only',
 		email_mode: 'required_verified',
-		allowed_login_methods: ['password', 'passkey'],
+		allowed_login_methods: ['password', 'passkey', 'totp'],
 		mfa_policy: 'optional',
 		check_breached_passwords: true,
 		require_form_gate: true,

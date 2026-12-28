@@ -241,6 +241,7 @@
 	let formMethodPasskey = $state(true);
 	let formMethodMagicLink = $state(false);
 	let formMethodTotp = $state(true);
+	let formAllowDeviceApproval = $state(true);
 	let formMfaPolicy = $state<HaloMFAPolicy>('optional');
 	let formRegistrationMode = $state<HaloRegistrationMode>('invite_only');
 	let formEmailMode = $state<HaloEmailMode>('required_verified');
@@ -502,6 +503,7 @@
 		formMethodPasskey = true;
 		formMethodMagicLink = false;
 		formMethodTotp = true;
+		formAllowDeviceApproval = !def.disable_device_approval;
 		formMfaPolicy = def.mfa_policy;
 		formRegistrationMode = def.registration_mode;
 		formEmailMode = def.email_mode;
@@ -547,7 +549,11 @@
 		editingRealm = realm;
 		formError = '';
 		const pol = realm.auth_policy ?? defaultAuthPolicy();
-		const methods = new Set(pol.allowed_login_methods ?? ['password']);
+		const methods = new Set(
+			pol.allowed_login_methods?.length
+				? pol.allowed_login_methods
+				: ['password', 'passkey', 'totp']
+		);
 		formId = realm.id;
 		formDisplayName = realm.display_name || '';
 		formCookieDomain = realm.cookie_domain || '';
@@ -557,6 +563,7 @@
 		formMethodPasskey = methods.has('passkey');
 		formMethodMagicLink = methods.has('magic_link');
 		formMethodTotp = methods.has('totp');
+		formAllowDeviceApproval = !pol.disable_device_approval;
 		formMfaPolicy = (pol.mfa_policy as HaloMFAPolicy) || 'optional';
 		formRegistrationMode = (pol.registration_mode as HaloRegistrationMode) || 'invite_only';
 		formEmailMode = (pol.email_mode as HaloEmailMode) || 'required_verified';
@@ -725,6 +732,7 @@
 				allowed_login_methods: methods,
 				mfa_policy: formMfaPolicy,
 				check_breached_passwords: formCheckBreached,
+				disable_device_approval: !formAllowDeviceApproval,
 				password_policy: {
 					min_length: Math.round(pwMinLen),
 					min_strength: Math.min(4, Math.max(0, Number(formPwMinStrength) || 0)),
@@ -966,7 +974,9 @@
 
 	{#snippet rowSnippet(row)}
 		{@const sites = boundSitesFor(row)}
-		{@const methods = row.auth_policy?.allowed_login_methods ?? ['password']}
+		{@const methods = row.auth_policy?.allowed_login_methods?.length
+			? row.auth_policy.allowed_login_methods
+			: ['password', 'passkey', 'totp']}
 		{@const sovLabel = sovereigntyBadgeLabelFor(row)}
 		<td class="px-4 py-3">
 			<div class="font-medium" style="color: var(--text-primary);">{row.display_name}</div>
@@ -1162,6 +1172,15 @@
 						label={LOGIN_METHOD_LABELS.totp.label}
 						description={LOGIN_METHOD_LABELS.totp.desc}
 						bind:checked={formMethodTotp}
+					/>
+				</div>
+				<div class="border-t pt-2.5" style="border-color: var(--border);">
+					<ToggleSwitch
+						id="realm-device-approval"
+						compact
+						label="Allow cross-device approval (QR / link)"
+						description="Let users sign in or approve security actions from another signed-in device using a QR code or link with number matching."
+						bind:checked={formAllowDeviceApproval}
 					/>
 				</div>
 			</div>

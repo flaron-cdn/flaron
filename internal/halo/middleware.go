@@ -54,6 +54,11 @@ const (
 	EndpointWebAuthnLoginFinish    = "/.edge/webauthn/login/finish"
 	EndpointWebAuthnRegisterBegin  = "/.edge/webauthn/register/begin"
 	EndpointWebAuthnRegisterFinish = "/.edge/webauthn/register/finish"
+	EndpointWebAuthnReAuthBegin    = "/.edge/webauthn-reauth-begin"
+	EndpointWebAuthnReAuthFinish   = "/.edge/webauthn-reauth-finish"
+	EndpointDevice                 = "/.edge/device"
+	EndpointDeviceStatus           = "/.edge/device-status"
+	EndpointDeviceClaim            = "/.edge/device-claim"
 	EndpointJWKS                   = "/.edge/jwks.json"
 	EndpointWellKnownJWKS          = "/.well-known/jwks.json"
 	EndpointWellKnownOIDC          = "/.well-known/openid-configuration"
@@ -678,7 +683,8 @@ func (m *Middleware) dispatchHaloEndpoint(w http.ResponseWriter, r *http.Request
 		}
 		m.handleLogout(w, r, rc)
 
-	case EndpointRegister, EndpointForgot, EndpointReset, EndpointVerify, EndpointMagic:
+	case EndpointRegister, EndpointForgot, EndpointReset, EndpointVerify, EndpointMagic,
+		EndpointDevice, EndpointDeviceStatus, EndpointDeviceClaim:
 		if flowH != nil {
 			flowH(w, r, rc)
 			return
@@ -711,7 +717,8 @@ func (m *Middleware) dispatchHaloEndpoint(w http.ResponseWriter, r *http.Request
 		writeHaloJSON(w, http.StatusNotFound, map[string]string{"error": "delegated admin portal not enabled"})
 
 	case EndpointWebAuthnLoginBegin, EndpointWebAuthnLoginFinish,
-		EndpointWebAuthnRegisterBegin, EndpointWebAuthnRegisterFinish:
+		EndpointWebAuthnRegisterBegin, EndpointWebAuthnRegisterFinish,
+		EndpointWebAuthnReAuthBegin, EndpointWebAuthnReAuthFinish:
 		if waH != nil {
 			waH(w, r, rc)
 			return
@@ -765,6 +772,8 @@ func resolveHaloEndpoint(cleanPath string, cfg *pb.HaloConfig) (string, bool) {
 		EndpointAdmin,
 		EndpointWebAuthnLoginBegin, EndpointWebAuthnLoginFinish,
 		EndpointWebAuthnRegisterBegin, EndpointWebAuthnRegisterFinish,
+		EndpointWebAuthnReAuthBegin, EndpointWebAuthnReAuthFinish,
+		EndpointDevice, EndpointDeviceStatus, EndpointDeviceClaim,
 		EndpointOIDCAuthorize, EndpointOIDCToken, EndpointOIDCUserInfo,
 		EndpointOIDCRevoke, EndpointOIDCLogout:
 		return cleanPath, true

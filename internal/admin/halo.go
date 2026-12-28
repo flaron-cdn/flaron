@@ -572,6 +572,7 @@ type HaloAuthPolicyDTO struct {
 	MFAPolicy              string                      `json:"mfa_policy,omitempty"`
 	CheckBreachedPasswords bool                        `json:"check_breached_passwords,omitempty"`
 	PasswordPolicy         *HaloPasswordPolicyDTO      `json:"password_policy,omitempty"`
+	DisableDeviceApproval  bool                        `json:"disable_device_approval,omitempty"`
 	RequireFormGate        bool                        `json:"require_form_gate,omitempty"`
 	PoWDifficulty          int32                       `json:"pow_difficulty,omitempty"`
 	ResetTokenTTLMinutes   int32                       `json:"reset_token_ttl_minutes,omitempty"`
@@ -948,6 +949,7 @@ func (h *Handler) haloRealmToDTO(r *pb.HaloRealm) HaloRealmDTO {
 			AllowedLoginMethods:    nonNilStrings(p.AllowedLoginMethods),
 			MFAPolicy:              p.MfaPolicy,
 			CheckBreachedPasswords: p.CheckBreachedPasswords,
+			DisableDeviceApproval:  p.DisableDeviceApproval,
 			RequireFormGate:        p.RequireFormGate,
 			PoWDifficulty:          p.PowDifficulty,
 			ResetTokenTTLMinutes:   p.ResetTokenTtlMinutes,
@@ -1074,6 +1076,7 @@ func buildHaloAuthPolicyProto(in *HaloAuthPolicyDTO) (*pb.HaloAuthPolicy, error)
 		AllowedLoginMethods:    methods,
 		MfaPolicy:              mfaPol,
 		CheckBreachedPasswords: in.CheckBreachedPasswords,
+		DisableDeviceApproval:  in.DisableDeviceApproval,
 		RequireFormGate:        in.RequireFormGate,
 		PowDifficulty:          in.PoWDifficulty,
 		ResetTokenTtlMinutes:   in.ResetTokenTTLMinutes,

@@ -125,6 +125,7 @@ type acctRenderExtras struct {
 	qrSVG         htmltmpl.HTML
 	totpSecret    string
 	recoveryCodes []string
+	reAuthFresh   bool
 }
 
 func (a *AccountService) handlePost(w http.ResponseWriter, r *http.Request, rc *RouteContext) {
@@ -144,6 +145,8 @@ func (a *AccountService) handlePost(w http.ResponseWriter, r *http.Request, rc *
 
 	action := strings.ToLower(strings.TrimSpace(r.FormValue("action")))
 	switch action {
+	case "reauth_password":
+		a.handleReAuthPassword(w, r, rc)
 	case "update_profile":
 		a.handleUpdateProfile(w, r, rc)
 	case "change_email":
@@ -829,6 +832,10 @@ func (a *AccountService) renderAccountPage(w http.ResponseWriter, r *http.Reques
 	data.ReturnTo = returnTo
 	data.ReturnToHost = returnToHost
 	data.SetupMode = r.URL.Query().Get("setup") == "1"
+	data.ReAuthFresh = ex.reAuthFresh || acctHasFreshReAuth(r, rc, rc.Middleware.Now())
+	data.DeviceApprovalEnabled = deviceApprovalEnabled(rc.Realm)
+	data.Links.DeviceURL = EndpointDevice
+	data.Links.DeviceReAuthURL = EndpointDevice + "?mode=reauth"
 	pwPolicy := pwstrength.PolicyFromProto(rc.Realm.AuthPolicy)
 	data.PasswordPolicySummary = pwstrength.PolicySummary(pwPolicy)
 	data.PasswordPolicyJSON = pwstrength.PolicyJSON(pwPolicy)
@@ -877,11 +884,68 @@ func acctVerifyReAuth(r *http.Request, rc *RouteContext, now time.Time) (int, st
 	return acctVerifyReAuthWithPassword(r, rc, now, curPW)
 }
 
+// acctHasFreshReAuth reports whether the caller has a fresh authenticated session
+// or valid signed 10-minute reauth cookie bound to realm, host, user, and epoch.
+func acctHasFreshReAuth(r *http.Request, rc *RouteContext, now time.Time) bool {
+	if rc == nil || rc.User == nil || rc.Realm == nil {
+		return false
+	}
+	if rc.Session != nil && !rc.Session.IssuedAt.IsZero() {
+		age := now.Sub(rc.Session.IssuedAt)
+		if age >= 0 && age <= acctRecentAuthWindow {
+			return true
+		}
+	}
+	if r != nil {
+		if _, ok := ReadReAuthCookie(r, rc.Config, rc.Realm, rc.Host, rc.User.Id, rc.User.SessionEpoch, effectiveSigningKey(rc.Config, rc.Realm), now); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *AccountService) handleReAuthPassword(w http.ResponseWriter, r *http.Request, rc *RouteContext) {
+	now := rc.Middleware.Now()
+	ip := loginClientIP(r)
+	acctKey := "reauth_acct|" + rc.Realm.Id + "|" + rc.User.Id
+	ipKey := "reauth_ip|" + ip + "|" + rc.Realm.Id
+	if rc.Middleware.limiter.check(acctKey, now) || rc.Middleware.limiter.check(ipKey, now) {
+		w.Header().Set("Retry-After", "900")
+		a.respondError(w, r, rc, rc.User, http.StatusTooManyRequests, "Too many re-authentication attempts. Try again later.")
+		return
+	}
+	passwordEnabled := !rc.User.PasswordDisabled && len(rc.User.PasswordHash) > 0
+	if !passwordEnabled {
+		a.respondError(w, r, rc, rc.User, http.StatusBadRequest, "Password sign-in is not enabled on this account.")
+		return
+	}
+	curPW := r.FormValue("current_password")
+	if curPW == "" {
+		curPW = r.Header.Get(headerCurrentPassword)
+	}
+	if curPW == "" || len(curPW) > acctMaxPasswordBytes || bcrypt.CompareHashAndPassword(rc.User.PasswordHash, []byte(curPW)) != nil {
+		rc.Middleware.limiter.record(acctKey, now)
+		rc.Middleware.limiter.record(ipKey, now)
+		EmitAudit(rc.Middleware, r, rc, AuditEventPasswordReAuth, "failed", "invalid_password")
+		a.respondError(w, r, rc, rc.User, http.StatusForbidden, "Current password is incorrect.")
+		return
+	}
+	SetReAuthCookie(w, r, rc.Config, rc.Realm, ReAuthState{
+		RealmID:      rc.Realm.Id,
+		Host:         rc.Host,
+		UserID:       rc.User.Id,
+		SessionEpoch: rc.User.SessionEpoch,
+		AMR:          "pwd",
+		IssuedAtUnix: now.Unix(),
+	}, effectiveSigningKey(rc.Config, rc.Realm), now)
+	EmitAudit(rc.Middleware, r, rc, AuditEventPasswordReAuth, "success", "")
+	msg := "Identity verified for 10 minutes."
+	a.respondSuccess(w, r, rc, rc.User, msg, acctRenderExtras{successMsg: msg, reAuthFresh: true})
+}
+
 // acctVerifyReAuthWithPassword enforces strong re-authentication before sensitive
-// account mutations. For password-enabled accounts, explicit current_password
-// verification is ALWAYS required (never bypassed by session age) and rate-limited
-// per account and per IP. For passwordless accounts, a non-negative session age
-// within acctRecentAuthWindow is required.
+// account mutations. Either a fresh session / signed reauth cookie (within
+// acctRecentAuthWindow) or a valid current_password (rate-limited) satisfies it.
 func acctVerifyReAuthWithPassword(r *http.Request, rc *RouteContext, now time.Time, curPW string) (int, string) {
 	if rc == nil || rc.User == nil || rc.Realm == nil || rc.Middleware == nil {
 		return http.StatusForbidden, "Re-authentication required."
@@ -893,11 +957,12 @@ func acctVerifyReAuthWithPassword(r *http.Request, rc *RouteContext, now time.Ti
 		return http.StatusTooManyRequests, "Too many re-authentication attempts. Try again later."
 	}
 
+	if acctHasFreshReAuth(r, rc, now) {
+		return 0, ""
+	}
+
 	passwordEnabled := !rc.User.PasswordDisabled && len(rc.User.PasswordHash) > 0
-	if passwordEnabled {
-		if curPW == "" {
-			return http.StatusForbidden, "Your current password is required to perform this action."
-		}
+	if passwordEnabled && curPW != "" {
 		if len(curPW) > acctMaxPasswordBytes || bcrypt.CompareHashAndPassword(rc.User.PasswordHash, []byte(curPW)) != nil {
 			rc.Middleware.limiter.record(acctKey, now)
 			rc.Middleware.limiter.record(ipKey, now)
@@ -906,14 +971,7 @@ func acctVerifyReAuthWithPassword(r *http.Request, rc *RouteContext, now time.Ti
 		return 0, ""
 	}
 
-	// Passwordless accounts: require fresh session within [0, acctRecentAuthWindow].
-	if rc.Session != nil && !rc.Session.IssuedAt.IsZero() {
-		age := now.Sub(rc.Session.IssuedAt)
-		if age >= 0 && age <= acctRecentAuthWindow {
-			return 0, ""
-		}
-	}
-	return http.StatusForbidden, "Recent authentication is required. Please sign in again and retry."
+	return http.StatusForbidden, "Recent verification is required. Confirm with a passkey, another device, or your current password."
 }
 
 func acctHasNonPasswordFactor(realm *pb.HaloRealm, user *pb.HaloUserRecord) bool {

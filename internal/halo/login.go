@@ -109,6 +109,45 @@ func (rl *rateLimiter) record(key string, now time.Time) {
 	e.count++
 }
 
+// allowWithMax atomically checks and records a request against a custom max
+// threshold within rateLimitWindow (used for legitimate-traffic endpoints like
+// device_start that should not share the strict 5-failure password limit).
+func (rl *rateLimiter) allowWithMax(key string, now time.Time, maxCount int) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	e, ok := rl.entries[key]
+	if !ok || now.Sub(e.windowAt) > rateLimitWindow {
+		if len(rl.entries) >= maxRateLimitEntries {
+			for k, ent := range rl.entries {
+				if now.Sub(ent.windowAt) > rateLimitWindow {
+					delete(rl.entries, k)
+				}
+			}
+			if len(rl.entries) >= maxRateLimitEntries {
+				var oldestKey string
+				var oldestAt time.Time
+				for k, ent := range rl.entries {
+					if oldestKey == "" || ent.windowAt.Before(oldestAt) {
+						oldestKey = k
+						oldestAt = ent.windowAt
+					}
+				}
+				if oldestKey != "" {
+					delete(rl.entries, oldestKey)
+				}
+			}
+		}
+		rl.entries[key] = &rateLimitEntry{count: 1, windowAt: now}
+		return true
+	}
+	if e.count >= maxCount {
+		return false
+	}
+	e.count++
+	return true
+}
+
 func (m *Middleware) handleLogin(w http.ResponseWriter, r *http.Request, domain string, cfg *pb.HaloConfig, realm *pb.HaloRealm) {
 	markGenerator(r)
 	now := m.timeFn()
@@ -313,6 +352,8 @@ func (m *Middleware) handleLogout(w http.ResponseWriter, r *http.Request, rc *Ro
 	SetCSRFCookie(w, r, rc.Config, "", -1)
 	ClearMFAPendingCookie(w, r, rc.Config)
 	ClearWebAuthnChallengeCookie(w, r, rc.Config)
+	ClearReAuthCookie(w, r, rc.Config, rc.Realm)
+	ClearDevicePendingCookie(w, r, rc.Config, rc.Realm)
 	acctClearPendingTOTPCookie(w, r, rc.Config)
 
 	m.RecordAudit(AuditEvent{

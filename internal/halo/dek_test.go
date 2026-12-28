@@ -245,17 +245,18 @@ func TestDEK_EnvelopeCrypto_UserTokenAndWebhookSecret(t *testing.T) {
 		Email:         "bob@example.com",
 		Roles:         []string{"editor"},
 		Groups:        []string{"docs"},
+		MetadataJson:  `{"mode":"login","ip":"203.0.113.10","verify_code":"42"}`,
 		ExpiresAtUnix: 1700001000,
 	}
 	sealedTok, err := SealTokenRecord(tok, dek, 1)
 	if err != nil {
 		t.Fatalf("SealTokenRecord: %v", err)
 	}
-	if sealedTok.Email != "" || sealedTok.Username != "" || sealedTok.DisplayName != "" || sealedTok.RealmRole != "" || sealedTok.CreatedBy != "" || sealedTok.LockUsername || len(sealedTok.Roles) != 0 || len(sealedTok.Groups) != 0 || len(sealedTok.EncryptedPayload) == 0 {
+	if sealedTok.Email != "" || sealedTok.Username != "" || sealedTok.DisplayName != "" || sealedTok.RealmRole != "" || sealedTok.CreatedBy != "" || sealedTok.LockUsername || sealedTok.MetadataJson != "" || len(sealedTok.Roles) != 0 || len(sealedTok.Groups) != 0 || len(sealedTok.EncryptedPayload) == 0 {
 		t.Fatalf("sealed token leaked fields: %+v", sealedTok)
 	}
 	openedTok, err := OpenTokenRecord(sealedTok, func(string, uint32) ([]byte, bool) { return dek, true })
-	if err != nil || openedTok.Email != "bob@example.com" || openedTok.Username != "bob" || openedTok.DisplayName != "Bob Example" || openedTok.RealmRole != "admin" || openedTok.CreatedBy != "alice" || !openedTok.LockUsername || len(openedTok.Roles) != 1 || openedTok.Roles[0] != "editor" {
+	if err != nil || openedTok.Email != "bob@example.com" || openedTok.Username != "bob" || openedTok.DisplayName != "Bob Example" || openedTok.RealmRole != "admin" || openedTok.CreatedBy != "alice" || !openedTok.LockUsername || openedTok.MetadataJson != tok.MetadataJson || len(openedTok.Roles) != 1 || openedTok.Roles[0] != "editor" {
 		t.Fatalf("OpenTokenRecord mismatch: %+v err=%v", openedTok, err)
 	}
 

@@ -128,6 +128,12 @@ func (h *FlowHandler) ServeRoute(w http.ResponseWriter, r *http.Request, rc *Rou
 		h.handleReset(w, r, rc)
 	case EndpointVerify:
 		h.handleVerify(w, r, rc)
+	case EndpointDevice:
+		h.handleDevice(w, r, rc)
+	case EndpointDeviceStatus:
+		h.handleDeviceStatus(w, r, rc)
+	case EndpointDeviceClaim:
+		h.handleDeviceClaim(w, r, rc)
 	default:
 		http.NotFound(w, r)
 	}
@@ -368,6 +374,10 @@ func (h *FlowHandler) renderPage(w http.ResponseWriter, r *http.Request, rc *Rou
 	data.IsOnion = isOnionHTTPRequest(r, rc.Config)
 	data.Links = buildPageLinks(rc.Config, rc.Realm)
 	data.AllowedMethods = buildAllowedMethods(rc.Realm.AuthPolicy)
+	data.DeviceApprovalEnabled = deviceApprovalEnabled(rc.Realm)
+	if rc.User != nil && !rc.User.Disabled {
+		data.ReAuthFresh = acctHasFreshReAuth(r, rc, rc.Middleware.Now())
+	}
 	pwPolicy := pwstrength.PolicyFromProto(rc.Realm.AuthPolicy)
 	data.PasswordPolicySummary = pwstrength.PolicySummary(pwPolicy)
 	data.PasswordPolicyJSON = pwstrength.PolicyJSON(pwPolicy)
@@ -401,11 +411,13 @@ func (h *FlowHandler) renderPage(w http.ResponseWriter, r *http.Request, rc *Rou
 
 func buildPageLinks(cfg *pb.HaloConfig, realm *pb.HaloRealm) PageLinks {
 	links := PageLinks{
-		LoginURL:   resolveLoginActionPath(cfg),
-		ForgotURL:  EndpointForgot,
-		MagicURL:   EndpointMagic,
-		LogoutURL:  EndpointLogout,
-		AccountURL: EndpointAccount,
+		LoginURL:        resolveLoginActionPath(cfg),
+		ForgotURL:       EndpointForgot,
+		MagicURL:        EndpointMagic,
+		LogoutURL:       EndpointLogout,
+		AccountURL:      EndpointAccount,
+		DeviceURL:       EndpointDevice,
+		DeviceReAuthURL: EndpointDevice + "?mode=reauth",
 	}
 	if cfg != nil && cfg.ExposeRootRoutes {
 		links.LogoutURL = rootRoutePath(cfg.LogoutPath, "/logout")
@@ -423,7 +435,7 @@ func buildPageLinks(cfg *pb.HaloConfig, realm *pb.HaloRealm) PageLinks {
 
 func buildAllowedMethods(policy *pb.HaloAuthPolicy) PageAllowedMethods {
 	if policy == nil || len(policy.AllowedLoginMethods) == 0 {
-		return PageAllowedMethods{Password: true}
+		return PageAllowedMethods{Password: true, Passkey: true, TOTP: true}
 	}
 	var m PageAllowedMethods
 	for _, raw := range policy.AllowedLoginMethods {
@@ -443,7 +455,12 @@ func buildAllowedMethods(policy *pb.HaloAuthPolicy) PageAllowedMethods {
 
 func realmAllowsMethod(policy *pb.HaloAuthPolicy, method string) bool {
 	if policy == nil || len(policy.AllowedLoginMethods) == 0 {
-		return method == "password"
+		switch strings.ToLower(strings.TrimSpace(method)) {
+		case "password", "passkey", "totp":
+			return true
+		default:
+			return false
+		}
 	}
 	for _, m := range policy.AllowedLoginMethods {
 		if strings.EqualFold(strings.TrimSpace(m), method) {

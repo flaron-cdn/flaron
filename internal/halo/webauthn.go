@@ -146,6 +146,10 @@ func (s *WebAuthnService) HandleWebAuthn(w http.ResponseWriter, r *http.Request,
 		s.handleRegisterBegin(w, r, rc)
 	case EndpointWebAuthnRegisterFinish:
 		s.handleRegisterFinish(w, r, rc)
+	case EndpointWebAuthnReAuthBegin:
+		s.handleReAuthBegin(w, r, rc)
+	case EndpointWebAuthnReAuthFinish:
+		s.handleReAuthFinish(w, r, rc)
 	default:
 		http.NotFound(w, r)
 	}
@@ -979,6 +983,214 @@ func (s *WebAuthnService) handleRegisterFinish(w http.ResponseWriter, r *http.Re
 			"created_at": time.Unix(newPK.CreatedAtUnix, 0).UTC().Format(time.RFC3339),
 		},
 	})
+}
+
+// --- WebAuthn Step-Up Re-Auth Begin / Finish ---
+
+func (s *WebAuthnService) handleReAuthBegin(w http.ResponseWriter, r *http.Request, rc *RouteContext) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writeHaloJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if rc.User == nil || rc.User.Disabled {
+		writeHaloJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	if !waVerifyCSRF(r, rc.Config) {
+		writeHaloJSON(w, http.StatusForbidden, map[string]string{"error": "invalid csrf token"})
+		return
+	}
+	if !waMethodAllowedByPolicy(rc.Realm, "passkey") || !waMethodAllowedForUser(rc.User, "passkey") {
+		writeHaloJSON(w, http.StatusForbidden, map[string]string{"error": "passkeys disabled for account"})
+		return
+	}
+	if len(rc.User.Passkeys) == 0 {
+		writeHaloJSON(w, http.StatusBadRequest, map[string]string{"error": "no passkeys registered"})
+		return
+	}
+
+	m := rc.Middleware
+	mut := m.Mutator()
+	if mut == nil {
+		writeHaloJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "mutator unavailable"})
+		return
+	}
+	now := m.Now()
+	ip := loginClientIP(r)
+	if m.limiter.check("wa_reauth_ip|"+ip+"|"+rc.Realm.Id, now) ||
+		m.limiter.check("wa_reauth_u|"+rc.Realm.Id+"|"+rc.User.Id, now) ||
+		!m.limiter.allowWithMax("wa_reauth_begin_ip|"+ip+"|"+rc.Realm.Id, now, 30) ||
+		!m.limiter.allowWithMax("wa_reauth_begin_u|"+rc.Realm.Id+"|"+rc.User.Id, now, 30) {
+		w.Header().Set("Retry-After", "900")
+		writeHaloJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many verification attempts"})
+		return
+	}
+
+	wa, err := buildWebAuthn(r, rc)
+	if err != nil {
+		writeHaloJSON(w, http.StatusInternalServerError, map[string]string{"error": "webauthn configuration error"})
+		return
+	}
+
+	assertion, session, err := wa.BeginLogin(
+		haloWAUser{rec: rc.User},
+		webauthn.WithUserVerification(protocol.VerificationRequired),
+	)
+	if err != nil {
+		writeHaloJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to start passkey verification"})
+		return
+	}
+
+	_, challengeHash, err := acctGenerateToken()
+	if err != nil {
+		writeHaloJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to generate challenge id"})
+		return
+	}
+	if err := mut.UpsertToken(r.Context(), &pb.HaloTokenRecord{
+		RealmId:       rc.Realm.Id,
+		TokenHash:     challengeHash,
+		Purpose:       TokenPurposeWebAuthn,
+		UserId:        rc.User.Id,
+		ExpiresAtUnix: now.Add(pendingCookieTTL).Unix(),
+		CreatedAtUnix: now.Unix(),
+	}); err != nil {
+		writeHaloJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to store challenge"})
+		return
+	}
+
+	state := waPendingState{
+		Kind:          "reauth",
+		RealmID:       rc.Realm.Id,
+		Host:          rc.Host,
+		UserID:        rc.User.Id,
+		ChallengeHash: challengeHash,
+		Session:       *session,
+	}
+	rawState, err := json.Marshal(state)
+	if err != nil {
+		writeHaloJSON(w, http.StatusInternalServerError, map[string]string{"error": "marshal challenge"})
+		return
+	}
+	SetWebAuthnChallengeCookie(w, r, rc.Config, rawState, effectiveSigningKey(rc.Config, rc.Realm), now)
+	writeHaloJSON(w, http.StatusOK, assertion)
+}
+
+func (s *WebAuthnService) handleReAuthFinish(w http.ResponseWriter, r *http.Request, rc *RouteContext) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writeHaloJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if rc.User == nil || rc.User.Disabled {
+		writeHaloJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	if !waVerifyCSRF(r, rc.Config) {
+		writeHaloJSON(w, http.StatusForbidden, map[string]string{"error": "invalid csrf token"})
+		return
+	}
+
+	m := rc.Middleware
+	mut := m.Mutator()
+	if mut == nil {
+		writeHaloJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "mutator unavailable"})
+		return
+	}
+	now := m.Now()
+	ip := loginClientIP(r)
+	ipKey := "wa_reauth_ip|" + ip + "|" + rc.Realm.Id
+	uKey := "wa_reauth_u|" + rc.Realm.Id + "|" + rc.User.Id
+	if m.limiter.check(ipKey, now) || m.limiter.check(uKey, now) {
+		w.Header().Set("Retry-After", "900")
+		writeHaloJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many verification attempts"})
+		return
+	}
+
+	signingKey := effectiveSigningKey(rc.Config, rc.Realm)
+	rawState, err := ReadWebAuthnChallengeCookie(r, rc.Config, signingKey, now)
+	ClearWebAuthnChallengeCookie(w, r, rc.Config)
+	if err != nil {
+		writeHaloJSON(w, http.StatusBadRequest, map[string]string{"error": "missing or expired verification challenge"})
+		return
+	}
+	var state waPendingState
+	if err := json.Unmarshal(rawState, &state); err != nil || state.Kind != "reauth" || state.RealmID != rc.Realm.Id || state.UserID != rc.User.Id || state.ChallengeHash == "" {
+		writeHaloJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid verification challenge state"})
+		return
+	}
+	if rc.Realm.CookieDomain == "" && !strings.EqualFold(state.Host, rc.Host) {
+		writeHaloJSON(w, http.StatusBadRequest, map[string]string{"error": "verification challenge host mismatch"})
+		return
+	}
+	if _, err := mut.ConsumeToken(r.Context(), rc.Realm.Id, TokenPurposeWebAuthn, state.ChallengeHash, now.Unix()); err != nil {
+		writeHaloJSON(w, http.StatusBadRequest, map[string]string{"error": "verification challenge already used or expired"})
+		return
+	}
+
+	wa, err := buildWebAuthn(r, rc)
+	if err != nil {
+		writeHaloJSON(w, http.StatusInternalServerError, map[string]string{"error": "webauthn configuration error"})
+		return
+	}
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, waMaxBodyBytes+1))
+	if err != nil || len(bodyBytes) > waMaxBodyBytes {
+		writeHaloJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	parsed, err := protocol.ParseCredentialRequestResponseBody(bytes.NewReader(bodyBytes))
+	if err != nil {
+		m.limiter.record(ipKey, now)
+		m.limiter.record(uKey, now)
+		writeHaloJSON(w, http.StatusBadRequest, map[string]string{"error": "malformed passkey assertion"})
+		return
+	}
+
+	cred, err := wa.ValidateLogin(haloWAUser{rec: rc.User}, state.Session, parsed)
+	if err != nil {
+		m.limiter.record(ipKey, now)
+		m.limiter.record(uKey, now)
+		EmitAudit(m, r, rc, AuditEventWebAuthnReAuth, "failed", "assertion_invalid")
+		writeHaloJSON(w, http.StatusUnauthorized, map[string]string{"error": "passkey verification failed"})
+		return
+	}
+	if !parsed.Response.AuthenticatorData.Flags.HasUserVerified() {
+		m.limiter.record(ipKey, now)
+		m.limiter.record(uKey, now)
+		EmitAudit(m, r, rc, AuditEventWebAuthnReAuth, "denied", "uv_required")
+		writeHaloJSON(w, http.StatusForbidden, map[string]string{"error": "user verification is required"})
+		return
+	}
+
+	credIDB64 := base64.RawURLEncoding.EncodeToString(cred.ID)
+	oldSignCount := waStoredSignCount(rc.User, credIDB64, cred.ID)
+	newSignCount := cred.Authenticator.SignCount
+	if cred.Authenticator.CloneWarning || (oldSignCount > 0 && newSignCount <= oldSignCount) {
+		EmitAudit(m, r, rc, AuditEventPasskeyClone, "blocked",
+			fmt.Sprintf("reauth cred=%s old=%d new=%d", credIDB64, oldSignCount, newSignCount))
+		writeHaloJSON(w, http.StatusForbidden, map[string]string{"error": "authenticator clone detected"})
+		return
+	}
+	if err := mut.UpdatePasskeySignCount(r.Context(), rc.Realm.Id, rc.User.Id, credIDB64, newSignCount, now.Unix()); err != nil {
+		if errors.Is(err, ErrMutatorConflict) {
+			writeHaloJSON(w, http.StatusForbidden, map[string]string{"error": "authenticator clone detected"})
+			return
+		}
+		writeHaloJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to update passkey counter"})
+		return
+	}
+
+	SetReAuthCookie(w, r, rc.Config, rc.Realm, ReAuthState{
+		RealmID:      rc.Realm.Id,
+		Host:         rc.Host,
+		UserID:       rc.User.Id,
+		SessionEpoch: rc.User.SessionEpoch,
+		AMR:          "hwk",
+		IssuedAtUnix: now.Unix(),
+	}, signingKey, now)
+	EmitAudit(m, r, rc, AuditEventWebAuthnReAuth, "success", "cred="+credIDB64)
+	writeHaloJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // --- Shared WebAuthn / MFA Helpers ---

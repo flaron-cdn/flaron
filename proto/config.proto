@@ -332,6 +332,7 @@ message HaloAuthPolicy {
   repeated HaloProfileFieldPolicy field_policies = 12;
   repeated HaloCustomFieldDef custom_fields = 13;
   HaloPasswordPolicy password_policy = 14;
+  bool disable_device_approval = 15;
 }
 
 message HaloThemeConfig {
@@ -473,6 +474,7 @@ message HaloTokenRecord {
   string realm_role = 14;
   string created_by = 15;
   bool lock_username = 16;
+  string metadata_json = 17;
 }
 
 message HaloWebhook {

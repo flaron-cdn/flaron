@@ -647,6 +647,7 @@ export interface HaloAuthPolicy {
 	allowed_login_methods?: string[];
 	mfa_policy: 'off' | 'optional' | 'required' | string;
 	check_breached_passwords?: boolean;
+	disable_device_approval?: boolean;
 	require_form_gate?: boolean;
 	pow_difficulty?: number;
 	reset_token_ttl_minutes?: number;

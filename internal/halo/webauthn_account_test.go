@@ -823,31 +823,78 @@ func TestSecurity_P0_ReAuthTOTPOverwriteAndMFARefreshBlocked(t *testing.T) {
 	csrfVal := "csrf-sec-1"
 	csrfCookie := &http.Cookie{Name: csrfCookieName, Value: csrfVal}
 	freshSess := f.sessionCookieFor(f.user, host, []string{"pwd"}, f.now)
+	staleSess := f.sessionCookieFor(f.user, host, []string{"pwd"}, f.now.Add(-15*time.Minute))
 
-	// 1. Even with a fresh <10m session, password-enabled user MUST supply current_password on sensitive actions.
+	// 1. On a STALE (>10m) session without a reauth cookie, sensitive actions MUST fail with 403.
 	for _, action := range []string{"start_totp", "delete_passkey", "update_login_methods", "change_email"} {
 		vals := url.Values{"csrf_token": {csrfVal}, "action": {action}, "new_email": {"new@example.com"}, "passkey_id": {"pk-1"}, "methods": {"password"}}
 		req := httptest.NewRequest(http.MethodPost, "https://"+host+EndpointAccount, strings.NewReader(vals.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.Header.Set("Accept", "application/json")
-		req.AddCookie(freshSess)
+		req.AddCookie(staleSess)
 		req.AddCookie(csrfCookie)
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusForbidden {
-			t.Fatalf("action %s without current_password status=%d, want 403", action, rec.Code)
+			t.Fatalf("stale action %s without reauth status=%d, want 403", action, rec.Code)
 		}
 	}
 
-	// 2. WebAuthn register/begin without current_password MUST fail with 403.
+	// 2. WebAuthn register/begin on stale session without current_password or reauth cookie MUST fail with 403.
 	reqWA := httptest.NewRequest(http.MethodPost, "https://"+host+EndpointWebAuthnRegisterBegin, strings.NewReader(`{"name":"Rogue Key"}`))
-	reqWA.AddCookie(freshSess)
+	reqWA.AddCookie(staleSess)
 	reqWA.AddCookie(csrfCookie)
 	reqWA.Header.Set(csrfHeaderName, csrfVal)
 	recWA := httptest.NewRecorder()
 	handler.ServeHTTP(recWA, reqWA)
 	if recWA.Code != http.StatusForbidden {
-		t.Fatalf("register/begin without current_password status=%d, want 403", recWA.Code)
+		t.Fatalf("stale register/begin without reauth status=%d, want 403", recWA.Code)
+	}
+
+	// 2b. Fresh (<=10m) session unlocks register/begin without re-entering password (200).
+	reqWAFresh := httptest.NewRequest(http.MethodPost, "https://"+host+EndpointWebAuthnRegisterBegin, strings.NewReader(`{"name":"Fresh Key"}`))
+	reqWAFresh.AddCookie(freshSess)
+	reqWAFresh.AddCookie(csrfCookie)
+	reqWAFresh.Header.Set(csrfHeaderName, csrfVal)
+	recWAFresh := httptest.NewRecorder()
+	handler.ServeHTTP(recWAFresh, reqWAFresh)
+	if recWAFresh.Code != http.StatusOK {
+		t.Fatalf("fresh register/begin status=%d, want 200: %s", recWAFresh.Code, recWAFresh.Body.String())
+	}
+
+	// 2c. ReAuth cookie minted via reauth_password unlocks stale session, and SessionEpoch bump invalidates it.
+	reauthForm := url.Values{"csrf_token": {csrfVal}, "action": {"reauth_password"}, "current_password": {"correct-horse-battery-99"}}
+	reqRA := httptest.NewRequest(http.MethodPost, "https://"+host+EndpointAccount, strings.NewReader(reauthForm.Encode()))
+	reqRA.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqRA.Header.Set("Accept", "application/json")
+	reqRA.AddCookie(staleSess)
+	reqRA.AddCookie(csrfCookie)
+	recRA := httptest.NewRecorder()
+	handler.ServeHTTP(recRA, reqRA)
+	if recRA.Code != http.StatusOK {
+		t.Fatalf("reauth_password status=%d: %s", recRA.Code, recRA.Body.String())
+	}
+	var raCookie *http.Cookie
+	for _, c := range recRA.Result().Cookies() {
+		if c.Name == reauthCookieName {
+			raCookie = c
+		}
+	}
+	if raCookie == nil {
+		t.Fatal("expected signed reauth cookie from reauth_password")
+	}
+	reqWRA := httptest.NewRequest(http.MethodPost, "https://"+host+EndpointWebAuthnRegisterBegin, strings.NewReader(`{"name":"Unlocked Key"}`))
+	reqWRA.AddCookie(staleSess)
+	reqWRA.AddCookie(raCookie)
+	reqWRA.AddCookie(csrfCookie)
+	reqWRA.Header.Set(csrfHeaderName, csrfVal)
+	recWRA := httptest.NewRecorder()
+	handler.ServeHTTP(recWRA, reqWRA)
+	if recWRA.Code != http.StatusOK {
+		t.Fatalf("stale register/begin with reauth cookie status=%d, want 200: %s", recWRA.Code, recWRA.Body.String())
+	}
+	if _, ok := ReadReAuthCookie(reqWRA, f.domainCfg, f.realm, host, f.user.Id, f.user.SessionEpoch+1, f.signingKey, f.now); ok {
+		t.Fatal("reauth cookie must be rejected after SessionEpoch bump")
 	}
 
 	// 3. TOTP overwrite MUST be blocked (409) when TOTP is already enabled.
@@ -1142,11 +1189,12 @@ func TestAccountTemplate_SecurityControlsAndUnicodeWebAuthnReAuth(t *testing.T) 
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	sess := f.sessionCookieFor(f.user, host, []string{"pwd"}, f.now)
+	// Use a stale (>10m) session so the pre-verified "Verify it's you" card and inline current_password prompts render.
+	sess := f.sessionCookieFor(f.user, host, []string{"pwd"}, f.now.Add(-15*time.Minute))
 	csrfVal := "csrf-acct-sec-1"
 	csrfCookie := &http.Cookie{Name: csrfCookieName, Value: csrfVal, Path: "/", Secure: true, HttpOnly: true}
 
-	// 1. Account HTML renders Add passkey panel + CSP-nonced script + TOTP setup (before enrollment).
+	// 1. Account HTML renders Verify card, Add passkey panel + CSP-nonced script + TOTP setup (before enrollment).
 	getAcct := func() string {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, "https://"+host+EndpointAccount, nil)
@@ -1162,6 +1210,8 @@ func TestAccountTemplate_SecurityControlsAndUnicodeWebAuthnReAuth(t *testing.T) 
 
 	html1 := getAcct()
 	for _, want := range []string{
+		`Verify it's you`,
+		`value="reauth_password"`,
 		`id="passkey-register-btn"`,
 		`navigator.credentials.create`,
 		`X-Halo-CSRF`,
@@ -1290,6 +1340,7 @@ func TestAccountTemplate_SecurityControlsAndUnicodeWebAuthnReAuth(t *testing.T) 
 
 	html2 := getAcct()
 	for _, want := range []string{
+		`id="passkey-reauth-btn"`,
 		`value="rename_passkey"`,
 		`value="delete_passkey"`,
 		`name="current_password"`,
@@ -1306,12 +1357,65 @@ func TestAccountTemplate_SecurityControlsAndUnicodeWebAuthnReAuth(t *testing.T) 
 		t.Fatal("start_totp should not appear when TOTP is already enabled")
 	}
 
-	// 5. Passwordless account must NOT be prompted for current_password.
+	// 5b. WebAuthn passkey step-up re-auth (begin -> UV=1 assertion -> finish) mints signed reauth cookie.
+	reqRB := httptest.NewRequest(http.MethodPost, "https://"+host+EndpointWebAuthnReAuthBegin, strings.NewReader(`{}`))
+	reqRB.Header.Set(csrfHeaderName, csrfVal)
+	reqRB.AddCookie(sess)
+	reqRB.AddCookie(csrfCookie)
+	recRB := httptest.NewRecorder()
+	handler.ServeHTTP(recRB, reqRB)
+	if recRB.Code != http.StatusOK {
+		t.Fatalf("webauthn-reauth-begin = %d: %s", recRB.Code, recRB.Body.String())
+	}
+	var raOpts struct {
+		PublicKey struct{ Challenge string } `json:"publicKey"`
+	}
+	if err := json.Unmarshal(recRB.Body.Bytes(), &raOpts); err != nil {
+		t.Fatalf("unmarshal reauth opts: %v", err)
+	}
+	var raWACookie *http.Cookie
+	for _, c := range recRB.Result().Cookies() {
+		if c.Name == waCookieName {
+			raWACookie = c
+		}
+	}
+	assBody := va.makeAssertionBody(t, host, "https://"+host, raOpts.PublicKey.Challenge, f.user.Id, 1, true)
+	reqRF := httptest.NewRequest(http.MethodPost, "https://"+host+EndpointWebAuthnReAuthFinish, bytes.NewReader(assBody))
+	reqRF.Header.Set(csrfHeaderName, csrfVal)
+	reqRF.AddCookie(sess)
+	reqRF.AddCookie(csrfCookie)
+	reqRF.AddCookie(raWACookie)
+	recRF := httptest.NewRecorder()
+	handler.ServeHTTP(recRF, reqRF)
+	if recRF.Code != http.StatusOK {
+		t.Fatalf("webauthn-reauth-finish = %d: %s", recRF.Code, recRF.Body.String())
+	}
+	var passkeyReAuthCookie *http.Cookie
+	for _, c := range recRF.Result().Cookies() {
+		if c.Name == reauthCookieName {
+			passkeyReAuthCookie = c
+		}
+	}
+	if passkeyReAuthCookie == nil {
+		t.Fatal("webauthn-reauth-finish did not set signed reauth cookie")
+	}
+	// With reauth cookie, account page renders verified banner and omits current_password inputs.
+	reqUnlocked := httptest.NewRequest(http.MethodGet, "https://"+host+EndpointAccount, nil)
+	reqUnlocked.Header.Set("Accept", "text/html")
+	reqUnlocked.AddCookie(sess)
+	reqUnlocked.AddCookie(passkeyReAuthCookie)
+	recUnlocked := httptest.NewRecorder()
+	handler.ServeHTTP(recUnlocked, reqUnlocked)
+	if recUnlocked.Code != http.StatusOK || !strings.Contains(recUnlocked.Body.String(), "Identity verified") || strings.Contains(recUnlocked.Body.String(), `id="passkey_current_password"`) {
+		t.Fatalf("unlocked account page mismatch: code=%d", recUnlocked.Code)
+	}
+
+	// 6. Passwordless account must NOT be prompted for current_password.
 	pwless := proto.Clone(updated).(*pb.HaloUserRecord)
 	pwless.PasswordHash = nil
 	pwless.PasswordDisabled = true
 	f.store.SyncUser(pwless)
-	sess = f.sessionCookieFor(pwless, host, []string{"hwk", "uv"}, f.now)
+	sess = f.sessionCookieFor(pwless, host, []string{"hwk", "uv"}, f.now.Add(-15*time.Minute))
 	html3 := getAcct()
 	if strings.Contains(html3, `id="passkey_current_password"`) || strings.Contains(html3, `name="current_password"`) {
 		t.Fatal("passwordless account must not render current_password inputs")

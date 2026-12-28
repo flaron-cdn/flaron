@@ -1030,6 +1030,7 @@ func SealTokenRecord(tok *pb.HaloTokenRecord, dek []byte, dekVersion uint32) (*p
 		RealmRole:    tok.RealmRole,
 		CreatedBy:    tok.CreatedBy,
 		LockUsername: tok.LockUsername,
+		MetadataJson: tok.MetadataJson,
 	}
 	plain, err := proto.Marshal(inner)
 	if err != nil {
@@ -1048,6 +1049,7 @@ func SealTokenRecord(tok *pb.HaloTokenRecord, dek []byte, dekVersion uint32) (*p
 	env.RealmRole = ""
 	env.CreatedBy = ""
 	env.LockUsername = false
+	env.MetadataJson = ""
 	env.EncryptedPayload = ct
 	env.DekVersion = dekVersion
 	return env, nil
@@ -1085,6 +1087,7 @@ func OpenTokenRecord(sealed *pb.HaloTokenRecord, getDEK func(realmID string, ver
 	out.RealmRole = inner.RealmRole
 	out.CreatedBy = inner.CreatedBy
 	out.LockUsername = inner.LockUsername
+	out.MetadataJson = inner.MetadataJson
 	out.EncryptedPayload = nil
 	out.DekVersion = sealed.DekVersion
 	return out, nil

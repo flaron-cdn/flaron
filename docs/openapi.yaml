@@ -2810,6 +2810,9 @@ components:
           type: boolean
         password_policy:
           "$ref": "#/components/schemas/HaloPasswordPolicy"
+        disable_device_approval:
+          type: boolean
+          description: "Opt out of cross-device approval (QR code / link with 2-digit number matching) for login and re-auth."
         require_form_gate:
           type: boolean
         pow_difficulty:

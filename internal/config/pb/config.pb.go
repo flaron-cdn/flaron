@@ -2569,6 +2569,7 @@ type HaloAuthPolicy struct {
 	FieldPolicies          []*HaloProfileFieldPolicy `protobuf:"bytes,12,rep,name=field_policies,json=fieldPolicies,proto3" json:"field_policies,omitempty"`
 	CustomFields           []*HaloCustomFieldDef     `protobuf:"bytes,13,rep,name=custom_fields,json=customFields,proto3" json:"custom_fields,omitempty"`
 	PasswordPolicy         *HaloPasswordPolicy       `protobuf:"bytes,14,opt,name=password_policy,json=passwordPolicy,proto3" json:"password_policy,omitempty"`
+	DisableDeviceApproval  bool                      `protobuf:"varint,15,opt,name=disable_device_approval,json=disableDeviceApproval,proto3" json:"disable_device_approval,omitempty"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
@@ -2699,6 +2700,13 @@ func (x *HaloAuthPolicy) GetPasswordPolicy() *HaloPasswordPolicy {
 		return x.PasswordPolicy
 	}
 	return nil
+}
+
+func (x *HaloAuthPolicy) GetDisableDeviceApproval() bool {
+	if x != nil {
+		return x.DisableDeviceApproval
+	}
+	return false
 }
 
 type HaloThemeConfig struct {
@@ -3791,6 +3799,7 @@ type HaloTokenRecord struct {
 	RealmRole        string                 `protobuf:"bytes,14,opt,name=realm_role,json=realmRole,proto3" json:"realm_role,omitempty"`
 	CreatedBy        string                 `protobuf:"bytes,15,opt,name=created_by,json=createdBy,proto3" json:"created_by,omitempty"`
 	LockUsername     bool                   `protobuf:"varint,16,opt,name=lock_username,json=lockUsername,proto3" json:"lock_username,omitempty"`
+	MetadataJson     string                 `protobuf:"bytes,17,opt,name=metadata_json,json=metadataJson,proto3" json:"metadata_json,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -3935,6 +3944,13 @@ func (x *HaloTokenRecord) GetLockUsername() bool {
 		return x.LockUsername
 	}
 	return false
+}
+
+func (x *HaloTokenRecord) GetMetadataJson() string {
+	if x != nil {
+		return x.MetadataJson
+	}
+	return ""
 }
 
 type HaloWebhook struct {
@@ -13192,7 +13208,7 @@ const file_proto_config_proto_rawDesc = "" +
 	"\n" +
 	"check_hibp\x18\a \x01(\bR\tcheckHibp\x12$\n" +
 	"\x0ehibp_min_count\x18\b \x01(\x05R\fhibpMinCount\x12.\n" +
-	"\x13reject_user_context\x18\t \x01(\bR\x11rejectUserContext\"\xe1\x05\n" +
+	"\x13reject_user_context\x18\t \x01(\bR\x11rejectUserContext\"\x99\x06\n" +
 	"\x0eHaloAuthPolicy\x12+\n" +
 	"\x11registration_mode\x18\x01 \x01(\tR\x10registrationMode\x12\x1d\n" +
 	"\n" +
@@ -13210,7 +13226,8 @@ const file_proto_config_proto_rawDesc = "" +
 	"\x16verify_token_ttl_hours\x18\v \x01(\x05R\x13verifyTokenTtlHours\x12E\n" +
 	"\x0efield_policies\x18\f \x03(\v2\x1e.flaron.HaloProfileFieldPolicyR\rfieldPolicies\x12?\n" +
 	"\rcustom_fields\x18\r \x03(\v2\x1a.flaron.HaloCustomFieldDefR\fcustomFields\x12C\n" +
-	"\x0fpassword_policy\x18\x0e \x01(\v2\x1a.flaron.HaloPasswordPolicyR\x0epasswordPolicy\"\xdb\x06\n" +
+	"\x0fpassword_policy\x18\x0e \x01(\v2\x1a.flaron.HaloPasswordPolicyR\x0epasswordPolicy\x126\n" +
+	"\x17disable_device_approval\x18\x0f \x01(\bR\x15disableDeviceApproval\"\xdb\x06\n" +
 	"\x0fHaloThemeConfig\x12\x1d\n" +
 	"\n" +
 	"brand_name\x18\x01 \x01(\tR\tbrandName\x12\x19\n" +
@@ -13353,7 +13370,7 @@ const file_proto_config_proto_rawDesc = "" +
 	"realm_role\x18\x1d \x01(\tR\trealmRole\x1a?\n" +
 	"\x11CustomFieldsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x82\x04\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa7\x04\n" +
 	"\x0fHaloTokenRecord\x12\x19\n" +
 	"\brealm_id\x18\x01 \x01(\tR\arealmId\x12\x1d\n" +
 	"\n" +
@@ -13375,7 +13392,8 @@ const file_proto_config_proto_rawDesc = "" +
 	"realm_role\x18\x0e \x01(\tR\trealmRole\x12\x1d\n" +
 	"\n" +
 	"created_by\x18\x0f \x01(\tR\tcreatedBy\x12#\n" +
-	"\rlock_username\x18\x10 \x01(\bR\flockUsername\"\x8b\x02\n" +
+	"\rlock_username\x18\x10 \x01(\bR\flockUsername\x12#\n" +
+	"\rmetadata_json\x18\x11 \x01(\tR\fmetadataJson\"\x8b\x02\n" +
 	"\vHaloWebhook\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x19\n" +
 	"\brealm_id\x18\x02 \x01(\tR\arealmId\x12\x12\n" +
