@@ -456,6 +456,14 @@ func (s *Shield) handleGateChallenge(w http.ResponseWriter, r *http.Request, hos
 		mode = FormGateManaged
 	}
 
+	minDwellMs := int64(0)
+	if cfg.Behavioural.Enabled && (cfg.Behavioural.TimingEnabled || cfg.Behavioural.MinFormDwellMs > 0) {
+		minDwellMs = cfg.Behavioural.MinFormDwellMs
+		if minDwellMs <= 0 {
+			minDwellMs = defaultMinFormDwellMs
+		}
+	}
+
 	resp := map[string]any{
 		"challenge":       payload.Challenge,
 		"challenge_token": payload.ChallengeToken,
@@ -463,6 +471,7 @@ func (s *Shield) handleGateChallenge(w http.ResponseWriter, r *http.Request, hos
 		"target":          payload.Target,
 		"expires_at":      payload.ExpiresAt,
 		"mode":            mode,
+		"min_dwell_ms":    minDwellMs,
 	}
 	if s.honeypot != nil {
 		if hp, hpErr := s.honeypot.IssueHoneypotSpec(host, s.now(), defaultHoneypotTTL); hpErr == nil {

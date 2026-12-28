@@ -962,7 +962,20 @@ func TestGateJSAnimatedShieldIconOnly(t *testing.T) {
 			t.Fatalf("expected gate.js to omit %q", forbidden)
 		}
 	}
-	for _, required := range []string{"<svg", "fgspin", "fgthrob", "fgpop", ".fg-sr", "#10b981", "aria-live=\"polite\""} {
+	for _, required := range []string{
+		"<svg",
+		"fgspin",
+		"fgthrob",
+		"fgpop",
+		".fg-sr",
+		"#10b981",
+		"aria-live=\"polite\"",
+		"adoptedStyleSheets",
+		"MessageChannel",
+		"requestSubmit",
+		"min_dwell_ms",
+		`width="18" height="18"`,
+	} {
 		if !strings.Contains(body, required) {
 			t.Fatalf("expected gate.js to contain %q", required)
 		}

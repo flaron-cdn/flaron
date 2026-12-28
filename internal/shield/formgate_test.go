@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -964,5 +966,98 @@ func TestFormGate_SecurityHardening_StepUpProofHeadlessSiteKeyUTF8Case(t *testin
 	injected := injectPassiveScriptHTML(turkishHTML, "")
 	if !strings.Contains(string(injected), `<title>İstanbul İİ</title><script src="/.edge/passive.js" defer></script></HEAD>`) {
 		t.Fatalf("UTF-8 injection corrupted HTML: %s", string(injected))
+	}
+}
+
+func TestFormGate_ChallengeIncludesMinDwellMs(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		beh  BehaviouralConfig
+		want int64
+	}{
+		{
+			name: "timing disabled returns 0",
+			beh:  BehaviouralConfig{Enabled: true, TimingEnabled: false, MinFormDwellMs: 0},
+			want: 0,
+		},
+		{
+			name: "behavioural disabled returns 0",
+			beh:  BehaviouralConfig{Enabled: false, TimingEnabled: true, MinFormDwellMs: 1500},
+			want: 0,
+		},
+		{
+			name: "timing enabled uses default 1200ms",
+			beh:  BehaviouralConfig{Enabled: true, TimingEnabled: true, MinFormDwellMs: 0},
+			want: defaultMinFormDwellMs,
+		},
+		{
+			name: "custom min dwell returned",
+			beh:  BehaviouralConfig{Enabled: true, TimingEnabled: true, MinFormDwellMs: 1500},
+			want: 1500,
+		},
+		{
+			name: "positive min dwell implies timing active",
+			beh:  BehaviouralConfig{Enabled: true, TimingEnabled: false, MinFormDwellMs: 900},
+			want: 900,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewStore()
+			store.SyncConfig(&DomainShieldConfig{
+				Domain:      "dwell.example.com",
+				Enabled:     true,
+				Mode:        ModeEnforce,
+				Behavioural: tc.beh,
+				FormGate: FormGateConfig{
+					Enabled:    true,
+					Mode:       FormGateManaged,
+					SiteKey:    "sk_dwell",
+					SiteSecret: "ss_dwell",
+				},
+			})
+			s := New(Config{
+				Store:         store,
+				ClusterSecret: []byte("0123456789abcdef0123456789abcdef"),
+				NowFunc:       func() time.Time { return now },
+			})
+			h := s.IngressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			req := httptest.NewRequest(http.MethodPost, "https://dwell.example.com"+EndpointGateChallenge, strings.NewReader(`{"sitekey":"sk_dwell"}`))
+			req.RemoteAddr = "198.51.100.88:1234"
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("gate-challenge status = %d body=%s", rec.Code, rec.Body.String())
+			}
+			var body struct {
+				MinDwellMs *int64 `json:"min_dwell_ms"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode gate-challenge: %v", err)
+			}
+			if body.MinDwellMs == nil {
+				t.Fatalf("missing min_dwell_ms in response: %s", rec.Body.String())
+			}
+			if *body.MinDwellMs != tc.want {
+				t.Fatalf("min_dwell_ms = %d, want %d", *body.MinDwellMs, tc.want)
+			}
+		})
+	}
+}
+
+func TestGateJSNodeSuite(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping gate_test.mjs")
+	}
+	scriptPath := filepath.Join("assets", "gate_test.mjs")
+	cmd := exec.Command(nodePath, "--test", scriptPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node --test %s failed: %v\n%s", scriptPath, err, string(out))
 	}
 }
