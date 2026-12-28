@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -95,5 +96,88 @@ func TestHIBPClient_PrefixPaddingCacheRedirectAndFailOpen(t *testing.T) {
 	pFailOpen := Policy{MinLength: 12, CheckHIBP: true, HIBPMinCount: 1}
 	if _, err := CheckPassword(ctx, "cobalt-timber-quartz-lantern-74", pFailOpen, nil, failClient); err != nil {
 		t.Fatalf("expected fail-open on HIBP error/timeout, got %v", err)
+	}
+}
+
+func TestHIBPClient_FetchRangeRaw_And_EvaluateDetailed(t *testing.T) {
+	var hits atomic.Int32
+	oversized := strings.Repeat("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:0\n", (maxHIBPBodyBytes/38)+10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Header.Get("Add-Padding") != "true" {
+			t.Errorf("missing Add-Padding: true header on raw fetch")
+		}
+		pfx := strings.TrimPrefix(r.URL.Path, "/range/")
+		switch pfx {
+		case "ABCDE":
+			_, _ = w.Write([]byte("00000000000000000000000000000000000:0\n11111111111111111111111111111111111:7\n"))
+		case "BBBBB":
+			_, _ = w.Write([]byte(oversized))
+		case "CCCCC":
+			http.Redirect(w, r, "https://example.com/nope", http.StatusFound)
+		default:
+			_, _ = w.Write([]byte("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:0\n"))
+		}
+	}))
+	defer srv.Close()
+
+	client := NewHIBPClient(WithHIBPBaseURL(srv.URL + "/range/"))
+	ctx := context.Background()
+
+	// Invalid prefixes rejected without hitting upstream.
+	for _, bad := range []string{"", "ABCD", "ABCDEF", "ABCD/", "ZZZZZ", "12 34"} {
+		if _, err := client.FetchRangeRaw(ctx, bad); err == nil {
+			t.Errorf("FetchRangeRaw(%q) expected error", bad)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("invalid prefixes should not hit upstream, got %d hits", hits.Load())
+	}
+
+	// Lowercase normalized to uppercase and cached.
+	b1, err := client.FetchRangeRaw(ctx, "abcde")
+	if err != nil || !strings.Contains(string(b1), ":7") {
+		t.Fatalf("FetchRangeRaw(abcde) = (%q, %v)", string(b1), err)
+	}
+	b2, err := client.FetchRangeRaw(ctx, "ABCDE")
+	if err != nil || string(b2) != string(b1) || hits.Load() != 1 {
+		t.Fatalf("expected raw cache hit (hits=1), got hits=%d err=%v", hits.Load(), err)
+	}
+	// Mutating returned slice must not corrupt cache.
+	b1[0] = 'X'
+	b3, _ := client.FetchRangeRaw(ctx, "ABCDE")
+	if b3[0] == 'X' {
+		t.Fatal("FetchRangeRaw returned non-defensive cached slice")
+	}
+
+	// Oversized (>256 KiB) rejected.
+	if _, err := client.FetchRangeRaw(ctx, "BBBBB"); err == nil {
+		t.Fatal("expected oversized raw range response rejected")
+	}
+
+	// Redirect blocked.
+	if _, err := client.FetchRangeRaw(ctx, "CCCCC"); err == nil {
+		t.Fatal("expected redirect blocked on FetchRangeRaw")
+	}
+
+	// EvaluateDetailed structured output.
+	res := EvaluateDetailed(ctx, "password12345", Policy{MinLength: 12, CheckBreachedOffline: true, RejectUserContext: true}, []string{"alice"}, client)
+	if res.Valid || !res.BreachedOffline || res.Error == "" || len(res.Reasons) == 0 {
+		t.Fatalf("unexpected EvaluateDetailed result for breached password: %+v", res)
+	}
+	okRes := EvaluateDetailed(ctx, "cobalt-timber-quartz-lantern-74", Policy{MinLength: 12, MinStrength: 3, CheckHIBP: true}, []string{"alice"}, client)
+	if !okRes.Valid || okRes.HIBPBreached || okRes.Score < 3 || okRes.Error != "" {
+		t.Fatalf("unexpected EvaluateDetailed result for strong password: %+v", okRes)
+	}
+}
+
+func TestPWMeterJS_NodeSuite(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed; skipping pw_meter_test.mjs")
+	}
+	cmd := exec.Command("node", "--test", "assets/pw_meter_test.mjs")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node --test assets/pw_meter_test.mjs failed: %v\n%s", err, string(out))
 	}
 }

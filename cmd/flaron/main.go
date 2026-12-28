@@ -53,6 +53,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/probe"
 	speed "github.com/flaron-cdn/flaron/internal/probes/speed"
 	"github.com/flaron-cdn/flaron/internal/proxy"
+	"github.com/flaron-cdn/flaron/internal/pwstrength"
 	quasarbackend "github.com/flaron-cdn/flaron/internal/quasar/backend"
 	"github.com/flaron-cdn/flaron/internal/rum"
 	"github.com/flaron-cdn/flaron/internal/sdnotify"
@@ -1164,7 +1165,14 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		}
 		innerProxy.ServeHTTP(w, r)
 	})
-	wrappedProxy := proxy.EdgeIPsMiddleware(node.Store(), p.proxySrv.ACMEHTTP01Middleware(edgeUtilityHandler))
+	var hibpClient *pwstrength.HIBPClient
+	if p.haloMW != nil {
+		hibpClient = p.haloMW.HIBPClient()
+	}
+	if hibpClient == nil {
+		hibpClient = pwstrength.NewHIBPClient()
+	}
+	wrappedProxy := proxy.EdgeIPsMiddleware(node.Store(), proxy.PasswordHygieneMiddleware(node.Store(), hibpClient, p.proxySrv.ACMEHTTP01Middleware(edgeUtilityHandler)))
 	wrappedProxy = proxy.SovereigntyMiddleware(node.Store(), nodeID, wrappedProxy)
 
 	initialAdminHost := strings.TrimSpace(os.Getenv("FLARON_ADMIN_HOST"))
@@ -2254,6 +2262,14 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		proxySrv.HTTPSHandler(),
 		logger.With("component", "onion-pipeline"),
 	)
+	var onionHIBP *pwstrength.HIBPClient
+	if haloMW != nil {
+		onionHIBP = haloMW.HIBPClient()
+	}
+	if onionHIBP == nil {
+		onionHIBP = pwstrength.NewHIBPClient()
+	}
+	onionInnerPipeline = proxy.PasswordHygieneMiddleware(node.Store(), onionHIBP, onionInnerPipeline)
 	onionHandler := proxy.ScrubIngressHeaders(torMgr.OnionHandler(onionInnerPipeline))
 	onionServer := &http.Server{
 		Addr:              onionListenAddr,

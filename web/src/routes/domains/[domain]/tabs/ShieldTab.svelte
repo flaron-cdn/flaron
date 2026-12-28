@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import {
+		AlertTriangle,
 		Shield,
 		Siren,
 		Plus,
@@ -37,6 +38,9 @@
 	} from '$lib/components';
 	import type {
 		AuthVerifierRule,
+		DomainPasswordConfig,
+		HaloPasswordCharClass,
+		HaloPasswordComboMode,
 		RateLimitTier,
 		ShieldAssetMeta,
 		ShieldChallengeMode,
@@ -68,6 +72,7 @@
 	let secPrivacyPassOpen = $state(false);
 	let secBehaviouralOpen = $state(false);
 	let secFormGateOpen = $state(false);
+	let secPwOpen = $state(false);
 	let showHtmlOverrides = $state(false);
 	let showUaTuning = $state(false);
 
@@ -728,8 +733,315 @@
 		}
 	}
 
+	// Password Hygiene (independent /password-policy endpoint)
+	const PW_STRENGTH_OPTIONS: SelectOption[] = [
+		{ value: '0', label: 'Off (0)', description: 'No entropy/pattern check' },
+		{ value: '1', label: '1 — Weak', description: 'Blocks trivial passwords' },
+		{ value: '2', label: '2 — Fair', description: 'Moderate guesswork resistance' },
+		{ value: '3', label: '3 — Strong (Recommended)', description: 'Resists targeted & offline cracking' },
+		{ value: '4', label: '4 — Very Strong', description: 'High-entropy passphrase or random string' }
+	];
+	const PW_MIN_CLASSES_OPTIONS: SelectOption[] = [
+		{ value: '0', label: 'Off (0)' },
+		{ value: '1', label: '1 of 4' },
+		{ value: '2', label: '2 of 4' },
+		{ value: '3', label: '3 of 4' },
+		{ value: '4', label: 'All 4' }
+	];
+	const PW_CHAR_CLASSES: Array<{ id: HaloPasswordCharClass; label: string }> = [
+		{ id: 'upper', label: 'Uppercase (A-Z)' },
+		{ id: 'lower', label: 'Lowercase (a-z)' },
+		{ id: 'digit', label: 'Digits (0-9)' },
+		{ id: 'special', label: 'Special (!@#…)' }
+	];
+	const PW_STRENGTH_NAMES = ['Off', 'Weak', 'Fair', 'Strong', 'Very Strong'];
+	interface PwPreset {
+		id: string;
+		label: string;
+		min_length: number;
+		min_strength: number;
+		min_char_classes: number;
+		min_chars_per_class: number;
+		required_classes: HaloPasswordCharClass[];
+		combination_mode: HaloPasswordComboMode;
+		check_breached_offline: boolean;
+		check_hibp: boolean;
+		hibp_min_count: number;
+		reject_user_context: boolean;
+	}
+	const PW_PRESETS: PwPreset[] = [
+		{
+			id: 'passphrase',
+			label: 'Modern Passphrase',
+			min_length: 12,
+			min_strength: 3,
+			min_char_classes: 0,
+			min_chars_per_class: 1,
+			required_classes: [],
+			combination_mode: 'and',
+			check_breached_offline: true,
+			check_hibp: true,
+			hibp_min_count: 1,
+			reject_user_context: true
+		},
+		{
+			id: 'mix_or_strong',
+			label: 'Mix OR Strong',
+			min_length: 12,
+			min_strength: 3,
+			min_char_classes: 3,
+			min_chars_per_class: 2,
+			required_classes: [],
+			combination_mode: 'or',
+			check_breached_offline: true,
+			check_hibp: true,
+			hibp_min_count: 1,
+			reject_user_context: true
+		},
+		{
+			id: 'strict',
+			label: 'Strict',
+			min_length: 12,
+			min_strength: 3,
+			min_char_classes: 3,
+			min_chars_per_class: 2,
+			required_classes: [],
+			combination_mode: 'and',
+			check_breached_offline: true,
+			check_hibp: true,
+			hibp_min_count: 1,
+			reject_user_context: true
+		}
+	];
+
+	let pwLoading = $state(false);
+	let pwSaving = $state(false);
+	let pwRotatingSecret = $state(false);
+	let pwShowSecret = $state(false);
+	let pwEnabled = $state(false);
+	let pwMinLength = $state(12);
+	let pwMinStrength = $state(0);
+	let pwMinCharClasses = $state(0);
+	let pwMinCharsPerClass = $state(1);
+	let pwRequiredClasses = $state<HaloPasswordCharClass[]>([]);
+	let pwComboMode = $state<HaloPasswordComboMode>('and');
+	let pwCheckBreachedOffline = $state(true);
+	let pwCheckHibp = $state(false);
+	let pwHibpMinCount = $state(1);
+	let pwRejectUserContext = $state(false);
+	let pwVerifySecret = $state('');
+	let pwHasVerifySecret = $state(false);
+	let pwError = $state('');
+
+	function applyPasswordPolicyDTO(cfg?: DomainPasswordConfig | null) {
+		pwEnabled = Boolean(cfg?.enabled);
+		pwCheckBreachedOffline = cfg?.check_breached_offline ?? true;
+		const p = cfg?.policy;
+		pwMinLength = p?.min_length && p.min_length >= 6 ? p.min_length : 12;
+		pwMinStrength = p?.min_strength ?? 0;
+		pwMinCharClasses = p?.min_char_classes ?? 0;
+		pwMinCharsPerClass = p?.min_chars_per_class && p.min_chars_per_class >= 1 ? p.min_chars_per_class : 1;
+		pwRequiredClasses = [...(p?.required_classes ?? [])];
+		pwComboMode = p?.combination_mode === 'or' ? 'or' : 'and';
+		pwCheckHibp = Boolean(p?.check_hibp);
+		pwHibpMinCount = p?.hibp_min_count && p.hibp_min_count >= 1 ? p.hibp_min_count : 1;
+		pwRejectUserContext = Boolean(p?.reject_user_context);
+		if (cfg?.verify_secret) {
+			pwVerifySecret = cfg.verify_secret;
+		}
+		pwHasVerifySecret = Boolean(cfg?.has_verify_secret || cfg?.verify_secret);
+	}
+
+	async function loadPasswordPolicy() {
+		pwLoading = true;
+		pwError = '';
+		try {
+			const res = await api.get<DomainPasswordConfig>(
+				`/api/v1/domains/${enc(domainName)}/password-policy`
+			);
+			applyPasswordPolicyDTO(res);
+		} catch {
+			// Keep sensible defaults if endpoint unavailable
+		} finally {
+			pwLoading = false;
+		}
+	}
+
+	async function savePasswordPolicy() {
+		pwError = '';
+		const minLen = Number(pwMinLength);
+		if (!Number.isFinite(minLen) || minLen < 6 || minLen > 64) {
+			pwError = 'Minimum password length must be between 6 and 64 characters.';
+			return;
+		}
+		const payload: DomainPasswordConfig = {
+			enabled: pwEnabled,
+			check_breached_offline: pwCheckBreachedOffline,
+			policy: {
+				min_length: Math.round(minLen),
+				min_strength: Math.min(4, Math.max(0, Number(pwMinStrength) || 0)),
+				min_char_classes: Math.min(4, Math.max(0, Number(pwMinCharClasses) || 0)),
+				min_chars_per_class: Math.min(8, Math.max(1, Number(pwMinCharsPerClass) || 1)),
+				required_classes: [...pwRequiredClasses],
+				combination_mode: pwComboMode,
+				check_hibp: pwCheckHibp,
+				hibp_min_count: Math.max(1, Number(pwHibpMinCount) || 1),
+				reject_user_context: pwRejectUserContext
+			}
+		};
+		pwSaving = true;
+		try {
+			const res = await api.put<DomainPasswordConfig>(
+				`/api/v1/domains/${enc(domainName)}/password-policy`,
+				payload
+			);
+			applyPasswordPolicyDTO(res);
+			if (res?.verify_secret) {
+				pwShowSecret = true;
+			}
+			toastStore.success('Password hygiene policy saved.');
+		} catch (err) {
+			pwError = err instanceof ApiError ? err.message : 'Failed to save password policy.';
+			toastStore.error(pwError);
+		} finally {
+			pwSaving = false;
+		}
+	}
+
+	async function rotatePasswordSecret() {
+		const ok = await confirmStore.ask({
+			title: 'Rotate Password Verify Secret',
+			message: `Generate a new verify secret for ${domainName}? Existing backend /.edge/pw-verify integrations using the old secret will fail until updated.`,
+			confirmLabel: 'Rotate Secret',
+			danger: true
+		});
+		if (!ok) return;
+		pwRotatingSecret = true;
+		try {
+			const res = await api.post<{ verify_secret?: string }>(
+				`/api/v1/domains/${enc(domainName)}/password-policy/rotate-secret`,
+				{}
+			);
+			if (res?.verify_secret) {
+				pwVerifySecret = res.verify_secret;
+				pwHasVerifySecret = true;
+				pwShowSecret = true;
+			}
+			toastStore.success('Password verify secret rotated. Copy and store it now.');
+		} catch (err) {
+			toastStore.error(
+				err instanceof ApiError ? err.message : 'Failed to rotate password verify secret.'
+			);
+		} finally {
+			pwRotatingSecret = false;
+		}
+	}
+
+	function applyPwPreset(preset: PwPreset) {
+		pwMinLength = preset.min_length;
+		pwMinStrength = preset.min_strength;
+		pwMinCharClasses = preset.min_char_classes;
+		pwMinCharsPerClass = preset.min_chars_per_class;
+		pwRequiredClasses = [...preset.required_classes];
+		pwComboMode = preset.combination_mode;
+		pwCheckBreachedOffline = preset.check_breached_offline;
+		pwCheckHibp = preset.check_hibp;
+		pwHibpMinCount = preset.hibp_min_count;
+		pwRejectUserContext = preset.reject_user_context;
+	}
+
+	function togglePwRequiredClass(cls: HaloPasswordCharClass) {
+		if (pwRequiredClasses.includes(cls)) {
+			pwRequiredClasses = pwRequiredClasses.filter((c) => c !== cls);
+		} else {
+			pwRequiredClasses = [...pwRequiredClasses, cls];
+		}
+	}
+
+	let pwClassRulesActive = $derived(pwMinCharClasses > 0 || pwRequiredClasses.length > 0);
+	let pwEffectiveClassCount = $derived(Math.max(pwMinCharClasses, pwRequiredClasses.length));
+	let pwPerClassVal = $derived(Math.max(1, Number(pwMinCharsPerClass) || 1));
+	let pwMinLenVal = $derived(Math.max(6, Number(pwMinLength) || 12));
+	let pwClassFloor = $derived(pwEffectiveClassCount * pwPerClassVal);
+	let pwShowComboRule = $derived(pwMinStrength > 0 && pwClassRulesActive);
+	let pwShowShortWarning = $derived(Number(pwMinLength) >= 6 && Number(pwMinLength) <= 7);
+	let pwShowFloorNote = $derived(
+		pwClassRulesActive && pwClassFloor > pwMinLenVal && pwComboMode !== 'or'
+	);
+
+	let activePwPresetId = $derived.by(() => {
+		const match = PW_PRESETS.find(
+			(p) =>
+				p.min_length === Number(pwMinLength) &&
+				p.min_strength === pwMinStrength &&
+				p.min_char_classes === pwMinCharClasses &&
+				(!pwClassRulesActive || p.min_chars_per_class === pwPerClassVal) &&
+				p.required_classes.length === pwRequiredClasses.length &&
+				p.combination_mode === pwComboMode &&
+				p.check_breached_offline === pwCheckBreachedOffline &&
+				p.check_hibp === pwCheckHibp &&
+				(!pwCheckHibp || p.hibp_min_count === (Number(pwHibpMinCount) || 1)) &&
+				p.reject_user_context === pwRejectUserContext
+		);
+		return match?.id ?? '';
+	});
+
+	let pwSummarySentence = $derived.by(() => {
+		const breachParts: string[] = [];
+		if (pwCheckBreachedOffline) breachParts.push('offline list');
+		if (pwCheckHibp) breachParts.push('HIBP');
+		let base = `Users must choose a password of at least ${pwMinLenVal} characters`;
+		if (breachParts.length > 0) {
+			base += ` not found in known breaches (${breachParts.join(' + ')})`;
+		}
+		if (pwRejectUserContext) {
+			base += breachParts.length > 0 ? ' and not containing their account info' : ' without their account info';
+		}
+		base += '.';
+		const parts: string[] = [];
+		if (pwClassRulesActive) {
+			const labelMap: Record<HaloPasswordCharClass, string> = {
+				upper: 'uppercase',
+				lower: 'lowercase',
+				digit: 'digits',
+				special: 'special characters'
+			};
+			const countText =
+				pwMinCharClasses > 0
+					? `${pwMinCharClasses} of 4 classes`
+					: `${pwRequiredClasses.length} required class${pwRequiredClasses.length === 1 ? '' : 'es'}`;
+			let cls = `include at least ${pwPerClassVal} character${pwPerClassVal === 1 ? '' : 's'} from ${countText}`;
+			if (pwRequiredClasses.length > 0 && pwMinCharClasses > 0) {
+				cls += ` (including ${pwRequiredClasses.map((c) => labelMap[c]).join(', ')})`;
+			} else if (pwRequiredClasses.length > 0) {
+				cls = `include at least ${pwPerClassVal} character${pwPerClassVal === 1 ? '' : 's'} from ${pwRequiredClasses.map((c) => labelMap[c]).join(', ')}`;
+			}
+			parts.push(cls);
+		}
+		if (pwMinStrength > 0) {
+			parts.push(`reach ${PW_STRENGTH_NAMES[pwMinStrength]} (${pwMinStrength}/4) quality`);
+		}
+		if (parts.length === 0) return base;
+		if (parts.length === 1) return `${base} Must ${parts[0]}.`;
+		return `${base} Must ${parts[0]}${pwComboMode === 'or' ? ' OR ' : ' AND '}${parts[1]}.`;
+	});
+
+	let pwHygieneSummary = $derived.by(() => {
+		if (!pwEnabled) return 'Off';
+		const parts: string[] = [`Min ${pwMinLenVal}ch`];
+		if (pwMinStrength > 0) parts.push(`${PW_STRENGTH_NAMES[pwMinStrength]} (${pwMinStrength}/4)`);
+		if (pwCheckHibp) parts.push('HIBP');
+		else if (pwCheckBreachedOffline) parts.push('Offline List');
+		return parts.join(' · ');
+	});
+
+	let pwEmbedSnippet = $derived(
+		`<div data-pw-meter data-input="password"></div>\n<script src="https://${domainName}/.edge/pw-meter.js" defer><\/script>`
+	);
+
 	onMount(() => {
 		load();
+		loadPasswordPolicy();
 	});
 
 	let dirty = $derived(!loading && initialSnap !== '' && JSON.stringify(buildConfigPayload()) !== initialSnap);
@@ -2723,6 +3035,334 @@
 							sending <code class="font-mono">secret</code> and <code class="font-mono">response</code>.
 						</p>
 					</div>
+				</div>
+			</div>
+		</CollapsibleSection>
+
+		<!-- Password Hygiene (Domain-scoped, independent API) -->
+		<CollapsibleSection
+			title="Password Hygiene"
+			subtitle="Serve /.edge/pw-meter.js, k-anonymity HIBP range proxy, and /.edge/pw-verify for your own signup or reset forms."
+			summary={pwHygieneSummary}
+			summaryTone={pwEnabled ? 'success' : 'neutral'}
+			bind:open={secPwOpen}
+		>
+			<div class="space-y-4">
+				{#if pwError}
+					<div
+						class="rounded-[5px] border px-3 py-2 text-xs"
+						style="background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);"
+						role="alert"
+					>
+						{pwError}
+					</div>
+				{/if}
+
+				<ToggleSwitch
+					id="pw-enabled"
+					compact
+					label="Enable domain password policy & /.edge/pw-verify"
+					description="Applies this policy on /.edge/pw-policy and enables authenticated server-side verification at /.edge/pw-verify."
+					disabled={pwLoading}
+					bind:checked={pwEnabled}
+				/>
+
+				<!-- Quick Presets -->
+				<div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Password policy presets">
+					<span class="text-[11px]" style="color: var(--text-muted);">Presets</span>
+					{#each PW_PRESETS as preset (preset.id)}
+						<button
+							type="button"
+							class="btn btn-sm rounded-[3px]! px-2! py-1! text-xs {activePwPresetId === preset.id
+								? 'btn-primary'
+								: 'btn-secondary'}"
+							aria-pressed={activePwPresetId === preset.id}
+							onclick={() => applyPwPreset(preset)}
+						>
+							{preset.label}
+						</button>
+					{/each}
+				</div>
+
+				<!-- Min Length & Strength Floor -->
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+					<div>
+						<label class="label" for="dpw-min-len">Minimum Length</label>
+						<input
+							id="dpw-min-len"
+							type="number"
+							min="6"
+							max="64"
+							class="input rounded-[3px]! font-mono"
+							bind:value={pwMinLength}
+						/>
+						<p class="field-hint">6–64 characters (default 12).</p>
+					</div>
+					<div>
+						<label class="label" for="dpw-strength">Minimum Quality Score</label>
+						<FilterableSelect
+							id="dpw-strength"
+							value={String(pwMinStrength)}
+							options={PW_STRENGTH_OPTIONS}
+							onchange={(v) => (pwMinStrength = Math.min(4, Math.max(0, Number(v) || 0)))}
+						/>
+					</div>
+				</div>
+
+				{#if pwShowShortWarning}
+					<div
+						class="flex items-start gap-2 rounded-[5px] border px-3 py-2 text-xs"
+						style="background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);"
+						role="note"
+					>
+						<AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+						<span>
+							Passwords shorter than 8 characters are vulnerable to offline brute-force attacks. Recommended: 12+ characters.
+						</span>
+					</div>
+				{/if}
+
+				<!-- Character Class Mix -->
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+					<div>
+						<label class="label" for="dpw-classes">Minimum Classes Required</label>
+						<FilterableSelect
+							id="dpw-classes"
+							value={String(pwMinCharClasses)}
+							options={PW_MIN_CLASSES_OPTIONS}
+							onchange={(v) => (pwMinCharClasses = Math.min(4, Math.max(0, Number(v) || 0)))}
+						/>
+					</div>
+					{#if pwClassRulesActive}
+						<div>
+							<label class="label" for="dpw-per-class">Min Characters per Class</label>
+							<input
+								id="dpw-per-class"
+								type="number"
+								min="1"
+								max="8"
+								class="input rounded-[3px]! font-mono"
+								bind:value={pwMinCharsPerClass}
+							/>
+						</div>
+					{/if}
+				</div>
+
+				<div class="space-y-1.5">
+					<span class="label mb-0!">Required Classes (optional)</span>
+					<div
+						class="grid grid-cols-2 gap-2 rounded-[5px] border p-3 sm:grid-cols-4"
+						style="background: var(--bg-raised); border-color: var(--border);"
+					>
+						{#each PW_CHAR_CLASSES as cls (cls.id)}
+							<label class="flex cursor-pointer items-center gap-2 text-xs">
+								<input
+									type="checkbox"
+									checked={pwRequiredClasses.includes(cls.id)}
+									onchange={() => togglePwRequiredClass(cls.id)}
+								/>
+								<span>{cls.label}</span>
+							</label>
+						{/each}
+					</div>
+				</div>
+
+				{#if pwShowFloorNote}
+					<div
+						class="rounded-[5px] border px-3 py-2 text-xs"
+						style="background: var(--bg-raised); border-color: var(--border); color: var(--text-secondary);"
+						role="note"
+					>
+						Note: {pwEffectiveClassCount} classes × {pwPerClassVal} chars/class requires at least {pwClassFloor} characters (exceeds Minimum Length {pwMinLenVal}).
+					</div>
+				{/if}
+
+				{#if pwShowComboRule}
+					<div class="space-y-1.5">
+						<span class="label mb-0!">Combination Rule</span>
+						<div
+							class="inline-grid grid-cols-2 gap-1 rounded-[5px] border p-1"
+							style="background: var(--bg-surface); border-color: var(--border);"
+							role="group"
+							aria-label="Password quality and character class combination rule"
+						>
+							<button
+								type="button"
+								class="rounded-[3px] px-3 py-1.5 text-xs font-medium"
+								style={pwComboMode === 'and'
+									? 'background: var(--accent); color: var(--on-accent);'
+									: 'color: var(--text-secondary);'}
+								aria-pressed={pwComboMode === 'and'}
+								onclick={() => (pwComboMode = 'and')}
+							>
+								Require BOTH (AND)
+							</button>
+							<button
+								type="button"
+								class="rounded-[3px] px-3 py-1.5 text-xs font-medium"
+								style={pwComboMode === 'or'
+									? 'background: var(--accent); color: var(--on-accent);'
+									: 'color: var(--text-secondary);'}
+								aria-pressed={pwComboMode === 'or'}
+								onclick={() => (pwComboMode = 'or')}
+							>
+								Either passes (OR)
+							</button>
+						</div>
+						<p class="field-hint">
+							Minimum length and breach checks are always enforced regardless of AND/OR.
+						</p>
+					</div>
+				{/if}
+
+				<!-- Live Plain-English Summary -->
+				<div
+					class="rounded-[5px] border px-3 py-2.5 text-xs"
+					style="background: var(--bg-raised); border-color: var(--border); color: var(--text-primary);"
+					role="note"
+				>
+					{pwSummarySentence}
+				</div>
+
+				<!-- Breach & Context Toggles -->
+				<div class="space-y-3 rounded-[5px] border p-3" style="border-color: var(--border);">
+					<ToggleSwitch
+						id="dpw-breached-offline"
+						compact
+						label="Check offline top-100K breached passwords"
+						description="Blocks common leaked passwords locally with zero outbound network requests."
+						bind:checked={pwCheckBreachedOffline}
+					/>
+					<div class="space-y-2">
+						<ToggleSwitch
+							id="dpw-hibp"
+							compact
+							label="Check Have I Been Pwned (HIBP k-anonymity)"
+							description="Opt-in. Uses same-origin /.edge/hibp-range/ proxy sending only 5 SHA-1 hex chars (Add-Padding: true); fails open if unreachable."
+							bind:checked={pwCheckHibp}
+						/>
+						{#if pwCheckHibp}
+							<div class="pl-12">
+								<label class="label" for="dpw-hibp-min">Minimum Breach Count</label>
+								<input
+									id="dpw-hibp-min"
+									type="number"
+									min="1"
+									class="input rounded-[3px]! w-32 font-mono"
+									bind:value={pwHibpMinCount}
+								/>
+							</div>
+						{/if}
+					</div>
+					<ToggleSwitch
+						id="dpw-context"
+						compact
+						label="Penalize username / email in password"
+						description="Penalizes or rejects passwords containing the user's username, email, or context strings."
+						bind:checked={pwRejectUserContext}
+					/>
+				</div>
+
+				<!-- Verify Secret (masked + reveal/copy/rotate) -->
+				<div>
+					<span class="label text-xs">Verify Secret (Server-Side /.edge/pw-verify)</span>
+					<div
+						class="flex items-center justify-between gap-1.5 rounded-[5px] border px-3 py-2"
+						style="background: var(--bg-inset); border-color: var(--border);"
+					>
+						<code class="truncate font-mono text-xs" style="color: var(--text-primary);">
+							{#if pwVerifySecret}
+								{pwShowSecret ? pwVerifySecret : '••••••••••••••••••••••••'}
+							{:else if pwHasVerifySecret}
+								Configured (rotate to generate &amp; reveal new secret)
+							{:else}
+								Auto-generated on enable
+							{/if}
+						</code>
+						<div class="flex shrink-0 items-center gap-1">
+							{#if pwVerifySecret}
+								<button
+									type="button"
+									class="btn btn-sm btn-ghost rounded-[3px]! px-1.5!"
+									aria-label={pwShowSecret ? 'Hide verify secret' : 'Reveal verify secret'}
+									onclick={() => (pwShowSecret = !pwShowSecret)}
+								>
+									{#if pwShowSecret}
+										<EyeOff class="h-3.5 w-3.5" />
+									{:else}
+										<Eye class="h-3.5 w-3.5" />
+									{/if}
+								</button>
+								<button
+									type="button"
+									class="btn btn-sm btn-ghost rounded-[3px]! px-1.5!"
+									aria-label="Copy verify secret"
+									onclick={() => copyText('pw-secret', pwVerifySecret, 'verify secret')}
+								>
+									{#if copiedKey === 'pw-secret'}
+										<Check class="h-3.5 w-3.5" style="color: var(--success-text);" />
+									{:else}
+										<Copy class="h-3.5 w-3.5" />
+									{/if}
+								</button>
+							{/if}
+							{#if pwHasVerifySecret || pwEnabled}
+								<button
+									type="button"
+									class="btn btn-sm btn-secondary rounded-[3px]! px-2!"
+									disabled={!pwEnabled || pwRotatingSecret}
+									onclick={rotatePasswordSecret}
+								>
+									<KeyRound class="h-3.5 w-3.5" />
+									<span>{pwRotatingSecret ? 'Rotating…' : 'Rotate'}</span>
+								</button>
+							{/if}
+						</div>
+					</div>
+				</div>
+
+				<!-- Embed Snippet -->
+				<div class="space-y-2 rounded-[5px] border p-3.5" style="background: var(--bg-raised); border-color: var(--border);">
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<span class="text-xs font-semibold" style="color: var(--text-primary);">
+							Embed Password Meter Snippet
+						</span>
+						<button
+							type="button"
+							class="btn btn-sm btn-secondary rounded-[3px]!"
+							onclick={() => copyText('pw-snippet', pwEmbedSnippet, 'embed snippet')}
+						>
+							{#if copiedKey === 'pw-snippet'}
+								<Check class="h-3.5 w-3.5" style="color: var(--success-text);" />
+								<span>Copied</span>
+							{:else}
+								<Copy class="h-3.5 w-3.5" />
+								<span>Copy Snippet</span>
+							{/if}
+						</button>
+					</div>
+					<pre
+						class="overflow-x-auto rounded-[3px] border p-2.5 font-mono text-[11px]"
+						style="background: var(--bg-inset); border-color: var(--border); color: var(--text-primary);"
+					>{pwEmbedSnippet}</pre>
+					<p class="text-[11px]" style="color: var(--text-muted);">
+						Listen for <code class="font-mono">flaron:pw-change</code> events on the container, and verify server-side with
+						<code class="font-mono">POST https://{domainName}/.edge/pw-verify</code>
+						using <code class="font-mono">Authorization: Bearer &lt;secret&gt;</code>.
+					</p>
+				</div>
+
+				<!-- Independent Save Button -->
+				<div class="flex items-center justify-end border-t pt-3" style="border-color: var(--border);">
+					<button
+						type="button"
+						class="btn btn-primary rounded-[3px]!"
+						disabled={pwSaving || pwLoading}
+						onclick={savePasswordPolicy}
+					>
+						<Save class="h-4 w-4" />
+						<span>{pwSaving ? 'Saving…' : 'Save Password Policy'}</span>
+					</button>
 				</div>
 			</div>
 		</CollapsibleSection>

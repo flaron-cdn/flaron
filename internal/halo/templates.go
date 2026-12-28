@@ -965,6 +965,7 @@ details.adm-details summary { cursor: pointer; font-weight: 600; font-size: 0.9r
 .pw-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; margin-top: 0.35rem; }
 .pw-chip { display: inline-block; padding: 0.1rem 0.4rem; border: 1px solid var(--border); border-radius: 3px; font-size: 0.75rem; background: var(--bg); color: var(--muted); }
 .pw-chip-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); }
+.pw-chip-err { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger-text); }
 .pw-or { font-size: 0.7rem; font-weight: 600; color: var(--muted); padding: 0 0.15rem; }
 .pw-tip { margin: 0.3rem 0 0; font-size: 0.78rem; color: var(--muted); }
 .acct-item { border: 1px solid var(--border); border-radius: 5px; padding: 0.75rem 0.9rem; margin-bottom: 0.65rem; background: var(--bg); }

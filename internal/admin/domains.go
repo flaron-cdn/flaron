@@ -74,6 +74,7 @@ type DomainResponse struct {
 	ShieldMode                 string                          `json:"shield_mode,omitempty"`
 	HaloEnabled                bool                            `json:"halo_enabled,omitempty"`
 	NebulaEnabled              bool                            `json:"nebula_enabled,omitempty"`
+	PasswordConfig             *DomainPasswordConfigDTO        `json:"password_config,omitempty"`
 	CometProfile               string                          `json:"comet_profile,omitempty"`
 	CometPathPrefixes          []string                        `json:"comet_path_prefixes,omitempty"`
 	Sovereignty                *EdgeSovereigntyPolicyDTO       `json:"sovereignty,omitempty"`
@@ -129,6 +130,7 @@ type DomainRequest struct {
 	Sovereignty                *EdgeSovereigntyPolicyDTO `json:"sovereignty,omitempty"`
 	SovereigntyGroupID         string                    `json:"sovereignty_group_id,omitempty"`
 	ForceEmptyFleet            bool                      `json:"force_empty_fleet,omitempty"`
+	PasswordConfig             *DomainPasswordConfigDTO  `json:"password_config,omitempty"`
 }
 
 type BulkDomainUpdateRequest struct {
@@ -175,6 +177,7 @@ func (h *Handler) domainToResponse(d *pb.DomainConfig) DomainResponse {
 		ShieldMode:                 d.GetShield().GetMode(),
 		HaloEnabled:                d.GetHalo().GetEnabled(),
 		NebulaEnabled:              d.GetNebula().GetEnabled(),
+		PasswordConfig:             domainPasswordConfigToDTO(d.PasswordConfig),
 		CometProfile:               d.CometProfile,
 		CometPathPrefixes:          d.CometPathPrefixes,
 		Sovereignty:                sovereigntyPolicyToDTO(d.Sovereignty),
@@ -517,6 +520,10 @@ func (h *Handler) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "manage or admin scope required to configure sovereignty policy")
 			return
 		}
+		if req.PasswordConfig != nil {
+			writeError(w, http.StatusForbidden, "manage or admin scope required to configure password_config")
+			return
+		}
 		if req.Origin != "" {
 			if _, ok := h.store.GetOrigin(req.Origin); !ok {
 				writeError(w, http.StatusBadRequest, "origin must reference an existing named origin")
@@ -545,6 +552,14 @@ func (h *Handler) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 		if !h.checkZeroCompliantGuard(w, effPol, req.ForceEmptyFleet) {
 			return
 		}
+	}
+	if req.PasswordConfig != nil {
+		pc, err := buildDomainPasswordConfig(req.PasswordConfig, nil)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		domain.PasswordConfig = pc
 	}
 	domain.CreatedAt = now
 	domain.UpdatedAt = now
@@ -669,6 +684,20 @@ func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	domain.Shield = existing.Shield
 	domain.CachePolicy = existing.CachePolicy
+	if req.PasswordConfig != nil {
+		if !info.CanManage() {
+			writeError(w, http.StatusForbidden, "manage or admin scope required to modify password_config")
+			return
+		}
+		pc, err := buildDomainPasswordConfig(req.PasswordConfig, existing.PasswordConfig)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		domain.PasswordConfig = pc
+	} else {
+		domain.PasswordConfig = existing.PasswordConfig
+	}
 	domain.CreatedAt = existing.CreatedAt
 	if domain.CreatedAt == nil {
 		domain.CreatedAt = timestamppb.Now()

@@ -209,6 +209,14 @@ message DomainConfig {
   string waf_body_limit_action = 35; // "" | "reject" (default) | "skip"
   bool acme_http01_passthrough = 36;
   int32 acme_http01_port = 37;
+  DomainPasswordConfig password_config = 38;
+}
+
+message DomainPasswordConfig {
+  bool enabled = 1;
+  HaloPasswordPolicy policy = 2;
+  bool check_breached_offline = 3;
+  string verify_secret = 4;
 }
 
 message ExtraPort {

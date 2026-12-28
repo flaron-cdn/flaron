@@ -43,9 +43,15 @@ func TestPWMeterJS_EndpointAndZeroNetwork(t *testing.T) {
 			if len(body) == 0 {
 				t.Fatal("pw-meter.js body is empty")
 			}
-			for _, forbidden := range []string{"fetch(", "XMLHttpRequest", "sendBeacon"} {
+			// pw-meter.js may only make same-origin fetch calls to /.edge/pw-policy and /.edge/hibp-range/ (zero third-party calls).
+			for _, forbidden := range []string{"api.pwnedpasswords.com", "https://", "http://", "XMLHttpRequest", "sendBeacon"} {
 				if strings.Contains(body, forbidden) {
-					t.Fatalf("pw-meter.js must not make network calls (found %q)", forbidden)
+					t.Fatalf("pw-meter.js must not make third-party network calls (found %q)", forbidden)
+				}
+			}
+			for _, want := range []string{"/.edge/pw-policy", "/.edge/hibp-range/", `credentials: "same-origin"`} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("pw-meter.js missing expected same-origin reference %q", want)
 				}
 			}
 		}

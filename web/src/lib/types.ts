@@ -263,6 +263,7 @@ export interface DomainConfig {
 	shield_mode?: string;
 	halo_enabled?: boolean;
 	nebula_enabled?: boolean;
+	password_config?: DomainPasswordConfig;
 	comet_profile?: string;
 	comet_path_prefixes?: string[];
 	has_cert?: boolean;
@@ -641,6 +642,29 @@ export interface HaloCustomFieldDef {
 	include_in_jwt?: boolean;
 }
 
+export type HaloPasswordCharClass = 'upper' | 'lower' | 'digit' | 'special';
+export type HaloPasswordComboMode = 'and' | 'or';
+
+export interface HaloPasswordPolicy {
+	min_length?: number;
+	min_strength?: number;
+	min_char_classes?: number;
+	min_chars_per_class?: number;
+	required_classes?: HaloPasswordCharClass[];
+	combination_mode?: HaloPasswordComboMode | string;
+	check_hibp?: boolean;
+	hibp_min_count?: number;
+	reject_user_context?: boolean;
+}
+
+export interface DomainPasswordConfig {
+	enabled: boolean;
+	policy?: HaloPasswordPolicy;
+	check_breached_offline?: boolean;
+	verify_secret?: string;
+	has_verify_secret?: boolean;
+}
+
 export interface HaloAuthPolicy {
 	registration_mode: 'closed' | 'invite_only' | 'open' | string;
 	email_mode: 'required_verified' | 'required_unverified' | 'optional' | 'none' | string;
@@ -648,6 +672,7 @@ export interface HaloAuthPolicy {
 	mfa_policy: 'off' | 'optional' | 'required' | string;
 	check_breached_passwords?: boolean;
 	disable_device_approval?: boolean;
+	password_policy?: HaloPasswordPolicy;
 	require_form_gate?: boolean;
 	pow_difficulty?: number;
 	reset_token_ttl_minutes?: number;

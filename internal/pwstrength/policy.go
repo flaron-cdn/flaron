@@ -316,6 +316,117 @@ func CheckPassword(ctx context.Context, password string, p Policy, userInputs []
 	return res, nil
 }
 
+// PolicyFromDomainConfig builds a normalized Policy from a DomainPasswordConfig.
+func PolicyFromDomainConfig(dpc *pb.DomainPasswordConfig) Policy {
+	if dpc == nil {
+		return PolicyFromProto(nil)
+	}
+	return PolicyFromProto(&pb.HaloAuthPolicy{
+		CheckBreachedPasswords: dpc.CheckBreachedOffline,
+		PasswordPolicy:         dpc.Policy,
+	})
+}
+
+// VerifyResult is the structured JSON response returned by /.edge/pw-verify.
+type VerifyResult struct {
+	Valid           bool     `json:"valid"`
+	Score           int      `json:"score"`
+	ScoreLabel      string   `json:"score_label"`
+	Length          int      `json:"length"`
+	BreachedOffline bool     `json:"breached_offline"`
+	HIBPCount       int      `json:"hibp_count"`
+	HIBPBreached    bool     `json:"hibp_breached"`
+	Reasons         []string `json:"reasons,omitempty"`
+	Error           string   `json:"error,omitempty"`
+}
+
+// EvaluateDetailed validates password against p and returns structured breach,
+// score, and reason metadata suitable for /.edge/pw-verify. Fails open on HIBP
+// errors and never logs the password.
+func EvaluateDetailed(ctx context.Context, password string, p Policy, userInputs []string, hibp *HIBPClient) VerifyResult {
+	minLen := EffectiveMinLength(p.MinLength)
+	p.MinStrength = clampStrength(p.MinStrength)
+
+	cc := CountCharClasses(password)
+	out := VerifyResult{
+		Length: cc.Length,
+	}
+
+	if cc.Length < minLen {
+		out.Reasons = append(out.Reasons, fmt.Sprintf("password must be at least %d characters long", minLen))
+	}
+	if len(password) > MaxBcryptBytes {
+		out.Reasons = append(out.Reasons, fmt.Sprintf("password must be at most %d bytes long", MaxBcryptBytes))
+		out.ScoreLabel = scoreLabels[0]
+		out.Error = out.Reasons[0]
+		return out
+	}
+
+	res := Evaluate(password, userInputs)
+	out.Score = clampStrength(res.Score)
+	out.ScoreLabel = scoreLabels[out.Score]
+
+	if p.CheckBreachedOffline && breachedpw.IsBreached(password) {
+		out.BreachedOffline = true
+		out.Reasons = append(out.Reasons, "that password appears in a known data breach; please choose a stronger password")
+	}
+
+	if p.CheckHIBP && hibp != nil && cc.Length >= minLen {
+		threshold := p.HIBPMinCount
+		if threshold <= 0 {
+			threshold = 1
+		}
+		cnt, err := hibp.Check(ctx, password)
+		if err != nil {
+			if hibp.logger != nil {
+				hibp.logger.Warn("hibp password check unavailable, failing open", "error", err)
+			}
+		} else {
+			out.HIBPCount = cnt
+			if cnt >= threshold {
+				out.HIBPBreached = true
+				out.Reasons = append(out.Reasons, "that password appears in a known data breach; please choose a stronger password")
+			}
+		}
+	}
+
+	if p.RejectUserContext && containsUserContext(password, userInputs) {
+		out.Reasons = append(out.Reasons, "password must not contain your username, email, or site name")
+	}
+
+	classesActive := p.MinCharClasses > 0 || len(p.RequiredClasses) > 0
+	strengthActive := p.MinStrength > 0
+	classesOK := checkCharClassRule(res.CharClasses, p)
+	strengthOK := !strengthActive || out.Score >= p.MinStrength
+
+	if classesActive && strengthActive && strings.EqualFold(p.CombinationMode, "or") {
+		if !classesOK && !strengthOK {
+			tip := ""
+			if res.Warning != "" {
+				tip = " (" + strings.ToLower(res.Warning) + ")"
+			}
+			out.Reasons = append(out.Reasons, fmt.Sprintf("password must %s or reach %s (%d/4) quality%s", describeClassRule(p), scoreLabels[p.MinStrength], p.MinStrength, tip))
+		}
+	} else {
+		if classesActive && !classesOK {
+			out.Reasons = append(out.Reasons, fmt.Sprintf("password must %s", describeClassRule(p)))
+		}
+		if strengthActive && !strengthOK {
+			if res.Warning != "" {
+				out.Reasons = append(out.Reasons, fmt.Sprintf("password quality is too low (need %s %d/4): %s", scoreLabels[p.MinStrength], p.MinStrength, strings.ToLower(res.Warning)))
+			} else {
+				out.Reasons = append(out.Reasons, fmt.Sprintf("password quality is too low (need %s %d/4); try adding unrelated words or more variety", scoreLabels[p.MinStrength], p.MinStrength))
+			}
+		}
+	}
+
+	out.Valid = len(out.Reasons) == 0
+	if !out.Valid {
+		out.Error = out.Reasons[0]
+	}
+	return out
+}
+
 func checkCharClassRule(cc ClassCounts, p Policy) bool {
 	per := p.MinCharsPerClass
 	if per <= 0 {

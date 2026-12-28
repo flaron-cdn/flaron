@@ -23,6 +23,8 @@ const (
 	maxHIBPBodyBytes   = 256 * 1024
 	hibpCacheMax       = 2048
 	hibpCacheTTL       = 15 * time.Minute
+	hibpRawCacheMax    = 4096
+	hibpRawCacheTTL    = 24 * time.Hour
 )
 
 // HIBPOption configures an HIBPClient.
@@ -67,6 +69,11 @@ type hibpCacheEntry struct {
 	expiresAt time.Time
 }
 
+type hibpRawCacheEntry struct {
+	body      []byte
+	expiresAt time.Time
+}
+
 // HIBPClient performs privacy-preserving Have I Been Pwned Pwned Passwords v3
 // k-anonymity range lookups (sending only the first 5 SHA-1 hex chars with Add-Padding).
 type HIBPClient struct {
@@ -75,18 +82,20 @@ type HIBPClient struct {
 	logger  *slog.Logger
 	client  *http.Client
 
-	mu    sync.RWMutex
-	cache map[string]hibpCacheEntry
+	mu       sync.RWMutex
+	cache    map[string]hibpCacheEntry
+	rawCache map[string]hibpRawCacheEntry
 }
 
 // NewHIBPClient constructs an HIBPClient with safe timeouts, redirect blocking,
-// and a bounded 2048-entry 15m TTL prefix cache.
+// and bounded prefix caches (2048-entry 15m parsed + 4096-entry 24h raw).
 func NewHIBPClient(opts ...HIBPOption) *HIBPClient {
 	c := &HIBPClient{
-		baseURL: defaultHIBPBaseURL,
-		timeout: defaultHIBPTimeout,
-		logger:  slog.Default(),
-		cache:   make(map[string]hibpCacheEntry),
+		baseURL:  defaultHIBPBaseURL,
+		timeout:  defaultHIBPTimeout,
+		logger:   slog.Default(),
+		cache:    make(map[string]hibpCacheEntry),
+		rawCache: make(map[string]hibpRawCacheEntry),
 	}
 	for _, o := range opts {
 		if o != nil {
@@ -148,6 +157,102 @@ func (c *HIBPClient) Check(ctx context.Context, password string) (int, error) {
 	}
 	c.putCached(prefix, parsed, now.Add(hibpCacheTTL), now)
 	return lookupSuffixConstantTime(parsed, suffix), nil
+}
+
+// FetchRangeRaw returns the raw padded HIBP k-anonymity range response for a
+// strictly validated 5-character ASCII hex SHA-1 prefix. Results are cached for
+// 24 hours in a bounded 4096-entry map. Never logs the prefix or body.
+func (c *HIBPClient) FetchRangeRaw(ctx context.Context, prefix string) ([]byte, error) {
+	if c == nil {
+		return nil, errors.New("hibp client is nil")
+	}
+	if len(prefix) != 5 {
+		return nil, errors.New("hibp prefix must be 5 hex characters")
+	}
+	for i := 0; i < 5; i++ {
+		ch := prefix[i]
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') && (ch < 'A' || ch > 'F') {
+			return nil, errors.New("hibp prefix must be valid hex")
+		}
+	}
+	upper := strings.ToUpper(prefix)
+	now := time.Now()
+	if b, ok := c.getRawCached(upper, now); ok {
+		return b, nil
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.baseURL+upper, nil)
+	if err != nil {
+		return nil, errors.New("hibp request creation failed")
+	}
+	req.Header.Set("Add-Padding", "true")
+	req.Header.Set("User-Agent", "Flaron-HIBP-Proxy/1.0")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("hibp lookup failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("hibp returned status %d", resp.StatusCode)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHIBPBodyBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("hibp read failed: %w", err)
+	}
+	if len(raw) > maxHIBPBodyBytes {
+		return nil, errors.New("hibp response exceeded maximum size")
+	}
+	c.putRawCached(upper, raw, now.Add(hibpRawCacheTTL), now)
+	return append([]byte(nil), raw...), nil
+}
+
+func (c *HIBPClient) getRawCached(prefix string, now time.Time) ([]byte, bool) {
+	c.mu.RLock()
+	entry, ok := c.rawCache[prefix]
+	c.mu.RUnlock()
+	if !ok || !now.Before(entry.expiresAt) {
+		return nil, false
+	}
+	return append([]byte(nil), entry.body...), true
+}
+
+func (c *HIBPClient) putRawCached(prefix string, body []byte, expiresAt, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rawCache == nil {
+		c.rawCache = make(map[string]hibpRawCacheEntry)
+	}
+	if len(c.rawCache) >= hibpRawCacheMax {
+		for k, e := range c.rawCache {
+			if !now.Before(e.expiresAt) {
+				delete(c.rawCache, k)
+			}
+		}
+		if len(c.rawCache) >= hibpRawCacheMax {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, e := range c.rawCache {
+				if oldestKey == "" || e.expiresAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = e.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(c.rawCache, oldestKey)
+			}
+		}
+	}
+	c.rawCache[prefix] = hibpRawCacheEntry{
+		body:      append([]byte(nil), body...),
+		expiresAt: expiresAt,
+	}
 }
 
 func parseHIBPRangeBody(r io.Reader) (map[string]int, error) {

@@ -505,6 +505,8 @@ components:
         nebula_enabled:
           type: boolean
           readOnly: true
+        password_config:
+          "$ref": "#/components/schemas/DomainPasswordConfig"
         has_cert:
           type: boolean
           readOnly: true
@@ -515,6 +517,22 @@ components:
         updated_at:
           type: string
           format: date-time
+          readOnly: true
+    DomainPasswordConfig:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        policy:
+          "$ref": "#/components/schemas/HaloPasswordPolicy"
+        check_breached_offline:
+          type: boolean
+        verify_secret:
+          type: string
+          writeOnly: true
+          description: "Bearer secret for POST /.edge/pw-verify (write-only; auto-generated when enabled if omitted)."
+        has_verify_secret:
+          type: boolean
           readOnly: true
     BulkDomainUpdateRequest:
       type: object
@@ -13519,6 +13537,126 @@ paths:
                 "$ref": "#/components/schemas/ErrorResponse"
         "307":
           description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/domains/{domain}/password-policy":
+    get:
+      tags:
+        - "Sites & Domains"
+      operationId: get_domains_domain_password_policy
+      summary: Get reusable password hygiene policy for a domain (verify_secret masked)
+      x-flaron-rbac: manage
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          description: "Path parameter 'domain'"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/DomainPasswordConfig"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+        "404":
+          description: Domain not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    put:
+      tags:
+        - "Sites & Domains"
+      operationId: put_domains_domain_password_policy
+      summary: Update reusable password hygiene policy for a domain
+      x-flaron-rbac: manage
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          description: "Path parameter 'domain'"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/DomainPasswordConfig"
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/DomainPasswordConfig"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Domain not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/domains/{domain}/password-policy/rotate-secret":
+    post:
+      tags:
+        - "Sites & Domains"
+      operationId: post_domains_domain_password_policy_rotate_secret
+      summary: Rotate the /.edge/pw-verify bearer secret for a domain
+      x-flaron-rbac: manage
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          description: "Path parameter 'domain'"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Secret rotated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  verify_secret:
+                    type: string
+                required:
+                  - verify_secret
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+        "404":
+          description: Domain not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
   "/api/v1/shield/profiles":
     get:
       tags:

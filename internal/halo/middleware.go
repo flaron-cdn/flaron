@@ -2,7 +2,6 @@ package halo
 
 import (
 	"crypto/subtle"
-	_ "embed"
 	"encoding/json"
 	"html"
 	"net/http"
@@ -17,9 +16,6 @@ import (
 	"github.com/flaron-cdn/flaron/internal/pipeline"
 	"github.com/flaron-cdn/flaron/internal/pwstrength"
 )
-
-//go:embed assets/pw-meter.js
-var pwMeterJS []byte
 
 // markGenerator records halo as the generating middleware for the pipeline
 // state attached to r. Safe to call when no pipeline state is present.
@@ -907,7 +903,7 @@ func servePWMeterJS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
-		_, _ = w.Write(pwMeterJS)
+		_, _ = w.Write(pwstrength.MeterJS())
 	}
 }
 
