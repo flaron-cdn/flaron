@@ -158,13 +158,6 @@ func parseDeviceSummary(ua string) string {
 	return summary
 }
 
-func deviceNextDefault(mode string) string {
-	if mode == "reauth" {
-		return EndpointAccount
-	}
-	return "/"
-}
-
 func sanitizeDeviceNextURL(mode, next string, realm *pb.HaloRealm, store *Store, host string) string {
 	if mode == "reauth" {
 		if isValidNextURL(next) {

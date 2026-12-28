@@ -703,13 +703,6 @@ func buildExternalURL(r *http.Request, cfg *pb.HaloConfig, host, pathAndQuery st
 	return scheme + "://" + host + pathAndQuery
 }
 
-func sanitizeFlowNextURL(next string) string {
-	if isValidNextURL(next) {
-		return next
-	}
-	return "/"
-}
-
 // sanitizeRealmRedirectTarget accepts safe same-origin relative paths or
 // validated absolute URLs (default_return_url, enabled OIDC origins, realm
 // domains, or current host), falling back to "/".
