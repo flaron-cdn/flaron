@@ -33,6 +33,12 @@ type LegoIssuerConfig struct {
 	// generated in memory.
 	AccountKeyPath string
 
+	// AccountKey is an optional pre-loaded/shared ECDSA P-256 account key.
+	// When set, LegoIssuer reuses it directly instead of reading/creating
+	// AccountKeyPath, preventing key-creation races across issuers sharing the
+	// same ACME account.
+	AccountKey *ecdsa.PrivateKey
+
 	// DirectoryOverride overrides the ACME directory URL (for testing).
 	DirectoryOverride string
 }
@@ -66,14 +72,15 @@ func (u *legoUser) GetEmail() string                        { return u.email }
 func (u *legoUser) GetRegistration() *registration.Resource { return u.registration }
 func (u *legoUser) GetPrivateKey() crypto.PrivateKey        { return u.key }
 
-// LegoIssuer issues certificates via ACME DNS-01 using the lego library.
+// LegoIssuer issues certificates via ACME DNS-01 or HTTP-01 using the lego library.
 // Client creation and ACME registration are deferred to the first Issue call
 // so the app can start even if the ACME server is temporarily unreachable.
 // Initialization is retried on failure — a transient ACME outage does not
 // permanently disable certificate issuance.
 type LegoIssuer struct {
-	cfg      LegoIssuerConfig
-	provider *LegoDNSProvider
+	cfg          LegoIssuerConfig
+	provider     *LegoDNSProvider
+	httpProvider *LegoHTTP01Provider
 
 	mu          sync.Mutex
 	initialized bool
@@ -81,7 +88,7 @@ type LegoIssuer struct {
 	accountKey  *ecdsa.PrivateKey
 }
 
-// NewLegoIssuer validates config and returns a LegoIssuer. No network calls
+// NewLegoIssuer validates config and returns a DNS-01 LegoIssuer. No network calls
 // happen until Issue is called — ACME client creation and account registration
 // are deferred for production resilience.
 func NewLegoIssuer(cfg LegoIssuerConfig, provider *LegoDNSProvider) (*LegoIssuer, error) {
@@ -93,6 +100,19 @@ func NewLegoIssuer(cfg LegoIssuerConfig, provider *LegoDNSProvider) (*LegoIssuer
 	}
 
 	return &LegoIssuer{cfg: cfg, provider: provider}, nil
+}
+
+// NewLegoHTTP01Issuer validates config and returns an HTTP-01 LegoIssuer.
+// Network calls are deferred until the first Issue call.
+func NewLegoHTTP01Issuer(cfg LegoIssuerConfig, provider *LegoHTTP01Provider) (*LegoIssuer, error) {
+	if provider == nil {
+		return nil, errors.New("http01 provider must not be nil")
+	}
+	if cfg.Email == "" {
+		return nil, errors.New("email must not be empty")
+	}
+
+	return &LegoIssuer{cfg: cfg, httpProvider: provider}, nil
 }
 
 // LoadOrCreateAccountKey loads a PEM-encoded ECDSA private key from path, or
@@ -198,6 +218,10 @@ func (l *LegoIssuer) init() error {
 	if l.accountKey != nil {
 		key = l.accountKey
 		reused = true
+	} else if l.cfg.AccountKey != nil {
+		key = l.cfg.AccountKey
+		l.accountKey = key
+		reused = true
 	} else {
 		key, reused, err = LoadOrCreateAccountKey(l.cfg.resolvedAccountKeyPath())
 		if err != nil {
@@ -217,10 +241,16 @@ func (l *LegoIssuer) init() error {
 		return fmt.Errorf("create lego client: %w", err)
 	}
 
-	// We ARE the authoritative DNS server — skip NS propagation checks.
-	if err := client.Challenge.SetDNS01Provider(l.provider,
-		dns01.DisableAuthoritativeNssPropagationRequirement()); err != nil {
-		return fmt.Errorf("set dns01 provider: %w", err)
+	if l.httpProvider != nil {
+		if err := client.Challenge.SetHTTP01Provider(l.httpProvider); err != nil {
+			return fmt.Errorf("set http01 provider: %w", err)
+		}
+	} else {
+		// We ARE the authoritative DNS server — skip NS propagation checks.
+		if err := client.Challenge.SetDNS01Provider(l.provider,
+			dns01.DisableAuthoritativeNssPropagationRequirement()); err != nil {
+			return fmt.Errorf("set dns01 provider: %w", err)
+		}
 	}
 
 	var reg *registration.Resource

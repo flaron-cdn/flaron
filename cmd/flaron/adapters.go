@@ -840,6 +840,16 @@ func (r *storeZoneResolver) HasZone(zone string) bool {
 	return ok
 }
 
+// HasPrimaryZone reports whether zone is hosted authoritatively on Flaron as a
+// primary zone (not a secondary/AXFR-synced zone).
+func (r *storeZoneResolver) HasPrimaryZone(zone string) bool {
+	z, ok := r.store.GetDNSZone(zone)
+	if !ok || z == nil {
+		return false
+	}
+	return z.Secondary == nil || !z.Secondary.Enabled
+}
+
 // shieldOriginResolver resolves a request hostname to its configured origin
 // server for Shield's declarative origin auth verification requests.
 type shieldOriginResolver struct {

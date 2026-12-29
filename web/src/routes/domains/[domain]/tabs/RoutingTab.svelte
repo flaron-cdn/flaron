@@ -24,6 +24,7 @@
 		type SelectOption
 	} from '$lib/components';
 	import type {
+		ACMEChallengeMode,
 		DomainConfig,
 		EdgeNode,
 		EdgeSovereigntyPolicy,
@@ -47,6 +48,7 @@
 	let saving = $state(false);
 	let error = $state('');
 	let advancedOpen = $state(false);
+	let redirectTlsOpen = $state(false);
 	let sovereigntyOpen = $state(false);
 	let secHeadersOpen = $state(false);
 
@@ -69,6 +71,7 @@
 	let maxBodyBytes = $state(0);
 	let proxyTimeoutSeconds = $state(0);
 	let acmeStaging = $state<TriState>('');
+	let acmeChallengeMode = $state<ACMEChallengeMode>('');
 	let acmeHttp01Passthrough = $state(false);
 	let acmeHttp01Port = $state(0);
 	let allowedEdges = $state<string[]>([]);
@@ -106,6 +109,45 @@
 		{ value: 'disabled', label: 'Production Let\'s Encrypt', description: 'Issue publicly trusted TLS certificates' },
 		{ value: 'enabled', label: 'Staging Let\'s Encrypt (Testing)', description: 'Untrusted test certs — avoids production rate limits' }
 	];
+
+	let isWildcardDomain = $derived(Boolean(domain.wildcard || domain.domain.startsWith('*.')));
+
+	let acmeChallengeOptions = $derived<SelectOption[]>([
+		{
+			value: '',
+			label: 'Automatic (Recommended)',
+			description: 'DNS if on Flaron, else HTTP on port 80.'
+		},
+		{
+			value: 'dns01',
+			label: 'DNS Verification (Flaron DNS)',
+			description: 'Via DNS TXT record. Required for wildcards.'
+		},
+		{
+			value: 'http01',
+			label: 'HTTP Verification (External DNS)',
+			description: isWildcardDomain
+				? 'Unavailable for wildcard domains.'
+				: 'Via port 80 on Flaron. Exact hosts only.',
+			disabled: isWildcardDomain
+		}
+	]);
+
+	let acmeChallengeHint = $derived(
+		isWildcardDomain
+			? 'Wildcard certificates require DNS verification.'
+			: 'Automatic picks DNS when hosted on Flaron, or HTTP over port 80 when DNS is elsewhere.'
+	);
+
+	let redirectTlsSummary = $derived.by(() => {
+		const parts: string[] = [];
+		if (acmeStaging === 'enabled') parts.push('ACME Staging');
+		else if (acmeStaging === 'disabled') parts.push('ACME Prod');
+		else parts.push('Cluster default CA');
+		if (acmeChallengeMode === 'http01') parts.push('HTTP verification');
+		else if (acmeChallengeMode === 'dns01') parts.push('DNS verification');
+		return parts.join(' · ');
+	});
 
 	const TRISTATE_OPTIONS: SelectOption[] = [
 		{ value: '', label: 'Inherit / Default' },
@@ -181,6 +223,7 @@
 			maxBodyBytes: Number(maxBodyBytes) || 0,
 			proxyTimeoutSeconds: Number(proxyTimeoutSeconds) || 0,
 			acmeStaging,
+			acmeChallengeMode: acmeChallengeMode === 'auto' ? '' : acmeChallengeMode,
 			acmeHttp01Passthrough,
 			acmeHttp01Port: Number(acmeHttp01Port) || 0,
 			allowedEdges: [...allowedEdges].sort(),
@@ -212,6 +255,7 @@
 		maxBodyBytes = d.max_body_bytes ?? 0;
 		proxyTimeoutSeconds = d.proxy_timeout_seconds ?? 0;
 		acmeStaging = (d.acme_staging as TriState) ?? '';
+		acmeChallengeMode = d.acme_challenge_mode === 'auto' ? '' : ((d.acme_challenge_mode as ACMEChallengeMode) ?? '');
 		acmeHttp01Passthrough = Boolean(d.acme_http01_passthrough);
 		acmeHttp01Port = d.acme_http01_port ?? 0;
 		allowedEdges = [...(d.allowed_edges ?? [])];
@@ -296,7 +340,9 @@
 		if (proxyTimeoutSeconds > 0) parts.push(`Timeout ${proxyTimeoutSeconds}s`);
 		if (acmeStaging === 'enabled') parts.push('ACME Staging');
 		else if (acmeStaging === 'disabled') parts.push('ACME Prod');
-		if (acmeHttp01Passthrough) parts.push('HTTP-01 passthrough');
+		if (acmeChallengeMode === 'http01') parts.push('HTTP verification');
+		else if (acmeChallengeMode === 'dns01') parts.push('DNS verification');
+		if (acmeHttp01Passthrough) parts.push('Origin HTTP-01 passthrough');
 		if (ipv6Preferred) parts.push('IPv6 preferred');
 		if (probeInject) parts.push('RUM probe ON');
 		if (extraPorts.length > 0) parts.push(`${extraPorts.length} extra port(s)`);
@@ -346,6 +392,7 @@
 				max_body_bytes: Number(maxBodyBytes) || 0,
 				proxy_timeout_seconds: Number(proxyTimeoutSeconds) || 0,
 				acme_staging: acmeStaging,
+				acme_challenge_mode: acmeChallengeMode === 'auto' ? '' : acmeChallengeMode,
 				acme_http01_passthrough: acmeHttp01Passthrough,
 				acme_http01_port: Number(acmeHttp01Port) || 0,
 				security_headers: buildSecurityHeadersPayload(),
@@ -504,10 +551,40 @@
 		</div>
 	</div>
 
-	{#if !isRedirect}
+	{#if isRedirect}
+		<CollapsibleSection
+			title="TLS Certificate"
+			subtitle="Override Let's Encrypt mode and certificate validation method for this redirect hostname."
+			summary={redirectTlsSummary}
+			bind:open={redirectTlsOpen}
+		>
+			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+				<div>
+					<label class="label" for="rt-redir-acme-staging">TLS Certificate ACME Mode</label>
+					<FilterableSelect
+						id="rt-redir-acme-staging"
+						value={acmeStaging}
+						options={ACME_STAGING_OPTIONS}
+						onchange={(v) => (acmeStaging = (v as TriState) || '')}
+					/>
+					<p class="field-hint">Override cluster ACME staging mode for this site only.</p>
+				</div>
+				<div>
+					<label class="label" for="rt-redir-acme-challenge">Certificate Validation</label>
+					<FilterableSelect
+						id="rt-redir-acme-challenge"
+						value={acmeChallengeMode}
+						options={acmeChallengeOptions}
+						onchange={(v) => (acmeChallengeMode = (v as ACMEChallengeMode) || '')}
+					/>
+					<p class="field-hint">{acmeChallengeHint}</p>
+				</div>
+			</div>
+		</CollapsibleSection>
+	{:else}
 		<CollapsibleSection
 			title="Advanced Networking, Timeouts, TLS & Health Checks"
-			subtitle="Body size limits, proxy timeout, per-site ACME staging override, IPv6 preference, RUM probe, edge pinning, extra ports, and origin health checks."
+			subtitle="Body size limits, proxy timeout, edge certificate options, IPv6 preference, RUM probe, edge pinning, extra ports, and origin health checks."
 			summary={advancedSummary}
 			bind:open={advancedOpen}
 		>
@@ -543,20 +620,31 @@
 						<p class="field-hint">Override cluster ACME staging mode for this site only.</p>
 					</div>
 
-					<div class="space-y-3 rounded-xl border p-3.5" style="background: var(--bg-raised); border-color: var(--border);">
-						<ToggleSwitch
-							compact
-							bind:checked={ipv6Preferred}
-							label="Prefer IPv6 Origin Connections"
-							description="Dial the origin over IPv6 first when dual-stack addresses exist."
+					<div>
+						<label class="label" for="rt-acme-challenge">Certificate Validation</label>
+						<FilterableSelect
+							id="rt-acme-challenge"
+							value={acmeChallengeMode}
+							options={acmeChallengeOptions}
+							onchange={(v) => (acmeChallengeMode = (v as ACMEChallengeMode) || '')}
 						/>
-						<ToggleSwitch
-							compact
-							bind:checked={probeInject}
-							label="Inject Real-User Latency Probe (RUM)"
-							description="Measures visitor-to-edge latency for automatic Geo-Routing."
-						/>
+						<p class="field-hint">{acmeChallengeHint}</p>
 					</div>
+				</div>
+
+				<div class="grid grid-cols-1 gap-3 border p-3.5 sm:grid-cols-2" style="background: var(--bg-raised); border-color: var(--border); border-radius: 5px;">
+					<ToggleSwitch
+						compact
+						bind:checked={ipv6Preferred}
+						label="Prefer IPv6 Origin Connections"
+						description="Dial the origin over IPv6 first when dual-stack addresses exist."
+					/>
+					<ToggleSwitch
+						compact
+						bind:checked={probeInject}
+						label="Inject Real-User Latency Probe (RUM)"
+						description="Measures visitor-to-edge latency for automatic Geo-Routing."
+					/>
 				</div>
 
 				{#if probeInject}

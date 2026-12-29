@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -619,6 +621,10 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 		err = f.applyHaloWebhookUpsert(entry.Payload)
 	case pb.EntryType_HALO_WEBHOOK_DELETE:
 		err = f.applyHaloWebhookDelete(entry.Payload)
+	case pb.EntryType_ACME_HTTP01_CHALLENGE_SET:
+		err = f.applyACMEHTTP01ChallengeSet(entry.Payload)
+	case pb.EntryType_ACME_HTTP01_CHALLENGE_DELETE:
+		err = f.applyACMEHTTP01ChallengeDelete(entry.Payload)
 	default:
 		// Rolling upgrade safety: an old binary must skip entry types introduced
 		// in a newer binary rather than wedge the FSM.
@@ -2523,6 +2529,89 @@ func (f *FSM) applyShieldProfileDelete(payload []byte) error {
 		cbs.onShieldProfileChange()
 	}
 	f.logger.Info("shield profile deleted", "id", p.Id)
+	return nil
+}
+
+var (
+	fsmACMETokenRe      = regexp.MustCompile(`^[A-Za-z0-9_-]{16,128}$`)
+	fsmACMEThumbprintRe = regexp.MustCompile(`^[A-Za-z0-9_-]{32,128}$`)
+)
+
+func normalizeACMEChallengeDomain(raw string) (string, bool) {
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+	if d == "" || len(d) > 253 || strings.HasPrefix(d, "*.") || !strings.Contains(d, ".") {
+		return "", false
+	}
+	for _, label := range strings.Split(d, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return "", false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return "", false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return "", false
+			}
+		}
+	}
+	return d, true
+}
+
+func isValidACMEKeyAuth(token, keyAuth string) bool {
+	prefix := token + "."
+	if !strings.HasPrefix(keyAuth, prefix) {
+		return false
+	}
+	return fsmACMEThumbprintRe.MatchString(strings.TrimPrefix(keyAuth, prefix))
+}
+
+func (f *FSM) applyACMEHTTP01ChallengeSet(payload []byte) error {
+	var c pb.ACMEHTTP01Challenge
+	if err := proto.Unmarshal(payload, &c); err != nil {
+		return fmt.Errorf("unmarshal acme http01 challenge set: %w", err)
+	}
+	domain, ok := normalizeACMEChallengeDomain(c.Domain)
+	if !ok {
+		return fmt.Errorf("acme http01 challenge set invalid domain")
+	}
+	if !fsmACMETokenRe.MatchString(c.Token) {
+		return fmt.Errorf("acme http01 challenge set invalid token")
+	}
+	if !isValidACMEKeyAuth(c.Token, c.KeyAuth) {
+		return fmt.Errorf("acme http01 challenge set invalid key_auth")
+	}
+	c.Domain = domain
+	nowUnix := time.Now().Unix()
+	if c.ExpiresAt <= 0 {
+		c.ExpiresAt = nowUnix + int64(10*time.Minute/time.Second)
+	}
+	maxExp := nowUnix + int64(15*time.Minute/time.Second)
+	if c.ExpiresAt > maxExp {
+		c.ExpiresAt = maxExp
+	}
+	if c.ExpiresAt <= nowUnix {
+		// Already expired on apply — drop cleanly without rejecting log replay.
+		return nil
+	}
+	f.store.SetACMEHTTP01Challenge(&c)
+	return nil
+}
+
+func (f *FSM) applyACMEHTTP01ChallengeDelete(payload []byte) error {
+	var c pb.ACMEHTTP01Challenge
+	if err := proto.Unmarshal(payload, &c); err != nil {
+		return fmt.Errorf("unmarshal acme http01 challenge delete: %w", err)
+	}
+	domain, ok := normalizeACMEChallengeDomain(c.Domain)
+	if !ok {
+		return fmt.Errorf("acme http01 challenge delete invalid domain")
+	}
+	if !fsmACMETokenRe.MatchString(c.Token) {
+		return fmt.Errorf("acme http01 challenge delete invalid token")
+	}
+	f.store.DeleteACMEHTTP01Challenge(domain, c.Token)
 	return nil
 }
 

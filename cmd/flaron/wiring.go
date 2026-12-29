@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -171,95 +172,143 @@ func ensureAdminHostCert(cs *certstore.Store, adminHost string, logger *slog.Log
 }
 
 // domainRoutingACMEIssuer routes certificate issuance to either a staging or
-// production ACME Lego issuer based on DomainConfig.AcmeStaging (TriState),
-// falling back to the cluster default staging mode.
-type domainRoutingACMEIssuer struct {
-	node            *cluster.Node
-	dataDir         string
-	email           string
-	defaultStaging  bool
-	challengeSetter acme.ChallengeSetter
-
-	mu            sync.Mutex
-	prodIssuer    acme.Issuer
-	stagingIssuer acme.Issuer
+// production ACME Lego issuer and either DNS-01 or HTTP-01 validation based on
+// DomainConfig.AcmeStaging (TriState) and DomainConfig.AcmeChallengeMode.
+type acmeIssuerKey struct {
+	staging       bool
+	challengeMode string // "dns01" | "http01"
 }
 
-func newDomainRoutingACMEIssuer(node *cluster.Node, dataDir, email string, defaultStaging bool, initialIssuer acme.Issuer, challengeSetter acme.ChallengeSetter) *domainRoutingACMEIssuer {
+type domainRoutingACMEIssuer struct {
+	node                  *cluster.Node
+	dataDir               string
+	email                 string
+	defaultStaging        bool
+	challengeSetter       acme.ChallengeSetter
+	http01ChallengeSetter acme.HTTP01ChallengeSetter
+
+	mu          sync.Mutex
+	issuers     map[acmeIssuerKey]acme.Issuer
+	accountKeys map[bool]*ecdsa.PrivateKey
+}
+
+func newDomainRoutingACMEIssuer(node *cluster.Node, dataDir, email string, defaultStaging bool, initialIssuer acme.Issuer, challengeSetter acme.ChallengeSetter, http01ChallengeSetter acme.HTTP01ChallengeSetter) *domainRoutingACMEIssuer {
 	r := &domainRoutingACMEIssuer{
-		node:            node,
-		dataDir:         dataDir,
-		email:           email,
-		defaultStaging:  defaultStaging,
-		challengeSetter: challengeSetter,
+		node:                  node,
+		dataDir:               dataDir,
+		email:                 email,
+		defaultStaging:        defaultStaging,
+		challengeSetter:       challengeSetter,
+		http01ChallengeSetter: http01ChallengeSetter,
+		issuers:               make(map[acmeIssuerKey]acme.Issuer),
+		accountKeys:           make(map[bool]*ecdsa.PrivateKey),
 	}
-	if defaultStaging {
-		r.stagingIssuer = initialIssuer
-	} else {
-		r.prodIssuer = initialIssuer
+	if initialIssuer != nil {
+		r.issuers[acmeIssuerKey{staging: defaultStaging, challengeMode: acme.ChallengeModeDNS01}] = initialIssuer
 	}
 	return r
 }
 
-func (r *domainRoutingACMEIssuer) issuerForMode(staging bool) (acme.Issuer, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if staging && r.stagingIssuer != nil {
-		return r.stagingIssuer, nil
-	}
-	if !staging && r.prodIssuer != nil {
-		return r.prodIssuer, nil
-	}
-
-	cp := r.challengeSetter
-	if cp == nil {
-		cp = acme.NewRaftChallengeProvider(
-			r.node,
-			acme.WithZoneResolver(&storeZoneResolver{store: r.node.Store()}),
-		)
-	}
-	provider := acme.NewLegoDNSProvider(cp)
+func acmeAccountKeyPath(dataDir string, staging, defaultStaging bool) string {
 	keyPath := os.Getenv("FLARON_ACME_ACCOUNT_KEY_PATH")
 	if keyPath == "" {
 		if staging {
-			keyPath = filepath.Join(r.dataDir, "acme-account-staging.key")
-		} else {
-			keyPath = filepath.Join(r.dataDir, "acme-account.key")
+			return filepath.Join(dataDir, "acme-account-staging.key")
 		}
-	} else if staging != r.defaultStaging {
+		return filepath.Join(dataDir, "acme-account.key")
+	}
+	if staging != defaultStaging {
 		// Avoid colliding staging/production ACME account keys when a per-domain
 		// override differs from the cluster default.
 		if staging {
-			keyPath = keyPath + ".staging"
-		} else {
-			keyPath = keyPath + ".prod"
+			return keyPath + ".staging"
 		}
+		return keyPath + ".prod"
 	}
-	iss, err := acme.NewLegoIssuer(acme.LegoIssuerConfig{
-		Email:          r.email,
-		Staging:        staging,
-		AccountKeyPath: keyPath,
-	}, provider)
+	return keyPath
+}
+
+func (r *domainRoutingACMEIssuer) accountKeyForStagingLocked(staging bool) (*ecdsa.PrivateKey, string, error) {
+	keyPath := acmeAccountKeyPath(r.dataDir, staging, r.defaultStaging)
+	if k, ok := r.accountKeys[staging]; ok && k != nil {
+		return k, keyPath, nil
+	}
+	k, _, err := acme.LoadOrCreateAccountKey(keyPath)
+	if err != nil {
+		return nil, keyPath, err
+	}
+	r.accountKeys[staging] = k
+	return k, keyPath, nil
+}
+
+func (r *domainRoutingACMEIssuer) issuerForMode(staging bool, challengeMode string) (acme.Issuer, error) {
+	if challengeMode == "" {
+		challengeMode = acme.ChallengeModeDNS01
+	}
+	key := acmeIssuerKey{staging: staging, challengeMode: challengeMode}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if iss, ok := r.issuers[key]; ok && iss != nil {
+		return iss, nil
+	}
+
+	acctKey, keyPath, err := r.accountKeyForStagingLocked(staging)
 	if err != nil {
 		return nil, err
 	}
-	if staging {
-		r.stagingIssuer = iss
-	} else {
-		r.prodIssuer = iss
+	cfg := acme.LegoIssuerConfig{
+		Email:          r.email,
+		Staging:        staging,
+		AccountKeyPath: keyPath,
+		AccountKey:     acctKey,
 	}
+
+	var iss acme.Issuer
+	switch challengeMode {
+	case acme.ChallengeModeHTTP01:
+		hcp := r.http01ChallengeSetter
+		if hcp == nil {
+			hcp = acme.NewRaftHTTP01ChallengeProvider(r.node)
+		}
+		provider := acme.NewLegoHTTP01Provider(hcp)
+		iss, err = acme.NewLegoHTTP01Issuer(cfg, provider)
+	default:
+		cp := r.challengeSetter
+		if cp == nil {
+			cp = acme.NewRaftChallengeProvider(
+				r.node,
+				acme.WithZoneResolver(&storeZoneResolver{store: r.node.Store()}),
+			)
+		}
+		provider := acme.NewLegoDNSProvider(cp)
+		iss, err = acme.NewLegoIssuer(cfg, provider)
+	}
+	if err != nil {
+		return nil, err
+	}
+	r.issuers[key] = iss
 	return iss, nil
 }
 
 func (r *domainRoutingACMEIssuer) Issue(ctx context.Context, domain string, sans []string) (*certstore.CertBundle, error) {
 	staging := r.defaultStaging
+	configuredMode := ""
+	var hasPrimaryZone func(zone string) bool
 	if r.node != nil {
-		if dc, ok := r.node.Store().GetDomain(domain); ok {
+		store := r.node.Store()
+		hasPrimaryZone = (&storeZoneResolver{store: store}).HasPrimaryZone
+		if dc, ok := store.GetDomain(domain); ok {
 			staging = resolveTriState(dc.AcmeStaging, r.defaultStaging)
+			configuredMode = dc.AcmeChallengeMode
 		}
 	}
-	iss, err := r.issuerForMode(staging)
+	mode, err := acme.ResolveChallengeMode(configuredMode, domain, sans, hasPrimaryZone)
+	if err != nil {
+		return nil, err
+	}
+	iss, err := r.issuerForMode(staging, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -797,90 +846,92 @@ type optionalServices struct {
 
 // adminExtraDeps bundles all platform subsystem handles wired into setupAdmin.
 type adminExtraDeps struct {
-	nodeID             string
-	sparkStore         *spark.Store
-	plasmaStore        *plasma.Store
-	nebulaStore        *nebulastore.Store
-	nebulaHinter       admin.NebulaHintQueuer
-	quasarCtrl         *quasarcontrol.Service
-	auditStore         *audit.Store
-	certManager        admin.CertStoreManager
-	fanoutAdapter      *clusterAdminFanout
-	analyticsFanout    *analytics.ClusterAnalyticsFanout
-	originCATrust      *proxy.OriginCATrustStore
-	originCAFanout     admin.OriginCAFanout
-	originTLSInsecure  bool
-	cometMgr           *comet.Manager
-	cometFanout        admin.CometFanout
-	dnsHandler         *dns.Handler
-	dnsSecondarySyncer admin.DNSSecondarySyncer
-	dnsPoolHealth      admin.DNSPoolHealthProvider
-	dnsRRLFanout       admin.DNSRRLFanout
-	acmeLocalChallenge *acme.RaftChallengeProvider
-	torMgr             *tor.Manager
-	torController      admin.TorController
-	originPKISecret    string
-	tunnelStatus       admin.TunnelStatusProvider
-	haloMutator        halo.Mutator
-	haloAdminMutator   halo.Mutator
-	haloStore          *halo.Store
-	haloDEKMgr         *halo.DEKManager
-	haloWebhooks       *halo.WebhookDispatcher
-	haloClusterSecret  []byte
-	clusterRL          *shield.ClusterRateCoordinator
-	isDraining         func() bool
-	localPurge         func(string)
-	localPurgeAll      func()
+	nodeID                   string
+	sparkStore               *spark.Store
+	plasmaStore              *plasma.Store
+	nebulaStore              *nebulastore.Store
+	nebulaHinter             admin.NebulaHintQueuer
+	quasarCtrl               *quasarcontrol.Service
+	auditStore               *audit.Store
+	certManager              admin.CertStoreManager
+	fanoutAdapter            *clusterAdminFanout
+	analyticsFanout          *analytics.ClusterAnalyticsFanout
+	originCATrust            *proxy.OriginCATrustStore
+	originCAFanout           admin.OriginCAFanout
+	originTLSInsecure        bool
+	cometMgr                 *comet.Manager
+	cometFanout              admin.CometFanout
+	dnsHandler               *dns.Handler
+	dnsSecondarySyncer       admin.DNSSecondarySyncer
+	dnsPoolHealth            admin.DNSPoolHealthProvider
+	dnsRRLFanout             admin.DNSRRLFanout
+	acmeLocalChallenge       *acme.RaftChallengeProvider
+	acmeLocalHTTP01Challenge *acme.RaftHTTP01ChallengeProvider
+	torMgr                   *tor.Manager
+	torController            admin.TorController
+	originPKISecret          string
+	tunnelStatus             admin.TunnelStatusProvider
+	haloMutator              halo.Mutator
+	haloAdminMutator         halo.Mutator
+	haloStore                *halo.Store
+	haloDEKMgr               *halo.DEKManager
+	haloWebhooks             *halo.WebhookDispatcher
+	haloClusterSecret        []byte
+	clusterRL                *shield.ClusterRateCoordinator
+	isDraining               func() bool
+	localPurge               func(string)
+	localPurgeAll            func()
 }
 
 // runtimeReloader fans out GlobalSettings and local EdgeNode updates across
 // every live runtime component without requiring a process restart.
 type runtimeReloader struct {
-	mu                      sync.Mutex
-	node                    *cluster.Node
-	nodeID                  string
-	dataDir                 string
-	defaultSigningKey       []byte
-	certStore               *certstore.Store
-	hostRouter              *hostRouter
-	proxySrv                *proxy.Server
-	wafMW                   *waf.Middleware
-	healthChecker           *proxy.HealthChecker
-	shieldVerifier          *shield.OriginVerifier
-	responseCache           *cache.Cache
-	cometMgr                *comet.Manager
-	torMgr                  *tor.Manager
-	acmeChallengeSetter     acme.ChallengeSetter
-	probeInjector           *dynamicProbeInjector
-	analyticsEngine         *analytics.Engine
-	acmeMgr                 *acme.Manager
-	adminAuth               *admin.Service
-	adminSession            *admin.SessionManager
-	adminMiddleware         *admin.Middleware
-	optional                *optionalServices
-	geoDNSHealthEnabled     *atomic.Bool
-	defaultOriginTLSMode    *atomic.Int32
-	ipv6EgressCapable       *atomic.Bool
-	logLevelVar             *slog.LevelVar
-	envLogLevel             slog.Level
-	envOriginTLSInsecure    bool
-	envCacheEnabled         bool
-	envCacheMaxBytes        int64
-	envCacheMaxEntryBytes   int64
-	envCometEnabled         bool
-	envCometMaxBytes        int64
-	envSpeedProbesEnabled   bool
-	envWebrtcProbesEnabled  bool
-	envRumCollectionEnabled bool
-	envFetchProxyEnabled    bool
-	envProbeInjectEnabled   bool
-	envGeoDNSHealthEnabled  bool
-	rebuildHealthChecks     func()
-	logger                  *slog.Logger
-	lastGlobalSettings      *pb.GlobalSettings
-	lastAcmeStagingSet      bool
-	lastAcmeStaging         bool
-	lastAcmeEmail           string
+	mu                        sync.Mutex
+	node                      *cluster.Node
+	nodeID                    string
+	dataDir                   string
+	defaultSigningKey         []byte
+	certStore                 *certstore.Store
+	hostRouter                *hostRouter
+	proxySrv                  *proxy.Server
+	wafMW                     *waf.Middleware
+	healthChecker             *proxy.HealthChecker
+	shieldVerifier            *shield.OriginVerifier
+	responseCache             *cache.Cache
+	cometMgr                  *comet.Manager
+	torMgr                    *tor.Manager
+	acmeChallengeSetter       acme.ChallengeSetter
+	acmeHTTP01ChallengeSetter acme.HTTP01ChallengeSetter
+	probeInjector             *dynamicProbeInjector
+	analyticsEngine           *analytics.Engine
+	acmeMgr                   *acme.Manager
+	adminAuth                 *admin.Service
+	adminSession              *admin.SessionManager
+	adminMiddleware           *admin.Middleware
+	optional                  *optionalServices
+	geoDNSHealthEnabled       *atomic.Bool
+	defaultOriginTLSMode      *atomic.Int32
+	ipv6EgressCapable         *atomic.Bool
+	logLevelVar               *slog.LevelVar
+	envLogLevel               slog.Level
+	envOriginTLSInsecure      bool
+	envCacheEnabled           bool
+	envCacheMaxBytes          int64
+	envCacheMaxEntryBytes     int64
+	envCometEnabled           bool
+	envCometMaxBytes          int64
+	envSpeedProbesEnabled     bool
+	envWebrtcProbesEnabled    bool
+	envRumCollectionEnabled   bool
+	envFetchProxyEnabled      bool
+	envProbeInjectEnabled     bool
+	envGeoDNSHealthEnabled    bool
+	rebuildHealthChecks       func()
+	logger                    *slog.Logger
+	lastGlobalSettings        *pb.GlobalSettings
+	lastAcmeStagingSet        bool
+	lastAcmeStaging           bool
+	lastAcmeEmail             string
 }
 
 func (r *runtimeReloader) Apply(g *pb.GlobalSettings) {
@@ -1039,16 +1090,32 @@ func (r *runtimeReloader) Apply(g *pb.GlobalSettings) {
 				)
 			}
 			provider := acme.NewLegoDNSProvider(cp)
-			accountKeyPath := envOr("FLARON_ACME_ACCOUNT_KEY_PATH", filepath.Join(r.dataDir, "acme-account.key"))
-			issuer, err := acme.NewLegoIssuer(acme.LegoIssuerConfig{
-				Email:          email,
-				Staging:        g.AcmeStaging,
-				AccountKeyPath: accountKeyPath,
-			}, provider)
+			accountKeyPath := acmeAccountKeyPath(r.dataDir, g.AcmeStaging, g.AcmeStaging)
+			acctKey, _, keyErr := acme.LoadOrCreateAccountKey(accountKeyPath)
+			var (
+				issuer acme.Issuer
+				err    error
+			)
+			if keyErr != nil {
+				err = keyErr
+			} else {
+				issuer, err = acme.NewLegoIssuer(acme.LegoIssuerConfig{
+					Email:          email,
+					Staging:        g.AcmeStaging,
+					AccountKeyPath: accountKeyPath,
+					AccountKey:     acctKey,
+				}, provider)
+			}
 			if err != nil {
 				r.logger.Warn("failed to hot-reload ACME issuer from global settings", "staging", g.AcmeStaging, "error", err)
 			} else {
-				r.acmeMgr.SetIssuer(newDomainRoutingACMEIssuer(r.node, r.dataDir, email, g.AcmeStaging, issuer, cp))
+				hcp := r.acmeHTTP01ChallengeSetter
+				if hcp == nil {
+					hcp = acme.NewRaftHTTP01ChallengeProvider(r.node)
+				}
+				router := newDomainRoutingACMEIssuer(r.node, r.dataDir, email, g.AcmeStaging, issuer, cp, hcp)
+				router.accountKeys[g.AcmeStaging] = acctKey
+				r.acmeMgr.SetIssuer(router)
 				r.lastAcmeStagingSet = true
 				r.lastAcmeStaging = g.AcmeStaging
 				r.lastAcmeEmail = email

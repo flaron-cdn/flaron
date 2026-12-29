@@ -30,6 +30,11 @@ const (
 	// by a compliant follower to publish/clean up public _acme-challenge TXT records
 	// during delegated DNS-01 ACME issuance.
 	InternalDNSChallengePath = "/internal/certs/dns-challenge"
+
+	// InternalHTTP01ChallengePath is the mTLS :4648 endpoint on the Raft leader used
+	// by a compliant follower to publish/clean up public HTTP-01 challenge tokens
+	// during delegated HTTP-01 ACME issuance.
+	InternalHTTP01ChallengePath = "/internal/certs/http01-challenge"
 )
 
 // PeerEndpoint identifies a cluster peer by both its Raft NodeID and internal :4648 address.
@@ -443,6 +448,182 @@ func NewDNSChallengeRelayHandler(cp *RaftChallengeProvider, raft RaftProposer) h
 		case "cleanup":
 			if err := cp.CleanupChallenge(r.Context(), req.Domain, req.Token, req.KeyAuth); err != nil {
 				http.Error(w, fmt.Sprintf("cleanup challenge: %v", err), http.StatusInternalServerError)
+				return
+			}
+		default:
+			http.Error(w, "invalid action", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
+// HTTP01ChallengeRelayRequest relays public ACME HTTP-01 challenge updates from a
+// compliant follower to the Raft leader.
+type HTTP01ChallengeRelayRequest struct {
+	Action  string `json:"action"` // "present" | "cleanup"
+	Domain  string `json:"domain"`
+	Token   string `json:"token"`
+	KeyAuth string `json:"key_auth,omitempty"`
+}
+
+// RelayingHTTP01ChallengeProvider wraps RaftHTTP01ChallengeProvider so that when
+// a compliant follower runs delegated ACME HTTP-01 issuance, public challenge
+// tokens are relayed over mTLS :4648 to the Raft leader (while private keys stay
+// strictly on the compliant follower).
+type RelayingHTTP01ChallengeProvider struct {
+	local      *RaftHTTP01ChallengeProvider
+	raft       RaftProposer
+	leaderAddr LeaderAddressFunc
+	client     *http.Client
+}
+
+// NewRelayingHTTP01ChallengeProvider creates an HTTP01ChallengeSetter that applies
+// HTTP-01 challenge changes locally when leader, or relays them to the leader via
+// POST /internal/certs/http01-challenge.
+func NewRelayingHTTP01ChallengeProvider(local *RaftHTTP01ChallengeProvider, raft RaftProposer, leaderAddr LeaderAddressFunc, client *http.Client) *RelayingHTTP01ChallengeProvider {
+	return &RelayingHTTP01ChallengeProvider{
+		local:      local,
+		raft:       raft,
+		leaderAddr: leaderAddr,
+		client:     client,
+	}
+}
+
+func (p *RelayingHTTP01ChallengeProvider) SetHTTP01Challenge(ctx context.Context, domain, token, keyAuth string) error {
+	if p.raft != nil && p.raft.IsLeader() {
+		return p.local.SetHTTP01Challenge(ctx, domain, token, keyAuth)
+	}
+	return p.relay(ctx, HTTP01ChallengeRelayRequest{
+		Action:  "present",
+		Domain:  domain,
+		Token:   token,
+		KeyAuth: keyAuth,
+	})
+}
+
+func (p *RelayingHTTP01ChallengeProvider) CleanupHTTP01Challenge(ctx context.Context, domain, token string) error {
+	if p.raft != nil && p.raft.IsLeader() {
+		return p.local.CleanupHTTP01Challenge(ctx, domain, token)
+	}
+	return p.relay(ctx, HTTP01ChallengeRelayRequest{
+		Action: "cleanup",
+		Domain: domain,
+		Token:  token,
+	})
+}
+
+func (p *RelayingHTTP01ChallengeProvider) relay(ctx context.Context, req HTTP01ChallengeRelayRequest) error {
+	if p.leaderAddr == nil || p.client == nil {
+		return fmt.Errorf("not raft leader and http01 challenge relay is not configured")
+	}
+	addr := strings.TrimSpace(p.leaderAddr())
+	if addr == "" {
+		return fmt.Errorf("raft leader address unknown for http01 challenge relay")
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return fmt.Errorf("marshal http01 challenge relay: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, peerURL(addr)+InternalHTTP01ChallengePath, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("build http01 challenge relay request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := p.client.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("relay http01 challenge to leader %s: %w", addr, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("relay http01 challenge to leader %s: status %d: %s", addr, resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
+
+// HTTP01RelayOption configures optional validation on NewHTTP01ChallengeRelayHandler.
+type HTTP01RelayOption func(*http01RelayConfig)
+
+type http01RelayConfig struct {
+	domainAllowed func(domain string) bool
+	sovereignty   SovereigntyPolicyChecker
+}
+
+// WithHTTP01RelayDomainCheck restricts relayed HTTP-01 challenges to domains
+// configured in the cluster (or matched by a configured domain).
+func WithHTTP01RelayDomainCheck(fn func(domain string) bool) HTTP01RelayOption {
+	return func(c *http01RelayConfig) {
+		c.domainAllowed = fn
+	}
+}
+
+// WithHTTP01RelaySovereignty ensures only peers permitted to hold a domain's
+// certificate private key may publish or clean up its HTTP-01 challenge tokens.
+func WithHTTP01RelaySovereignty(s SovereigntyPolicyChecker) HTTP01RelayOption {
+	return func(c *http01RelayConfig) {
+		c.sovereignty = s
+	}
+}
+
+// NewHTTP01ChallengeRelayHandler serves POST /internal/certs/http01-challenge on
+// the Raft leader so compliant followers performing delegated ACME HTTP-01 issuance
+// can publish/clean up public challenge tokens without private keys ever touching
+// the leader.
+func NewHTTP01ChallengeRelayHandler(cp *RaftHTTP01ChallengeProvider, raft RaftProposer, opts ...HTTP01RelayOption) http.Handler {
+	var cfg http01RelayConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if raft == nil || !raft.IsLeader() {
+			http.Error(w, "not raft leader", http.StatusConflict)
+			return
+		}
+		var req HTTP01ChallengeRelayRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
+			http.Error(w, "invalid payload", http.StatusBadRequest)
+			return
+		}
+		normDomain, err := validateHTTP01Domain(req.Domain)
+		if err != nil {
+			http.Error(w, "invalid domain", http.StatusBadRequest)
+			return
+		}
+		if cfg.domainAllowed != nil && !cfg.domainAllowed(normDomain) {
+			http.Error(w, "domain not configured", http.StatusForbidden)
+			return
+		}
+		if cfg.sovereignty != nil && cfg.sovereignty.StrictCertResidency(normDomain) {
+			peerID := PeerIDFromRequest(r)
+			if peerID == "" || !cfg.sovereignty.AllowsCertNode(normDomain, peerID) {
+				http.Error(w, "sovereignty policy excludes requesting peer from certificate challenge", http.StatusForbidden)
+				return
+			}
+		}
+		if !ValidateHTTP01Token(req.Token) {
+			http.Error(w, "invalid token", http.StatusBadRequest)
+			return
+		}
+		switch req.Action {
+		case "present":
+			if !ValidateHTTP01KeyAuth(req.Token, req.KeyAuth) {
+				http.Error(w, "invalid key_auth", http.StatusBadRequest)
+				return
+			}
+			if err := cp.SetHTTP01Challenge(r.Context(), normDomain, req.Token, req.KeyAuth); err != nil {
+				http.Error(w, fmt.Sprintf("set http01 challenge: %v", err), http.StatusInternalServerError)
+				return
+			}
+		case "cleanup":
+			if err := cp.CleanupHTTP01Challenge(r.Context(), normDomain, req.Token); err != nil {
+				http.Error(w, fmt.Sprintf("cleanup http01 challenge: %v", err), http.StatusInternalServerError)
 				return
 			}
 		default:

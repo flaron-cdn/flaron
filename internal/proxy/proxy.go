@@ -126,6 +126,12 @@ type OriginResolver interface {
 	LookupOrigin(name string) (*OriginInfo, bool)
 }
 
+// EdgeACMEChallengeReader looks up active Raft-replicated ACME HTTP-01
+// challenge tokens owned by Flaron's own edge certificate issuer.
+type EdgeACMEChallengeReader interface {
+	GetACMEHTTP01Challenge(domain, token string) (string, bool)
+}
+
 type Config struct {
 	Store                       DomainStore
 	Geo                         GeoResolver
@@ -133,6 +139,7 @@ type Config struct {
 	OriginResolver              OriginResolver
 	OriginCATrust               *OriginCATrustStore
 	Sovereignty                 SovereigntyChecker
+	EdgeACMEChallenges          EdgeACMEChallengeReader
 	AdminHost                   string
 	NodeID                      string
 	Logger                      *slog.Logger
@@ -171,6 +178,7 @@ type Server struct {
 	originCATrust               *OriginCATrustStore
 	tunnelHub                   TunnelTransport
 	sovereignty                 SovereigntyChecker
+	edgeACMEChallenges          EdgeACMEChallengeReader
 	adminHostMu                 sync.RWMutex
 	adminHost                   string
 	nodeID                      string
@@ -204,6 +212,7 @@ func New(cfg Config) (*Server, error) {
 		originResolver:              cfg.OriginResolver,
 		originCATrust:               cfg.OriginCATrust,
 		sovereignty:                 cfg.Sovereignty,
+		edgeACMEChallenges:          cfg.EdgeACMEChallenges,
 		adminHost:                   myhttp.NormalizeHost(cfg.AdminHost),
 		nodeID:                      cfg.NodeID,
 		logger:                      cfg.Logger,
@@ -594,6 +603,9 @@ func (s *Server) HTTPHandler() http.Handler {
 		}
 		if !isSafeRedirectHost(host) {
 			http.Error(w, "Misdirected Request", http.StatusMisdirectedRequest)
+			return
+		}
+		if s.HandleEdgeACMEHTTP01(w, r) {
 			return
 		}
 		adminHost := s.getAdminHost()

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"google.golang.org/protobuf/proto"
@@ -17,90 +18,92 @@ import (
 type Store struct {
 	mu sync.RWMutex
 
-	domains             map[string]*pb.DomainConfig
-	origins             map[string]*pb.OriginServer
-	dnsZones            map[string]*pb.ZoneConfig
-	dnsRecords          map[string][]*pb.DNSRecord // keyed by "zone:name:type"
-	dnsZoneOwners       map[string]map[string]struct{}
-	dnsZoneENTs         map[string]map[string]struct{}
-	edgeNodes           map[string]*pb.EdgeNode
-	geoRouting          *pb.GeoRoutingConfig
-	certMeta            map[string]*pb.CertMetadata
-	renewalLocks        map[string]*pb.CertRenewalLock
-	wafConfig           *pb.WAFConfig
-	users               map[string]*pb.User
-	apiKeys             map[string]*pb.APIKey
-	global              *pb.GlobalSettings
-	nameserverGroups    map[string]*pb.NameserverGroup
-	auroraRuleSets      map[string]*pb.AuroraRuleSet
-	auroraMaps          map[string]*pb.AuroraMapEntry // keyed by "domain:name"
-	flares              map[string]*pb.FlareConfig
-	domainSecrets       map[string]map[string][]byte // domain → key → encrypted_value
-	nebulaDeployments   map[string]*pb.NebulaDeployment
-	nebulaRetention     map[string]*pb.NebulaSiteRetention
-	quasarBuckets       map[string]*pb.BucketConfig
-	quasarClusterConfig *pb.QuasarClusterConfig
-	allowedPeers        map[string]*pb.AllowedPeer
-	mitigations         map[string]*pb.MitigationRule
-	trustedOriginCAs    map[string]*pb.TrustedOriginCA
-	cometProfiles       map[string]*pb.CometProfile
-	dnsPools            map[string]*pb.DNSPool
-	dnsTokens           map[string]*pb.DNSToken
-	sovereigntyGroups   map[string]*pb.SovereigntyPolicyGroup
-	onionServices       map[string]*pb.OnionServiceConfig
-	haloRealms          map[string]*pb.HaloRealm
-	haloUsers           map[string]*pb.HaloUserRecord  // keyed by "realm_id/user_id"
-	haloTokens          map[string]*pb.HaloTokenRecord // keyed by "realm_id/token_hash"
-	haloEmailProviders  map[string]*pb.HaloEmailProvider
-	haloOIDCClients     map[string]*pb.HaloOIDCClient // keyed by "realm_id/client_id"
-	haloWebhooks        map[string]*pb.HaloWebhook    // keyed by "realm_id/webhook_id"
-	shieldPPIssuer      *pb.ShieldPrivacyPassIssuer
-	managedCAs          map[string]*pb.ManagedCA
-	originACMEEABs      map[string]*pb.OriginACMEEAB
-	originTunnelTokens  map[string]*pb.OriginTunnelToken
-	shieldProfiles      map[string]*pb.ShieldProfile
-	raftIndex           uint64
+	domains              map[string]*pb.DomainConfig
+	origins              map[string]*pb.OriginServer
+	dnsZones             map[string]*pb.ZoneConfig
+	dnsRecords           map[string][]*pb.DNSRecord // keyed by "zone:name:type"
+	dnsZoneOwners        map[string]map[string]struct{}
+	dnsZoneENTs          map[string]map[string]struct{}
+	edgeNodes            map[string]*pb.EdgeNode
+	geoRouting           *pb.GeoRoutingConfig
+	certMeta             map[string]*pb.CertMetadata
+	renewalLocks         map[string]*pb.CertRenewalLock
+	wafConfig            *pb.WAFConfig
+	users                map[string]*pb.User
+	apiKeys              map[string]*pb.APIKey
+	global               *pb.GlobalSettings
+	nameserverGroups     map[string]*pb.NameserverGroup
+	auroraRuleSets       map[string]*pb.AuroraRuleSet
+	auroraMaps           map[string]*pb.AuroraMapEntry // keyed by "domain:name"
+	flares               map[string]*pb.FlareConfig
+	domainSecrets        map[string]map[string][]byte // domain → key → encrypted_value
+	nebulaDeployments    map[string]*pb.NebulaDeployment
+	nebulaRetention      map[string]*pb.NebulaSiteRetention
+	quasarBuckets        map[string]*pb.BucketConfig
+	quasarClusterConfig  *pb.QuasarClusterConfig
+	allowedPeers         map[string]*pb.AllowedPeer
+	mitigations          map[string]*pb.MitigationRule
+	trustedOriginCAs     map[string]*pb.TrustedOriginCA
+	cometProfiles        map[string]*pb.CometProfile
+	dnsPools             map[string]*pb.DNSPool
+	dnsTokens            map[string]*pb.DNSToken
+	sovereigntyGroups    map[string]*pb.SovereigntyPolicyGroup
+	onionServices        map[string]*pb.OnionServiceConfig
+	haloRealms           map[string]*pb.HaloRealm
+	haloUsers            map[string]*pb.HaloUserRecord  // keyed by "realm_id/user_id"
+	haloTokens           map[string]*pb.HaloTokenRecord // keyed by "realm_id/token_hash"
+	haloEmailProviders   map[string]*pb.HaloEmailProvider
+	haloOIDCClients      map[string]*pb.HaloOIDCClient // keyed by "realm_id/client_id"
+	haloWebhooks         map[string]*pb.HaloWebhook    // keyed by "realm_id/webhook_id"
+	shieldPPIssuer       *pb.ShieldPrivacyPassIssuer
+	managedCAs           map[string]*pb.ManagedCA
+	originACMEEABs       map[string]*pb.OriginACMEEAB
+	originTunnelTokens   map[string]*pb.OriginTunnelToken
+	shieldProfiles       map[string]*pb.ShieldProfile
+	acmeHTTP01Challenges map[string]*pb.ACMEHTTP01Challenge // keyed by "domain/token"
+	raftIndex            uint64
 }
 
 func NewStore() *Store {
 	return &Store{
-		domains:            make(map[string]*pb.DomainConfig),
-		origins:            make(map[string]*pb.OriginServer),
-		dnsZones:           make(map[string]*pb.ZoneConfig),
-		dnsRecords:         make(map[string][]*pb.DNSRecord),
-		dnsZoneOwners:      make(map[string]map[string]struct{}),
-		dnsZoneENTs:        make(map[string]map[string]struct{}),
-		edgeNodes:          make(map[string]*pb.EdgeNode),
-		certMeta:           make(map[string]*pb.CertMetadata),
-		renewalLocks:       make(map[string]*pb.CertRenewalLock),
-		users:              make(map[string]*pb.User),
-		apiKeys:            make(map[string]*pb.APIKey),
-		nameserverGroups:   make(map[string]*pb.NameserverGroup),
-		auroraRuleSets:     make(map[string]*pb.AuroraRuleSet),
-		auroraMaps:         make(map[string]*pb.AuroraMapEntry),
-		flares:             make(map[string]*pb.FlareConfig),
-		domainSecrets:      make(map[string]map[string][]byte),
-		nebulaDeployments:  make(map[string]*pb.NebulaDeployment),
-		nebulaRetention:    make(map[string]*pb.NebulaSiteRetention),
-		quasarBuckets:      make(map[string]*pb.BucketConfig),
-		allowedPeers:       make(map[string]*pb.AllowedPeer),
-		mitigations:        make(map[string]*pb.MitigationRule),
-		trustedOriginCAs:   make(map[string]*pb.TrustedOriginCA),
-		cometProfiles:      make(map[string]*pb.CometProfile),
-		dnsPools:           make(map[string]*pb.DNSPool),
-		dnsTokens:          make(map[string]*pb.DNSToken),
-		sovereigntyGroups:  make(map[string]*pb.SovereigntyPolicyGroup),
-		onionServices:      make(map[string]*pb.OnionServiceConfig),
-		haloRealms:         make(map[string]*pb.HaloRealm),
-		haloUsers:          make(map[string]*pb.HaloUserRecord),
-		haloTokens:         make(map[string]*pb.HaloTokenRecord),
-		haloEmailProviders: make(map[string]*pb.HaloEmailProvider),
-		haloOIDCClients:    make(map[string]*pb.HaloOIDCClient),
-		haloWebhooks:       make(map[string]*pb.HaloWebhook),
-		managedCAs:         make(map[string]*pb.ManagedCA),
-		originACMEEABs:     make(map[string]*pb.OriginACMEEAB),
-		originTunnelTokens: make(map[string]*pb.OriginTunnelToken),
-		shieldProfiles:     make(map[string]*pb.ShieldProfile),
+		domains:              make(map[string]*pb.DomainConfig),
+		origins:              make(map[string]*pb.OriginServer),
+		dnsZones:             make(map[string]*pb.ZoneConfig),
+		dnsRecords:           make(map[string][]*pb.DNSRecord),
+		dnsZoneOwners:        make(map[string]map[string]struct{}),
+		dnsZoneENTs:          make(map[string]map[string]struct{}),
+		edgeNodes:            make(map[string]*pb.EdgeNode),
+		certMeta:             make(map[string]*pb.CertMetadata),
+		renewalLocks:         make(map[string]*pb.CertRenewalLock),
+		users:                make(map[string]*pb.User),
+		apiKeys:              make(map[string]*pb.APIKey),
+		nameserverGroups:     make(map[string]*pb.NameserverGroup),
+		auroraRuleSets:       make(map[string]*pb.AuroraRuleSet),
+		auroraMaps:           make(map[string]*pb.AuroraMapEntry),
+		flares:               make(map[string]*pb.FlareConfig),
+		domainSecrets:        make(map[string]map[string][]byte),
+		nebulaDeployments:    make(map[string]*pb.NebulaDeployment),
+		nebulaRetention:      make(map[string]*pb.NebulaSiteRetention),
+		quasarBuckets:        make(map[string]*pb.BucketConfig),
+		allowedPeers:         make(map[string]*pb.AllowedPeer),
+		mitigations:          make(map[string]*pb.MitigationRule),
+		trustedOriginCAs:     make(map[string]*pb.TrustedOriginCA),
+		cometProfiles:        make(map[string]*pb.CometProfile),
+		dnsPools:             make(map[string]*pb.DNSPool),
+		dnsTokens:            make(map[string]*pb.DNSToken),
+		sovereigntyGroups:    make(map[string]*pb.SovereigntyPolicyGroup),
+		onionServices:        make(map[string]*pb.OnionServiceConfig),
+		haloRealms:           make(map[string]*pb.HaloRealm),
+		haloUsers:            make(map[string]*pb.HaloUserRecord),
+		haloTokens:           make(map[string]*pb.HaloTokenRecord),
+		haloEmailProviders:   make(map[string]*pb.HaloEmailProvider),
+		haloOIDCClients:      make(map[string]*pb.HaloOIDCClient),
+		haloWebhooks:         make(map[string]*pb.HaloWebhook),
+		managedCAs:           make(map[string]*pb.ManagedCA),
+		originACMEEABs:       make(map[string]*pb.OriginACMEEAB),
+		originTunnelTokens:   make(map[string]*pb.OriginTunnelToken),
+		shieldProfiles:       make(map[string]*pb.ShieldProfile),
+		acmeHTTP01Challenges: make(map[string]*pb.ACMEHTTP01Challenge),
 	}
 }
 
@@ -1154,44 +1157,45 @@ func (s *Store) Snapshot() *pb.Snapshot {
 	defer s.mu.RUnlock()
 
 	snap := &pb.Snapshot{
-		Domains:             make(map[string]*pb.DomainConfig, len(s.domains)),
-		Origins:             make(map[string]*pb.OriginServer, len(s.origins)),
-		DnsZones:            make(map[string]*pb.ZoneConfig, len(s.dnsZones)),
-		EdgeNodes:           make(map[string]*pb.EdgeNode, len(s.edgeNodes)),
-		GeoRouting:          s.geoRouting,
-		CertMetadata:        make(map[string]*pb.CertMetadata, len(s.certMeta)),
-		RenewalLocks:        make(map[string]*pb.CertRenewalLock, len(s.renewalLocks)),
-		WafConfig:           s.wafConfig,
-		Users:               make(map[string]*pb.User, len(s.users)),
-		ApiKeys:             make(map[string]*pb.APIKey, len(s.apiKeys)),
-		NameserverGroups:    make(map[string]*pb.NameserverGroup, len(s.nameserverGroups)),
-		AuroraRuleSets:      make(map[string]*pb.AuroraRuleSet, len(s.auroraRuleSets)),
-		Flares:              make(map[string]*pb.FlareConfig, len(s.flares)),
-		NebulaDeployments:   make(map[string]*pb.NebulaDeployment, len(s.nebulaDeployments)),
-		NebulaRetention:     make(map[string]*pb.NebulaSiteRetention, len(s.nebulaRetention)),
-		QuasarBuckets:       make(map[string]*pb.BucketConfig, len(s.quasarBuckets)),
-		QuasarClusterConfig: s.quasarClusterConfig,
-		AllowedPeers:        make(map[string]*pb.AllowedPeer, len(s.allowedPeers)),
-		Mitigations:         make(map[string]*pb.MitigationRule, len(s.mitigations)),
-		TrustedOriginCas:    make(map[string]*pb.TrustedOriginCA, len(s.trustedOriginCAs)),
-		CometProfiles:       make(map[string]*pb.CometProfile, len(s.cometProfiles)),
-		DnsPools:            make(map[string]*pb.DNSPool, len(s.dnsPools)),
-		DnsTokens:           make(map[string]*pb.DNSToken, len(s.dnsTokens)),
-		SovereigntyGroups:   make(map[string]*pb.SovereigntyPolicyGroup, len(s.sovereigntyGroups)),
-		OnionServices:       make(map[string]*pb.OnionServiceConfig, len(s.onionServices)),
-		HaloRealms:          make(map[string]*pb.HaloRealm, len(s.haloRealms)),
-		HaloUsers:           make(map[string]*pb.HaloUserRecord, len(s.haloUsers)),
-		HaloTokens:          make(map[string]*pb.HaloTokenRecord, len(s.haloTokens)),
-		HaloEmailProviders:  make(map[string]*pb.HaloEmailProvider, len(s.haloEmailProviders)),
-		HaloOidcClients:     make(map[string]*pb.HaloOIDCClient, len(s.haloOIDCClients)),
-		HaloWebhooks:        make(map[string]*pb.HaloWebhook, len(s.haloWebhooks)),
-		ManagedCas:          make(map[string]*pb.ManagedCA, len(s.managedCAs)),
-		OriginAcmeEabs:      make(map[string]*pb.OriginACMEEAB, len(s.originACMEEABs)),
-		OriginTunnelTokens:  make(map[string]*pb.OriginTunnelToken, len(s.originTunnelTokens)),
-		ShieldProfiles:      make(map[string]*pb.ShieldProfile, len(s.shieldProfiles)),
-		GlobalSettings:      s.global,
-		RaftIndex:           s.raftIndex,
-		SchemaVersion:       1,
+		Domains:              make(map[string]*pb.DomainConfig, len(s.domains)),
+		Origins:              make(map[string]*pb.OriginServer, len(s.origins)),
+		DnsZones:             make(map[string]*pb.ZoneConfig, len(s.dnsZones)),
+		EdgeNodes:            make(map[string]*pb.EdgeNode, len(s.edgeNodes)),
+		GeoRouting:           s.geoRouting,
+		CertMetadata:         make(map[string]*pb.CertMetadata, len(s.certMeta)),
+		RenewalLocks:         make(map[string]*pb.CertRenewalLock, len(s.renewalLocks)),
+		WafConfig:            s.wafConfig,
+		Users:                make(map[string]*pb.User, len(s.users)),
+		ApiKeys:              make(map[string]*pb.APIKey, len(s.apiKeys)),
+		NameserverGroups:     make(map[string]*pb.NameserverGroup, len(s.nameserverGroups)),
+		AuroraRuleSets:       make(map[string]*pb.AuroraRuleSet, len(s.auroraRuleSets)),
+		Flares:               make(map[string]*pb.FlareConfig, len(s.flares)),
+		NebulaDeployments:    make(map[string]*pb.NebulaDeployment, len(s.nebulaDeployments)),
+		NebulaRetention:      make(map[string]*pb.NebulaSiteRetention, len(s.nebulaRetention)),
+		QuasarBuckets:        make(map[string]*pb.BucketConfig, len(s.quasarBuckets)),
+		QuasarClusterConfig:  s.quasarClusterConfig,
+		AllowedPeers:         make(map[string]*pb.AllowedPeer, len(s.allowedPeers)),
+		Mitigations:          make(map[string]*pb.MitigationRule, len(s.mitigations)),
+		TrustedOriginCas:     make(map[string]*pb.TrustedOriginCA, len(s.trustedOriginCAs)),
+		CometProfiles:        make(map[string]*pb.CometProfile, len(s.cometProfiles)),
+		DnsPools:             make(map[string]*pb.DNSPool, len(s.dnsPools)),
+		DnsTokens:            make(map[string]*pb.DNSToken, len(s.dnsTokens)),
+		SovereigntyGroups:    make(map[string]*pb.SovereigntyPolicyGroup, len(s.sovereigntyGroups)),
+		OnionServices:        make(map[string]*pb.OnionServiceConfig, len(s.onionServices)),
+		HaloRealms:           make(map[string]*pb.HaloRealm, len(s.haloRealms)),
+		HaloUsers:            make(map[string]*pb.HaloUserRecord, len(s.haloUsers)),
+		HaloTokens:           make(map[string]*pb.HaloTokenRecord, len(s.haloTokens)),
+		HaloEmailProviders:   make(map[string]*pb.HaloEmailProvider, len(s.haloEmailProviders)),
+		HaloOidcClients:      make(map[string]*pb.HaloOIDCClient, len(s.haloOIDCClients)),
+		HaloWebhooks:         make(map[string]*pb.HaloWebhook, len(s.haloWebhooks)),
+		ManagedCas:           make(map[string]*pb.ManagedCA, len(s.managedCAs)),
+		OriginAcmeEabs:       make(map[string]*pb.OriginACMEEAB, len(s.originACMEEABs)),
+		OriginTunnelTokens:   make(map[string]*pb.OriginTunnelToken, len(s.originTunnelTokens)),
+		ShieldProfiles:       make(map[string]*pb.ShieldProfile, len(s.shieldProfiles)),
+		AcmeHttp01Challenges: make(map[string]*pb.ACMEHTTP01Challenge, len(s.acmeHTTP01Challenges)),
+		GlobalSettings:       s.global,
+		RaftIndex:            s.raftIndex,
+		SchemaVersion:        1,
 	}
 
 	for k, v := range s.domains {
@@ -1298,6 +1302,13 @@ func (s *Store) Snapshot() *pb.Snapshot {
 	}
 	for k, v := range s.shieldProfiles {
 		snap.ShieldProfiles[k] = proto.Clone(v).(*pb.ShieldProfile)
+	}
+	nowUnix := time.Now().Unix()
+	for k, v := range s.acmeHTTP01Challenges {
+		if v == nil || v.ExpiresAt <= 0 || v.ExpiresAt <= nowUnix {
+			continue
+		}
+		snap.AcmeHttp01Challenges[k] = proto.Clone(v).(*pb.ACMEHTTP01Challenge)
 	}
 	if len(s.domainSecrets) > 0 {
 		snap.DomainSecrets = make(map[string]*pb.DomainSecretMap, len(s.domainSecrets))
@@ -1750,6 +1761,40 @@ func (s *Store) Restore(snap *pb.Snapshot) {
 			continue
 		}
 		s.shieldProfiles[cp.Id] = cp
+	}
+
+	nowUnix := time.Now().Unix()
+	s.acmeHTTP01Challenges = make(map[string]*pb.ACMEHTTP01Challenge)
+	for k, v := range snap.AcmeHttp01Challenges {
+		if v == nil || v.ExpiresAt <= 0 || v.ExpiresAt <= nowUnix {
+			continue
+		}
+		cp := proto.Clone(v).(*pb.ACMEHTTP01Challenge)
+		if cp.Domain == "" || cp.Token == "" {
+			if d, tok, ok := strings.Cut(k, "/"); ok {
+				if cp.Domain == "" {
+					cp.Domain = d
+				}
+				if cp.Token == "" {
+					cp.Token = tok
+				}
+			}
+		}
+		cp.Domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cp.Domain), "."))
+		if cp.Domain == "" || strings.HasPrefix(cp.Domain, "*.") || !isValidStoreACMEHTTP01Token(cp.Token) || !isValidStoreACMEHTTP01KeyAuth(cp.Token, cp.KeyAuth) {
+			continue
+		}
+		cp.ExpiresAt = clampACMEHTTP01Expiry(cp.ExpiresAt, nowUnix)
+		key := acmeHTTP01Key(cp.Domain, cp.Token)
+		if _, exists := s.acmeHTTP01Challenges[key]; !exists {
+			for s.countACMEHTTP01ForDomainLocked(cp.Domain) >= maxACMEHTTP01PerDomain {
+				s.evictEarliestACMEHTTP01Locked(cp.Domain)
+			}
+			for len(s.acmeHTTP01Challenges) >= maxACMEHTTP01Challenges {
+				s.evictEarliestACMEHTTP01Locked("")
+			}
+		}
+		s.acmeHTTP01Challenges[key] = cp
 	}
 
 	s.global = snap.GlobalSettings
@@ -2985,4 +3030,167 @@ func (s *Store) DeleteShieldProfile(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.shieldProfiles, id)
+}
+
+// --- ACME HTTP-01 Edge Challenges ---
+
+const (
+	maxACMEHTTP01Challenges    = 1024
+	maxACMEHTTP01PerDomain     = 8
+	defaultACMEHTTP01TTLSecond = int64(10 * 60)
+	maxACMEHTTP01TTLSecond     = int64(15 * 60)
+)
+
+func acmeHTTP01Key(domain, token string) string {
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	return d + "/" + token
+}
+
+func isValidStoreACMEHTTP01Token(tok string) bool {
+	if len(tok) < 16 || len(tok) > 128 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidStoreACMEHTTP01KeyAuth(token, keyAuth string) bool {
+	prefix := token + "."
+	if !strings.HasPrefix(keyAuth, prefix) {
+		return false
+	}
+	thumb := strings.TrimPrefix(keyAuth, prefix)
+	if len(thumb) < 32 || len(thumb) > 128 {
+		return false
+	}
+	for i := 0; i < len(thumb); i++ {
+		c := thumb[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func clampACMEHTTP01Expiry(expiresAt, nowUnix int64) int64 {
+	if expiresAt <= 0 {
+		return nowUnix + defaultACMEHTTP01TTLSecond
+	}
+	maxExp := nowUnix + maxACMEHTTP01TTLSecond
+	if expiresAt > maxExp {
+		return maxExp
+	}
+	return expiresAt
+}
+
+func (s *Store) pruneExpiredACMEHTTP01Locked(nowUnix int64) {
+	for k, v := range s.acmeHTTP01Challenges {
+		if v == nil || v.ExpiresAt <= 0 || v.ExpiresAt <= nowUnix {
+			delete(s.acmeHTTP01Challenges, k)
+		}
+	}
+}
+
+func (s *Store) evictEarliestACMEHTTP01Locked(domainFilter string) {
+	var evictKey string
+	var evictExp int64
+	for k, v := range s.acmeHTTP01Challenges {
+		if domainFilter != "" && (v == nil || v.Domain != domainFilter) {
+			continue
+		}
+		exp := int64(0)
+		if v != nil {
+			exp = v.ExpiresAt
+		}
+		if evictKey == "" || exp < evictExp || (exp == evictExp && k < evictKey) {
+			evictKey = k
+			evictExp = exp
+		}
+	}
+	if evictKey != "" {
+		delete(s.acmeHTTP01Challenges, evictKey)
+	}
+}
+
+func (s *Store) countACMEHTTP01ForDomainLocked(domain string) int {
+	n := 0
+	for _, v := range s.acmeHTTP01Challenges {
+		if v != nil && v.Domain == domain {
+			n++
+		}
+	}
+	return n
+}
+
+// SetACMEHTTP01Challenge stores an active edge ACME HTTP-01 challenge, pruning
+// expired entries, clamping TTL to at most 15 minutes, and bounding both
+// per-domain (8) and total (1024) entries by evicting the earliest-expiring entry.
+func (s *Store) SetACMEHTTP01Challenge(c *pb.ACMEHTTP01Challenge) {
+	if c == nil {
+		return
+	}
+	domain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.Domain), "."))
+	if domain == "" || strings.HasPrefix(domain, "*.") || !isValidStoreACMEHTTP01Token(c.Token) || !isValidStoreACMEHTTP01KeyAuth(c.Token, c.KeyAuth) {
+		return
+	}
+	nowUnix := time.Now().Unix()
+	if c.ExpiresAt > 0 && c.ExpiresAt <= nowUnix {
+		return
+	}
+	cp := proto.Clone(c).(*pb.ACMEHTTP01Challenge)
+	cp.Domain = domain
+	cp.ExpiresAt = clampACMEHTTP01Expiry(cp.ExpiresAt, nowUnix)
+
+	key := acmeHTTP01Key(domain, cp.Token)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.acmeHTTP01Challenges == nil {
+		s.acmeHTTP01Challenges = make(map[string]*pb.ACMEHTTP01Challenge)
+	}
+	s.pruneExpiredACMEHTTP01Locked(nowUnix)
+	if _, exists := s.acmeHTTP01Challenges[key]; !exists {
+		for s.countACMEHTTP01ForDomainLocked(domain) >= maxACMEHTTP01PerDomain {
+			s.evictEarliestACMEHTTP01Locked(domain)
+		}
+		for len(s.acmeHTTP01Challenges) >= maxACMEHTTP01Challenges {
+			s.evictEarliestACMEHTTP01Locked("")
+		}
+	}
+	s.acmeHTTP01Challenges[key] = cp
+}
+
+// DeleteACMEHTTP01Challenge removes an edge ACME HTTP-01 challenge and prunes expired entries.
+func (s *Store) DeleteACMEHTTP01Challenge(domain, token string) {
+	key := acmeHTTP01Key(domain, token)
+	nowUnix := time.Now().Unix()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.acmeHTTP01Challenges, key)
+	s.pruneExpiredACMEHTTP01Locked(nowUnix)
+}
+
+// GetACMEHTTP01Challenge returns the key authorization for an active, non-expired
+// edge ACME HTTP-01 challenge.
+func (s *Store) GetACMEHTTP01Challenge(domain, token string) (string, bool) {
+	if domain == "" || token == "" {
+		return "", false
+	}
+	key := acmeHTTP01Key(domain, token)
+	nowUnix := time.Now().Unix()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c, ok := s.acmeHTTP01Challenges[key]
+	if !ok || c == nil {
+		return "", false
+	}
+	if c.ExpiresAt <= 0 || nowUnix >= c.ExpiresAt {
+		return "", false
+	}
+	return c.KeyAuth, true
 }

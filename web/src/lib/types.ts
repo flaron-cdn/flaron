@@ -228,6 +228,8 @@ export interface BucketBinding {
 	max_object_size_bytes?: number;
 }
 
+export type ACMEChallengeMode = '' | 'auto' | 'dns01' | 'http01';
+
 export interface DomainConfig {
 	domain: string;
 	origin: string;
@@ -245,6 +247,7 @@ export interface DomainConfig {
 	max_body_bytes?: number;
 	proxy_timeout_seconds?: number;
 	acme_staging?: TriState;
+	acme_challenge_mode?: ACMEChallengeMode;
 	acme_http01_passthrough?: boolean;
 	acme_http01_port?: number;
 	security_headers?: SecurityHeadersConfig | null;

@@ -1091,40 +1091,41 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	}
 
 	adminSrv, err := setupAdmin(node, logger, secret, cs, p.analyticsEngine, p.healthChecker, acmeMgr, p.wafMiddleware, p.auroraStore, secretStore, clusterTLS, metricsReg, p.proxySrv.SetDraining, localPurgeFn, adminExtraDeps{
-		nodeID:             nodeID,
-		sparkStore:         p.sparkStore,
-		plasmaStore:        p.plasmaStore,
-		nebulaStore:        nebulaStore,
-		nebulaHinter:       p.demuxDelegate,
-		quasarCtrl:         quasarCtrl,
-		auditStore:         auditStore,
-		certManager:        certMgrAdapter,
-		fanoutAdapter:      fanoutAdapter,
-		analyticsFanout:    analyticsFanout,
-		originCATrust:      p.originCATrust,
-		originCAFanout:     originCAFanout,
-		originTLSInsecure:  p.originTLSInsecure,
-		cometMgr:           p.cometMgr,
-		cometFanout:        cometFanout,
-		dnsHandler:         dnsSetup.handler,
-		dnsSecondarySyncer: dnsSetup.secondarySyncer,
-		dnsPoolHealth:      &dnsPoolHealthAdapter{mon: dnsSetup.poolHealthMon},
-		dnsRRLFanout:       dnsRRLFanout,
-		acmeLocalChallenge: acmeSetup.localChallenge,
-		torMgr:             p.torMgr,
-		torController:      torCtrl,
-		originPKISecret:    originPKISecret,
-		tunnelStatus:       tunnelHub,
-		haloMutator:        haloLocalMut,
-		haloAdminMutator:   haloRoutingMut,
-		haloStore:          p.haloStore,
-		haloDEKMgr:         haloDEKMgr,
-		haloWebhooks:       haloWebhooks,
-		haloClusterSecret:  shieldSecretBytes,
-		clusterRL:          p.clusterRL,
-		isDraining:         p.proxySrv.IsDraining,
-		localPurge:         localPurgeFn,
-		localPurgeAll:      localPurgeAllFn,
+		nodeID:                   nodeID,
+		sparkStore:               p.sparkStore,
+		plasmaStore:              p.plasmaStore,
+		nebulaStore:              nebulaStore,
+		nebulaHinter:             p.demuxDelegate,
+		quasarCtrl:               quasarCtrl,
+		auditStore:               auditStore,
+		certManager:              certMgrAdapter,
+		fanoutAdapter:            fanoutAdapter,
+		analyticsFanout:          analyticsFanout,
+		originCATrust:            p.originCATrust,
+		originCAFanout:           originCAFanout,
+		originTLSInsecure:        p.originTLSInsecure,
+		cometMgr:                 p.cometMgr,
+		cometFanout:              cometFanout,
+		dnsHandler:               dnsSetup.handler,
+		dnsSecondarySyncer:       dnsSetup.secondarySyncer,
+		dnsPoolHealth:            &dnsPoolHealthAdapter{mon: dnsSetup.poolHealthMon},
+		dnsRRLFanout:             dnsRRLFanout,
+		acmeLocalChallenge:       acmeSetup.localChallenge,
+		acmeLocalHTTP01Challenge: acmeSetup.localHTTP01Challenge,
+		torMgr:                   p.torMgr,
+		torController:            torCtrl,
+		originPKISecret:          originPKISecret,
+		tunnelStatus:             tunnelHub,
+		haloMutator:              haloLocalMut,
+		haloAdminMutator:         haloRoutingMut,
+		haloStore:                p.haloStore,
+		haloDEKMgr:               haloDEKMgr,
+		haloWebhooks:             haloWebhooks,
+		haloClusterSecret:        shieldSecretBytes,
+		clusterRL:                p.clusterRL,
+		isDraining:               p.proxySrv.IsDraining,
+		localPurge:               localPurgeFn,
+		localPurgeAll:            localPurgeAllFn,
 	})
 	if err != nil {
 		return err
@@ -1196,46 +1197,47 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		signingSecret = secret
 	}
 	reloader := &runtimeReloader{
-		node:                    node,
-		nodeID:                  nodeID,
-		dataDir:                 dataDir,
-		defaultSigningKey:       deriveKey(signingSecret, "session"),
-		certStore:               cs,
-		hostRouter:              hr,
-		proxySrv:                p.proxySrv,
-		wafMW:                   p.wafMiddleware,
-		healthChecker:           p.healthChecker,
-		shieldVerifier:          p.shieldVerifier,
-		responseCache:           p.responseCache,
-		cometMgr:                p.cometMgr,
-		torMgr:                  p.torMgr,
-		acmeChallengeSetter:     acmeSetup.challengeSetter,
-		probeInjector:           p.probeInjector,
-		analyticsEngine:         p.analyticsEngine,
-		acmeMgr:                 acmeMgr,
-		adminAuth:               adminSrv.auth,
-		adminSession:            adminSrv.session,
-		adminMiddleware:         adminSrv.middleware,
-		optional:                optSvcs,
-		geoDNSHealthEnabled:     geoDNSHealthEnabled,
-		defaultOriginTLSMode:    p.defaultOriginTLSMode,
-		ipv6EgressCapable:       p.ipv6EgressCapable,
-		logLevelVar:             processLogLevel,
-		envLogLevel:             envLogLevel,
-		envOriginTLSInsecure:    p.originTLSInsecure,
-		envCacheEnabled:         envOr("ENABLE_PROXY_CACHE", "true") == "true",
-		envCacheMaxBytes:        envInt64("FLARON_CACHE_MAX_BYTES", cache.DefaultConfig().MaxTotalSize),
-		envCacheMaxEntryBytes:   envInt64("FLARON_CACHE_MAX_ENTRY_BYTES", cache.DefaultConfig().MaxEntrySize),
-		envCometEnabled:         envOr("ENABLE_COMET", "true") == "true",
-		envCometMaxBytes:        envInt64AllowZero("FLARON_COMET_CACHE_MAX_BYTES", comet.DefaultMaxCacheBytes),
-		envSpeedProbesEnabled:   envOr("ENABLE_SPEED_PROBES", "true") == "true",
-		envWebrtcProbesEnabled:  envOr("ENABLE_WEBRTC_PROBES", "true") == "true",
-		envRumCollectionEnabled: envOr("ENABLE_RUM_COLLECTION", "true") == "true",
-		envFetchProxyEnabled:    envOr("ENABLE_FETCH_PROXY", "true") == "true",
-		envProbeInjectEnabled:   envOr("ENABLE_PROBE_INJECT", "true") == "true",
-		envGeoDNSHealthEnabled:  envGeoDNSHealth,
-		rebuildHealthChecks:     rebuildHC,
-		logger:                  logger.With("component", "settings-reloader"),
+		node:                      node,
+		nodeID:                    nodeID,
+		dataDir:                   dataDir,
+		defaultSigningKey:         deriveKey(signingSecret, "session"),
+		certStore:                 cs,
+		hostRouter:                hr,
+		proxySrv:                  p.proxySrv,
+		wafMW:                     p.wafMiddleware,
+		healthChecker:             p.healthChecker,
+		shieldVerifier:            p.shieldVerifier,
+		responseCache:             p.responseCache,
+		cometMgr:                  p.cometMgr,
+		torMgr:                    p.torMgr,
+		acmeChallengeSetter:       acmeSetup.challengeSetter,
+		acmeHTTP01ChallengeSetter: acmeSetup.http01ChallengeSetter,
+		probeInjector:             p.probeInjector,
+		analyticsEngine:           p.analyticsEngine,
+		acmeMgr:                   acmeMgr,
+		adminAuth:                 adminSrv.auth,
+		adminSession:              adminSrv.session,
+		adminMiddleware:           adminSrv.middleware,
+		optional:                  optSvcs,
+		geoDNSHealthEnabled:       geoDNSHealthEnabled,
+		defaultOriginTLSMode:      p.defaultOriginTLSMode,
+		ipv6EgressCapable:         p.ipv6EgressCapable,
+		logLevelVar:               processLogLevel,
+		envLogLevel:               envLogLevel,
+		envOriginTLSInsecure:      p.originTLSInsecure,
+		envCacheEnabled:           envOr("ENABLE_PROXY_CACHE", "true") == "true",
+		envCacheMaxBytes:          envInt64("FLARON_CACHE_MAX_BYTES", cache.DefaultConfig().MaxTotalSize),
+		envCacheMaxEntryBytes:     envInt64("FLARON_CACHE_MAX_ENTRY_BYTES", cache.DefaultConfig().MaxEntrySize),
+		envCometEnabled:           envOr("ENABLE_COMET", "true") == "true",
+		envCometMaxBytes:          envInt64AllowZero("FLARON_COMET_CACHE_MAX_BYTES", comet.DefaultMaxCacheBytes),
+		envSpeedProbesEnabled:     envOr("ENABLE_SPEED_PROBES", "true") == "true",
+		envWebrtcProbesEnabled:    envOr("ENABLE_WEBRTC_PROBES", "true") == "true",
+		envRumCollectionEnabled:   envOr("ENABLE_RUM_COLLECTION", "true") == "true",
+		envFetchProxyEnabled:      envOr("ENABLE_FETCH_PROXY", "true") == "true",
+		envProbeInjectEnabled:     envOr("ENABLE_PROBE_INJECT", "true") == "true",
+		envGeoDNSHealthEnabled:    envGeoDNSHealth,
+		rebuildHealthChecks:       rebuildHC,
+		logger:                    logger.With("component", "settings-reloader"),
 	}
 	reloader.Apply(node.Store().GetGlobalSettings())
 	if localEdge, ok := node.Store().GetEdgeNode(nodeID); ok {
@@ -1853,6 +1855,7 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		OriginResolver:              domainStore,
 		OriginCATrust:               originCATrust,
 		Sovereignty:                 node.Store(),
+		EdgeACMEChallenges:          node.Store(),
 		AdminHost:                   initialAdminHost,
 		NodeID:                      nodeID,
 		Logger:                      logger.With("component", "proxy"),
@@ -2807,9 +2810,11 @@ func setupDNS(node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader,
 }
 
 type acmeRuntimeSetup struct {
-	manager         *acme.Manager
-	localChallenge  *acme.RaftChallengeProvider
-	challengeSetter acme.ChallengeSetter
+	manager               *acme.Manager
+	localChallenge        *acme.RaftChallengeProvider
+	challengeSetter       acme.ChallengeSetter
+	localHTTP01Challenge  *acme.RaftHTTP01ChallengeProvider
+	http01ChallengeSetter acme.HTTP01ChallengeSetter
 }
 
 func setupACME(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, nodeID, dataDir string, clusterTLS *cluster.TLSConfig) (*acmeRuntimeSetup, error) {
@@ -2824,6 +2829,8 @@ func setupACME(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, nod
 		acme.WithZoneResolver(&storeZoneResolver{store: node.Store()}),
 	)
 	relayCP := acme.NewRelayingChallengeProvider(localCP, node, node.LeaderInternalAddress, httpClient)
+	localHTTP01CP := acme.NewRaftHTTP01ChallengeProvider(node)
+	relayHTTP01CP := acme.NewRelayingHTTP01ChallengeProvider(localHTTP01CP, node, node.LeaderInternalAddress, httpClient)
 
 	// Precedence: Raft GlobalSettings > environment variable fallback.
 	gs := node.Store().GetGlobalSettings()
@@ -2842,12 +2849,22 @@ func setupACME(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, nod
 	var certIssuer acme.Issuer
 	if email != "" {
 		provider := acme.NewLegoDNSProvider(relayCP)
-		accountKeyPath := envOr("FLARON_ACME_ACCOUNT_KEY_PATH", filepath.Join(dataDir, "acme-account.key"))
-		issuer, err := acme.NewLegoIssuer(acme.LegoIssuerConfig{
-			Email:          email,
-			Staging:        staging,
-			AccountKeyPath: accountKeyPath,
-		}, provider)
+		accountKeyPath := acmeAccountKeyPath(dataDir, staging, staging)
+		acctKey, _, keyErr := acme.LoadOrCreateAccountKey(accountKeyPath)
+		var (
+			issuer *acme.LegoIssuer
+			err    error
+		)
+		if keyErr != nil {
+			err = keyErr
+		} else {
+			issuer, err = acme.NewLegoIssuer(acme.LegoIssuerConfig{
+				Email:          email,
+				Staging:        staging,
+				AccountKeyPath: accountKeyPath,
+				AccountKey:     acctKey,
+			}, provider)
+		}
 		if err != nil {
 			logger.Error("failed to create ACME issuer, falling back to self-signed", "error", err)
 			certIssuer = acme.NewSelfSignedIssuer(365 * 24 * time.Hour)
@@ -2857,7 +2874,9 @@ func setupACME(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, nod
 			} else {
 				logger.Info("ACME issuer configured (production)", "email", email)
 			}
-			certIssuer = newDomainRoutingACMEIssuer(node, dataDir, email, staging, issuer, relayCP)
+			router := newDomainRoutingACMEIssuer(node, dataDir, email, staging, issuer, relayCP, relayHTTP01CP)
+			router.accountKeys[staging] = acctKey
+			certIssuer = router
 		}
 	} else {
 		certIssuer = acme.NewSelfSignedIssuer(365 * 24 * time.Hour)
@@ -2882,9 +2901,11 @@ func setupACME(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, nod
 		Logger:        logger.With("component", "acme"),
 	})
 	return &acmeRuntimeSetup{
-		manager:         mgr,
-		localChallenge:  localCP,
-		challengeSetter: relayCP,
+		manager:               mgr,
+		localChallenge:        localCP,
+		challengeSetter:       relayCP,
+		localHTTP01Challenge:  localHTTP01CP,
+		http01ChallengeSetter: relayHTTP01CP,
 	}, nil
 }
 
@@ -3275,6 +3296,29 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	if extra.acmeLocalChallenge != nil {
 		internalDNSChallengeHandler = cluster.RequireClusterPeerCN(acme.NewDNSChallengeRelayHandler(extra.acmeLocalChallenge, node), knownNodes)
 	}
+	var internalHTTP01ChallengeHandler http.Handler
+	if extra.acmeLocalHTTP01Challenge != nil {
+		internalHTTP01ChallengeHandler = cluster.RequireClusterPeerCN(
+			acme.NewHTTP01ChallengeRelayHandler(
+				extra.acmeLocalHTTP01Challenge,
+				node,
+				acme.WithHTTP01RelayDomainCheck(func(domain string) bool {
+					if _, ok := node.Store().LookupDomainWithWildcard(domain); ok {
+						return true
+					}
+					if _, ok := node.Store().GetCertMeta(domain); ok {
+						return true
+					}
+					if gs := node.Store().GetGlobalSettings(); gs != nil && strings.EqualFold(strings.TrimSpace(gs.AdminHost), domain) {
+						return true
+					}
+					return false
+				}),
+				acme.WithHTTP01RelaySovereignty(&storeCertSovereigntyChecker{store: node.Store()}),
+			),
+			knownNodes,
+		)
+	}
 	var internalTorStatusHandler http.Handler
 	var internalTorKeyHandler http.Handler
 	if extra.torMgr != nil {
@@ -3360,6 +3404,9 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		if internalDNSChallengeHandler != nil {
 			internalDNSChallengeHandler = pf.SilentDropHTTPMiddleware(internalDNSChallengeHandler)
 		}
+		if internalHTTP01ChallengeHandler != nil {
+			internalHTTP01ChallengeHandler = pf.SilentDropHTTPMiddleware(internalHTTP01ChallengeHandler)
+		}
 		if internalTorStatusHandler != nil {
 			internalTorStatusHandler = pf.SilentDropHTTPMiddleware(internalTorStatusHandler)
 		}
@@ -3398,6 +3445,9 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	}
 	if internalDNSChallengeHandler != nil {
 		mux.Handle("POST "+acme.InternalDNSChallengePath, internalDNSChallengeHandler)
+	}
+	if internalHTTP01ChallengeHandler != nil {
+		mux.Handle("POST "+acme.InternalHTTP01ChallengePath, internalHTTP01ChallengeHandler)
 	}
 	if internalTorStatusHandler != nil {
 		mux.Handle("GET "+tor.InternalStatusPath, internalTorStatusHandler)

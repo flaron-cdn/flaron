@@ -59,6 +59,7 @@ type DomainResponse struct {
 	MaxBodyBytes               int64                           `json:"max_body_bytes,omitempty"`
 	ProxyTimeoutSeconds        int32                           `json:"proxy_timeout_seconds,omitempty"`
 	AcmeStaging                string                          `json:"acme_staging,omitempty"`
+	AcmeChallengeMode          string                          `json:"acme_challenge_mode,omitempty"`
 	ACMEHTTP01Passthrough      bool                            `json:"acme_http01_passthrough,omitempty"`
 	ACMEHTTP01Port             int32                           `json:"acme_http01_port,omitempty"`
 	SecurityHeaders            *SecurityHeadersDTO             `json:"security_headers,omitempty"`
@@ -115,6 +116,7 @@ type DomainRequest struct {
 	MaxBodyBytes               int64                     `json:"max_body_bytes"`
 	ProxyTimeoutSeconds        int32                     `json:"proxy_timeout_seconds,omitempty"`
 	AcmeStaging                string                    `json:"acme_staging,omitempty"`
+	AcmeChallengeMode          string                    `json:"acme_challenge_mode,omitempty"`
 	ACMEHTTP01Passthrough      bool                      `json:"acme_http01_passthrough,omitempty"`
 	ACMEHTTP01Port             int32                     `json:"acme_http01_port,omitempty"`
 	SecurityHeaders            *SecurityHeadersDTO       `json:"security_headers,omitempty"`
@@ -165,6 +167,7 @@ func (h *Handler) domainToResponse(d *pb.DomainConfig) DomainResponse {
 		MaxBodyBytes:               d.MaxBodyBytes,
 		ProxyTimeoutSeconds:        d.ProxyTimeoutSeconds,
 		AcmeStaging:                formatTriState(d.AcmeStaging),
+		AcmeChallengeMode:          d.AcmeChallengeMode,
 		ACMEHTTP01Passthrough:      d.AcmeHttp01Passthrough,
 		ACMEHTTP01Port:             d.AcmeHttp01Port,
 		SecurityHeaders:            securityHeadersToDTO(d.SecurityHeaders),
@@ -320,6 +323,23 @@ func validateWAFBodyLimitAction(action string) (string, error) {
 	}
 }
 
+func validateACMEChallengeMode(mode string, isWildcard bool) (string, error) {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	switch m {
+	case "", "auto":
+		return "", nil
+	case "dns01":
+		return "dns01", nil
+	case "http01":
+		if isWildcard {
+			return "", fmt.Errorf("acme_challenge_mode 'http01' cannot be used with wildcard domains; use 'auto' or 'dns01'")
+		}
+		return "http01", nil
+	default:
+		return "", fmt.Errorf("acme_challenge_mode must be 'auto', 'dns01', or 'http01'")
+	}
+}
+
 func domainFromRequest(req *DomainRequest) (*pb.DomainConfig, error) {
 	if req.WafParanoiaLevel < 0 || req.WafParanoiaLevel > 4 {
 		return nil, fmt.Errorf("waf_paranoia_level must be between 0 and 4")
@@ -336,6 +356,11 @@ func domainFromRequest(req *DomainRequest) (*pb.DomainConfig, error) {
 	acmeStaging, err := parseTriState(req.AcmeStaging)
 	if err != nil {
 		return nil, fmt.Errorf("acme_staging: %w", err)
+	}
+	isWildcard := strings.HasPrefix(strings.TrimSpace(req.Domain), "*.")
+	acmeChallengeMode, err := validateACMEChallengeMode(req.AcmeChallengeMode, isWildcard)
+	if err != nil {
+		return nil, err
 	}
 	secHeaders, err := securityHeadersFromDTO(req.SecurityHeaders)
 	if err != nil {
@@ -398,6 +423,7 @@ func domainFromRequest(req *DomainRequest) (*pb.DomainConfig, error) {
 		MaxBodyBytes:               req.MaxBodyBytes,
 		ProxyTimeoutSeconds:        req.ProxyTimeoutSeconds,
 		AcmeStaging:                acmeStaging,
+		AcmeChallengeMode:          acmeChallengeMode,
 		AcmeHttp01Passthrough:      req.ACMEHTTP01Passthrough,
 		AcmeHttp01Port:             req.ACMEHTTP01Port,
 		SecurityHeaders:            secHeaders,
@@ -707,6 +733,10 @@ func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	if err := h.propose(pb.EntryType_CONFIG_UPDATE, domain); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+
+	if (domain.AcmeChallengeMode != existing.AcmeChallengeMode || domain.AcmeStaging != existing.AcmeStaging) && h.certCheckTrigger != nil {
+		h.certCheckTrigger()
 	}
 
 	writeJSON(w, http.StatusOK, h.domainToResponse(domain))
