@@ -3046,13 +3046,16 @@ func acmeHTTP01Key(domain, token string) string {
 	return d + "/" + token
 }
 
+func isACMEBase64URLChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+}
+
 func isValidStoreACMEHTTP01Token(tok string) bool {
 	if len(tok) < 16 || len(tok) > 128 {
 		return false
 	}
 	for i := 0; i < len(tok); i++ {
-		c := tok[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+		if !isACMEBase64URLChar(tok[i]) {
 			return false
 		}
 	}
@@ -3069,8 +3072,7 @@ func isValidStoreACMEHTTP01KeyAuth(token, keyAuth string) bool {
 		return false
 	}
 	for i := 0; i < len(thumb); i++ {
-		c := thumb[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+		if !isACMEBase64URLChar(thumb[i]) {
 			return false
 		}
 	}

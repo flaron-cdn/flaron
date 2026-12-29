@@ -2537,6 +2537,10 @@ var (
 	fsmACMEThumbprintRe = regexp.MustCompile(`^[A-Za-z0-9_-]{32,128}$`)
 )
 
+func isACMEDomainLabelChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+}
+
 func normalizeACMEChallengeDomain(raw string) (string, bool) {
 	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
 	if d == "" || len(d) > 253 || strings.HasPrefix(d, "*.") || !strings.Contains(d, ".") {
@@ -2550,8 +2554,7 @@ func normalizeACMEChallengeDomain(raw string) (string, bool) {
 			return "", false
 		}
 		for i := 0; i < len(label); i++ {
-			c := label[i]
-			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			if !isACMEDomainLabelChar(label[i]) {
 				return "", false
 			}
 		}
