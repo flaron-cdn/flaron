@@ -37,6 +37,7 @@ import (
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/configimport"
 	"github.com/flaron-cdn/flaron/internal/corona"
+	"github.com/flaron-cdn/flaron/internal/cors"
 	"github.com/flaron-cdn/flaron/internal/dns"
 	"github.com/flaron-cdn/flaron/internal/edgeops"
 	"github.com/flaron-cdn/flaron/internal/fetchproxy"
@@ -1072,6 +1073,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	clusterFanout := buildClusterFanout(node, nodeID, serveHTTPClient, clusterTLS, logger)
 	analyticsFanout := buildAnalyticsFanout(node, nodeID, p.analyticsEngine, serveHTTPClient, clusterTLS)
 	originCAFanout := buildOriginCAFanout(node, nodeID, p.originCATrust, serveHTTPClient, clusterTLS)
+	corsFanout := buildCORSFanout(node, nodeID, p.corsLearner, serveHTTPClient, clusterTLS)
 	cometFanout := buildCometFanout(node, nodeID, p.cometMgr, serveHTTPClient, clusterTLS)
 	dnsRRLFanout := buildDNSRRLFanout(node, nodeID, dnsSetup.handler, serveHTTPClient, clusterTLS)
 	torCtrl := newTorControllerAdapter(node.Store(), nodeID, p.torMgr, serveHTTPClient, clusterTLS)
@@ -1103,6 +1105,8 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		analyticsFanout:          analyticsFanout,
 		originCATrust:            p.originCATrust,
 		originCAFanout:           originCAFanout,
+		corsLearner:              p.corsLearner,
+		corsFanout:               corsFanout,
 		originTLSInsecure:        p.originTLSInsecure,
 		cometMgr:                 p.cometMgr,
 		cometFanout:              cometFanout,
@@ -1652,6 +1656,7 @@ type proxySetup struct {
 	extraPorts           []int32
 	httpsHandler         http.Handler
 	originCATrust        *proxy.OriginCATrustStore
+	corsLearner          *cors.Learner
 	originTLSInsecure    bool
 	defaultOriginTLSMode *atomic.Int32
 	ipv6EgressCapable    *atomic.Bool
@@ -2215,14 +2220,17 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 	// rather than threaded through each middleware. Stages run outermost
 	// first; the terminal generator is the proxy HTTPS handler.
 	//
-	// Order: scrub_ingress → tor_clearnet → trace_id → analytics → waf → halo → aurora → corona → shield_ingress → cache → shield_challenge → comet → nebula → probe → proxy
+	// Order: scrub_ingress → tor_clearnet → trace_id → analytics → cors → waf → halo → aurora → corona → shield_ingress → cache → shield_challenge → comet → nebula → probe → proxy
 	// WebSocket bypass is wrapped OUTSIDE the pipeline so WS hijacks
 	// don't traverse the response router (which doesn't implement
 	// http.Hijacker for the body capture path).
+	corsLearner := cors.NewLearner(nodeID)
+	corsMW := cors.NewMiddleware(&storeCORSPolicyProvider{store: node.Store()}, corsLearner)
 	httpsHandler := buildEdgePipelineWithTor(
 		analyticsEngine,
 		geoReader,
 		asnReader,
+		corsMW,
 		wafMW,
 		haloMW,
 		auroraMW,
@@ -2249,6 +2257,7 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		analyticsEngine,
 		geoReader,
 		asnReader,
+		corsMW,
 		wafMW,
 		haloMW,
 		auroraMW,
@@ -2328,6 +2337,7 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		extraPorts:           collectExtraPorts(node),
 		httpsHandler:         httpsHandler,
 		originCATrust:        originCATrust,
+		corsLearner:          corsLearner,
 		originTLSInsecure:    originTLSInsecure,
 		defaultOriginTLSMode: defaultOriginTLSMode,
 		ipv6EgressCapable:    ipv6EgressCapable,
@@ -2466,6 +2476,7 @@ func buildEdgePipelineWithStore(
 		analyticsEngine,
 		geoReader,
 		asnReader,
+		nil,
 		wafMW,
 		haloMW,
 		auroraMW,
@@ -2488,6 +2499,7 @@ func buildEdgePipelineWithTor(
 	analyticsEngine *analytics.Engine,
 	geoReader *dns.GeoReader,
 	asnReader *analytics.ASNReader,
+	corsMW *cors.Middleware,
 	wafMW *waf.Middleware,
 	haloMW *halo.Middleware,
 	auroraMW *aurora.Middleware,
@@ -2530,6 +2542,9 @@ func buildEdgePipelineWithTor(
 				return injectClientGeoMiddleware(geoReader, asnReader, next)
 			},
 		})
+	}
+	if corsMW != nil {
+		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "cors", Wrap: corsMW.Wrap})
 	}
 	if wafMW != nil {
 		pipelineStages = append(pipelineStages, pipeline.Stage{Name: "waf", Wrap: wafMW.Wrap})
@@ -3165,6 +3180,9 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	if extra.originCAFanout != nil {
 		adminOpts = append(adminOpts, admin.WithOriginCAFanout(extra.originCAFanout))
 	}
+	if extra.corsFanout != nil {
+		adminOpts = append(adminOpts, admin.WithCORSFanout(extra.corsFanout))
+	}
 	if extra.cometFanout != nil {
 		adminOpts = append(adminOpts, admin.WithCometFanout(extra.cometFanout))
 	}
@@ -3357,6 +3375,14 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		newInternalOriginCAsClearHandler(extra.originCATrust),
 		knownNodes,
 	)
+	internalCORSLearnedHandler := cluster.RequireClusterPeerCN(
+		newInternalCORSLearnedHandler(extra.corsLearner),
+		knownNodes,
+	)
+	internalCORSClearHandler := cluster.RequireClusterPeerCN(
+		newInternalCORSClearHandler(extra.corsLearner),
+		knownNodes,
+	)
 	var internalCometBlobHandler http.Handler
 	var internalCometStatsHandler http.Handler
 	var internalCometPurgeHandler http.Handler
@@ -3390,6 +3416,8 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 		internalRLDeltasHandler = pf.SilentDropHTTPMiddleware(internalRLDeltasHandler)
 		internalOriginCAsRejectedHandler = pf.SilentDropHTTPMiddleware(internalOriginCAsRejectedHandler)
 		internalOriginCAsClearHandler = pf.SilentDropHTTPMiddleware(internalOriginCAsClearHandler)
+		internalCORSLearnedHandler = pf.SilentDropHTTPMiddleware(internalCORSLearnedHandler)
+		internalCORSClearHandler = pf.SilentDropHTTPMiddleware(internalCORSClearHandler)
 		if internalCometBlobHandler != nil {
 			internalCometBlobHandler = pf.SilentDropHTTPMiddleware(internalCometBlobHandler)
 			internalCometStatsHandler = pf.SilentDropHTTPMiddleware(internalCometStatsHandler)
@@ -3431,6 +3459,8 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	mux.Handle(internalRLDeltasPath, internalRLDeltasHandler)
 	mux.Handle("GET "+internalOriginCAsRejectedPath, internalOriginCAsRejectedHandler)
 	mux.Handle("DELETE "+internalOriginCAsRejectedPath+"/{fingerprint}", internalOriginCAsClearHandler)
+	mux.Handle("GET "+internalCORSLearnedPath, internalCORSLearnedHandler)
+	mux.Handle("DELETE "+internalCORSLearnedPath, internalCORSClearHandler)
 	if internalCometBlobHandler != nil {
 		mux.Handle("GET "+comet.InternalBlobPath, internalCometBlobHandler)
 		mux.Handle("HEAD "+comet.InternalBlobPath, internalCometBlobHandler)

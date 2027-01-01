@@ -264,6 +264,8 @@ export interface DomainConfig {
 	bucket_bindings?: BucketBinding[];
 	shield_enabled?: boolean;
 	shield_mode?: string;
+	cors_enabled?: boolean;
+	cors_learning?: boolean;
 	halo_enabled?: boolean;
 	nebula_enabled?: boolean;
 	password_config?: DomainPasswordConfig;
@@ -1909,4 +1911,53 @@ export interface AuditResponse {
 	total: number;
 	limit: number;
 	offset: number;
+}
+
+// --- Edge CORS Policy ---
+export interface CORSRule {
+	id?: string;
+	path_prefix: string;
+	allow_origins: string[];
+	allow_methods: string[];
+	allow_headers?: string[];
+	expose_headers?: string[];
+	allow_credentials?: boolean;
+	max_age_seconds?: number;
+	handle_preflight?: boolean;
+	inject_on_edge_errors?: boolean;
+}
+
+export interface DomainCORSPolicy {
+	enabled: boolean;
+	learning_mode: boolean;
+	rules: CORSRule[];
+}
+
+export interface LearnedCORSObservation {
+	path_prefix: string;
+	allow_origins: string[];
+	allow_methods: string[];
+	allow_headers?: string[];
+	expose_headers?: string[];
+	allow_credentials: boolean;
+	max_age_seconds: number;
+	hits: number;
+	sample_paths?: string[];
+	last_seen: number;
+	node_ids?: string[];
+}
+
+export interface CORSPeerError {
+	node_id: string;
+	error: string;
+}
+
+export interface LearnedCORSResponse {
+	observations: LearnedCORSObservation[];
+	peer_errors?: Array<CORSPeerError | string>;
+}
+
+export interface CORSBakeResponse {
+	policy: DomainCORSPolicy;
+	baked_count: number;
 }

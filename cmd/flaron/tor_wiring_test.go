@@ -127,7 +127,7 @@ func TestTorWiring_ControllerAdapterAndPipelines(t *testing.T) {
 
 	var sawTorClearnet string
 	clearnetH := buildEdgePipelineWithTor(
-		eng, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, mgr, false,
+		eng, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, mgr, false,
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			sawTorClearnet = r.Header.Get(tor.HeaderFlaronTor)
 			w.WriteHeader(http.StatusOK)
@@ -151,7 +151,7 @@ func TestTorWiring_ControllerAdapterAndPipelines(t *testing.T) {
 	// and increments analytics TorOnionRequests.
 	var sawTorOnion, sawHost, sawProto string
 	onionInner := buildEdgePipelineWithTor(
-		eng, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, true,
+		eng, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, true,
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			sawTorOnion = r.Header.Get(tor.HeaderFlaronTor)
 			sawHost = r.Host

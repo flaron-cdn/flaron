@@ -507,6 +507,12 @@ components:
         shield_mode:
           type: string
           readOnly: true
+        cors_enabled:
+          type: boolean
+          readOnly: true
+        cors_learning:
+          type: boolean
+          readOnly: true
         halo_enabled:
           type: boolean
           readOnly: true
@@ -2461,6 +2467,139 @@ components:
           type: array
           items:
             type: string
+    CORSRule:
+      type: object
+      properties:
+        id:
+          type: string
+          example: "api-cors"
+        path_prefix:
+          type: string
+          example: "/api/"
+        allow_origins:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            example: "https://app.example.com"
+        allow_methods:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            example: "GET"
+        allow_headers:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            example: "Authorization"
+        expose_headers:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            example: "X-Request-Id"
+        allow_credentials:
+          type: boolean
+        max_age_seconds:
+          type: integer
+          minimum: 0
+          maximum: 86400
+          example: 3600
+        handle_preflight:
+          type: boolean
+        inject_on_edge_errors:
+          type: boolean
+    DomainCORSPolicy:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        learning_mode:
+          type: boolean
+        rules:
+          type: array
+          maxItems: 32
+          items:
+            "$ref": "#/components/schemas/CORSRule"
+    LearnedCORSObservation:
+      type: object
+      properties:
+        path_prefix:
+          type: string
+          example: "/api/v3/"
+        allow_origins:
+          type: array
+          items:
+            type: string
+            example: "https://app.example.com"
+        allow_methods:
+          type: array
+          items:
+            type: string
+            example: "POST"
+        allow_headers:
+          type: array
+          items:
+            type: string
+            example: "Authorization"
+        expose_headers:
+          type: array
+          items:
+            type: string
+        allow_credentials:
+          type: boolean
+        max_age_seconds:
+          type: integer
+        hits:
+          type: integer
+        sample_paths:
+          type: array
+          items:
+            type: string
+            example: "/api/v3/posts"
+        last_seen:
+          type: integer
+        node_ids:
+          type: array
+          items:
+            type: string
+            example: "edge-syd"
+    LearnedCORSResponse:
+      type: object
+      properties:
+        observations:
+          type: array
+          items:
+            "$ref": "#/components/schemas/LearnedCORSObservation"
+        peer_errors:
+          type: array
+          items:
+            type: object
+            properties:
+              node_id:
+                type: string
+              error:
+                type: string
+    CORSBakeRequest:
+      type: object
+      properties:
+        disable_learning:
+          type: boolean
+          description: "Defaults to true when omitted."
+        prefixes:
+          type: array
+          items:
+            type: string
+            example: "/api/v3/"
+    CORSBakeResponse:
+      type: object
+      properties:
+        policy:
+          "$ref": "#/components/schemas/DomainCORSPolicy"
+        baked_count:
+          type: integer
     HaloPathRule:
       type: object
       properties:
@@ -12165,6 +12304,245 @@ paths:
                 "$ref": "#/components/schemas/ErrorResponse"
         "403":
           description: "Forbidden (insufficient role/scope or missing X-Flaron-Admin header)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/domains/{domain}/cors":
+    get:
+      tags:
+        - "Sites & Domains"
+      operationId: get_domains_domain_cors
+      summary: Get edge CORS policy for a domain
+      x-flaron-rbac: domain-scoped
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          description: "Path parameter 'domain'"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/DomainCORSPolicy"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Access denied for domain
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    put:
+      tags:
+        - "Sites & Domains"
+      operationId: put_domains_domain_cors
+      summary: Update edge CORS policy for a domain
+      x-flaron-rbac: domain-scoped
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          description: "Path parameter 'domain'"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/DomainCORSPolicy"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/DomainCORSPolicy"
+        "400":
+          description: Bad request / validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Access denied for domain
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "307":
+          description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/domains/{domain}/cors/learned":
+    get:
+      tags:
+        - "Sites & Domains"
+      operationId: get_domains_domain_cors_learned
+      summary: List learned CORS preflight observations aggregated across the edge fleet
+      x-flaron-rbac: domain-scoped
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          description: "Path parameter 'domain'"
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/LearnedCORSResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Access denied for domain
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    delete:
+      tags:
+        - "Sites & Domains"
+      operationId: delete_domains_domain_cors_learned
+      summary: Clear learned CORS preflight observations across the edge fleet
+      x-flaron-rbac: domain-scoped
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          description: "Path parameter 'domain'"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/StatusResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Access denied for domain
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/domains/{domain}/cors/bake":
+    post:
+      tags:
+        - "Sites & Domains"
+      operationId: post_domains_domain_cors_bake
+      summary: Bake learned CORS observations into the domain's edge CORS policy
+      x-flaron-rbac: domain-scoped
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          description: "Path parameter 'domain'"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/CORSBakeRequest"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/CORSBakeResponse"
+        "400":
+          description: Bad request / validation error
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Access denied for domain
           content:
             application/json:
               schema:

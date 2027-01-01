@@ -554,6 +554,12 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
+		// Renew PoW clearance cookies transparently when <50% TTL remains (before next.ServeHTTP
+		// so Set-Cookie is never captured inside responseCache, and skipped on rate-limited requests).
+		if validClearance {
+			s.maybeRenewClearance(w, r, cfg, class, secState, claims)
+		}
+
 		// Edge-enforced POST form gating for configured protected_post_paths.
 		if handled, fgPassed := s.checkProtectedFormPOST(w, r, host, clientIP, reqPath, cfg); handled {
 			return
@@ -1341,6 +1347,45 @@ func (s *Shield) verifyClearance(r *http.Request, host, clientIP, asn string, cf
 	return claims, true
 }
 
+func (s *Shield) maybeRenewClearance(w http.ResponseWriter, r *http.Request, cfg *DomainShieldConfig, class Classification, secState *reqSecurityState, claims ClearanceClaims) {
+	if s.signer == nil || cfg == nil || secState == nil {
+		return
+	}
+	if cfg.UnderAttack || secState.powBonus != 0 || secState.strictRL || secState.forcePoW || !cfg.PoW.Enabled || class.IsStatic {
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return
+	}
+	headlessThresh := cfg.PoW.HeadlessThreshold
+	if headlessThresh <= 0 {
+		headlessThresh = defaultHeadlessThreshold
+	}
+	if claims.HeadlessScore >= headlessThresh {
+		return
+	}
+	ttl := cfg.PoW.ClearanceTTL
+	if ttl <= 0 {
+		ttl = time.Duration(defaultClearanceTTLHours) * time.Hour
+	}
+	now := s.now()
+	remaining := claims.ExpiresAt.Sub(now)
+	if remaining <= 0 || remaining >= ttl/2 {
+		return
+	}
+	refreshed := s.signer.SignClearanceCookieWithMeta(
+		claims.Domain,
+		claims.UAFamily,
+		claims.IPPrefix,
+		claims.Difficulty,
+		claims.HeadlessScore,
+		claims.HeadlessSignals,
+		now,
+		ttl,
+	)
+	SetSignedCookie(w, DefaultClearanceCookieName, refreshed, int(ttl.Seconds()))
+}
+
 func suspicionKey(host, clientIP string) string {
 	return host + "|" + IPPrefix(clientIP)
 }
@@ -1366,6 +1411,7 @@ func (s *Shield) serveChallenge(w http.ResponseWriter, r *http.Request, host str
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Flaron-Shield-Challenge", "1")
 	writeShieldJSON(w, statusCode, map[string]string{
 		"error":    "verification_required",
 		"trace_id": traceID,
@@ -1434,6 +1480,15 @@ func extractClientIP(r *http.Request) string {
 }
 
 func wantsHTML(r *http.Request) bool {
+	if dest := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest"))); dest != "" && dest != "document" && dest != "iframe" {
+		return false
+	}
+	if mode := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode"))); mode != "" && mode != "navigate" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Requested-With")), "xmlhttprequest") {
+		return false
+	}
 	accept := strings.ToLower(r.Header.Get("Accept"))
 	if accept == "" {
 		return true

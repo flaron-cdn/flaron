@@ -1202,6 +1202,13 @@
 		return parts.join(' · ');
 	});
 
+	let hasLegacyShieldAssetPath = $derived(
+		themeLogoUrl.includes('/_edge/shield/') ||
+			themeDoneLogoUrl.includes('/_edge/shield/') ||
+			themeCustomChallengeHtml.includes('/_edge/shield/') ||
+			themeCustom429Html.includes('/_edge/shield/')
+	);
+
 	let ppDirectoryUrl = $derived(`https://${domainName}/.well-known/private-token-issuer-directory`);
 
 	let formGateSnippet = $derived(
@@ -2312,6 +2319,19 @@
 			bind:open={secThemeOpen}
 		>
 			<div class="space-y-5">
+				{#if hasLegacyShieldAssetPath}
+					<div
+						class="flex items-start gap-2 rounded-[5px] border px-3 py-2.5 text-xs"
+						style="background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);"
+						role="alert"
+					>
+						<AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" />
+						<span>
+							Legacy <code class="font-mono">/_edge/shield/</code> path detected in your logo URL or custom HTML template. Replace it with <code class="font-mono">/.edge/assets/</code> to ensure assets load properly.
+						</span>
+					</div>
+				{/if}
+
 				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
 					<div>
 						<label class="label text-xs" for="th-title">Challenge Title</label>

@@ -270,6 +270,18 @@ func (tm *ThemeManager) ServeAsset(w http.ResponseWriter, r *http.Request, theme
 	}
 }
 
+const legacyShieldAssetsPrefix = "/_edge/shield/assets/"
+
+// normalizeThemeAssetURL rewrites legacy /_edge/shield/assets/ references to
+// the flat /.edge/assets/ namespace without serving any legacy HTTP routes.
+func normalizeThemeAssetURL(raw string) string {
+	v := strings.TrimSpace(raw)
+	if strings.HasPrefix(v, legacyShieldAssetsPrefix) {
+		return EndpointAssetsPrefix + strings.TrimPrefix(v, legacyShieldAssetsPrefix)
+	}
+	return v
+}
+
 func buildChallengeData(theme *ThemeConfig, traceID, retryURL string, clientCfg ClientShieldConfig) (pageTemplateData, error) {
 	cfg := normalizeClientConfig(theme, clientCfg)
 	cfgJSON, err := marshalSafeClientConfig(cfg)
@@ -295,8 +307,8 @@ func buildChallengeData(theme *ThemeConfig, traceID, retryURL string, clientCfg 
 		d.ContactURL = strings.TrimSpace(theme.ContactURL)
 		d.LoginURL = strings.TrimSpace(theme.LoginURL)
 		d.LoginLabel = strings.TrimSpace(theme.LoginLabel)
-		d.LogoURL = strings.TrimSpace(theme.LogoURL)
-		d.DoneLogoURL = strings.TrimSpace(theme.DoneLogoURL)
+		d.LogoURL = normalizeThemeAssetURL(theme.LogoURL)
+		d.DoneLogoURL = normalizeThemeAssetURL(theme.DoneLogoURL)
 		d.CustomCSS = SanitizeCustomCSS(theme.CustomCSS)
 		if _, ok := theme.Assets["theme.css"]; ok {
 			d.HasThemeCSSAsset = true
@@ -336,8 +348,8 @@ func buildRateLimitData(theme *ThemeConfig, traceID, retryURL string, retryAfter
 		d.ContactURL = strings.TrimSpace(theme.ContactURL)
 		d.LoginURL = strings.TrimSpace(theme.LoginURL)
 		d.LoginLabel = strings.TrimSpace(theme.LoginLabel)
-		d.LogoURL = strings.TrimSpace(theme.LogoURL)
-		d.DoneLogoURL = strings.TrimSpace(theme.DoneLogoURL)
+		d.LogoURL = normalizeThemeAssetURL(theme.LogoURL)
+		d.DoneLogoURL = normalizeThemeAssetURL(theme.DoneLogoURL)
 		d.CustomCSS = SanitizeCustomCSS(theme.CustomCSS)
 		if _, ok := theme.Assets["theme.css"]; ok {
 			d.HasThemeCSSAsset = true

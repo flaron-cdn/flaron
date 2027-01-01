@@ -34,6 +34,7 @@
 		SovereigntyPolicyGroup,
 		TriState
 	} from '$lib/types';
+	import EdgeCORSSection from '../components/EdgeCORSSection.svelte';
 
 	interface Props {
 		domain: DomainConfig;
@@ -962,6 +963,9 @@
 				</div>
 			</div>
 		</CollapsibleSection>
+
+		<!-- Edge CORS Policy & Learning Mode -->
+		<EdgeCORSSection {domain} />
 	{/if}
 
 	<DirtyGuard

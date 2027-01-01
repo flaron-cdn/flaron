@@ -65,6 +65,7 @@ type Handler struct {
 	nodeDrainController NodeDrainController
 	cachePurgeFanout    CachePurgeFanout
 	originCAFanout      OriginCAFanout
+	corsFanout          CORSFanout
 	cometFanout         CometFanout
 	dnsSecondarySyncer  DNSSecondarySyncer
 	dnsPoolHealth       DNSPoolHealthProvider
@@ -212,6 +213,11 @@ func WithCachePurgeFanout(f CachePurgeFanout) Option {
 // and cache invalidation across the edge fleet.
 func WithOriginCAFanout(f OriginCAFanout) Option {
 	return func(h *Handler) { h.originCAFanout = f }
+}
+
+// WithCORSFanout enables cluster-wide learned CORS preflight aggregation and clearing.
+func WithCORSFanout(f CORSFanout) Option {
+	return func(h *Handler) { h.corsFanout = f }
 }
 
 // WithCometFanout enables cluster-wide Comet media cache stats and purge fan-out.
@@ -613,6 +619,11 @@ func (h *Handler) Routes() http.Handler {
 
 	// Cache Policy & Cluster Purge
 	mux.HandleFunc("GET /api/v1/domains/{domain}/cache-policy", h.requireAuth(h.requireManage(h.handleGetCachePolicy)))
+	mux.HandleFunc("GET /api/v1/domains/{domain}/cors", h.requireAuth(h.handleGetDomainCORS))
+	mux.HandleFunc("PUT /api/v1/domains/{domain}/cors", h.requireAuth(h.handleUpdateDomainCORS))
+	mux.HandleFunc("GET /api/v1/domains/{domain}/cors/learned", h.requireAuth(h.handleListLearnedCORS))
+	mux.HandleFunc("POST /api/v1/domains/{domain}/cors/bake", h.requireAuth(h.handleBakeDomainCORS))
+	mux.HandleFunc("DELETE /api/v1/domains/{domain}/cors/learned", h.requireAuth(h.handleClearLearnedCORS))
 	mux.HandleFunc("PUT /api/v1/domains/{domain}/cache-policy", h.requireAuth(h.requireManage(h.handleUpdateCachePolicy)))
 	mux.HandleFunc("DELETE /api/v1/domains/{domain}/cache-policy", h.requireAuth(h.requireManage(h.handleDeleteCachePolicy)))
 	mux.HandleFunc("POST /api/v1/domains/{domain}/cache/purge", h.requireAuth(h.requireManage(h.handlePurgeDomainCache)))

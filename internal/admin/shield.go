@@ -626,11 +626,24 @@ func shieldConfigFromRequest(store *config.Store, req *ShieldConfigUpdateRequest
 }
 
 func buildShieldThemeProto(in *ShieldThemeUpdateDTO, existingAssets map[string]*pb.ShieldAsset) (*pb.ShieldThemeConfig, error) {
+	const (
+		legacyShieldAssetsPrefix = "/_edge/shield/assets/"
+		legacyShieldNamespace    = "/_edge/shield/"
+	)
+	logoURL := strings.TrimSpace(in.LogoURL)
+	if strings.HasPrefix(logoURL, legacyShieldAssetsPrefix) {
+		logoURL = shield.EndpointAssetsPrefix + strings.TrimPrefix(logoURL, legacyShieldAssetsPrefix)
+	}
+	doneLogoURL := strings.TrimSpace(in.DoneLogoURL)
+	if strings.HasPrefix(doneLogoURL, legacyShieldAssetsPrefix) {
+		doneLogoURL = shield.EndpointAssetsPrefix + strings.TrimPrefix(doneLogoURL, legacyShieldAssetsPrefix)
+	}
+
 	for field, raw := range map[string]string{
 		"contact_url":   in.ContactURL,
 		"login_url":     in.LoginURL,
-		"logo_url":      in.LogoURL,
-		"done_logo_url": in.DoneLogoURL,
+		"logo_url":      logoURL,
+		"done_logo_url": doneLogoURL,
 	} {
 		if err := validateSafeThemeURL(field, raw); err != nil {
 			return nil, err
@@ -646,8 +659,14 @@ func buildShieldThemeProto(in *ShieldThemeUpdateDTO, existingAssets map[string]*
 	if len(in.CustomChallengeHTML) > maxShieldCustomHTMLBytes {
 		return nil, fmt.Errorf("custom_challenge_html exceeds %d bytes", maxShieldCustomHTMLBytes)
 	}
+	if strings.Contains(strings.ToLower(in.CustomChallengeHTML), legacyShieldNamespace) {
+		return nil, errors.New("custom_challenge_html contains deprecated /_edge/shield/ path; use /.edge/assets/ instead")
+	}
 	if len(in.Custom429HTML) > maxShieldCustomHTMLBytes {
 		return nil, fmt.Errorf("custom_429_html exceeds %d bytes", maxShieldCustomHTMLBytes)
+	}
+	if strings.Contains(strings.ToLower(in.Custom429HTML), legacyShieldNamespace) {
+		return nil, errors.New("custom_429_html contains deprecated /_edge/shield/ path; use /.edge/assets/ instead")
 	}
 
 	var assets map[string]*pb.ShieldAsset
@@ -686,8 +705,8 @@ func buildShieldThemeProto(in *ShieldThemeUpdateDTO, existingAssets map[string]*
 		ContactUrl:          strings.TrimSpace(in.ContactURL),
 		LoginUrl:            strings.TrimSpace(in.LoginURL),
 		LoginLabel:          in.LoginLabel,
-		LogoUrl:             strings.TrimSpace(in.LogoURL),
-		DoneLogoUrl:         strings.TrimSpace(in.DoneLogoURL),
+		LogoUrl:             logoURL,
+		DoneLogoUrl:         doneLogoURL,
 		CustomCss:           in.CustomCSS,
 		CustomChallengeHtml: in.CustomChallengeHTML,
 		Custom_429Html:      in.Custom429HTML,

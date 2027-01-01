@@ -73,6 +73,8 @@ type DomainResponse struct {
 	BucketBindings             []BucketBindingDTO              `json:"bucket_bindings,omitempty"`
 	ShieldEnabled              bool                            `json:"shield_enabled,omitempty"`
 	ShieldMode                 string                          `json:"shield_mode,omitempty"`
+	CORSEnabled                bool                            `json:"cors_enabled,omitempty"`
+	CORSLearning               bool                            `json:"cors_learning,omitempty"`
 	HaloEnabled                bool                            `json:"halo_enabled,omitempty"`
 	NebulaEnabled              bool                            `json:"nebula_enabled,omitempty"`
 	PasswordConfig             *DomainPasswordConfigDTO        `json:"password_config,omitempty"`
@@ -178,6 +180,8 @@ func (h *Handler) domainToResponse(d *pb.DomainConfig) DomainResponse {
 		AllowedEdges:               d.AllowedEdges,
 		ShieldEnabled:              d.GetShield().GetEnabled(),
 		ShieldMode:                 d.GetShield().GetMode(),
+		CORSEnabled:                d.GetCorsPolicy().GetEnabled(),
+		CORSLearning:               d.GetCorsPolicy().GetLearningMode(),
 		HaloEnabled:                d.GetHalo().GetEnabled(),
 		NebulaEnabled:              d.GetNebula().GetEnabled(),
 		PasswordConfig:             domainPasswordConfigToDTO(d.PasswordConfig),
@@ -710,6 +714,7 @@ func (h *Handler) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	domain.Shield = existing.Shield
 	domain.CachePolicy = existing.CachePolicy
+	domain.CorsPolicy = existing.CorsPolicy
 	if req.PasswordConfig != nil {
 		if !info.CanManage() {
 			writeError(w, http.StatusForbidden, "manage or admin scope required to modify password_config")

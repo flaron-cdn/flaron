@@ -38,6 +38,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/comet"
 	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
+	"github.com/flaron-cdn/flaron/internal/cors"
 	"github.com/flaron-cdn/flaron/internal/dns"
 	"github.com/flaron-cdn/flaron/internal/fetchproxy"
 	"github.com/flaron-cdn/flaron/internal/halo"
@@ -858,6 +859,8 @@ type adminExtraDeps struct {
 	analyticsFanout          *analytics.ClusterAnalyticsFanout
 	originCATrust            *proxy.OriginCATrustStore
 	originCAFanout           admin.OriginCAFanout
+	corsLearner              *cors.Learner
+	corsFanout               admin.CORSFanout
 	originTLSInsecure        bool
 	cometMgr                 *comet.Manager
 	cometFanout              admin.CometFanout
@@ -1281,11 +1284,13 @@ const (
 	defaultAdminRateLimit         = 300
 	internalRLDeltasPath          = "/internal/shield/rl-deltas"
 	internalOriginCAsRejectedPath = "/internal/origin-cas/rejected"
+	internalCORSLearnedPath       = "/internal/cors/learned"
 	internalDNSRRLStatsPath       = "/internal/dns/rrl-stats"
 	clusterRLSyncInterval         = 1500 * time.Millisecond
 	maxInternalRLDeltaBytes       = 2 << 20 // 2 MiB
 	clusterRLPushHTTPTimeout      = 2 * time.Second
 	originCAFanoutHTTPTimeout     = 3 * time.Second
+	corsFanoutHTTPTimeout         = 3 * time.Second
 	cometFanoutHTTPTimeout        = 3 * time.Second
 	maxInternalOriginCABodyBytes  = 4 << 20 // 4 MiB
 )
@@ -1782,6 +1787,188 @@ func (f *originCAFanoutAdapter) ClearRejectedOriginCA(ctx context.Context, finge
 		go func(target string) {
 			defer wg.Done()
 			reqCtx, cancel := context.WithTimeout(ctx, originCAFanoutHTTPTimeout)
+			defer cancel()
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodDelete, target, nil)
+			if err != nil {
+				return
+			}
+			resp, err := f.httpClient.Do(req)
+			if err != nil {
+				return
+			}
+			_ = resp.Body.Close()
+		}(targetURL)
+	}
+	wg.Wait()
+}
+
+type internalCORSLearnedPayload struct {
+	Observations []cors.LearnedObservation `json:"observations"`
+}
+
+// newInternalCORSLearnedHandler serves GET /internal/cors/learned?domain=<d> on mTLS :4648.
+func newInternalCORSLearnedHandler(learner *cors.Learner) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		domain := strings.TrimSpace(r.URL.Query().Get("domain"))
+		if domain == "" {
+			http.Error(w, "domain required", http.StatusBadRequest)
+			return
+		}
+		var list []cors.LearnedObservation
+		if learner != nil {
+			list = learner.List(domain)
+		}
+		if list == nil {
+			list = []cors.LearnedObservation{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(internalCORSLearnedPayload{Observations: list})
+	})
+}
+
+// newInternalCORSClearHandler serves DELETE /internal/cors/learned?domain=<d> on mTLS :4648.
+func newInternalCORSClearHandler(learner *cors.Learner) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		domain := strings.TrimSpace(r.URL.Query().Get("domain"))
+		if domain == "" {
+			http.Error(w, "domain required", http.StatusBadRequest)
+			return
+		}
+		if learner != nil {
+			learner.Clear(domain)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+// corsFanoutAdapter implements admin.CORSFanout by aggregating local and peer
+// edge learned CORS observations over mTLS :4648.
+type corsFanoutAdapter struct {
+	node        *cluster.Node
+	localNodeID string
+	learner     *cors.Learner
+	httpClient  *http.Client
+	scheme      string
+}
+
+var _ admin.CORSFanout = (*corsFanoutAdapter)(nil)
+
+func buildCORSFanout(node *cluster.Node, localNodeID string, learner *cors.Learner, httpClient *http.Client, clusterTLS *cluster.TLSConfig) admin.CORSFanout {
+	scheme := "http"
+	if clusterTLS != nil {
+		scheme = "https"
+	}
+	return &corsFanoutAdapter{
+		node:        node,
+		localNodeID: localNodeID,
+		learner:     learner,
+		httpClient:  httpClient,
+		scheme:      scheme,
+	}
+}
+
+func (f *corsFanoutAdapter) ListLearnedCORS(ctx context.Context, domain string) ([]cors.LearnedObservation, []admin.CORSPeerError) {
+	dom := strings.TrimSpace(domain)
+	if dom == "" {
+		return nil, nil
+	}
+
+	var (
+		mu         sync.Mutex
+		lists      [][]cors.LearnedObservation
+		peerErrors []admin.CORSPeerError
+	)
+
+	if f.learner != nil {
+		if local := f.learner.List(dom); len(local) > 0 {
+			lists = append(lists, local)
+		}
+	}
+
+	if f.node != nil && f.httpClient != nil {
+		peers := f.node.Store().ListEdgeNodes()
+		var wg sync.WaitGroup
+		for _, peer := range peers {
+			if peer.Id == "" || peer.Id == f.localNodeID || peer.RaftAddress == "" {
+				continue
+			}
+			targetURL := fmt.Sprintf("%s://%s%s?domain=%s", f.scheme, cluster.InternalAddrFromRaft(peer.RaftAddress), internalCORSLearnedPath, url.QueryEscape(dom))
+			wg.Add(1)
+			go func(peerID, target string) {
+				defer wg.Done()
+				reqCtx, cancel := context.WithTimeout(ctx, corsFanoutHTTPTimeout)
+				defer cancel()
+				req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target, nil)
+				if err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.CORSPeerError{NodeID: peerID, Error: err.Error()})
+					mu.Unlock()
+					return
+				}
+				resp, err := f.httpClient.Do(req)
+				if err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.CORSPeerError{NodeID: peerID, Error: err.Error()})
+					mu.Unlock()
+					return
+				}
+				defer func() { _ = resp.Body.Close() }()
+				if resp.StatusCode != http.StatusOK {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.CORSPeerError{NodeID: peerID, Error: fmt.Sprintf("HTTP %d", resp.StatusCode)})
+					mu.Unlock()
+					return
+				}
+				var payload internalCORSLearnedPayload
+				if err := json.NewDecoder(io.LimitReader(resp.Body, maxInternalOriginCABodyBytes)).Decode(&payload); err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.CORSPeerError{NodeID: peerID, Error: "decode response: " + err.Error()})
+					mu.Unlock()
+					return
+				}
+				if len(payload.Observations) > 0 {
+					for i := range payload.Observations {
+						if len(payload.Observations[i].NodeIDs) == 0 && peerID != "" {
+							payload.Observations[i].NodeIDs = []string{peerID}
+						}
+					}
+					mu.Lock()
+					lists = append(lists, payload.Observations)
+					mu.Unlock()
+				}
+			}(peer.Id, targetURL)
+		}
+		wg.Wait()
+	}
+
+	sort.Slice(peerErrors, func(i, j int) bool {
+		return peerErrors[i].NodeID < peerErrors[j].NodeID
+	})
+	return cors.MergeObservations(lists...), peerErrors
+}
+
+func (f *corsFanoutAdapter) ClearLearnedCORS(ctx context.Context, domain string) {
+	dom := strings.TrimSpace(domain)
+	if dom == "" {
+		return
+	}
+	if f.learner != nil {
+		f.learner.Clear(dom)
+	}
+	if f.node == nil || f.httpClient == nil {
+		return
+	}
+	peers := f.node.Store().ListEdgeNodes()
+	var wg sync.WaitGroup
+	for _, peer := range peers {
+		if peer.Id == "" || peer.Id == f.localNodeID || peer.RaftAddress == "" {
+			continue
+		}
+		targetURL := fmt.Sprintf("%s://%s%s?domain=%s", f.scheme, cluster.InternalAddrFromRaft(peer.RaftAddress), internalCORSLearnedPath, url.QueryEscape(dom))
+		wg.Add(1)
+		go func(target string) {
+			defer wg.Done()
+			reqCtx, cancel := context.WithTimeout(ctx, corsFanoutHTTPTimeout)
 			defer cancel()
 			req, err := http.NewRequestWithContext(reqCtx, http.MethodDelete, target, nil)
 			if err != nil {

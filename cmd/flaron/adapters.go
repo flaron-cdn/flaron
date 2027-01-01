@@ -26,6 +26,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/corona"
+	"github.com/flaron-cdn/flaron/internal/cors"
 	"github.com/flaron-cdn/flaron/internal/dns"
 	"github.com/flaron-cdn/flaron/internal/fetchproxy"
 	"github.com/flaron-cdn/flaron/internal/health"
@@ -448,6 +449,24 @@ func (s *storeCacheChecker) IsCacheEnabled(host string) bool {
 		return false
 	}
 	return dc.CacheEnabled
+}
+
+// storeCORSPolicyProvider adapts config.Store to cors.PolicyProvider.
+type storeCORSPolicyProvider struct {
+	store *config.Store
+}
+
+var _ cors.PolicyProvider = (*storeCORSPolicyProvider)(nil)
+
+func (s *storeCORSPolicyProvider) LookupDomainCORSPolicy(host string) (string, *pb.DomainCORSPolicy, bool) {
+	if s == nil || s.store == nil {
+		return "", nil, false
+	}
+	dc, ok := s.store.LookupDomainWithWildcard(host)
+	if !ok || dc == nil || dc.CorsPolicy == nil {
+		return "", nil, false
+	}
+	return dc.Domain, dc.CorsPolicy, true
 }
 
 // storeProbeConfig adapts config.Store to probe.ProbeConfig.
