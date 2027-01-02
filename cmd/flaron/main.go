@@ -1912,10 +1912,13 @@ func (p *proxySetup) start(g *errgroup.Group, ctx context.Context, logger *slog.
 	if hRuntime == nil {
 		hRuntime = newHandoffRuntime(newLiveListenerRegistry())
 	}
+	// Claim inherited listeners synchronously before returning so a subsequent
+	// hRuntime.child.Close() cannot close unclaimed sockets before g.Go runs.
+	httpsLn := hRuntime.takeTCP("https", portFromAddr(p.httpsAddr, 443))
 	p.httpDrainWG.Add(1)
 	g.Go(func() error {
 		logger.Info("HTTPS proxy starting", "addr", p.httpsAddr)
-		rawLn := hRuntime.takeTCP("https", portFromAddr(p.httpsAddr, 443))
+		rawLn := httpsLn
 		if rawLn == nil {
 			var err error
 			rawLn, err = net.Listen("tcp", p.httpsAddr)
@@ -1949,11 +1952,13 @@ func (p *proxySetup) start(g *errgroup.Group, ctx context.Context, logger *slog.
 			logger.Error("failed to configure extra TLS listener", "port", port, "error", err)
 			continue
 		}
+		extraName := fmt.Sprintf("extra-%d", port)
+		extraLn := hRuntime.takeTCP(extraName, int(port))
 		p.httpDrainWG.Add(1)
 		g.Go(func() error {
-			name := fmt.Sprintf("extra-%d", port)
+			name := extraName
 			logger.Info("extra TLS listener starting", "addr", extraAddr, "port", port)
-			rawLn := hRuntime.takeTCP(name, int(port))
+			rawLn := extraLn
 			if rawLn == nil {
 				var lerr error
 				rawLn, lerr = net.Listen("tcp", extraAddr)
@@ -1979,10 +1984,11 @@ func (p *proxySetup) start(g *errgroup.Group, ctx context.Context, logger *slog.
 		})
 	}
 
+	httpLn := hRuntime.takeTCP("http", portFromAddr(p.httpAddr, 80))
 	p.httpDrainWG.Add(1)
 	g.Go(func() error {
 		logger.Info("HTTP redirect starting", "addr", p.httpAddr)
-		ln := hRuntime.takeTCP("http", portFromAddr(p.httpAddr, 80))
+		ln := httpLn
 		if ln == nil {
 			var err error
 			ln, err = net.Listen("tcp", p.httpAddr)
@@ -2007,13 +2013,14 @@ func (p *proxySetup) start(g *errgroup.Group, ctx context.Context, logger *slog.
 	})
 
 	if p.onionServer != nil && p.torMgr != nil {
+		listenAddr := p.onionAddr
+		if listenAddr == "" {
+			listenAddr = "127.0.0.1:8053"
+		}
+		onionLn := hRuntime.takeTCP("onion", portFromAddr(listenAddr, 8053))
 		p.httpDrainWG.Add(1)
 		g.Go(func() error {
-			listenAddr := p.onionAddr
-			if listenAddr == "" {
-				listenAddr = "127.0.0.1:8053"
-			}
-			ln := hRuntime.takeTCP("onion", portFromAddr(listenAddr, 8053))
+			ln := onionLn
 			if ln == nil {
 				var err error
 				ln, err = net.Listen("tcp", listenAddr)
@@ -3288,14 +3295,18 @@ func (a *adminSetup) start(g *errgroup.Group, ctx context.Context, logger *slog.
 	if hRuntime == nil {
 		hRuntime = newHandoffRuntime(newLiveListenerRegistry())
 	}
+	internalLn := hRuntime.takeTCP("internal", portFromAddr(a.addr, cluster.DefaultInternalPort))
 	g.Go(func() error {
 		if a.tlsConfig == nil {
 			if err := requireLoopbackBind(a.addr); err != nil {
+				if internalLn != nil {
+					_ = internalLn.Close()
+				}
 				return fmt.Errorf("internal listener refuses non-loopback bind without mTLS: %w (set FLARON_TLS_CERT, FLARON_TLS_KEY, FLARON_CA_CERT, or bind to 127.0.0.1)", err)
 			}
 		}
 
-		ln := hRuntime.takeTCP("internal", portFromAddr(a.addr, cluster.DefaultInternalPort))
+		ln := internalLn
 		if ln == nil {
 			var err error
 			ln, err = net.Listen("tcp", a.addr)
