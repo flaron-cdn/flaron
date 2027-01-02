@@ -1,0 +1,43 @@
+name: Build Artifact (Fast)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag, or commit SHA to build
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build linux-amd64 artifact
+        run: |
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          mkdir -p dist
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build \
+            -tags coraza.disabled_operators.inspectFile \
+            -trimpath \
+            -ldflags "-s -w -X main.Version=dev-${SHORT_SHA}" \
+            -o dist/flaron-linux-amd64 ./cmd/flaron/
+
+      - name: Upload linux-amd64 artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: flaron-linux-amd64-dev-${{ github.run_id }}
+          path: dist/flaron-linux-amd64
+          retention-days: 1
+          if-no-files-found: error
