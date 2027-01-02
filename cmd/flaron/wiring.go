@@ -49,6 +49,7 @@ import (
 	quasarbackend "github.com/flaron-cdn/flaron/internal/quasar/backend"
 	quasarcontrol "github.com/flaron-cdn/flaron/internal/quasar/control"
 	quasarstore "github.com/flaron-cdn/flaron/internal/quasar/store"
+	"github.com/flaron-cdn/flaron/internal/rum"
 	"github.com/flaron-cdn/flaron/internal/secrets"
 	"github.com/flaron-cdn/flaron/internal/shield"
 	"github.com/flaron-cdn/flaron/internal/spark"
@@ -842,6 +843,7 @@ type optionalServices struct {
 	webrtcSub    *webrtcpkg.Subsystem
 	webrtcGate   *atomic.Bool
 	rumGate      *atomic.Bool
+	rumHandler   *rum.Handler
 	fetchHandler *fetchproxy.Handler
 }
 
@@ -868,6 +870,7 @@ type adminExtraDeps struct {
 	dnsSecondarySyncer       admin.DNSSecondarySyncer
 	dnsPoolHealth            admin.DNSPoolHealthProvider
 	dnsRRLFanout             admin.DNSRRLFanout
+	speedProbeFanout         admin.SpeedProbeFanout
 	acmeLocalChallenge       *acme.RaftChallengeProvider
 	acmeLocalHTTP01Challenge *acme.RaftHTTP01ChallengeProvider
 	torMgr                   *tor.Manager
@@ -1286,13 +1289,16 @@ const (
 	internalOriginCAsRejectedPath = "/internal/origin-cas/rejected"
 	internalCORSLearnedPath       = "/internal/cors/learned"
 	internalDNSRRLStatsPath       = "/internal/dns/rrl-stats"
+	internalSpeedResultsPath      = "/speed/results.json"
 	clusterRLSyncInterval         = 1500 * time.Millisecond
 	maxInternalRLDeltaBytes       = 2 << 20 // 2 MiB
 	clusterRLPushHTTPTimeout      = 2 * time.Second
 	originCAFanoutHTTPTimeout     = 3 * time.Second
 	corsFanoutHTTPTimeout         = 3 * time.Second
 	cometFanoutHTTPTimeout        = 3 * time.Second
+	speedProbeFanoutHTTPTimeout   = 5 * time.Second
 	maxInternalOriginCABodyBytes  = 4 << 20 // 4 MiB
+	maxInternalSpeedProbeBytes    = 4 << 20 // 4 MiB
 )
 
 // openASNReader loads the optional GeoLite2-ASN.mmdb database from
@@ -1982,6 +1988,113 @@ func (f *corsFanoutAdapter) ClearLearnedCORS(ctx context.Context, domain string)
 		}(targetURL)
 	}
 	wg.Wait()
+}
+
+// speedProbeFanoutAdapter implements admin.SpeedProbeFanout by combining local
+// speed.Runner results with peer /speed/results.json over internal mTLS :4648.
+type speedProbeFanoutAdapter struct {
+	node        *cluster.Node
+	localNodeID string
+	runner      atomic.Pointer[speed.Runner]
+	gate        atomic.Pointer[atomic.Bool]
+	httpClient  *http.Client
+	scheme      string
+}
+
+var _ admin.SpeedProbeFanout = (*speedProbeFanoutAdapter)(nil)
+
+func newSpeedProbeFanoutAdapter(node *cluster.Node, localNodeID string, httpClient *http.Client, clusterTLS *cluster.TLSConfig) *speedProbeFanoutAdapter {
+	scheme := "http"
+	if clusterTLS != nil {
+		scheme = "https"
+	}
+	return &speedProbeFanoutAdapter{
+		node:        node,
+		localNodeID: localNodeID,
+		httpClient:  httpClient,
+		scheme:      scheme,
+	}
+}
+
+func (f *speedProbeFanoutAdapter) SetRunner(r *speed.Runner, gate *atomic.Bool) {
+	f.runner.Store(r)
+	f.gate.Store(gate)
+}
+
+func (f *speedProbeFanoutAdapter) QuerySpeedProbes(ctx context.Context) ([]speed.ResultsOutput, []admin.SpeedProbePeerError) {
+	var (
+		mu         sync.Mutex
+		outputs    []speed.ResultsOutput
+		peerErrors []admin.SpeedProbePeerError
+	)
+
+	if r := f.runner.Load(); r != nil {
+		g := f.gate.Load()
+		if g == nil || g.Load() {
+			if local := r.Results(); len(local) > 0 {
+				outputs = append(outputs, speed.BuildResultsJSON(local, f.localNodeID))
+			}
+		}
+	}
+
+	if f.node != nil && f.httpClient != nil {
+		peers := f.node.Store().ListEdgeNodes()
+		var wg sync.WaitGroup
+		for _, peer := range peers {
+			if peer.Id == "" || peer.Id == f.localNodeID || peer.RaftAddress == "" {
+				continue
+			}
+			targetURL := fmt.Sprintf("%s://%s%s", f.scheme, cluster.InternalAddrFromRaft(peer.RaftAddress), internalSpeedResultsPath)
+			wg.Add(1)
+			go func(peerID, target string) {
+				defer wg.Done()
+				reqCtx, cancel := context.WithTimeout(ctx, speedProbeFanoutHTTPTimeout)
+				defer cancel()
+				req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target, nil)
+				if err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.SpeedProbePeerError{NodeID: peerID, Error: err.Error()})
+					mu.Unlock()
+					return
+				}
+				resp, err := f.httpClient.Do(req)
+				if err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.SpeedProbePeerError{NodeID: peerID, Error: err.Error()})
+					mu.Unlock()
+					return
+				}
+				defer func() { _ = resp.Body.Close() }()
+				if resp.StatusCode != http.StatusOK {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.SpeedProbePeerError{NodeID: peerID, Error: fmt.Sprintf("HTTP %d", resp.StatusCode)})
+					mu.Unlock()
+					return
+				}
+				var out speed.ResultsOutput
+				if err := json.NewDecoder(io.LimitReader(resp.Body, maxInternalSpeedProbeBytes)).Decode(&out); err != nil {
+					mu.Lock()
+					peerErrors = append(peerErrors, admin.SpeedProbePeerError{NodeID: peerID, Error: "decode response: " + err.Error()})
+					mu.Unlock()
+					return
+				}
+				if out.Edge == "" {
+					out.Edge = peerID
+				}
+				if len(out.Countries) > 0 {
+					mu.Lock()
+					outputs = append(outputs, out)
+					mu.Unlock()
+				}
+			}(peer.Id, targetURL)
+		}
+		wg.Wait()
+	}
+
+	sort.Slice(peerErrors, func(i, j int) bool {
+		return peerErrors[i].NodeID < peerErrors[j].NodeID
+	})
+	return outputs, peerErrors
 }
 
 // syncCometStore loads all Raft-replicated Comet profiles and domain bindings

@@ -633,7 +633,6 @@ func (s *Shield) handleGateVerify(w http.ResponseWriter, r *http.Request, host, 
 			writeShieldJSON(w, http.StatusForbidden, map[string]any{
 				"verified": false,
 				"error":    "behavioural_blocked",
-				"score":    combinedScore,
 				"reasons":  behAssess.Reasons,
 			})
 			return
@@ -654,7 +653,6 @@ func (s *Shield) handleGateVerify(w http.ResponseWriter, r *http.Request, host, 
 					"verified":             false,
 					"interactive_required": true,
 					"action":               BehaviouralActionInteractive,
-					"score":                combinedScore,
 					"reasons":              behAssess.Reasons,
 					"step_up_token":        stepUpTok,
 					"retry_challenge":      retryPayload,
@@ -669,7 +667,6 @@ func (s *Shield) handleGateVerify(w http.ResponseWriter, r *http.Request, host, 
 					writeShieldJSON(w, http.StatusConflict, map[string]any{
 						"verified":        false,
 						"error":           "higher_difficulty_required",
-						"score":           combinedScore,
 						"retry_challenge": retryPayload,
 					})
 					return
@@ -693,7 +690,6 @@ func (s *Shield) handleGateVerify(w http.ResponseWriter, r *http.Request, host, 
 		"verified":   true,
 		"token":      tok,
 		"expires_at": exp.Unix(),
-		"score":      combinedScore,
 		"action":     action,
 	})
 }

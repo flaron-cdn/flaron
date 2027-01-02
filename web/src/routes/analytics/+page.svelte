@@ -17,13 +17,15 @@
 		Zap,
 		Gauge,
 		Globe,
-		ChevronDown
+		ChevronDown,
+		ChevronUp
 	} from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { formatBytes, formatNodeRegion, formatNumber } from '$lib/format';
 	import { nodeColor } from '$lib/theme.svelte';
 	import {
 		Badge,
+		CollapsibleSection,
 		DataTable,
 		DonutChart,
 		EmptyState,
@@ -33,14 +35,17 @@
 		StatCard,
 		SvgChart,
 		ToggleSwitch,
+		WorldLatencyMap,
 		type ColumnDef,
 		type DonutChartItem,
+		type MapMetricMode,
 		type SelectOption,
 		type SectionTabItem
 	} from '$lib/components';
 	import { toastStore } from '$lib/toast.svelte';
 	import type {
 		ASNStat,
+		AnalyticsCountryStat,
 		AnalyticsDomainSummary,
 		AnalyticsNodeSummary,
 		AnalyticsReport,
@@ -48,7 +53,9 @@
 		DomainConfig,
 		EdgeNode,
 		ErrorSourceStat,
-		PathStat
+		FleetSpeedReport,
+		PathStat,
+		SpeedCountryEntry
 	} from '$lib/types';
 
 	interface RangeOption {
@@ -156,6 +163,52 @@
 	let exportMenuOpen = $state(false);
 	let exporting = $state(false);
 	let exportMenuEl = $state<HTMLDivElement | null>(null);
+
+	// Geo & Global Reach state
+	let speedReport = $state<FleetSpeedReport | null>(null);
+	let speedLoading = $state(false);
+	let speedError = $state('');
+	let speedLoaded = $state(false);
+	let mapMode = $state<MapMetricMode>('edge_latency');
+	let mapModeUserSet = $state(false);
+	let selectedCountry = $state('');
+	let countrySearch = $state('');
+	let countrySortKey = $state<
+		'country' | 'continent' | 'requests' | 'edge_p50' | 'rum_rtt' | 'rum_load' | 'rum_samples' | 'best_edge'
+	>('requests');
+	let countrySortDir = $state<'asc' | 'desc'>('desc');
+	let matrixOpen = $state(false);
+	let matrixSearch = $state('');
+	let matrixContinent = $state('');
+	let matrixGapsOnly = $state(false);
+
+	function formatMs(val: number | undefined | null): string {
+		if (val === undefined || val === null || val <= 0 || Number.isNaN(val)) return '—';
+		if (val >= 1000) return `${(val / 1000).toFixed(2)}s`;
+		if (val < 10) return `${val.toFixed(1)}ms`;
+		return `${Math.round(val)}ms`;
+	}
+
+	async function loadSpeedProbes() {
+		speedLoading = true;
+		speedError = '';
+		try {
+			const res = await api.get<FleetSpeedReport>('/api/v1/probes/speed');
+			speedReport = res ?? null;
+			speedLoaded = true;
+		} catch (err) {
+			speedError =
+				err instanceof ApiError ? err.message : 'Failed to load fleet reach probe results.';
+		} finally {
+			speedLoading = false;
+		}
+	}
+
+	$effect(() => {
+		if (breakdownTab === 'geo' && !speedLoaded && !speedLoading && !speedError) {
+			loadSpeedProbes();
+		}
+	});
 
 	const regionNames =
 		typeof Intl !== 'undefined' && typeof Intl.DisplayNames !== 'undefined'
@@ -602,10 +655,195 @@
 			label: 'Errors & Status Codes',
 			badge: non418TotalErrors > 0 ? formatNumber(non418TotalErrors) : undefined
 		},
-		{ id: 'geo', label: 'Geo & Networks', badge: countryRows.length || undefined },
+		{
+			id: 'geo',
+			label: 'Geo & Global Reach',
+			badge: countryRows.length || speedReport?.countries?.length || undefined
+		},
 		{ id: 'paths', label: 'Top Paths', badge: pathRows.length || undefined },
 		{ id: 'performance', label: 'Performance & Protocols' }
 	]);
+
+	// Smart default map mode until the operator explicitly picks one.
+	$effect(() => {
+		if (mapModeUserSet || loading) return;
+		if ((summary.rum_samples ?? 0) > 0) {
+			mapMode = 'rum_rtt';
+		} else if (countryRows.length > 0) {
+			mapMode = 'edge_latency';
+		} else if ((speedReport?.countries?.length ?? 0) > 0) {
+			mapMode = 'fleet_reach';
+		}
+	});
+
+	const MAP_MODES: Array<{ id: MapMetricMode; label: string; subtitle: string }> = [
+		{
+			id: 'rum_rtt',
+			label: 'Visitor Ping (RUM)',
+			subtitle: 'Real browser round-trip ping measured via same-origin /.edge/probe.js.'
+		},
+		{
+			id: 'rum_load',
+			label: 'Page Load (RUM)',
+			subtitle: 'End-to-end browser page load timing measured from real visitors.'
+		},
+		{
+			id: 'edge_latency',
+			label: 'Edge Latency',
+			subtitle: 'Server-side request handling latency grouped by visitor country.'
+		},
+		{
+			id: 'fleet_reach',
+			label: 'Fleet Reach',
+			subtitle: 'Best measured latency from active edge PoPs to targets in each country.'
+		}
+	];
+
+	let activeMapModeMeta = $derived(
+		MAP_MODES.find((m) => m.id === mapMode) ?? MAP_MODES[2]
+	);
+
+	let speedByCode = $derived.by(() => {
+		const m = new Map<string, SpeedCountryEntry>();
+		for (const c of speedReport?.countries ?? []) {
+			if (c.code) m.set(c.code.trim().toUpperCase(), c);
+		}
+		return m;
+	});
+
+	let speedEdges = $derived((speedReport?.edges ?? []).map((e) => e.edge).sort());
+
+	let fleetGapCount = $derived.by(() => {
+		if (speedReport?.summary?.coverage_gaps !== undefined) {
+			return speedReport.summary.coverage_gaps;
+		}
+		let gaps = 0;
+		for (const c of speedReport?.countries ?? []) {
+			if ((c.reachable_edges ?? 0) === 0 || !c.best_latency_ms || c.best_latency_ms > 150) {
+				gaps += 1;
+			}
+		}
+		return gaps;
+	});
+
+	let mergedCountryRows = $derived.by(() => {
+		const rows: Array<AnalyticsCountryStat & { best_edge?: string; best_latency_ms?: number }> = [];
+		for (const c of countryRows) {
+			const sp = speedByCode.get(c.country.trim().toUpperCase());
+			rows.push({
+				...c,
+				best_edge: sp?.best_edge,
+				best_latency_ms: sp?.best_latency_ms
+			});
+		}
+		return rows;
+	});
+
+	function toggleCountrySort(key: typeof countrySortKey) {
+		if (countrySortKey === key) {
+			countrySortDir = countrySortDir === 'asc' ? 'desc' : 'asc';
+		} else {
+			countrySortKey = key;
+			countrySortDir = key === 'country' || key === 'continent' || key === 'best_edge' ? 'asc' : 'desc';
+		}
+	}
+
+	let filteredCountryRows = $derived.by(() => {
+		const q = countrySearch.trim().toLowerCase();
+		const sel = selectedCountry.trim().toUpperCase();
+		const out = mergedCountryRows.filter((c) => {
+			if (sel && c.country.trim().toUpperCase() !== sel) return false;
+			if (!q) return true;
+			const name = countryDisplayName(c.country).toLowerCase();
+			return (
+				c.country.toLowerCase().includes(q) ||
+				name.includes(q) ||
+				(c.continent ?? '').toLowerCase().includes(q) ||
+				(c.best_edge ?? '').toLowerCase().includes(q)
+			);
+		});
+		const dir = countrySortDir === 'asc' ? 1 : -1;
+		out.sort((a, b) => {
+			switch (countrySortKey) {
+				case 'country':
+					return countryDisplayName(a.country).localeCompare(countryDisplayName(b.country)) * dir;
+				case 'continent':
+					return (a.continent ?? '').localeCompare(b.continent ?? '') * dir;
+				case 'edge_p50':
+					return ((a.latency_p50_ms ?? 0) - (b.latency_p50_ms ?? 0)) * dir;
+				case 'rum_rtt':
+					return ((a.rtt_p50_ms ?? 0) - (b.rtt_p50_ms ?? 0)) * dir;
+				case 'rum_load':
+					return ((a.load_p50_ms ?? 0) - (b.load_p50_ms ?? 0)) * dir;
+				case 'rum_samples':
+					return ((a.rum_samples ?? 0) - (b.rum_samples ?? 0)) * dir;
+				case 'best_edge':
+					return (a.best_edge ?? '').localeCompare(b.best_edge ?? '') * dir;
+				default:
+					return (a.requests - b.requests) * dir;
+			}
+		});
+		return out;
+	});
+
+	let matrixContinentOptions = $derived.by<SelectOption[]>(() => {
+		const set = new Set<string>();
+		for (const c of speedReport?.countries ?? []) {
+			if (c.continent) set.add(c.continent);
+		}
+		return [
+			{ value: '', label: 'All Continents' },
+			...Array.from(set)
+				.sort()
+				.map((code) => ({
+					value: code,
+					label: CONTINENT_META[code]?.name ?? code
+				}))
+		];
+	});
+
+	let filteredMatrixCountries = $derived.by(() => {
+		const q = matrixSearch.trim().toLowerCase();
+		return (speedReport?.countries ?? []).filter((c) => {
+			if (matrixContinent && c.continent !== matrixContinent) return false;
+			if (matrixGapsOnly) {
+				const isGap =
+					(c.reachable_edges ?? 0) === 0 || !c.best_latency_ms || c.best_latency_ms > 150;
+				if (!isGap) return false;
+			}
+			if (!q) return true;
+			return (
+				c.code.toLowerCase().includes(q) ||
+				c.name.toLowerCase().includes(q) ||
+				(c.capital ?? '').toLowerCase().includes(q) ||
+				(c.best_edge ?? '').toLowerCase().includes(q)
+			);
+		});
+	});
+
+	function heatCellStyle(ms: number | undefined, isBest: boolean): string {
+		if (ms === undefined || ms <= 0 || Number.isNaN(ms)) {
+			return 'background: var(--danger-bg); color: var(--danger-text); border-color: transparent;';
+		}
+		let bg = 'var(--danger-bg)';
+		let fg = 'var(--danger-text)';
+		if (ms < 50) {
+			bg = 'var(--success-bg)';
+			fg = 'var(--success-text)';
+		} else if (ms < 120) {
+			bg = 'var(--accent-muted)';
+			fg = 'var(--accent-text)';
+		} else if (ms < 250) {
+			bg = 'var(--warning-bg)';
+			fg = 'var(--warning-text)';
+		}
+		const border = isBest ? 'var(--accent-text)' : 'transparent';
+		return `background: ${bg}; color: ${fg}; border-color: ${border};`;
+	}
+
+	let rumSetupHref = $derived(
+		selectedDomain ? `/domains/${enc(selectedDomain)}?tab=routing` : '/domains'
+	);
 
 	const domainColumns: ColumnDef<DomainRow>[] = [
 		{ key: 'domain', label: 'Site', sortable: true },
@@ -705,12 +943,15 @@
 
 			<button
 				type="button"
-				class="btn btn-sm btn-secondary"
+				class="btn btn-sm btn-secondary rounded-[3px]!"
 				aria-label="Refresh analytics"
 				disabled={loading}
-				onclick={() => loadAnalytics(selectedRange, selectedNode, selectedDomain)}
+				onclick={() => {
+					loadAnalytics(selectedRange, selectedNode, selectedDomain);
+					if (breakdownTab === 'geo') loadSpeedProbes();
+				}}
 			>
-				<RefreshCw class="h-3.5 w-3.5 {loading ? 'animate-spin' : ''}" />
+				<RefreshCw class="h-3.5 w-3.5 {loading || (breakdownTab === 'geo' && speedLoading) ? 'animate-spin' : ''}" />
 			</button>
 
 			<!-- Export Popover Menu -->
@@ -1451,11 +1692,163 @@
 				</div>
 			</div>
 
-		<!-- TAB 4: Geo & Networks -->
+		<!-- TAB 4: Geo & Global Reach -->
 		{:else if breakdownTab === 'geo'}
 			<div class="space-y-6">
-				<!-- Continent Share Bar -->
-				<div class="card">
+				{#if speedReport?.peer_errors && speedReport.peer_errors.length > 0}
+					<div
+						class="flex items-center gap-2 rounded-[5px] border px-3.5 py-2 text-xs"
+						style="background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);"
+						role="note"
+					>
+						<AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+						<span>
+							Partial fleet data: {speedReport.peer_errors.length} edge PoP{speedReport.peer_errors.length === 1 ? '' : 's'} did not respond.
+						</span>
+					</div>
+				{:else if speedError}
+					<div
+						class="flex items-center justify-between gap-2 rounded-[5px] border px-3.5 py-2 text-xs"
+						style="background: var(--danger-bg); border-color: var(--danger-text); color: var(--danger-text);"
+						role="alert"
+					>
+						<span>{speedError}</span>
+						<button
+							type="button"
+							class="btn btn-sm btn-secondary rounded-[3px]! px-2! py-1! text-xs"
+							onclick={loadSpeedProbes}
+						>
+							Retry
+						</button>
+					</div>
+				{/if}
+
+				<!-- 1. 4 Summary KPI Cards -->
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+					<StatCard
+						label="Visitor Ping (p50)"
+						value={(summary.rum_samples ?? 0) > 0 ? formatMs(summary.rum_rtt_p50_ms) : '—'}
+						sub={(summary.rum_samples ?? 0) > 0
+							? `p95 ${formatMs(summary.rum_rtt_p95_ms)} · ${formatNumber(summary.rum_samples)} RUM samples`
+							: 'Enable RUM probe on a site to measure'}
+						mono={(summary.rum_samples ?? 0) > 0}
+					>
+						{#snippet icon()}<Zap class="h-4 w-4" />{/snippet}
+					</StatCard>
+					<StatCard
+						label="Page Load (p50)"
+						value={(summary.rum_samples ?? 0) > 0 ? formatMs(summary.rum_load_p50_ms) : '—'}
+						sub={(summary.rum_samples ?? 0) > 0
+							? `TTFB p50 ${formatMs(summary.rum_ttfb_p50_ms)} · Load p95 ${formatMs(summary.rum_load_p95_ms)}`
+							: 'No browser timings yet'}
+						mono={(summary.rum_samples ?? 0) > 0}
+					>
+						{#snippet icon()}<Gauge class="h-4 w-4" />{/snippet}
+					</StatCard>
+					<StatCard
+						label="Edge Latency (p50)"
+						value={formatMs(summary.latency_p50_ms)}
+						sub="p95 {formatMs(summary.latency_p95_ms)} · {countryRows.length} active countr{countryRows.length === 1 ? 'y' : 'ies'}"
+						mono
+					>
+						{#snippet icon()}<BarChart3 class="h-4 w-4" />{/snippet}
+					</StatCard>
+					<StatCard
+						label="Fleet Reach"
+						value={speedReport?.summary
+							? `${speedReport.summary.reachable_countries}/${speedReport.summary.total_countries}`
+							: speedLoading
+								? '…'
+								: '—'}
+						sub={speedReport?.summary
+							? `Median ${formatMs(speedReport.summary.global_median_ms)} · ${fleetGapCount} gap${fleetGapCount === 1 ? '' : 's'} (>150ms)`
+							: 'Active PoP probe targets'}
+						tone={speedReport?.summary ? (fleetGapCount > 0 ? 'warning' : 'success') : 'default'}
+					>
+						{#snippet icon()}<Globe class="h-4 w-4" />{/snippet}
+					</StatCard>
+				</div>
+
+				<!-- 2. Interactive World Latency Map Card -->
+				<div class="card rounded-[5px]!">
+					<div class="card-header gap-3">
+						<div class="min-w-0">
+							<h3 class="text-sm font-semibold" style="color: var(--text-primary);">
+								Global Latency &amp; Fleet Reach
+							</h3>
+							<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
+								{activeMapModeMeta.subtitle}
+							</p>
+						</div>
+						<div
+							class="flex flex-wrap items-center gap-0.5 rounded-[3px] border p-0.5"
+							style="background: var(--bg-raised); border-color: var(--border);"
+							role="tablist"
+							aria-label="Map latency metric"
+						>
+							{#each MAP_MODES as m (m.id)}
+								{@const active = mapMode === m.id}
+								<button
+									type="button"
+									role="tab"
+									aria-selected={active}
+									class="rounded-[3px] px-2.5 py-1 text-xs font-medium transition-colors"
+									style={active
+										? 'background: var(--accent); color: var(--on-accent);'
+										: 'color: var(--text-secondary);'}
+									onclick={() => {
+										mapModeUserSet = true;
+										mapMode = m.id;
+									}}
+								>
+									{m.label}
+								</button>
+							{/each}
+						</div>
+					</div>
+					<div class="card-body space-y-3">
+						{#if (summary.rum_samples ?? 0) === 0 && (mapMode === 'rum_rtt' || mapMode === 'rum_load')}
+							<div
+								class="flex flex-wrap items-center justify-between gap-3 rounded-[5px] border px-3.5 py-2.5 text-xs"
+								style="background: var(--bg-raised); border-color: var(--border); color: var(--text-secondary);"
+								role="note"
+							>
+								<p class="min-w-0 flex-1 leading-relaxed">
+									No browser RUM timings recorded in this window yet. Turn on Real-User Latency Probe (RUM) under a site's Routing &amp; Origin tab to collect same-origin <code class="font-mono">/.edge/probe.js</code> visitor ping and page-load timings — Edge Latency and Fleet Reach remain live.
+								</p>
+								<div class="flex shrink-0 flex-wrap items-center gap-2">
+									<a href={rumSetupHref} class="btn btn-sm btn-primary rounded-[3px]! px-2! py-1! text-xs">
+										<span>Configure RUM Probe</span>
+										<ExternalLink class="h-3 w-3" />
+									</a>
+									<button
+										type="button"
+										class="btn btn-sm btn-secondary rounded-[3px]! px-2! py-1! text-xs"
+										onclick={() => {
+											mapModeUserSet = true;
+											mapMode = countryRows.length > 0 ? 'edge_latency' : 'fleet_reach';
+										}}
+									>
+										View {countryRows.length > 0 ? 'Edge Latency' : 'Fleet Reach'}
+									</button>
+								</div>
+							</div>
+						{/if}
+
+						<WorldLatencyMap
+							countries={countryRows}
+							{speedReport}
+							{edges}
+							mode={mapMode}
+							{selectedCountry}
+							onSelectCountry={(code) => (selectedCountry = code)}
+							countryNameFn={countryDisplayName}
+						/>
+					</div>
+				</div>
+
+				<!-- 3. Continent Share Bar -->
+				<div class="card rounded-[5px]!">
 					<div class="card-header">
 						<h3 class="flex items-center gap-2 text-sm font-semibold">
 							<Globe class="h-4 w-4" />
@@ -1468,7 +1861,7 @@
 								No geographic visitor breakdown recorded in this window.
 							</p>
 						{:else}
-							<div class="flex h-3 w-full overflow-hidden rounded-full" style="background: var(--bg-inset);">
+							<div class="flex h-3 w-full overflow-hidden rounded-[3px]" style="background: var(--bg-inset);">
 								{#each continentRows as c (c.continent)}
 									{@const meta = CONTINENT_META[c.continent] ?? CONTINENT_META.XX}
 									<div
@@ -1493,115 +1886,375 @@
 					</div>
 				</div>
 
-				<div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
-					<!-- Top Countries -->
-					<div class="card overflow-hidden">
-						<div class="card-header">
-							<h3 class="text-sm font-semibold">Top Countries ({countryRows.length})</h3>
-						</div>
-						<div class="overflow-x-auto">
-							<table class="w-full border-collapse text-left text-xs">
-								<thead>
-									<tr
-										class="border-b uppercase tracking-wider"
-										style="background: var(--bg-raised); border-color: var(--border); color: var(--text-muted);"
-									>
-										<th class="px-4 py-2">Country</th>
-										<th class="px-4 py-2">Continent</th>
-										<th class="px-4 py-2 text-right">Requests</th>
-										<th class="px-4 py-2 text-right">Share</th>
-									</tr>
-								</thead>
-								<tbody class="divide-y" style="border-color: var(--border);">
-									{#if countryRows.length === 0}
-										<tr>
-											<td colspan="4" class="px-4 py-6 text-center" style="color: var(--text-muted);">
-												No country data recorded.
-											</td>
-										</tr>
-									{:else}
-										{#each countryRows.slice(0, 25) as c (c.country)}
-											<tr>
-												<td class="px-4 py-2.5">
-													<span class="font-mono font-semibold">{c.country}</span>
-													<span class="ml-1.5" style="color: var(--text-secondary);">
-														{countryDisplayName(c.country)}
-													</span>
-												</td>
-												<td class="px-4 py-2.5">
-													<Badge variant="neutral" mono>{c.continent || '—'}</Badge>
-												</td>
-												<td class="px-4 py-2.5 text-right font-mono font-semibold">
-													{formatNumber(c.requests)}
-												</td>
-												<td class="px-4 py-2.5 text-right font-mono" style="color: var(--text-muted);">
-													{c.share_pct.toFixed(1)}%
-												</td>
-											</tr>
-										{/each}
-									{/if}
-								</tbody>
-							</table>
+				<!-- 4. Sortable Country Latency & RUM Table -->
+				<div class="card overflow-hidden rounded-[5px]!">
+					<div class="card-header gap-3">
+						<h3 class="text-sm font-semibold">
+							Countries — Latency &amp; Browser RUM ({filteredCountryRows.length})
+						</h3>
+						<div class="flex flex-wrap items-center gap-2">
+							{#if selectedCountry}
+								<button
+									type="button"
+									class="inline-flex items-center gap-1 rounded-[3px] border px-2 py-1 text-xs font-medium"
+									style="background: var(--accent-muted); border-color: var(--accent-text); color: var(--accent-text);"
+									onclick={() => (selectedCountry = '')}
+								>
+									<span>{countryDisplayName(selectedCountry)} ({selectedCountry})</span>
+									<X class="h-3 w-3" />
+								</button>
+							{/if}
+							<div class="relative w-52">
+								<Search
+									class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2"
+									style="color: var(--text-muted);"
+								/>
+								<input
+									type="text"
+									class="input rounded-[3px]! py-1! pl-8! text-xs"
+									placeholder="Filter countries…"
+									aria-label="Filter countries"
+									bind:value={countrySearch}
+								/>
+							</div>
 						</div>
 					</div>
-
-					<!-- Top ASNs -->
-					<div class="card overflow-hidden">
-						<div class="card-header">
-							<h3 class="text-sm font-semibold">Top Networks / ASNs ({asnRows.length})</h3>
-						</div>
-						<div class="overflow-x-auto">
-							<table class="w-full border-collapse text-left text-xs">
-								<thead>
-									<tr
-										class="border-b uppercase tracking-wider"
-										style="background: var(--bg-raised); border-color: var(--border); color: var(--text-muted);"
-									>
-										<th class="px-4 py-2">ASN &amp; Organization</th>
-										<th class="px-4 py-2 text-right">Requests</th>
-										<th class="px-4 py-2 text-right">Blocked</th>
-										<th class="px-4 py-2 text-right">Actions</th>
+					<div class="overflow-x-auto">
+						<table class="w-full border-collapse text-left text-xs">
+							<thead>
+								<tr
+									class="border-b uppercase tracking-wider"
+									style="background: var(--bg-raised); border-color: var(--border); color: var(--text-muted);"
+								>
+									<th class="px-4 py-2">
+										<button type="button" class="inline-flex items-center gap-1 font-semibold uppercase" onclick={() => toggleCountrySort('country')}>
+											Country
+											{#if countrySortKey === 'country'}
+												{#if countrySortDir === 'asc'}<ChevronUp class="h-3 w-3" />{:else}<ChevronDown class="h-3 w-3" />{/if}
+											{/if}
+										</button>
+									</th>
+									<th class="hidden px-4 py-2 md:table-cell">
+										<button type="button" class="inline-flex items-center gap-1 font-semibold uppercase" onclick={() => toggleCountrySort('continent')}>
+											Continent
+											{#if countrySortKey === 'continent'}
+												{#if countrySortDir === 'asc'}<ChevronUp class="h-3 w-3" />{:else}<ChevronDown class="h-3 w-3" />{/if}
+											{/if}
+										</button>
+									</th>
+									<th class="px-4 py-2 text-right">
+										<button type="button" class="inline-flex items-center gap-1 font-semibold uppercase" onclick={() => toggleCountrySort('requests')}>
+											Requests
+											{#if countrySortKey === 'requests'}
+												{#if countrySortDir === 'asc'}<ChevronUp class="h-3 w-3" />{:else}<ChevronDown class="h-3 w-3" />{/if}
+											{/if}
+										</button>
+									</th>
+									<th class="px-4 py-2 text-right">
+										<button type="button" class="inline-flex items-center gap-1 font-semibold uppercase" onclick={() => toggleCountrySort('edge_p50')}>
+											Edge p50 / p95
+											{#if countrySortKey === 'edge_p50'}
+												{#if countrySortDir === 'asc'}<ChevronUp class="h-3 w-3" />{:else}<ChevronDown class="h-3 w-3" />{/if}
+											{/if}
+										</button>
+									</th>
+									<th class="hidden px-4 py-2 text-right md:table-cell">
+										<button type="button" class="inline-flex items-center gap-1 font-semibold uppercase" onclick={() => toggleCountrySort('rum_rtt')}>
+											Visitor Ping (p50)
+											{#if countrySortKey === 'rum_rtt'}
+												{#if countrySortDir === 'asc'}<ChevronUp class="h-3 w-3" />{:else}<ChevronDown class="h-3 w-3" />{/if}
+											{/if}
+										</button>
+									</th>
+									<th class="hidden px-4 py-2 text-right md:table-cell">
+										<button type="button" class="inline-flex items-center gap-1 font-semibold uppercase" onclick={() => toggleCountrySort('rum_load')}>
+											Page Load (p50)
+											{#if countrySortKey === 'rum_load'}
+												{#if countrySortDir === 'asc'}<ChevronUp class="h-3 w-3" />{:else}<ChevronDown class="h-3 w-3" />{/if}
+											{/if}
+										</button>
+									</th>
+									<th class="hidden px-4 py-2 text-right lg:table-cell">
+										<button type="button" class="inline-flex items-center gap-1 font-semibold uppercase" onclick={() => toggleCountrySort('rum_samples')}>
+											RUM Samples
+											{#if countrySortKey === 'rum_samples'}
+												{#if countrySortDir === 'asc'}<ChevronUp class="h-3 w-3" />{:else}<ChevronDown class="h-3 w-3" />{/if}
+											{/if}
+										</button>
+									</th>
+									<th class="hidden px-4 py-2 text-right md:table-cell">
+										<button type="button" class="inline-flex items-center gap-1 font-semibold uppercase" onclick={() => toggleCountrySort('best_edge')}>
+											Best PoP
+											{#if countrySortKey === 'best_edge'}
+												{#if countrySortDir === 'asc'}<ChevronUp class="h-3 w-3" />{:else}<ChevronDown class="h-3 w-3" />{/if}
+											{/if}
+										</button>
+									</th>
+								</tr>
+							</thead>
+							<tbody class="divide-y" style="border-color: var(--border);">
+								{#if filteredCountryRows.length === 0}
+									<tr>
+										<td colspan="8" class="px-4 py-6 text-center" style="color: var(--text-muted);">
+											No country data recorded.
+										</td>
 									</tr>
-								</thead>
-								<tbody class="divide-y" style="border-color: var(--border);">
-									{#if asnRows.length === 0}
-										<tr>
-											<td colspan="4" class="px-4 py-6 text-center" style="color: var(--text-muted);">
-												No ASN telemetry recorded in this window.
+								{:else}
+									{#each filteredCountryRows as c (c.country)}
+										{@const isSel = selectedCountry.toUpperCase() === c.country.toUpperCase()}
+										<tr
+											class="cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+											style={isSel ? 'background: var(--accent-muted);' : ''}
+											onclick={() => (selectedCountry = isSel ? '' : c.country.toUpperCase())}
+										>
+											<td class="px-4 py-2.5">
+												<span class="font-mono font-semibold">{c.country}</span>
+												<span class="ml-1.5" style="color: var(--text-secondary);">
+													{countryDisplayName(c.country)}
+												</span>
 											</td>
-										</tr>
-									{:else}
-										{#each asnRows.slice(0, 25) as a (a.asn)}
-											<tr>
-												<td class="px-4 py-2.5">
-													<div class="font-mono font-semibold">{a.asn}</div>
-													{#if a.org}
-														<div class="max-w-xs truncate text-[11px]" style="color: var(--text-muted);">
-															{a.org}
+											<td class="hidden px-4 py-2.5 md:table-cell">
+												<span
+													class="inline-flex items-center rounded-[3px] border px-1.5 py-0.5 font-mono text-[11px]"
+													style="background: var(--bg-raised); border-color: var(--border); color: var(--text-secondary);"
+												>
+													{c.continent || '—'}
+												</span>
+											</td>
+											<td class="px-4 py-2.5 text-right">
+												<div class="font-mono font-semibold">{formatNumber(c.requests)}</div>
+												<div class="font-mono text-[11px]" style="color: var(--text-muted);">
+													{c.share_pct.toFixed(1)}%
+												</div>
+											</td>
+											<td class="px-4 py-2.5 text-right font-mono">
+												<span>{formatMs(c.latency_p50_ms)}</span>
+												<span class="ml-1 text-[11px]" style="color: var(--text-muted);">
+													/ {formatMs(c.latency_p95_ms)}
+												</span>
+											</td>
+											<td class="hidden px-4 py-2.5 text-right font-mono md:table-cell">
+												{(c.rum_samples ?? 0) > 0 ? formatMs(c.rtt_p50_ms) : '—'}
+											</td>
+											<td class="hidden px-4 py-2.5 text-right md:table-cell">
+												{#if (c.rum_samples ?? 0) > 0}
+													<div class="font-mono">{formatMs(c.load_p50_ms)}</div>
+													{#if c.ttfb_p50_ms && c.ttfb_p50_ms > 0}
+														<div class="font-mono text-[11px]" style="color: var(--text-muted);">
+															TTFB {formatMs(c.ttfb_p50_ms)}
 														</div>
 													{/if}
+												{:else}
+													<span class="font-mono" style="color: var(--text-muted);">—</span>
+												{/if}
+											</td>
+											<td class="hidden px-4 py-2.5 text-right font-mono lg:table-cell" style="color: var(--text-muted);">
+												{(c.rum_samples ?? 0) > 0 ? formatNumber(c.rum_samples) : '—'}
+											</td>
+											<td class="hidden px-4 py-2.5 text-right md:table-cell">
+												{#if c.best_edge}
+													<span class="font-mono font-medium">{c.best_edge}</span>
+													{#if c.best_latency_ms && c.best_latency_ms > 0}
+														<span class="ml-1 font-mono text-[11px]" style="color: var(--text-muted);">
+															{formatMs(c.best_latency_ms)}
+														</span>
+													{/if}
+												{:else}
+													<span style="color: var(--text-muted);">—</span>
+												{/if}
+											</td>
+										</tr>
+									{/each}
+								{/if}
+							</tbody>
+						</table>
+					</div>
+				</div>
+
+				<!-- 5. Active Fleet Reach Matrix (CollapsibleSection) -->
+				<CollapsibleSection
+					title="Active Fleet Reach Matrix"
+					subtitle="Live latency measured from each edge PoP to global targets across countries."
+					summary={speedReport?.summary
+						? `${speedReport.summary.reachable_countries}/${speedReport.summary.total_countries} countries · ${speedReport.summary.reporting_edges} PoPs · ${fleetGapCount} gaps`
+						: speedLoading
+							? 'Loading…'
+							: 'Unavailable'}
+					summaryTone={speedReport?.summary ? (fleetGapCount > 0 ? 'warning' : 'success') : 'neutral'}
+					bind:open={matrixOpen}
+				>
+					<div class="space-y-3">
+						<div class="flex flex-wrap items-center gap-2">
+							<div class="relative w-56">
+								<Search
+									class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2"
+									style="color: var(--text-muted);"
+								/>
+								<input
+									type="text"
+									class="input rounded-[3px]! py-1! pl-8! text-xs"
+									placeholder="Search country, capital, or PoP…"
+									aria-label="Search fleet reach matrix"
+									bind:value={matrixSearch}
+								/>
+							</div>
+
+							<div class="w-44">
+								<FilterableSelect
+									size="sm"
+									options={matrixContinentOptions}
+									bind:value={matrixContinent}
+									ariaLabel="Filter matrix by continent"
+								/>
+							</div>
+
+							<button
+								type="button"
+								aria-pressed={matrixGapsOnly}
+								class="inline-flex items-center gap-1.5 rounded-[3px] border px-2.5 py-1.5 text-xs font-medium transition-colors"
+								style={matrixGapsOnly
+									? 'background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);'
+									: 'background: var(--bg-raised); border-color: var(--border); color: var(--text-secondary);'}
+								onclick={() => (matrixGapsOnly = !matrixGapsOnly)}
+							>
+								<span>Coverage gaps (&gt;150ms / unreachable)</span>
+								<span
+									class="rounded-[3px] px-1.5 py-0.5 font-mono text-[10px]"
+									style="background: var(--bg-surface); color: var(--text-primary);"
+								>
+									{fleetGapCount}
+								</span>
+							</button>
+						</div>
+
+						{#if speedLoading && !speedReport}
+							<div class="h-32 animate-pulse rounded-[5px]" style="background: var(--bg-raised);"></div>
+						{:else if filteredMatrixCountries.length === 0}
+							<p class="py-6 text-center text-xs" style="color: var(--text-muted);">
+								No matching countries in fleet reach results.
+							</p>
+						{:else}
+							<div class="overflow-x-auto rounded-[5px] border" style="border-color: var(--border);">
+								<table class="w-full border-collapse text-left text-xs">
+									<thead>
+										<tr
+											class="border-b uppercase tracking-wider"
+											style="background: var(--bg-raised); border-color: var(--border); color: var(--text-muted);"
+										>
+											<th
+												class="sticky left-0 z-10 px-3 py-2"
+												style="background: var(--bg-raised);"
+											>
+												Country
+											</th>
+											<th class="px-3 py-2 whitespace-nowrap">Best PoP</th>
+											{#each speedEdges as edgeId (edgeId)}
+												<th class="px-2 py-2 text-center font-mono whitespace-nowrap">
+													{edgeId}
+												</th>
+											{/each}
+										</tr>
+									</thead>
+									<tbody class="divide-y" style="border-color: var(--border);">
+										{#each filteredMatrixCountries as entry (entry.code)}
+											<tr>
+												<td
+													class="sticky left-0 z-10 px-3 py-2 whitespace-nowrap"
+													style="background: var(--bg-surface);"
+												>
+													<span class="font-mono font-semibold">{entry.code}</span>
+													<span class="ml-1.5" style="color: var(--text-secondary);">
+														{entry.name}
+													</span>
 												</td>
-												<td class="px-4 py-2.5 text-right font-mono font-semibold">
-													{formatNumber(a.requests)}
+												<td class="px-3 py-2 font-mono whitespace-nowrap">
+													{#if entry.best_edge}
+														<span class="font-semibold">{entry.best_edge}</span>
+														<span class="ml-1 text-[11px]" style="color: var(--text-muted);">
+															{formatMs(entry.best_latency_ms)}
+														</span>
+													{:else}
+														<span style="color: var(--danger-text);">Unreachable</span>
+													{/if}
 												</td>
-												<td class="px-4 py-2.5 text-right font-mono" style="color: {(a.blocked ?? 0) > 0 ? 'var(--danger-text)' : 'var(--text-muted)'};">
-													{formatNumber(a.blocked ?? 0)}
-												</td>
-												<td class="px-4 py-2.5 text-right">
-													<a
-														href="/security?asn={enc(a.asn)}"
-														class="btn btn-sm btn-ghost"
-													>
-														Mitigate
-														<ArrowRight class="h-3 w-3" />
-													</a>
-												</td>
+												{#each speedEdges as edgeId (edgeId)}
+													{@const sample = entry.by_edge?.[edgeId]}
+													{@const ms = sample && sample.latency_ms > 0 ? sample.latency_ms : undefined}
+													{@const isBest = Boolean(entry.best_edge && entry.best_edge === edgeId && ms !== undefined)}
+													<td class="px-1.5 py-1.5 text-center">
+														<span
+															class="inline-flex min-w-[50px] justify-center rounded-[3px] border px-1.5 py-0.5 font-mono text-[11px] {isBest ? 'font-bold' : ''}"
+															style={heatCellStyle(ms, isBest)}
+														>
+															{ms !== undefined ? formatMs(ms) : '—'}
+														</span>
+													</td>
+												{/each}
 											</tr>
 										{/each}
-									{/if}
-								</tbody>
-							</table>
-						</div>
+									</tbody>
+								</table>
+							</div>
+						{/if}
+					</div>
+				</CollapsibleSection>
+
+				<!-- 6. Top Networks / ASNs -->
+				<div class="card overflow-hidden rounded-[5px]!">
+					<div class="card-header">
+						<h3 class="text-sm font-semibold">Top Networks / ASNs ({asnRows.length})</h3>
+					</div>
+					<div class="overflow-x-auto">
+						<table class="w-full border-collapse text-left text-xs">
+							<thead>
+								<tr
+									class="border-b uppercase tracking-wider"
+									style="background: var(--bg-raised); border-color: var(--border); color: var(--text-muted);"
+								>
+									<th class="px-4 py-2">ASN &amp; Organization</th>
+									<th class="px-4 py-2 text-right">Requests</th>
+									<th class="px-4 py-2 text-right">Blocked</th>
+									<th class="px-4 py-2 text-right">Actions</th>
+								</tr>
+							</thead>
+							<tbody class="divide-y" style="border-color: var(--border);">
+								{#if asnRows.length === 0}
+									<tr>
+										<td colspan="4" class="px-4 py-6 text-center" style="color: var(--text-muted);">
+											No ASN telemetry recorded in this window.
+										</td>
+									</tr>
+								{:else}
+									{#each asnRows.slice(0, 25) as a (a.asn)}
+										<tr>
+											<td class="px-4 py-2.5">
+												<div class="font-mono font-semibold">{a.asn}</div>
+												{#if a.org}
+													<div class="max-w-xs truncate text-[11px]" style="color: var(--text-muted);">
+														{a.org}
+													</div>
+												{/if}
+											</td>
+											<td class="px-4 py-2.5 text-right font-mono font-semibold">
+												{formatNumber(a.requests)}
+											</td>
+											<td class="px-4 py-2.5 text-right font-mono" style="color: {(a.blocked ?? 0) > 0 ? 'var(--danger-text)' : 'var(--text-muted)'};">
+												{formatNumber(a.blocked ?? 0)}
+											</td>
+											<td class="px-4 py-2.5 text-right">
+												<a
+													href="/security?asn={enc(a.asn)}"
+													class="btn btn-sm btn-ghost rounded-[3px]!"
+												>
+													Mitigate
+													<ArrowRight class="h-3 w-3" />
+												</a>
+											</td>
+										</tr>
+									{/each}
+								{/if}
+							</tbody>
+						</table>
 					</div>
 				</div>
 			</div>

@@ -70,6 +70,7 @@ type Handler struct {
 	dnsSecondarySyncer  DNSSecondarySyncer
 	dnsPoolHealth       DNSPoolHealthProvider
 	dnsRRLFanout        DNSRRLFanout
+	speedProbeFanout    SpeedProbeFanout
 	torController       TorController
 	originPKISecret     string
 	tunnelStatus        TunnelStatusProvider
@@ -238,6 +239,11 @@ func WithDNSPoolHealthProvider(p DNSPoolHealthProvider) Option {
 // WithDNSRRLFanout enables cluster-wide DNS Response Rate Limiting telemetry fan-out.
 func WithDNSRRLFanout(f DNSRRLFanout) Option {
 	return func(h *Handler) { h.dnsRRLFanout = f }
+}
+
+// WithSpeedProbeFanout enables cluster-wide speed probe reachability aggregation.
+func WithSpeedProbeFanout(f SpeedProbeFanout) Option {
+	return func(h *Handler) { h.speedProbeFanout = f }
 }
 
 // WithTorController attaches the Tor manager for v3 .onion key lifecycle and fleet status.
@@ -494,6 +500,7 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/analytics", h.requireAuth(h.handleAnalytics))
 	mux.HandleFunc("GET /api/v1/analytics/report", h.requireAuth(h.handleAnalyticsReport))
 	mux.HandleFunc("GET /api/v1/analytics/export", h.requireAuth(h.handleAnalyticsExport))
+	mux.HandleFunc("GET /api/v1/probes/speed", h.requireAuth(h.handleGetSpeedProbes))
 	mux.HandleFunc("GET /api/v1/security/summary", h.requireAuth(h.handleSecuritySummary))
 	mux.HandleFunc("GET /api/v1/security/events", h.requireAuth(h.handleSecurityEvents))
 	mux.HandleFunc("GET /api/v1/security/mitigations", h.requireAuth(h.requireManage(h.handleListMitigations)))

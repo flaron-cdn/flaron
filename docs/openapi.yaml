@@ -7,6 +7,8 @@ info:
     Manage sites, backend origins, private origin CAs, authoritative DNS (16 RR types, DNSSEC, failover pools, transfers, RRL, DDNS/ACME tokens), 3-layer Edge Sovereignty policies, Comet media cache, Coraza WAF, Shield bot protection, Aurora edge rules, WASM Flares, Nebula static hosting, Quasar object storage, Analytics reports, and cluster nodes.
 
     All mutating requests (POST, PUT, PATCH, DELETE) except public `/api/v1/ddns/*` token endpoints require the `X-Flaron-Admin: 1` CSRF header.
+
+    Data-plane same-origin RUM probe endpoints served directly on proxied domains under the flat `/.edge/` namespace: `GET /.edge/probe.js` (embedded zero-dep beacon script), `HEAD/GET /.edge/ping` (lightweight RTT probe), and `POST /.edge/probe-report` (visitor RTT/TTFB/page-load beacon persisted into per-country analytics).
   license:
     name: BSL-1.1
     url: https://github.com/flaron-cdn/flaron/blob/main/LICENSE
@@ -35,7 +37,7 @@ tags:
   - name: Comet Media Cache
     description: "3-tier pull-through disk media cache profiles, fleet stats, and cluster purge."
   - name: "Analytics & Reports"
-    description: "Structured traffic reports, privacy-preserving HLL unique visitors, Edge Node Utilisation, and CSV/JSON export."
+    description: "Structured traffic reports, privacy-preserving HLL unique visitors, Edge Node Utilisation, per-country edge & visitor RUM latency (/.edge/probe.js, /.edge/ping, /.edge/probe-report), fleet speed reachability probes, and CSV/JSON export."
   - name: "Security & WAF"
     description: "Global Coraza WAF rules, Shield v2 Privacy Pass issuer, fleet security telemetry, and dynamic mitigations."
   - name: "Halo Identity & Access"
@@ -1770,6 +1772,20 @@ components:
               type: integer
             latency_p99_ms:
               type: integer
+            rum_samples:
+              type: integer
+            rum_rtt_p50_ms:
+              type: integer
+            rum_rtt_p95_ms:
+              type: integer
+            rum_ttfb_p50_ms:
+              type: integer
+            rum_ttfb_p95_ms:
+              type: integer
+            rum_load_p50_ms:
+              type: integer
+            rum_load_p95_ms:
+              type: integer
             active_nodes:
               type: integer
             total_nodes:
@@ -1791,6 +1807,16 @@ components:
               node_id:
                 type: string
               requests:
+                type: integer
+              rum_samples:
+                type: integer
+              rtt_p50_ms:
+                type: integer
+              rtt_p95_ms:
+                type: integer
+              load_p50_ms:
+                type: integer
+              load_p95_ms:
                 type: integer
               share_pct:
                 type: number
@@ -1822,6 +1848,24 @@ components:
                 type: integer
               share_pct:
                 type: number
+              latency_p50_ms:
+                type: integer
+              latency_p95_ms:
+                type: integer
+              rum_samples:
+                type: integer
+              rtt_p50_ms:
+                type: integer
+              rtt_p95_ms:
+                type: integer
+              ttfb_p50_ms:
+                type: integer
+              ttfb_p95_ms:
+                type: integer
+              load_p50_ms:
+                type: integer
+              load_p95_ms:
+                type: integer
         continents:
           type: array
           items:
@@ -2445,6 +2489,106 @@ components:
         updated_at:
           type: string
           format: date-time
+    FleetSpeedReport:
+      type: object
+      properties:
+        generated_at:
+          type: string
+          format: date-time
+        edges:
+          type: array
+          items:
+            type: object
+            properties:
+              edge:
+                type: string
+              generated_at:
+                type: string
+                format: date-time
+              total:
+                type: integer
+              reachable:
+                type: integer
+              excellent:
+                type: integer
+              good:
+                type: integer
+              poor:
+                type: integer
+              median_latency_ms:
+                type: number
+        countries:
+          type: array
+          items:
+            type: object
+            properties:
+              code:
+                type: string
+              name:
+                type: string
+              capital:
+                type: string
+              lat:
+                type: number
+              lon:
+                type: number
+              continent:
+                type: string
+              best_edge:
+                type: string
+              best_latency_ms:
+                type:
+                  - number
+                  - "null"
+              best_quality:
+                type:
+                  - number
+                  - "null"
+              reachable_edges:
+                type: integer
+              total_edges:
+                type: integer
+              by_edge:
+                type: object
+                additionalProperties:
+                  type: object
+                  properties:
+                    latency_ms:
+                      type:
+                        - number
+                        - "null"
+                    packet_loss_pct:
+                      type: number
+                    quality:
+                      type:
+                        - number
+                        - "null"
+                    target:
+                      type: string
+        summary:
+          type: object
+          properties:
+            total_countries:
+              type: integer
+            reachable_countries:
+              type: integer
+            total_edges:
+              type: integer
+            reporting_edges:
+              type: integer
+            global_median_ms:
+              type: number
+            coverage_gaps:
+              type: integer
+        peer_errors:
+          type: array
+          items:
+            type: object
+            properties:
+              node_id:
+                type: string
+              error:
+                type: string
     CachePolicy:
       type: object
       properties:
@@ -9638,6 +9782,35 @@ paths:
                 "$ref": "#/components/schemas/ErrorResponse"
         "403":
           description: "Forbidden (insufficient role/scope or missing X-Flaron-Admin header)"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  /api/v1/probes/speed:
+    get:
+      tags:
+        - "Analytics & Reports"
+      operationId: get_probes_speed
+      summary: Query aggregated fleet speed probe reachability matrix across all edge PoPs
+      x-flaron-rbac: authenticated
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/FleetSpeedReport"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
           content:
             application/json:
               schema:

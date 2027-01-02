@@ -1122,9 +1122,8 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 			})
 			if cfg.EffectiveMode() == ModeEnforce {
 				writeShieldJSON(w, http.StatusForbidden, map[string]any{
-					"error":          "bot_challenge_rejected",
-					"ua_class":       uaClass.Class,
-					"headless_score": assessment.Score,
+					"error":    "bot_challenge_rejected",
+					"ua_class": uaClass.Class,
 				})
 				return
 			}
@@ -1149,9 +1148,8 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 				})
 				if cfg.EffectiveMode() == ModeEnforce {
 					writeShieldJSON(w, http.StatusForbidden, map[string]any{
-						"error":          "spoofed_challenge_rejected",
-						"reason":         reason,
-						"headless_score": assessment.Score,
+						"error":  "spoofed_challenge_rejected",
+						"reason": reason,
 					})
 					return
 				}
@@ -1186,8 +1184,7 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 			})
 			if cfg.EffectiveMode() == ModeEnforce {
 				writeShieldJSON(w, http.StatusForbidden, map[string]any{
-					"error":          "headless_blocked",
-					"headless_score": assessment.Score,
+					"error": "headless_blocked",
 				})
 				return
 			}
@@ -1212,7 +1209,6 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 				if mkErr == nil && cfg.EffectiveMode() == ModeEnforce {
 					writeShieldJSON(w, http.StatusConflict, map[string]any{
 						"error":           "higher_difficulty_required",
-						"headless_score":  assessment.Score,
 						"retry_challenge": retryPayload,
 					})
 					return
@@ -1233,7 +1229,6 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 			s.recordDecision(host, "pow_challenge", "difficulty_escalated")
 			writeShieldJSON(w, http.StatusConflict, map[string]any{
 				"error":           "higher_difficulty_required",
-				"headless_score":  assessment.Score,
 				"retry_challenge": retryPayload,
 			})
 			return
@@ -1258,8 +1253,7 @@ func (s *Shield) handleVerifyChallenge(w http.ResponseWriter, r *http.Request, h
 		})
 	}
 	writeShieldJSON(w, http.StatusOK, map[string]any{
-		"verified":       true,
-		"headless_score": assessment.Score,
+		"verified": true,
 	})
 }
 

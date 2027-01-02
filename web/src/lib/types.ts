@@ -1710,6 +1710,13 @@ export interface AnalyticsSummary {
 	total_nodes: number;
 	tor_exit_requests?: number;
 	tor_onion_requests?: number;
+	rum_samples?: number;
+	rum_rtt_p50_ms?: number;
+	rum_rtt_p95_ms?: number;
+	rum_ttfb_p50_ms?: number;
+	rum_ttfb_p95_ms?: number;
+	rum_load_p50_ms?: number;
+	rum_load_p95_ms?: number;
 }
 
 export interface AnalyticsNodeSummary {
@@ -1734,6 +1741,11 @@ export interface AnalyticsNodeSummary {
 	latency_p95_ms: number;
 	latency_p99_ms: number;
 	share_pct: number;
+	rum_samples?: number;
+	rtt_p50_ms?: number;
+	rtt_p95_ms?: number;
+	load_p50_ms?: number;
+	load_p95_ms?: number;
 }
 
 export interface AnalyticsDomainSummary {
@@ -1762,6 +1774,15 @@ export interface AnalyticsCountryStat {
 	continent: string;
 	requests: number;
 	share_pct: number;
+	latency_p50_ms?: number;
+	latency_p95_ms?: number;
+	rum_samples?: number;
+	rtt_p50_ms?: number;
+	rtt_p95_ms?: number;
+	ttfb_p50_ms?: number;
+	ttfb_p95_ms?: number;
+	load_p50_ms?: number;
+	load_p95_ms?: number;
 }
 
 export interface AnalyticsContinentStat {
@@ -1960,4 +1981,55 @@ export interface LearnedCORSResponse {
 export interface CORSBakeResponse {
 	policy: DomainCORSPolicy;
 	baked_count: number;
+}
+
+// --- Global Fleet Speed Probes ---
+export interface SpeedEdgeSample {
+	latency_ms: number;
+	packet_loss_pct?: number;
+	quality?: string;
+	target?: string;
+}
+
+export interface SpeedCountryEntry {
+	code: string;
+	name: string;
+	capital?: string;
+	continent: string;
+	lat?: number;
+	lon?: number;
+	best_edge?: string;
+	best_latency_ms?: number;
+	best_quality?: string;
+	reachable_edges?: number;
+	total_edges?: number;
+	by_edge: Record<string, SpeedEdgeSample>;
+}
+
+export interface SpeedEdgeSummary {
+	edge: string;
+	generated_at?: string;
+	total: number;
+	reachable: number;
+	excellent?: number;
+	good?: number;
+	poor?: number;
+	median_latency_ms?: number;
+}
+
+export interface SpeedFleetSummary {
+	total_countries: number;
+	reachable_countries: number;
+	total_edges: number;
+	reporting_edges: number;
+	global_median_ms?: number;
+	coverage_gaps: number;
+}
+
+export interface FleetSpeedReport {
+	generated_at?: string;
+	edges: SpeedEdgeSummary[];
+	countries: SpeedCountryEntry[];
+	summary: SpeedFleetSummary;
+	peer_errors?: Array<{ node_id: string; error: string }>;
 }

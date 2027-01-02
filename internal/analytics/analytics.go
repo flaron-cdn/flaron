@@ -95,50 +95,52 @@ const (
 )
 
 type Bucket struct {
-	Timestamp          time.Time                  `json:"timestamp"`
-	Requests           [4]int64                   `json:"requests"`
-	BytesIn            int64                      `json:"bytes_in"`
-	BytesOut           int64                      `json:"bytes_out"`
-	BytesSaved         int64                      `json:"bytes_saved,omitempty"`
-	BytesSavedRAM      int64                      `json:"bytes_saved_ram,omitempty"`
-	BytesSavedComet    int64                      `json:"bytes_saved_comet,omitempty"`
-	CacheHits          int64                      `json:"cache_hits"`
-	CacheMisses        int64                      `json:"cache_misses"`
-	CacheBypasses      int64                      `json:"cache_bypasses"`
-	CometHits          int64                      `json:"comet_hits,omitempty"`
-	CometPeerHits      int64                      `json:"comet_peer_hits,omitempty"`
-	CometMisses        int64                      `json:"comet_misses,omitempty"`
-	UniqueVisitors     int64                      `json:"unique_visitors,omitempty"`
-	UniqueHLL          string                     `json:"unique_hll,omitempty"`
-	LatencyP50Ms       int64                      `json:"latency_p50_ms,omitempty"`
-	LatencyP95Ms       int64                      `json:"latency_p95_ms,omitempty"`
-	LatencyP99Ms       int64                      `json:"latency_p99_ms,omitempty"`
-	LatencyHist        LatencyHistogram           `json:"latency_hist,omitzero"`
-	WAFBlocks          int64                      `json:"waf_blocks"`
-	ShieldDrops        int64                      `json:"shield_drops,omitempty"`
-	ShieldRateLimits   int64                      `json:"shield_ratelimits,omitempty"`
-	ShieldChallenges   int64                      `json:"shield_challenges,omitempty"`
-	ShieldPoWPassed    int64                      `json:"shield_pow_passed,omitempty"`
-	ShieldPoWFailed    int64                      `json:"shield_pow_failed,omitempty"`
-	ShieldAuthBypasses int64                      `json:"shield_auth_bypasses,omitempty"`
-	TorExitRequests    int64                      `json:"tor_exit_requests,omitempty"`
-	TorOnionRequests   int64                      `json:"tor_onion_requests,omitempty"`
-	Domains            map[string]int64           `json:"domains,omitempty"`
-	DomainStats        map[string]DomainStat      `json:"domain_stats,omitempty"`
-	Countries          map[string]int64           `json:"countries,omitempty"`
-	Protocols          map[string]int64           `json:"protocols,omitempty"`
-	TLSVersions        map[string]int64           `json:"tls_versions,omitempty"`
-	UAClasses          map[string]int64           `json:"ua_classes,omitempty"`
-	HeadlessSignals    map[string]int64           `json:"headless_signals,omitempty"`
-	StatusCodes        map[string]int64           `json:"status_codes,omitempty"`
-	DomainErrors       map[string]DomainErrorStat `json:"domain_errors,omitempty"`
-	ErrorSources       []ErrorSourceStat          `json:"error_sources,omitempty"`
-	PoWSolveMsP50      int64                      `json:"pow_solve_ms_p50,omitempty"`
-	PoWSolveMsP95      int64                      `json:"pow_solve_ms_p95,omitempty"`
-	ASNs               []ASNStat                  `json:"asns,omitempty"`
-	JA4s               []JA4Stat                  `json:"ja4s,omitempty"`
-	Subnets            []SubnetStat               `json:"subnets,omitempty"`
-	Paths              []PathStat                 `json:"paths,omitempty"`
+	Timestamp          time.Time                   `json:"timestamp"`
+	Requests           [4]int64                    `json:"requests"`
+	BytesIn            int64                       `json:"bytes_in"`
+	BytesOut           int64                       `json:"bytes_out"`
+	BytesSaved         int64                       `json:"bytes_saved,omitempty"`
+	BytesSavedRAM      int64                       `json:"bytes_saved_ram,omitempty"`
+	BytesSavedComet    int64                       `json:"bytes_saved_comet,omitempty"`
+	CacheHits          int64                       `json:"cache_hits"`
+	CacheMisses        int64                       `json:"cache_misses"`
+	CacheBypasses      int64                       `json:"cache_bypasses"`
+	CometHits          int64                       `json:"comet_hits,omitempty"`
+	CometPeerHits      int64                       `json:"comet_peer_hits,omitempty"`
+	CometMisses        int64                       `json:"comet_misses,omitempty"`
+	UniqueVisitors     int64                       `json:"unique_visitors,omitempty"`
+	UniqueHLL          string                      `json:"unique_hll,omitempty"`
+	LatencyP50Ms       int64                       `json:"latency_p50_ms,omitempty"`
+	LatencyP95Ms       int64                       `json:"latency_p95_ms,omitempty"`
+	LatencyP99Ms       int64                       `json:"latency_p99_ms,omitempty"`
+	LatencyHist        LatencyHistogram            `json:"latency_hist,omitzero"`
+	WAFBlocks          int64                       `json:"waf_blocks"`
+	ShieldDrops        int64                       `json:"shield_drops,omitempty"`
+	ShieldRateLimits   int64                       `json:"shield_ratelimits,omitempty"`
+	ShieldChallenges   int64                       `json:"shield_challenges,omitempty"`
+	ShieldPoWPassed    int64                       `json:"shield_pow_passed,omitempty"`
+	ShieldPoWFailed    int64                       `json:"shield_pow_failed,omitempty"`
+	ShieldAuthBypasses int64                       `json:"shield_auth_bypasses,omitempty"`
+	TorExitRequests    int64                       `json:"tor_exit_requests,omitempty"`
+	TorOnionRequests   int64                       `json:"tor_onion_requests,omitempty"`
+	Domains            map[string]int64            `json:"domains,omitempty"`
+	DomainStats        map[string]DomainStat       `json:"domain_stats,omitempty"`
+	Countries          map[string]int64            `json:"countries,omitempty"`
+	CountryLatency     map[string]LatencyHistogram `json:"country_latency,omitempty"`
+	CountryRUM         map[string]RUMStat          `json:"country_rum,omitempty"`
+	Protocols          map[string]int64            `json:"protocols,omitempty"`
+	TLSVersions        map[string]int64            `json:"tls_versions,omitempty"`
+	UAClasses          map[string]int64            `json:"ua_classes,omitempty"`
+	HeadlessSignals    map[string]int64            `json:"headless_signals,omitempty"`
+	StatusCodes        map[string]int64            `json:"status_codes,omitempty"`
+	DomainErrors       map[string]DomainErrorStat  `json:"domain_errors,omitempty"`
+	ErrorSources       []ErrorSourceStat           `json:"error_sources,omitempty"`
+	PoWSolveMsP50      int64                       `json:"pow_solve_ms_p50,omitempty"`
+	PoWSolveMsP95      int64                       `json:"pow_solve_ms_p95,omitempty"`
+	ASNs               []ASNStat                   `json:"asns,omitempty"`
+	JA4s               []JA4Stat                   `json:"ja4s,omitempty"`
+	Subnets            []SubnetStat                `json:"subnets,omitempty"`
+	Paths              []PathStat                  `json:"paths,omitempty"`
 }
 
 func newBucket(ts time.Time) Bucket {
@@ -154,6 +156,8 @@ func cloneBucket(src Bucket) Bucket {
 	cp.Domains = copyMap(src.Domains)
 	cp.DomainStats = cloneDomainStats(src.DomainStats)
 	cp.Countries = copyMap(src.Countries)
+	cp.CountryLatency = cloneCountryLatency(src.CountryLatency)
+	cp.CountryRUM = cloneCountryRUM(src.CountryRUM)
 	cp.Protocols = copyMap(src.Protocols)
 	cp.TLSVersions = copyMap(src.TLSVersions)
 	cp.UAClasses = copyMap(src.UAClasses)
@@ -480,6 +484,16 @@ func (e *Engine) Record(ev RequestEvent) {
 			}
 			if ev.DurationMs > 0 {
 				ds.LatencyHist.ObserveMs(ev.DurationMs)
+				if cc := normalizeCountryKey(ev.Country); cc != "" {
+					if ds.CountryLatency == nil {
+						ds.CountryLatency = make(map[string]LatencyHistogram)
+					}
+					if _, exists := ds.CountryLatency[cc]; exists || len(ds.CountryLatency) < MaxCountriesPerDomain {
+						h := ds.CountryLatency[cc]
+						h.ObserveMs(ev.DurationMs)
+						ds.CountryLatency[cc] = h
+					}
+				}
 			}
 			e.accum.DomainStats[domKey] = ds
 
@@ -505,6 +519,18 @@ func (e *Engine) Record(ev RequestEvent) {
 		}
 		if _, ok := e.accum.Countries[ev.Country]; ok || len(e.accum.Countries) < maxAccumEntities {
 			e.accum.Countries[ev.Country]++
+		}
+		if ev.DurationMs > 0 {
+			if cc := normalizeCountryKey(ev.Country); cc != "" {
+				if e.accum.CountryLatency == nil {
+					e.accum.CountryLatency = make(map[string]LatencyHistogram)
+				}
+				if _, ok := e.accum.CountryLatency[cc]; ok || len(e.accum.CountryLatency) < MaxCountriesPerBucket {
+					h := e.accum.CountryLatency[cc]
+					h.ObserveMs(ev.DurationMs)
+					e.accum.CountryLatency[cc] = h
+				}
+			}
 		}
 	}
 
@@ -712,6 +738,49 @@ func (e *Engine) Flush() {
 	e.accumDomHLL = make(map[string]*HLL)
 }
 
+// RecordRUM records a same-origin visitor RUM timing report into the current
+// bucket accumulator (and per-domain telemetry when ev.Domain is set).
+func (e *Engine) RecordRUM(ev RUMEvent) {
+	if !isPositiveFinite(ev.RTTMs) && !isPositiveFinite(ev.TTFBMs) && !isPositiveFinite(ev.PageLoadMs) && !isPositiveFinite(ev.DOMLoadMs) {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	cc := normalizeCountryKey(ev.Country)
+	if cc == "" {
+		cc = "XX"
+	}
+	if e.accum.CountryRUM == nil {
+		e.accum.CountryRUM = make(map[string]RUMStat)
+	}
+	if _, ok := e.accum.CountryRUM[cc]; ok || len(e.accum.CountryRUM) < MaxCountriesPerBucket {
+		rs := e.accum.CountryRUM[cc]
+		rs.Observe(ev.RTTMs, ev.TTFBMs, ev.PageLoadMs)
+		e.accum.CountryRUM[cc] = rs
+	}
+
+	if ev.Domain != "" {
+		domKey := strings.ToLower(strings.TrimSpace(ev.Domain))
+		if domKey != "" {
+			if e.accum.DomainStats == nil {
+				e.accum.DomainStats = make(map[string]DomainStat)
+			}
+			if ds, ok := e.accum.DomainStats[domKey]; ok || len(e.accum.DomainStats) < maxAccumEntities {
+				if ds.CountryRUM == nil {
+					ds.CountryRUM = make(map[string]RUMStat)
+				}
+				if _, exists := ds.CountryRUM[cc]; exists || len(ds.CountryRUM) < MaxCountriesPerDomain {
+					rs := ds.CountryRUM[cc]
+					rs.Observe(ev.RTTMs, ev.TTFBMs, ev.PageLoadMs)
+					ds.CountryRUM[cc] = rs
+				}
+				e.accum.DomainStats[domKey] = ds
+			}
+		}
+	}
+}
+
 func (e *Engine) accumHasData() bool {
 	for _, c := range e.accum.Requests {
 		if c > 0 {
@@ -724,7 +793,7 @@ func (e *Engine) accumHasData() bool {
 		e.accum.ShieldRateLimits > 0 || e.accum.ShieldChallenges > 0 ||
 		e.accum.ShieldPoWPassed > 0 || e.accum.ShieldPoWFailed > 0 ||
 		e.accum.ShieldAuthBypasses > 0 || len(e.accum.Domains) > 0 ||
-		len(e.accum.StatusCodes) > 0
+		len(e.accum.StatusCodes) > 0 || len(e.accum.CountryRUM) > 0
 }
 
 func (e *Engine) Query(from, to time.Time, tier Tier) []Bucket {
@@ -775,16 +844,39 @@ func (e *Engine) QueryFiltered(from, to time.Time, tier Tier, domain string) []B
 	out := make([]Bucket, 0, len(buckets))
 	for _, b := range buckets {
 		cnt, ok := b.Domains[domain]
-		if !ok || cnt <= 0 {
+		hasRUM := false
+		if b.DomainStats != nil {
+			if ds, hasDS := b.DomainStats[domain]; hasDS && len(ds.CountryRUM) > 0 {
+				hasRUM = true
+			}
+		}
+		if (!ok || cnt <= 0) && !hasRUM {
 			continue
 		}
-		multiDomain := len(b.Domains) > 1
-		b.Domains = map[string]int64{domain: cnt}
+		multiDomain := len(b.Domains) > 1 || (len(b.DomainStats) > 1)
+		if ok && cnt > 0 {
+			b.Domains = map[string]int64{domain: cnt}
+		} else {
+			b.Domains = nil
+		}
 
 		if b.DomainStats != nil {
 			if ds, hasDS := b.DomainStats[domain]; hasDS {
 				b.DomainStats = map[string]DomainStat{domain: ds}
+				b.CountryLatency = cloneCountryLatency(ds.CountryLatency)
+				b.CountryRUM = cloneCountryRUM(ds.CountryRUM)
 				if multiDomain {
+					if len(ds.CountryLatency) > 0 {
+						scopedCountries := make(map[string]int64, len(ds.CountryLatency))
+						for cc, lh := range ds.CountryLatency {
+							if n := lh.Total(); n > 0 {
+								scopedCountries[cc] = n
+							}
+						}
+						b.Countries = scopedCountries
+					} else {
+						b.Countries = nil
+					}
 					// Scope per-bucket traffic, cache, latency, and HLL accurately to this domain.
 					b.BytesIn = ds.BytesIn
 					b.BytesOut = ds.BytesOut
@@ -817,7 +909,16 @@ func (e *Engine) QueryFiltered(from, to time.Time, tier Tier, domain string) []B
 				}
 			} else {
 				b.DomainStats = nil
+				if multiDomain {
+					b.CountryLatency = nil
+					b.CountryRUM = nil
+					b.Countries = nil
+				}
 			}
+		} else if multiDomain {
+			b.CountryLatency = nil
+			b.CountryRUM = nil
+			b.Countries = nil
 		}
 
 		var domErr DomainErrorStat
@@ -933,6 +1034,8 @@ func mergeBucketInto(dst, src *Bucket) {
 	dst.Domains = mergeCountMaps(dst.Domains, src.Domains, MaxTopK)
 	dst.DomainStats = mergeDomainStats(dst.DomainStats, src.DomainStats, MaxTopDomains)
 	dst.Countries = mergeCountMaps(dst.Countries, src.Countries, MaxTopK)
+	dst.CountryLatency = mergeCountryLatency(dst.CountryLatency, src.CountryLatency, MaxCountriesPerBucket)
+	dst.CountryRUM = mergeCountryRUM(dst.CountryRUM, src.CountryRUM, MaxCountriesPerBucket)
 	dst.Protocols = mergeCountMaps(dst.Protocols, src.Protocols, MaxTopK)
 	dst.TLSVersions = mergeCountMaps(dst.TLSVersions, src.TLSVersions, MaxTopK)
 	dst.UAClasses = mergeCountMaps(dst.UAClasses, src.UAClasses, MaxTopK)

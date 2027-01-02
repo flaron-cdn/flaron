@@ -1074,6 +1074,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	analyticsFanout := buildAnalyticsFanout(node, nodeID, p.analyticsEngine, serveHTTPClient, clusterTLS)
 	originCAFanout := buildOriginCAFanout(node, nodeID, p.originCATrust, serveHTTPClient, clusterTLS)
 	corsFanout := buildCORSFanout(node, nodeID, p.corsLearner, serveHTTPClient, clusterTLS)
+	speedProbeFanout := newSpeedProbeFanoutAdapter(node, nodeID, serveHTTPClient, clusterTLS)
 	cometFanout := buildCometFanout(node, nodeID, p.cometMgr, serveHTTPClient, clusterTLS)
 	dnsRRLFanout := buildDNSRRLFanout(node, nodeID, dnsSetup.handler, serveHTTPClient, clusterTLS)
 	torCtrl := newTorControllerAdapter(node.Store(), nodeID, p.torMgr, serveHTTPClient, clusterTLS)
@@ -1114,6 +1115,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		dnsSecondarySyncer:       dnsSetup.secondarySyncer,
 		dnsPoolHealth:            &dnsPoolHealthAdapter{mon: dnsSetup.poolHealthMon},
 		dnsRRLFanout:             dnsRRLFanout,
+		speedProbeFanout:         speedProbeFanout,
 		acmeLocalChallenge:       acmeSetup.localChallenge,
 		acmeLocalHTTP01Challenge: acmeSetup.localHTTP01Challenge,
 		torMgr:                   p.torMgr,
@@ -1151,16 +1153,21 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		p.nebulaPuller.Set(nebulaPuller)
 	}
 
-	optSvcs, err := setupOptionalServices(g, ctx, adminSrv.mux, adminSrv.auth, node, logger, geoReader, adminSrv.metricsReg, nodeID)
+	optSvcs, err := setupOptionalServices(g, ctx, adminSrv.mux, adminSrv.auth, node, logger, geoReader, adminSrv.metricsReg, nodeID, p.analyticsEngine)
 	if err != nil {
 		return err
+	}
+	speedProbeFanout.SetRunner(optSvcs.speedRunner, optSvcs.speedGate)
+	if p.onionProbeWrap != nil && optSvcs.rumHandler != nil {
+		h := proxy.ProbeEndpointsMiddleware(node.Store(), nodeID, optSvcs.rumGate, optSvcs.rumHandler, p.onionInnerBase)
+		p.onionProbeWrap.Store(&h)
 	}
 
 	adminSrv.originACME = originacme.NewServer(node.Store(), originPKISecret, nil).Handler()
 	adminSrv.finalize()
 	adminSrv.mux.Handle("/internal/tunnel/", tunnelHub.InternalHandler())
 
-	// Wrap served HTTPS domains with flat /.edge/ips, /.edge/tunnel, and opt-in
+	// Wrap served HTTPS domains with flat /.edge/ips, /.edge/probe.*, /.edge/tunnel, and opt-in
 	// ACME HTTP-01 passthrough inside SovereigntyMiddleware and outside Shield/Halo/WAF.
 	innerProxy := p.httpsServer.Handler
 	edgeUtilityHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1177,7 +1184,14 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	if hibpClient == nil {
 		hibpClient = pwstrength.NewHIBPClient()
 	}
-	wrappedProxy := proxy.EdgeIPsMiddleware(node.Store(), proxy.PasswordHygieneMiddleware(node.Store(), hibpClient, p.proxySrv.ACMEHTTP01Middleware(edgeUtilityHandler)))
+	probeWrappedProxy := proxy.ProbeEndpointsMiddleware(
+		node.Store(),
+		nodeID,
+		optSvcs.rumGate,
+		optSvcs.rumHandler,
+		proxy.PasswordHygieneMiddleware(node.Store(), hibpClient, p.proxySrv.ACMEHTTP01Middleware(edgeUtilityHandler)),
+	)
+	wrappedProxy := proxy.EdgeIPsMiddleware(node.Store(), probeWrappedProxy)
 	wrappedProxy = proxy.SovereigntyMiddleware(node.Store(), nodeID, wrappedProxy)
 
 	initialAdminHost := strings.TrimSpace(os.Getenv("FLARON_ADMIN_HOST"))
@@ -1665,6 +1679,8 @@ type proxySetup struct {
 	torMgr               *tor.Manager
 	onionServer          *http.Server
 	onionAddr            string
+	onionInnerBase       http.Handler
+	onionProbeWrap       *atomic.Pointer[http.Handler]
 }
 
 // nebulaPullerHolder bridges nebula.Middleware (built during setupProxy) to
@@ -2282,7 +2298,16 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		onionHIBP = pwstrength.NewHIBPClient()
 	}
 	onionInnerPipeline = proxy.PasswordHygieneMiddleware(node.Store(), onionHIBP, onionInnerPipeline)
-	onionHandler := proxy.ScrubIngressHeaders(torMgr.OnionHandler(onionInnerPipeline))
+	onionInnerBase := onionInnerPipeline
+	onionProbeWrap := &atomic.Pointer[http.Handler]{}
+	onionWithProbe := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h := onionProbeWrap.Load(); h != nil {
+			(*h).ServeHTTP(w, r)
+			return
+		}
+		onionInnerBase.ServeHTTP(w, r)
+	})
+	onionHandler := proxy.ScrubIngressHeaders(torMgr.OnionHandler(onionWithProbe))
 	onionServer := &http.Server{
 		Addr:              onionListenAddr,
 		Handler:           onionHandler,
@@ -2346,6 +2371,8 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		torMgr:               torMgr,
 		onionServer:          onionServer,
 		onionAddr:            onionListenAddr,
+		onionInnerBase:       onionInnerBase,
+		onionProbeWrap:       onionProbeWrap,
 	}, nil
 }
 
@@ -3195,6 +3222,9 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	if extra.dnsRRLFanout != nil {
 		adminOpts = append(adminOpts, admin.WithDNSRRLFanout(extra.dnsRRLFanout))
 	}
+	if extra.speedProbeFanout != nil {
+		adminOpts = append(adminOpts, admin.WithSpeedProbeFanout(extra.speedProbeFanout))
+	}
 	if extra.torController != nil {
 		adminOpts = append(adminOpts, admin.WithTorController(extra.torController))
 	}
@@ -3525,7 +3555,7 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	return as, nil
 }
 
-func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.ServeMux, adminAuth *admin.Service, node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader, metricsReg *prometheus.Registry, nodeID string) (*optionalServices, error) {
+func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.ServeMux, adminAuth *admin.Service, node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader, metricsReg *prometheus.Registry, nodeID string, analyticsEngine *analytics.Engine) (*optionalServices, error) {
 	svcs := &optionalServices{}
 	gs := node.Store().GetGlobalSettings()
 	localEdge, _ := node.Store().GetEdgeNode(nodeID)
@@ -3558,10 +3588,12 @@ func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.Ser
 	if geoReader != nil {
 		rumGeo = &rumGeoAdapter{geo: geoReader}
 	}
+	rumRec := &rumRecorderAdapter{engine: analyticsEngine}
 	rumHandler, rumErr := rum.NewHandler(rum.Config{
-		Geo:      rumGeo,
-		Recorder: &rumRecorderAdapter{},
-		EdgeID:   nodeID,
+		Geo:          rumGeo,
+		Recorder:     rumRec,
+		PageRecorder: rumRec,
+		EdgeID:       nodeID,
 		AllowedEdges: func(edge string) bool {
 			if edge == nodeID {
 				return true
@@ -3580,6 +3612,7 @@ func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.Ser
 	rumGate := &atomic.Bool{}
 	rumGate.Store(rumEnabled)
 	svcs.rumGate = rumGate
+	svcs.rumHandler = rumHandler
 	gatedRUM := gatedHTTPHandler(rumGate, rumHandler)
 	mux.Handle("POST /probe/report", gatedRUM)
 	mux.Handle("OPTIONS /probe/report", gatedRUM)

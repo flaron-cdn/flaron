@@ -28,24 +28,26 @@ const (
 // DomainStat tracks bounded per-domain traffic, cache, error, latency, and HLL
 // telemetry inside a Bucket (internal storage & :4648 fan-out).
 type DomainStat struct {
-	Requests         int64            `json:"requests"`
-	BytesIn          int64            `json:"bytes_in,omitempty"`
-	BytesOut         int64            `json:"bytes_out,omitempty"`
-	BytesSaved       int64            `json:"bytes_saved,omitempty"`
-	BytesSavedRAM    int64            `json:"bytes_saved_ram,omitempty"`
-	BytesSavedComet  int64            `json:"bytes_saved_comet,omitempty"`
-	CacheHits        int64            `json:"cache_hits,omitempty"`
-	CacheMisses      int64            `json:"cache_misses,omitempty"`
-	CometHits        int64            `json:"comet_hits,omitempty"`
-	CometPeerHits    int64            `json:"comet_peer_hits,omitempty"`
-	CometMisses      int64            `json:"comet_misses,omitempty"`
-	Err4xx           int64            `json:"err_4xx,omitempty"`
-	Err4xxNon418     int64            `json:"err_4xx_non_418,omitempty"`
-	Err5xx           int64            `json:"err_5xx,omitempty"`
-	TorExitRequests  int64            `json:"tor_exit_requests,omitempty"`
-	TorOnionRequests int64            `json:"tor_onion_requests,omitempty"`
-	LatencyHist      LatencyHistogram `json:"latency_hist,omitzero"`
-	UniqueHLL        string           `json:"unique_hll,omitempty"`
+	Requests         int64                       `json:"requests"`
+	BytesIn          int64                       `json:"bytes_in,omitempty"`
+	BytesOut         int64                       `json:"bytes_out,omitempty"`
+	BytesSaved       int64                       `json:"bytes_saved,omitempty"`
+	BytesSavedRAM    int64                       `json:"bytes_saved_ram,omitempty"`
+	BytesSavedComet  int64                       `json:"bytes_saved_comet,omitempty"`
+	CacheHits        int64                       `json:"cache_hits,omitempty"`
+	CacheMisses      int64                       `json:"cache_misses,omitempty"`
+	CometHits        int64                       `json:"comet_hits,omitempty"`
+	CometPeerHits    int64                       `json:"comet_peer_hits,omitempty"`
+	CometMisses      int64                       `json:"comet_misses,omitempty"`
+	Err4xx           int64                       `json:"err_4xx,omitempty"`
+	Err4xxNon418     int64                       `json:"err_4xx_non_418,omitempty"`
+	Err5xx           int64                       `json:"err_5xx,omitempty"`
+	TorExitRequests  int64                       `json:"tor_exit_requests,omitempty"`
+	TorOnionRequests int64                       `json:"tor_onion_requests,omitempty"`
+	LatencyHist      LatencyHistogram            `json:"latency_hist,omitzero"`
+	UniqueHLL        string                      `json:"unique_hll,omitempty"`
+	CountryLatency   map[string]LatencyHistogram `json:"country_latency,omitempty"`
+	CountryRUM       map[string]RUMStat          `json:"country_rum,omitempty"`
 }
 
 // NodeMeta carries optional geographic/location metadata for an EdgeNode.
@@ -87,6 +89,13 @@ type ReportSummary struct {
 	LatencyP50Ms           int64    `json:"latency_p50_ms"`
 	LatencyP95Ms           int64    `json:"latency_p95_ms"`
 	LatencyP99Ms           int64    `json:"latency_p99_ms"`
+	RUMSamples             int64    `json:"rum_samples,omitempty"`
+	RUMRTTP50Ms            int64    `json:"rum_rtt_p50_ms,omitempty"`
+	RUMRTTP95Ms            int64    `json:"rum_rtt_p95_ms,omitempty"`
+	RUMTTFBP50Ms           int64    `json:"rum_ttfb_p50_ms,omitempty"`
+	RUMTTFBP95Ms           int64    `json:"rum_ttfb_p95_ms,omitempty"`
+	RUMLoadP50Ms           int64    `json:"rum_load_p50_ms,omitempty"`
+	RUMLoadP95Ms           int64    `json:"rum_load_p95_ms,omitempty"`
 	ActiveNodes            int      `json:"active_nodes"`
 	TotalNodes             int      `json:"total_nodes"`
 	TorExitRequests        int64    `json:"tor_exit_requests"`
@@ -115,6 +124,11 @@ type NodeSummary struct {
 	LatencyP50Ms   int64   `json:"latency_p50_ms"`
 	LatencyP95Ms   int64   `json:"latency_p95_ms"`
 	LatencyP99Ms   int64   `json:"latency_p99_ms"`
+	RUMSamples     int64   `json:"rum_samples,omitempty"`
+	RTTP50Ms       int64   `json:"rtt_p50_ms,omitempty"`
+	RTTP95Ms       int64   `json:"rtt_p95_ms,omitempty"`
+	LoadP50Ms      int64   `json:"load_p50_ms,omitempty"`
+	LoadP95Ms      int64   `json:"load_p95_ms,omitempty"`
 	SharePct       float64 `json:"share_pct"`
 }
 
@@ -140,12 +154,22 @@ type DomainReportStat struct {
 	SharePct       float64 `json:"share_pct"`
 }
 
-// CountrySummary aggregates requests for a single ISO-2 country with its continent.
+// CountrySummary aggregates requests, edge latency, and visitor RUM metrics
+// for a single ISO-2 country with its continent.
 type CountrySummary struct {
-	Country   string  `json:"country"`
-	Continent string  `json:"continent"`
-	Requests  int64   `json:"requests"`
-	SharePct  float64 `json:"share_pct"`
+	Country      string  `json:"country"`
+	Continent    string  `json:"continent"`
+	Requests     int64   `json:"requests"`
+	SharePct     float64 `json:"share_pct"`
+	LatencyP50Ms int64   `json:"latency_p50_ms,omitempty"`
+	LatencyP95Ms int64   `json:"latency_p95_ms,omitempty"`
+	RUMSamples   int64   `json:"rum_samples,omitempty"`
+	RTTP50Ms     int64   `json:"rtt_p50_ms,omitempty"`
+	RTTP95Ms     int64   `json:"rtt_p95_ms,omitempty"`
+	TTFBP50Ms    int64   `json:"ttfb_p50_ms,omitempty"`
+	TTFBP95Ms    int64   `json:"ttfb_p95_ms,omitempty"`
+	LoadP50Ms    int64   `json:"load_p50_ms,omitempty"`
+	LoadP95Ms    int64   `json:"load_p95_ms,omitempty"`
 }
 
 // ContinentSummary aggregates requests for a two-letter continent code.
@@ -198,6 +222,8 @@ func cloneDomainStats(src map[string]DomainStat) map[string]DomainStat {
 	}
 	out := make(map[string]DomainStat, len(src))
 	for k, v := range src {
+		v.CountryLatency = cloneCountryLatency(v.CountryLatency)
+		v.CountryRUM = cloneCountryRUM(v.CountryRUM)
 		out[k] = v
 	}
 	return out
@@ -213,6 +239,8 @@ func mergeDomainStats(dst, src map[string]DomainStat, limit int) map[string]Doma
 	for dom, sv := range src {
 		dv, ok := dst[dom]
 		if !ok {
+			sv.CountryLatency = cloneCountryLatency(sv.CountryLatency)
+			sv.CountryRUM = cloneCountryRUM(sv.CountryRUM)
 			dst[dom] = sv
 			continue
 		}
@@ -234,6 +262,8 @@ func mergeDomainStats(dst, src map[string]DomainStat, limit int) map[string]Doma
 		dv.TorOnionRequests += sv.TorOnionRequests
 		dv.LatencyHist.Merge(sv.LatencyHist)
 		dv.UniqueHLL = MergeHLLBase64(dv.UniqueHLL, sv.UniqueHLL)
+		dv.CountryLatency = mergeCountryLatency(dv.CountryLatency, sv.CountryLatency, MaxCountriesPerDomain)
+		dv.CountryRUM = mergeCountryRUM(dv.CountryRUM, sv.CountryRUM, MaxCountriesPerDomain)
 		dst[dom] = dv
 	}
 	if limit > 0 && len(dst) > limit {
@@ -330,6 +360,8 @@ func StripInternalSketches(buckets []Bucket) []Bucket {
 		cp.UniqueHLL = ""
 		cp.LatencyHist = LatencyHistogram{}
 		cp.DomainStats = nil
+		cp.CountryLatency = nil
+		cp.CountryRUM = nil
 		out[i] = cp
 	}
 	return out
@@ -343,7 +375,10 @@ func BuildNodeSummary(nodeID string, meta NodeMeta, buckets []Bucket, domain str
 		Country:   meta.Country,
 		Continent: meta.Continent,
 	}
-	var hist LatencyHistogram
+	var (
+		hist    LatencyHistogram
+		nodeRUM RUMStat
+	)
 	for i := range buckets {
 		b := &buckets[i]
 		ns.Requests += b.Requests[0] + b.Requests[1] + b.Requests[2] + b.Requests[3]
@@ -358,6 +393,9 @@ func BuildNodeSummary(nodeID string, meta NodeMeta, buckets []Bucket, domain str
 		ns.Err4xx += b.Requests[Status4xx]
 		ns.Err5xx += b.Requests[Status5xx]
 		hist.Merge(b.LatencyHist)
+		for _, rs := range b.CountryRUM {
+			nodeRUM.Merge(rs)
+		}
 	}
 	ns.UniqueVisitors, _ = estimateDailyUniqueVisitors(buckets, domain)
 	ns.CacheHitPct = combinedCacheHitPct(ns.CacheHits, ns.CacheMisses, ns.CometHits, ns.CometPeerHits, ns.CometMisses)
@@ -365,6 +403,17 @@ func BuildNodeSummary(nodeID string, meta NodeMeta, buckets []Bucket, domain str
 	ns.LatencyP50Ms = p.P50Ms
 	ns.LatencyP95Ms = p.P95Ms
 	ns.LatencyP99Ms = p.P99Ms
+	if nodeRUM.Samples > 0 {
+		ns.RUMSamples = nodeRUM.Samples
+		if !nodeRUM.RTTHist.IsEmpty() {
+			ns.RTTP50Ms = nodeRUM.RTTHist.Percentile(0.50)
+			ns.RTTP95Ms = nodeRUM.RTTHist.Percentile(0.95)
+		}
+		if !nodeRUM.LoadHist.IsEmpty() {
+			ns.LoadP50Ms = nodeRUM.LoadHist.Percentile(0.50)
+			ns.LoadP95Ms = nodeRUM.LoadHist.Percentile(0.95)
+		}
+	}
 	return ns
 }
 
@@ -385,19 +434,22 @@ func BuildReport(
 	sortBucketsByTime(buckets)
 
 	var (
-		sum          ReportSummary
-		fleetHist    LatencyHistogram
-		domAgg       = make(map[string]*DomainStat)
-		domDayHLL    = make(map[string]map[string]*HLL) // domain -> utcDay -> HLL
-		legacyDoms   = make(map[string]int64)
-		countriesMap = make(map[string]int64)
-		protocolsMap = make(map[string]int64)
-		tlsMap       = make(map[string]int64)
-		statusMap    = make(map[string]int64)
-		domErrMap    map[string]DomainErrorStat
-		errSources   []ErrorSourceStat
-		asns         []ASNStat
-		paths        []PathStat
+		sum           ReportSummary
+		fleetHist     LatencyHistogram
+		fleetRUM      RUMStat
+		domAgg        = make(map[string]*DomainStat)
+		domDayHLL     = make(map[string]map[string]*HLL) // domain -> utcDay -> HLL
+		legacyDoms    = make(map[string]int64)
+		countriesMap  = make(map[string]int64)
+		countryLatMap = make(map[string]LatencyHistogram)
+		countryRUMMap = make(map[string]RUMStat)
+		protocolsMap  = make(map[string]int64)
+		tlsMap        = make(map[string]int64)
+		statusMap     = make(map[string]int64)
+		domErrMap     map[string]DomainErrorStat
+		errSources    []ErrorSourceStat
+		asns          []ASNStat
+		paths         []PathStat
 	)
 
 	for i := range buckets {
@@ -474,6 +526,11 @@ func BuildReport(
 		for c, cnt := range b.Countries {
 			countriesMap[c] += cnt
 		}
+		countryLatMap = mergeCountryLatency(countryLatMap, b.CountryLatency, 0)
+		countryRUMMap = mergeCountryRUM(countryRUMMap, b.CountryRUM, 0)
+		for _, rs := range b.CountryRUM {
+			fleetRUM.Merge(rs)
+		}
 		for p, cnt := range b.Protocols {
 			protocolsMap[p] += cnt
 		}
@@ -512,6 +569,21 @@ func BuildReport(
 	sum.LatencyP50Ms = fleetP.P50Ms
 	sum.LatencyP95Ms = fleetP.P95Ms
 	sum.LatencyP99Ms = fleetP.P99Ms
+	if fleetRUM.Samples > 0 {
+		sum.RUMSamples = fleetRUM.Samples
+		if !fleetRUM.RTTHist.IsEmpty() {
+			sum.RUMRTTP50Ms = fleetRUM.RTTHist.Percentile(0.50)
+			sum.RUMRTTP95Ms = fleetRUM.RTTHist.Percentile(0.95)
+		}
+		if !fleetRUM.TTFBHist.IsEmpty() {
+			sum.RUMTTFBP50Ms = fleetRUM.TTFBHist.Percentile(0.50)
+			sum.RUMTTFBP95Ms = fleetRUM.TTFBHist.Percentile(0.95)
+		}
+		if !fleetRUM.LoadHist.IsEmpty() {
+			sum.RUMLoadP50Ms = fleetRUM.LoadHist.Percentile(0.50)
+			sum.RUMLoadP95Ms = fleetRUM.LoadHist.Percentile(0.95)
+		}
+	}
 
 	// Node summaries: fill share_pct and sort by requests desc.
 	nodeOut := make([]NodeSummary, len(nodes))
@@ -590,30 +662,69 @@ func BuildReport(
 		domainsOut = domainsOut[:MaxTopDomains]
 	}
 
-	// Countries & derived Continents.
+	// Countries & derived Continents (include countries with traffic, edge latency, or RUM).
 	contMap := make(map[string]int64)
-	countriesOut := make([]CountrySummary, 0, len(countriesMap))
+	allCountries := make(map[string]int64, len(countriesMap)+len(countryRUMMap))
 	var countryTotal int64
-	for _, cnt := range countriesMap {
+	for cc, cnt := range countriesMap {
+		norm := normalizeCountryKey(cc)
+		if norm == "" {
+			continue
+		}
+		allCountries[norm] += cnt
 		countryTotal += cnt
 	}
+	for cc := range countryLatMap {
+		if _, ok := allCountries[cc]; !ok {
+			allCountries[cc] = 0
+		}
+	}
+	for cc := range countryRUMMap {
+		if _, ok := allCountries[cc]; !ok {
+			allCountries[cc] = 0
+		}
+	}
+	countriesOut := make([]CountrySummary, 0, len(allCountries))
 	shareDen := sum.TotalRequests
 	if shareDen == 0 {
 		shareDen = countryTotal
 	}
-	for cc, cnt := range countriesMap {
+	for cc, cnt := range allCountries {
 		cont := ContinentCodeForCountry(cc)
 		contMap[cont] += cnt
-		countriesOut = append(countriesOut, CountrySummary{
+		cs := CountrySummary{
 			Country:   cc,
 			Continent: cont,
 			Requests:  cnt,
 			SharePct:  roundPct(cnt, shareDen),
-		})
+		}
+		if lh, ok := countryLatMap[cc]; ok && !lh.IsEmpty() {
+			cs.LatencyP50Ms = lh.Percentile(0.50)
+			cs.LatencyP95Ms = lh.Percentile(0.95)
+		}
+		if rs, ok := countryRUMMap[cc]; ok && rs.Samples > 0 {
+			cs.RUMSamples = rs.Samples
+			if !rs.RTTHist.IsEmpty() {
+				cs.RTTP50Ms = rs.RTTHist.Percentile(0.50)
+				cs.RTTP95Ms = rs.RTTHist.Percentile(0.95)
+			}
+			if !rs.TTFBHist.IsEmpty() {
+				cs.TTFBP50Ms = rs.TTFBHist.Percentile(0.50)
+				cs.TTFBP95Ms = rs.TTFBHist.Percentile(0.95)
+			}
+			if !rs.LoadHist.IsEmpty() {
+				cs.LoadP50Ms = rs.LoadHist.Percentile(0.50)
+				cs.LoadP95Ms = rs.LoadHist.Percentile(0.95)
+			}
+		}
+		countriesOut = append(countriesOut, cs)
 	}
 	sort.Slice(countriesOut, func(i, j int) bool {
 		if countriesOut[i].Requests != countriesOut[j].Requests {
 			return countriesOut[i].Requests > countriesOut[j].Requests
+		}
+		if countriesOut[i].RUMSamples != countriesOut[j].RUMSamples {
+			return countriesOut[i].RUMSamples > countriesOut[j].RUMSamples
 		}
 		return countriesOut[i].Country < countriesOut[j].Country
 	})

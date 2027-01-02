@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -23,12 +24,14 @@ var (
 
 const (
 	maxRequestBody      = 64 << 10 // 64KB
+	maxEdgeReportBody   = 4 << 10  // 4KB
 	ipHashSalt          = "flaron-rum-salt-2026"
 	maxLimiterSize      = 10000
 	maxResultsPerReport = 32
 	maxFallbackEdges    = 64
 	maxUniqueIPsPerKey  = 100000
 	maxLatencyMs        = 60000.0
+	maxPageLoadMs       = 120000.0
 	maxThroughputMbps   = 100000.0
 )
 
@@ -40,6 +43,19 @@ type GeoResolver interface {
 // Recorder feeds RUM data into the analytics engine.
 type Recorder interface {
 	RecordRUM(edge, country, city string, latencyMs, throughputMbps float64)
+}
+
+// PageRUMRecorder feeds same-origin page-load and RTT RUM beacons from /.edge/probe-report.
+type PageRUMRecorder interface {
+	RecordPageRUM(domain, edge, country string, rttMs, ttfbMs, domLoadMs, pageLoadMs float64)
+}
+
+// EdgeProbeReport is the JSON body of a same-origin /.edge/probe-report beacon.
+type EdgeProbeReport struct {
+	RTTMs      float64 `json:"rtt_ms,omitempty"`
+	TTFBMs     float64 `json:"ttfb_ms,omitempty"`
+	DOMLoadMs  float64 `json:"dom_load_ms,omitempty"`
+	PageLoadMs float64 `json:"page_load_ms,omitempty"`
 }
 
 // ProbeReport is the JSON body of a RUM beacon POST.
@@ -59,6 +75,7 @@ type EdgeResult struct {
 type Config struct {
 	Geo             GeoResolver
 	Recorder        Recorder
+	PageRecorder    PageRUMRecorder
 	EdgeID          string
 	AllowedEdges    func(edge string) bool
 	Registry        prometheus.Registerer
@@ -72,10 +89,11 @@ type locationKey struct {
 	country string
 }
 
-// Handler handles RUM beacon collection at POST /probe/report.
+// Handler handles RUM beacon collection at POST /probe/report and POST /.edge/probe-report.
 type Handler struct {
 	geo          GeoResolver
 	recorder     Recorder
+	pageRecorder atomic.Pointer[PageRUMRecorder]
 	edgeID       string
 	allowedEdges func(edge string) bool
 	logger       *slog.Logger
@@ -128,7 +146,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 		}
 	}
 
-	return &Handler{
+	h := &Handler{
 		geo:            cfg.Geo,
 		recorder:       cfg.Recorder,
 		edgeID:         cfg.EdgeID,
@@ -143,7 +161,92 @@ func NewHandler(cfg Config) (*Handler, error) {
 		uniqueIPs:      make(map[locationKey]map[string]struct{}),
 		uniqueResetAt:  time.Now().Add(time.Hour),
 		uniqueResetTTL: time.Hour,
-	}, nil
+	}
+	if cfg.PageRecorder != nil {
+		pr := cfg.PageRecorder
+		h.pageRecorder.Store(&pr)
+	}
+	return h, nil
+}
+
+// SetPageRecorder sets or clears the PageRUMRecorder used by ServeEdgeReport.
+func (h *Handler) SetPageRecorder(rec PageRUMRecorder) {
+	if h == nil {
+		return
+	}
+	if rec == nil {
+		h.pageRecorder.Store(nil)
+		return
+	}
+	h.pageRecorder.Store(&rec)
+}
+
+func isValidMetricRange(v, maxVal float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= maxVal
+}
+
+// ServeEdgeReport handles same-origin POST /.edge/probe-report beacons for a
+// server-validated domain using the authoritative edge ID and r.RemoteAddr geo lookup.
+func (h *Handler) ServeEdgeReport(w http.ResponseWriter, r *http.Request, domain string) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	clientIP := extractClientIP(r)
+	if !h.limiter.allow(clientIP) {
+		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
+
+	var report EdgeProbeReport
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEdgeReportBody))
+	if err := dec.Decode(&report); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	if !isValidMetricRange(report.RTTMs, maxLatencyMs) ||
+		!isValidMetricRange(report.TTFBMs, maxLatencyMs) ||
+		!isValidMetricRange(report.DOMLoadMs, maxPageLoadMs) ||
+		!isValidMetricRange(report.PageLoadMs, maxPageLoadMs) {
+		http.Error(w, "metric out of range", http.StatusBadRequest)
+		return
+	}
+	if report.RTTMs <= 0 && report.TTFBMs <= 0 && report.DOMLoadMs <= 0 && report.PageLoadMs <= 0 {
+		http.Error(w, "no positive metric", http.StatusBadRequest)
+		return
+	}
+
+	ip := net.ParseIP(clientIP)
+	country, city := "XX", "Unknown"
+	if ip != nil && h.geo != nil {
+		country, city = h.geo.Lookup(ip)
+	}
+
+	edge := strings.TrimSpace(h.edgeID)
+	if edge == "" {
+		edge = "unknown"
+	}
+
+	if report.RTTMs > 0 {
+		h.latency.With(prometheus.Labels{"edge": edge, "country": country}).Observe(report.RTTMs)
+	}
+	h.reports.Inc()
+	h.trackUniqueUser(locationKey{edge: edge, country: country}, hashIP(clientIP))
+
+	if pr := h.pageRecorder.Load(); pr != nil && *pr != nil {
+		(*pr).RecordPageRUM(domain, edge, country, report.RTTMs, report.TTFBMs, report.DOMLoadMs, report.PageLoadMs)
+	}
+	if h.recorder != nil && report.RTTMs > 0 {
+		h.recorder.RecordRUM(edge, country, city, report.RTTMs, 0)
+	}
+
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

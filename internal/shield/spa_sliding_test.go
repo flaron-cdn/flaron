@@ -374,3 +374,159 @@ func TestNormalizeThemeAssetURLInChallengeAndRateLimit(t *testing.T) {
 		t.Fatalf("rate limit html missing normalized asset URLs: %s", rlHTML)
 	}
 }
+
+func TestVerifyResponsesOmitScoringOracle(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	ua := "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0"
+	secret := []byte("0123456789abcdef0123456789abcdef")
+
+	issueAndSolve := func(t *testing.T, h http.Handler, endpoint string, extra string) ChallengePayload {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "https://app.example.com"+endpoint, strings.NewReader(extra))
+		req.RemoteAddr = "198.51.100.70:1234"
+		req.Header.Set("User-Agent", ua)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", endpoint, rec.Code, rec.Body.String())
+		}
+		var ch ChallengePayload
+		if err := json.Unmarshal(rec.Body.Bytes(), &ch); err != nil {
+			t.Fatalf("decode challenge: %v", err)
+		}
+		return ch
+	}
+
+	makeShield := func(action string, underAttack bool) http.Handler {
+		store := NewStore()
+		store.SyncConfig(&DomainShieldConfig{
+			Domain:      "app.example.com",
+			Enabled:     true,
+			Mode:        ModeEnforce,
+			UnderAttack: underAttack,
+			PoW: DomainPoWConfig{
+				Enabled:           true,
+				Difficulty:        8,
+				HeadlessThreshold: 60,
+				HeadlessAction:    action,
+			},
+			FormGate: FormGateConfig{
+				Enabled:    true,
+				Mode:       FormGateManaged,
+				SiteKey:    "sk_oracle",
+				SiteSecret: "ss_oracle",
+				Difficulty: 8,
+			},
+		})
+		s := New(Config{
+			Store:         store,
+			ClusterSecret: secret,
+			NowFunc:       func() time.Time { return now },
+		})
+		return s.IngressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+	}
+
+	// 1. POST /.edge/verify-challenge 200 OK omits headless_score.
+	hOK := makeShield(HeadlessActionLog, false)
+	chOK := issueAndSolve(t, hOK, EndpointMakeChallenge, "{}")
+	solOK := solveCoreTestPoW(t, chOK.Challenge, chOK.Difficulty)
+	bodyOK, _ := json.Marshal(verifyChallengeRequest{Token: solOK, ChallengeToken: chOK.ChallengeToken})
+	recOK := httptest.NewRecorder()
+	reqOK := httptest.NewRequest(http.MethodPost, "https://app.example.com"+EndpointVerifyChallenge, bytes.NewReader(bodyOK))
+	reqOK.RemoteAddr = "198.51.100.70:1234"
+	reqOK.Header.Set("User-Agent", ua)
+	hOK.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK || strings.Contains(recOK.Body.String(), "headless_score") {
+		t.Fatalf("verify-challenge 200 unexpected: code=%d body=%s", recOK.Code, recOK.Body.String())
+	}
+
+	// 2. POST /.edge/verify-challenge 403 headless drop omits headless_score.
+	zero := 0
+	botSignals := &ClientPoWSignals{Webdriver: true, OuterWidth: &zero, LangCount: &zero, PluginCount: &zero, ScreenMatch: true}
+	hDrop := makeShield(HeadlessActionDrop, false)
+	chDrop := issueAndSolve(t, hDrop, EndpointMakeChallenge, "{}")
+	solDrop := solveCoreTestPoW(t, chDrop.Challenge, chDrop.Difficulty)
+	bodyDrop, _ := json.Marshal(verifyChallengeRequest{
+		Token:          solDrop,
+		ChallengeToken: chDrop.ChallengeToken,
+		Signals:        botSignals,
+	})
+	recDrop := httptest.NewRecorder()
+	reqDrop := httptest.NewRequest(http.MethodPost, "https://app.example.com"+EndpointVerifyChallenge, bytes.NewReader(bodyDrop))
+	reqDrop.RemoteAddr = "198.51.100.70:1234"
+	reqDrop.Header.Set("User-Agent", ua)
+	hDrop.ServeHTTP(recDrop, reqDrop)
+	if recDrop.Code != http.StatusForbidden || strings.Contains(recDrop.Body.String(), "headless_score") {
+		t.Fatalf("verify-challenge 403 unexpected: code=%d body=%s", recDrop.Code, recDrop.Body.String())
+	}
+
+	// 3. POST /.edge/verify-challenge 409 bump_pow retry omits headless_score.
+	hBump := makeShield(HeadlessActionBumpPoW, false)
+	chBump := issueAndSolve(t, hBump, EndpointMakeChallenge, "{}")
+	solBump := solveCoreTestPoW(t, chBump.Challenge, chBump.Difficulty)
+	bodyBump, _ := json.Marshal(verifyChallengeRequest{
+		Token:          solBump,
+		ChallengeToken: chBump.ChallengeToken,
+		Signals:        botSignals,
+	})
+	recBump := httptest.NewRecorder()
+	reqBump := httptest.NewRequest(http.MethodPost, "https://app.example.com"+EndpointVerifyChallenge, bytes.NewReader(bodyBump))
+	reqBump.RemoteAddr = "198.51.100.70:1234"
+	reqBump.Header.Set("User-Agent", ua)
+	hBump.ServeHTTP(recBump, reqBump)
+	if recBump.Code != http.StatusConflict || strings.Contains(recBump.Body.String(), "headless_score") {
+		t.Fatalf("verify-challenge 409 unexpected: code=%d body=%s", recBump.Code, recBump.Body.String())
+	}
+
+	// 4. POST /.edge/gate-verify 409 and 200 omit "score" while POST /.edge/siteverify retains it.
+	chFG := issueAndSolve(t, hOK, EndpointGateChallenge, `{"sitekey":"sk_oracle"}`)
+	solFG := solveCoreTestPoW(t, chFG.Challenge, chFG.Difficulty)
+	bodyFG409, _ := json.Marshal(gateVerifyRequest{SiteKey: "sk_oracle", Token: solFG, ChallengeToken: chFG.ChallengeToken})
+	recFG409 := httptest.NewRecorder()
+	reqFG409 := httptest.NewRequest(http.MethodPost, "https://app.example.com"+EndpointGateVerify, bytes.NewReader(bodyFG409))
+	reqFG409.RemoteAddr = "198.51.100.70:1234"
+	reqFG409.Header.Set("User-Agent", ua)
+	hOK.ServeHTTP(recFG409, reqFG409)
+	if recFG409.Code != http.StatusConflict || strings.Contains(recFG409.Body.String(), `"score"`) {
+		t.Fatalf("gate-verify 409 unexpected: code=%d body=%s", recFG409.Code, recFG409.Body.String())
+	}
+
+	falseVal := false
+	oneVal := 1
+	widthVal := 1280
+	cleanSignals := &ClientPoWSignals{
+		HasChrome:   &falseVal,
+		LangCount:   &oneVal,
+		PluginCount: &oneVal,
+		OuterWidth:  &widthVal,
+		Cores:       4,
+	}
+	chFG2 := issueAndSolve(t, hOK, EndpointGateChallenge, `{"sitekey":"sk_oracle"}`)
+	solFG2 := solveCoreTestPoW(t, chFG2.Challenge, chFG2.Difficulty)
+	bodyFG, _ := json.Marshal(gateVerifyRequest{SiteKey: "sk_oracle", Token: solFG2, ChallengeToken: chFG2.ChallengeToken, Signals: cleanSignals})
+	recFG := httptest.NewRecorder()
+	reqFG := httptest.NewRequest(http.MethodPost, "https://app.example.com"+EndpointGateVerify, bytes.NewReader(bodyFG))
+	reqFG.RemoteAddr = "198.51.100.70:1234"
+	reqFG.Header.Set("User-Agent", ua)
+	hOK.ServeHTTP(recFG, reqFG)
+	if recFG.Code != http.StatusOK || strings.Contains(recFG.Body.String(), `"score"`) {
+		t.Fatalf("gate-verify 200 unexpected: code=%d body=%s", recFG.Code, recFG.Body.String())
+	}
+	var fgResp struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(recFG.Body.Bytes(), &fgResp); err != nil || fgResp.Token == "" {
+		t.Fatalf("decode gate-verify token: %v body=%s", err, recFG.Body.String())
+	}
+
+	svBody, _ := json.Marshal(map[string]string{"secret": "ss_oracle", "response": fgResp.Token})
+	recSV := httptest.NewRecorder()
+	reqSV := httptest.NewRequest(http.MethodPost, "https://app.example.com"+EndpointSiteVerify, bytes.NewReader(svBody))
+	reqSV.RemoteAddr = "198.51.100.70:1234"
+	hOK.ServeHTTP(recSV, reqSV)
+	if recSV.Code != http.StatusOK || !strings.Contains(recSV.Body.String(), `"score"`) {
+		t.Fatalf("siteverify 200 must keep score: code=%d body=%s", recSV.Code, recSV.Body.String())
+	}
+}

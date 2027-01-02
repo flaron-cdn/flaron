@@ -4,11 +4,21 @@ import (
 	"bytes"
 	"net/http"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 
 	myhttp "github.com/flaron-cdn/flaron/internal/httputil"
 )
+
+// Flat same-origin probe endpoints served natively under /.edge/.
+const (
+	EndpointProbeJS     = "/.edge/probe.js"
+	EndpointPing        = "/.edge/ping"
+	EndpointProbeReport = "/.edge/probe-report"
+)
+
+var cspNonceRegex = regexp.MustCompile(`'nonce-([A-Za-z0-9+/=_-]+)'`)
 
 // nonHTMLAssetExtensions are request path extensions that never carry HTML
 // documents and must skip Accept-Encoding stripping and body buffering so
@@ -53,6 +63,7 @@ type Injector struct {
 	config    ProbeConfig
 	probeHost string
 	scriptTag string
+	valid     bool
 }
 
 func isValidProbeHost(host string) bool {
@@ -71,16 +82,25 @@ func isValidProbeHost(host string) bool {
 
 func NewInjector(cfg ProbeConfig, probeHost string) *Injector {
 	probeHost = strings.TrimSpace(probeHost)
-	tag := ""
-	if isValidProbeHost(probeHost) {
-		tag = `<script src="https://` + probeHost + `/js/probe.js" defer></script>`
-	} else {
-		probeHost = ""
+	if probeHost == "" {
+		return &Injector{
+			config:    cfg,
+			probeHost: "",
+			scriptTag: `<script src="` + EndpointProbeJS + `" defer></script>`,
+			valid:     true,
+		}
+	}
+	if !isValidProbeHost(probeHost) {
+		return &Injector{
+			config: cfg,
+			valid:  false,
+		}
 	}
 	return &Injector{
 		config:    cfg,
 		probeHost: probeHost,
-		scriptTag: tag,
+		scriptTag: `<script src="https://` + probeHost + `/js/probe.js" defer></script>`,
+		valid:     true,
 	}
 }
 
@@ -127,18 +147,26 @@ func (inj *Injector) Wrap(next http.Handler) http.Handler {
 		}
 
 		body := capture.body.Bytes()
-		modified := inj.injectScript(body)
+		tag := inj.scriptTag
+		if inj.probeHost == "" {
+			if nonce := extractCSPNonce(capture.header.Values("Content-Security-Policy")); nonce != "" {
+				tag = `<script src="` + EndpointProbeJS + `" nonce="` + nonce + `" defer></script>`
+			}
+		}
+		modified := inj.injectScriptWithTag(body, tag)
 
 		copyHeaders(w.Header(), capture.header)
 
-		if csps := w.Header().Values("Content-Security-Policy"); len(csps) > 0 {
-			updated := make([]string, len(csps))
-			for i, csp := range csps {
-				updated[i] = inj.modifyCSP(csp)
-			}
-			w.Header().Del("Content-Security-Policy")
-			for _, csp := range updated {
-				w.Header().Add("Content-Security-Policy", csp)
+		if inj.probeHost != "" {
+			if csps := w.Header().Values("Content-Security-Policy"); len(csps) > 0 {
+				updated := make([]string, len(csps))
+				for i, csp := range csps {
+					updated[i] = inj.modifyCSP(csp)
+				}
+				w.Header().Del("Content-Security-Policy")
+				for _, csp := range updated {
+					w.Header().Add("Content-Security-Policy", csp)
+				}
 			}
 		}
 
@@ -157,7 +185,7 @@ func copyHeaders(dst, src http.Header) {
 }
 
 func (inj *Injector) shouldInject(host, reqPath string) bool {
-	if inj.probeHost == "" {
+	if !inj.valid {
 		return false
 	}
 	if !inj.config.ProbeInjectEnabled(host) {
@@ -208,8 +236,38 @@ func indexASCIIFold(body, lowerNeedle []byte) int {
 	return -1
 }
 
-func (inj *Injector) injectScript(body []byte) []byte {
-	tag := inj.scriptTag
+func extractCSPNonce(csps []string) string {
+	for _, csp := range csps {
+		if csp == "" {
+			continue
+		}
+		for _, directive := range strings.Split(csp, ";") {
+			d := strings.TrimSpace(directive)
+			if strings.HasPrefix(strings.ToLower(d), "script-src") {
+				fields := strings.Fields(d)
+				if len(fields) > 0 && strings.EqualFold(fields[0], "script-src") {
+					if m := cspNonceRegex.FindStringSubmatch(d); len(m) == 2 {
+						return m[1]
+					}
+				}
+			}
+		}
+	}
+	for _, csp := range csps {
+		if m := cspNonceRegex.FindStringSubmatch(csp); len(m) == 2 {
+			return m[1]
+		}
+	}
+	return ""
+}
+
+func (inj *Injector) injectScriptWithTag(body []byte, tag string) []byte {
+	if inj.probeHost == "" {
+		if indexASCIIFold(body, []byte(`src="`+EndpointProbeJS+`"`)) >= 0 ||
+			indexASCIIFold(body, []byte(`src='`+EndpointProbeJS+`'`)) >= 0 {
+			return body
+		}
+	}
 
 	if idx := indexASCIIFold(body, []byte("</head>")); idx != -1 {
 		result := make([]byte, 0, len(body)+len(tag))

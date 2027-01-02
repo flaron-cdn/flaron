@@ -495,15 +495,15 @@
 
 				<div class="grid grid-cols-1 gap-4 lg:grid-cols-3">
 					<div>
-						<label class="label" for="s-probe-host">RUM Probe Script Hostname</label>
+						<label class="label" for="s-probe-host">Custom RUM Probe Hostname (Optional)</label>
 						<input
 							id="s-probe-host"
-							class="input font-mono"
-							placeholder="probe.example.com"
+							class="input rounded-[3px]! font-mono"
+							placeholder="Leave blank for built-in /.edge/probe.js"
 							disabled={!authStore.isAdmin}
 							bind:value={probeHost}
 						/>
-						<p class="field-hint">Hostname serving the RUM beacon script injected into HTML responses.</p>
+						<p class="field-hint">Leave empty to serve the built-in same-origin /.edge/probe.js script (no CSP changes required). Set a hostname (e.g. probe.example.com) only to override with an external probe host.</p>
 					</div>
 					<ByteInput
 						id="s-fetch-max"

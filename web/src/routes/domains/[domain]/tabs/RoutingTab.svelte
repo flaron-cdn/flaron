@@ -644,7 +644,7 @@
 						compact
 						bind:checked={probeInject}
 						label="Inject Real-User Latency Probe (RUM)"
-						description="Measures visitor-to-edge latency for automatic Geo-Routing."
+						description="Injects a lightweight same-origin /.edge/probe.js beacon into HTML pages to measure visitor ping (RTT), TTFB, and page load times for Geo & Global Reach analytics and Geo-Routing (uses your custom probe host if set in Settings)."
 					/>
 				</div>
 

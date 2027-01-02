@@ -361,6 +361,7 @@ var (
 	_ proxy.GeoResolver             = (*proxyGeoAdapter)(nil)
 	_ rum.GeoResolver               = (*rumGeoAdapter)(nil)
 	_ rum.Recorder                  = (*rumRecorderAdapter)(nil)
+	_ rum.PageRUMRecorder           = (*rumRecorderAdapter)(nil)
 	_ fetchproxy.KeyValidator       = (*fetchProxyKeyValidator)(nil)
 	_ fetchproxy.PolicyKeyValidator = (*fetchProxyKeyValidator)(nil)
 	_ acme.DomainLister             = (*storeDomainLister)(nil)
@@ -559,13 +560,30 @@ func (a *rumGeoAdapter) Lookup(ip net.IP) (string, string) {
 	return result.CountryCode, result.CityName
 }
 
-// rumRecorderAdapter is a no-op rum.Recorder. RUM data is recorded via
-// Prometheus histograms in the rum package; piping it into the proxy analytics
-// engine would pollute request metrics with semantically different data
-// (latency_ms stored as BytesIn, throughput as BytesOut).
-type rumRecorderAdapter struct{}
+// rumRecorderAdapter bridges rum.Handler to the per-node analytics.Engine.
+// Legacy /probe/report calls stay Prometheus-only via RecordRUM (no-op), while
+// same-origin /.edge/probe-report timings flow into analytics.Engine.RecordRUM.
+type rumRecorderAdapter struct {
+	engine *analytics.Engine
+}
 
 func (a *rumRecorderAdapter) RecordRUM(string, string, string, float64, float64) {}
+
+func (a *rumRecorderAdapter) RecordPageRUM(domain, edge, country string, rttMs, ttfbMs, domLoadMs, pageLoadMs float64) {
+	if a == nil || a.engine == nil {
+		return
+	}
+	a.engine.RecordRUM(analytics.RUMEvent{
+		Timestamp:  time.Now().UTC(),
+		Domain:     domain,
+		Edge:       edge,
+		Country:    country,
+		RTTMs:      rttMs,
+		TTFBMs:     ttfbMs,
+		DOMLoadMs:  domLoadMs,
+		PageLoadMs: pageLoadMs,
+	})
+}
 
 // fetchProxyKeyValidator bridges admin.Service + config.Store to fetchproxy.PolicyKeyValidator.
 type fetchProxyKeyValidator struct {

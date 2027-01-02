@@ -21,8 +21,10 @@ export { default as StatCard } from './StatCard.svelte';
 export { default as SvgChart } from './SvgChart.svelte';
 export { default as ToastContainer } from './ToastContainer.svelte';
 export { default as ToggleSwitch } from './ToggleSwitch.svelte';
+export { default as WorldLatencyMap } from './WorldLatencyMap.svelte';
 
 export type { ColumnDef, FacetChip } from './DataTable.svelte';
+export type { MapMetricMode } from './WorldLatencyMap.svelte';
 export type { DonutChartItem } from './DonutChart.svelte';
 export type { SelectOption } from './FilterableSelect.svelte';
 export type { BreadcrumbItem } from './PageHeader.svelte';
