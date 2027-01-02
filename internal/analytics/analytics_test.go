@@ -640,3 +640,50 @@ func TestConcurrentRecords(t *testing.T) {
 		t.Errorf("concurrent 2xx: want 1000, got %d", buckets[0].Requests[analytics.Status2xx])
 	}
 }
+
+func TestLoadFromDB_MergesLiveBucketsAndAsync(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "analytics.db")
+	db, err := bolt.Open(dbPath, 0o600, &bolt.Options{Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("open bolt: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	seed := newTestEngine(t)
+	seed.SetNow(base)
+	seed.Record(analytics.RequestEvent{Domain: "example.com", StatusCode: 200, BytesOut: 100})
+	seed.Flush()
+	if err := seed.FlushToDB(db); err != nil {
+		t.Fatalf("seed FlushToDB: %v", err)
+	}
+
+	// Record live traffic in BOTH the same minute bucket and a newer minute bucket
+	// before merging persisted history via LoadFromDB / StartLoadFromDB.
+	dst := newTestEngine(t)
+	dst.SetNow(base)
+	dst.Record(analytics.RequestEvent{Domain: "example.com", StatusCode: 200, BytesOut: 50})
+	dst.Flush()
+	dst.SetNow(base.Add(time.Minute))
+	dst.Record(analytics.RequestEvent{Domain: "example.com", StatusCode: 200, BytesOut: 25})
+	dst.Flush()
+
+	var loadErr error
+	dst.StartLoadFromDB(db, func(err error) { loadErr = err })
+	dst.WaitLoad()
+	if loadErr != nil {
+		t.Fatalf("StartLoadFromDB: %v", loadErr)
+	}
+
+	buckets := dst.Query(base.Add(-time.Minute), base.Add(2*time.Minute), analytics.Tier1Min)
+	if len(buckets) != 2 {
+		t.Fatalf("want 2 merged buckets, got %d", len(buckets))
+	}
+	if buckets[0].Requests[analytics.Status2xx] != 2 || buckets[0].BytesOut != 150 {
+		t.Fatalf("same-timestamp bucket not merged: req=%d bytes=%d", buckets[0].Requests[analytics.Status2xx], buckets[0].BytesOut)
+	}
+	if buckets[1].Requests[analytics.Status2xx] != 1 || buckets[1].BytesOut != 25 {
+		t.Fatalf("newer live bucket lost: req=%d bytes=%d", buckets[1].Requests[analytics.Status2xx], buckets[1].BytesOut)
+	}
+}

@@ -30,7 +30,7 @@ const (
 	// DefaultPrewarmTimeout is the default time the parent waits for PREWARM_READY.
 	DefaultPrewarmTimeout = 30 * time.Second
 	// DefaultCutoverTimeout is the default time the parent waits for CUTOVER_COMPLETE.
-	DefaultCutoverTimeout = 15 * time.Second
+	DefaultCutoverTimeout = 45 * time.Second
 
 	maxFrameBytes = 128 << 20 // 128 MiB snapshot safety cap
 )

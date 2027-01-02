@@ -6,9 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -260,6 +260,8 @@ type Engine struct {
 	nowFn       func() time.Time
 	logger      interface{ Info(string, ...any) }
 	intervalCh  chan time.Duration
+	loadPending atomic.Bool
+	loadWG      sync.WaitGroup
 }
 
 type Config struct {
@@ -1142,6 +1144,10 @@ func copyMap(m map[string]int64) map[string]int64 {
 var boltBucketName = []byte("analytics")
 
 func (e *Engine) FlushToDB(db *bolt.DB) error {
+	if e.loadPending.Load() {
+		// Never overwrite unloaded historical analytics with empty buckets.
+		return nil
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -1173,11 +1179,37 @@ func (e *Engine) FlushToDB(db *bolt.DB) error {
 	})
 }
 
-func (e *Engine) LoadFromDB(db *bolt.DB) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+// StartLoadFromDB loads persisted analytics asynchronously without blocking
+// process startup or holding e.mu during BoltDB reads, gunzip, or JSON decode.
+// FlushToDB skips writes until loading finishes, and callers must invoke
+// WaitLoad before closing db.
+func (e *Engine) StartLoadFromDB(db *bolt.DB, onErr func(error)) {
+	if db == nil {
+		return
+	}
+	e.loadPending.Store(true)
+	e.loadWG.Add(1)
+	go func() {
+		defer e.loadWG.Done()
+		defer e.loadPending.Store(false)
+		if err := e.LoadFromDB(db); err != nil && onErr != nil {
+			onErr(err)
+		}
+	}()
+}
 
-	return db.View(func(tx *bolt.Tx) error {
+// WaitLoad blocks until any in-flight StartLoadFromDB call has exited.
+func (e *Engine) WaitLoad() {
+	if e == nil {
+		return
+	}
+	e.loadWG.Wait()
+}
+
+func (e *Engine) LoadFromDB(db *bolt.DB) error {
+	var loaded [4][]Bucket
+
+	err := db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(boltBucketName)
 		if b == nil {
 			return nil
@@ -1188,31 +1220,66 @@ func (e *Engine) LoadFromDB(db *bolt.DB) error {
 			if data == nil {
 				continue
 			}
-			raw := data
-			// Backward-compatible gzip detection: transparently reads both new
+			var buckets []Bucket
+			// Backward-compatible gzip detection: transparently streams both
 			// gzip-compressed blobs (magic 0x1f 0x8b) and legacy plain JSON blobs.
 			if len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b {
 				gr, err := gzip.NewReader(bytes.NewReader(data))
 				if err != nil {
 					return fmt.Errorf("gunzip tier %d: %w", tier, err)
 				}
-				decompressed, err := io.ReadAll(gr)
+				decErr := json.NewDecoder(gr).Decode(&buckets)
 				_ = gr.Close()
-				if err != nil {
-					return fmt.Errorf("read gunzip tier %d: %w", tier, err)
+				if decErr != nil {
+					return fmt.Errorf("unmarshal tier %d: %w", tier, decErr)
 				}
-				raw = decompressed
-			}
-			var buckets []Bucket
-			if err := json.Unmarshal(raw, &buckets); err != nil {
+			} else if err := json.Unmarshal(data, &buckets); err != nil {
 				return fmt.Errorf("unmarshal tier %d: %w", tier, err)
 			}
-			for i := range buckets {
-				e.tiers[tier].Put(buckets[i])
-			}
+			loaded[tier] = buckets
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for tier := Tier1Min; tier <= Tier4Day; tier++ {
+		hist := loaded[tier]
+		if len(hist) == 0 {
+			continue
+		}
+		live := e.tiers[tier].All()
+		if len(live) == 0 {
+			for i := range hist {
+				e.tiers[tier].Put(hist[i])
+			}
+			continue
+		}
+		liveIdx := make(map[int64]Bucket, len(live))
+		for i := range live {
+			liveIdx[live[i].Timestamp.UnixNano()] = live[i]
+		}
+		merged := newRingBuffer(e.tiers[tier].maxSize)
+		for i := range hist {
+			b := hist[i]
+			key := b.Timestamp.UnixNano()
+			if lb, ok := liveIdx[key]; ok {
+				mergeBucketInto(&b, &lb)
+				delete(liveIdx, key)
+			}
+			merged.Put(b)
+		}
+		for i := range live {
+			if _, stillLive := liveIdx[live[i].Timestamp.UnixNano()]; stillLive {
+				merged.Put(live[i])
+			}
+		}
+		e.tiers[tier] = merged
+	}
+	return nil
 }
 
 // SetRollupInterval updates the analytics flush/rollup interval live.

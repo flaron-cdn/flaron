@@ -818,7 +818,10 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 	if err != nil {
 		return err
 	}
-	defer func() { _ = p.analyticsDB.Close() }()
+	defer func() {
+		p.analyticsEngine.WaitLoad()
+		_ = p.analyticsDB.Close()
+	}()
 	if p.asnReader != nil {
 		defer func() { _ = p.asnReader.Close() }()
 	}
@@ -1552,13 +1555,13 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 
 	close(hRuntime.raftReady)
 	if hRuntime.child != nil {
+		if err := sdnotify.ReadyWithMainPID(os.Getpid()); err != nil {
+			logger.Warn("sd_notify ready with mainpid failed", "error", err)
+		}
 		if err := hRuntime.child.SendCutoverComplete(); err != nil {
 			logger.Warn("handoff: send CUTOVER_COMPLETE failed", "error", err)
 		}
 		hRuntime.child.Close()
-		if err := sdnotify.ReadyWithMainPID(os.Getpid()); err != nil {
-			logger.Warn("sd_notify ready with mainpid failed", "error", err)
-		}
 	} else if err := sdnotify.Ready(); err != nil {
 		logger.Warn("sd_notify ready failed", "error", err)
 	}
@@ -2300,9 +2303,9 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 	if err != nil {
 		return nil, fmt.Errorf("open analytics db: %w", err)
 	}
-	if err := analyticsEngine.LoadFromDB(analyticsDB); err != nil {
+	analyticsEngine.StartLoadFromDB(analyticsDB, func(err error) {
 		logger.Warn("failed to load analytics from disk", "error", err)
-	}
+	})
 
 	auroraStore := aurora.NewStore()
 	var auroraGeo aurora.GeoResolver

@@ -408,6 +408,7 @@ func wireSIGUSR2Handoff(
 							}
 						}
 						if p.analyticsEngine != nil && p.analyticsDB != nil {
+							p.analyticsEngine.WaitLoad()
 							if err := p.analyticsEngine.FlushToDB(p.analyticsDB); err != nil {
 								logger.Warn("handoff: flush analytics failed", "error", err)
 							}
