@@ -1852,6 +1852,14 @@ components:
                 type: integer
               latency_p95_ms:
                 type: integer
+              hit_latency_p50_ms:
+                type: integer
+              hit_latency_p95_ms:
+                type: integer
+              miss_latency_p50_ms:
+                type: integer
+              miss_latency_p95_ms:
+                type: integer
               rum_samples:
                 type: integer
               rtt_p50_ms:
@@ -1866,6 +1874,17 @@ components:
                 type: integer
               load_p95_ms:
                 type: integer
+              serving_nodes:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    node_id:
+                      type: string
+                    requests:
+                      type: integer
+                    share_pct:
+                      type: number
         continents:
           type: array
           items:
@@ -2495,6 +2514,14 @@ components:
         generated_at:
           type: string
           format: date-time
+        domain:
+          type: string
+        sovereignty_applied:
+          type: boolean
+        excluded_edges:
+          type: array
+          items:
+            type: string
         edges:
           type: array
           items:
@@ -9796,6 +9823,12 @@ paths:
       security:
         - SessionCookie: []
         - APIKeyHeader: []
+      parameters:
+        - name: domain
+          in: query
+          description: Optional domain to filter edge PoPs by effective Edge Sovereignty policy
+          schema:
+            type: string
       responses:
         "200":
           description: Success

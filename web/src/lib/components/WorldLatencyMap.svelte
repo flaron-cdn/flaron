@@ -16,6 +16,7 @@
 		countries: AnalyticsCountryStat[];
 		speedReport?: FleetSpeedReport | null;
 		edges?: EdgeNode[];
+		excludedEdges?: string[];
 		mode: MapMetricMode;
 		selectedCountry?: string;
 		onSelectCountry?: (code: string) => void;
@@ -26,6 +27,7 @@
 		countries,
 		speedReport = null,
 		edges = [],
+		excludedEdges = [],
 		mode,
 		selectedCountry = '',
 		onSelectCountry,
@@ -167,6 +169,11 @@
 		activeP95: number | undefined;
 		edgeP50: number | undefined;
 		edgeP95: number | undefined;
+		hitP50: number | undefined;
+		hitP95: number | undefined;
+		missP50: number | undefined;
+		missP95: number | undefined;
+		servingNodes: Array<{ node_id: string; requests: number; share_pct: number }>;
 		rttP50: number | undefined;
 		rttP95: number | undefined;
 		loadP50: number | undefined;
@@ -219,13 +226,28 @@
 		return map;
 	});
 
+	let excludedEdgeSet = $derived.by(() => {
+		const s = new Set<string>();
+		for (const id of excludedEdges) {
+			if (id) s.add(id);
+		}
+		if (speedReport?.sovereignty_applied) {
+			for (const id of speedReport.excluded_edges ?? []) {
+				if (id) s.add(id);
+			}
+		}
+		return s;
+	});
+
 	let edgeColorMap = $derived.by(() => {
 		const ids = Array.from(
 			new Set([
 				...(speedReport?.edges ?? []).map((e) => e.edge),
 				...edges.map((e) => e.id)
 			])
-		).sort();
+		)
+			.filter((id) => !excludedEdgeSet.has(id))
+			.sort();
 		const m = new Map<string, string>();
 		ids.forEach((id, i) => {
 			m.set(id, CHART_PALETTE[i % CHART_PALETTE.length]);
@@ -303,6 +325,11 @@
 				activeP95,
 				edgeP50: tr?.latency_p50_ms,
 				edgeP95: tr?.latency_p95_ms,
+				hitP50: tr?.hit_latency_p50_ms,
+				hitP95: tr?.hit_latency_p95_ms,
+				missP50: tr?.miss_latency_p50_ms,
+				missP95: tr?.miss_latency_p95_ms,
+				servingNodes: tr?.serving_nodes ?? [],
 				rttP50: tr?.rtt_p50_ms,
 				rttP95: tr?.rtt_p95_ms,
 				loadP50: tr?.load_p50_ms,
@@ -336,6 +363,7 @@
 		const seen = new Set<string>();
 
 		for (const e of speedReport?.edges ?? []) {
+			if (excludedEdgeSet.has(e.edge)) continue;
 			const meta = edgeMeta.get(e.edge);
 			const cc = (meta?.country ?? '').trim().toUpperCase();
 			const coords = COUNTRY_CENTROIDS[cc];
@@ -355,7 +383,7 @@
 			});
 		}
 		for (const e of edges) {
-			if (seen.has(e.id)) continue;
+			if (seen.has(e.id) || excludedEdgeSet.has(e.id)) continue;
 			const cc = (e.country ?? '').trim().toUpperCase();
 			const coords = COUNTRY_CENTROIDS[cc];
 			if (!coords) continue;
@@ -695,6 +723,23 @@
 							<span style="color: var(--text-muted);">Requests:</span>
 							<span class="font-mono">{p.requests.toLocaleString()}</span>
 						</div>
+						{#if p.servingNodes.length > 0}
+							<div class="flex justify-between gap-3">
+								<span style="color: var(--text-muted);">Served By:</span>
+								<span class="truncate font-mono">
+									{p.servingNodes
+										.slice(0, 2)
+										.map((n) => `${n.node_id} ${Math.round(n.share_pct)}%`)
+										.join(' · ')}
+								</span>
+							</div>
+						{/if}
+						{#if (p.hitP50 ?? 0) > 0 || (p.missP50 ?? 0) > 0}
+							<div class="flex justify-between gap-3">
+								<span style="color: var(--text-muted);">Hit / Miss:</span>
+								<span class="font-mono">{formatMs(p.hitP50)} / {formatMs(p.missP50)}</span>
+							</div>
+						{/if}
 						{#if p.rumSamples > 0}
 							<div class="flex justify-between gap-3">
 								<span style="color: var(--text-muted);">RUM Samples:</span>
@@ -794,6 +839,25 @@
 						{formatMs(selectedMetric.edgeP50)}
 					</span>
 				</div>
+				{#if selectedMetric.servingNodes.length > 0}
+					<div>
+						<span style="color: var(--text-muted);">Served By:</span>
+						<span class="ml-1 font-mono font-semibold" style="color: var(--text-primary);">
+							{selectedMetric.servingNodes
+								.slice(0, 3)
+								.map((n) => `${n.node_id} ${Math.round(n.share_pct)}%`)
+								.join(' · ')}
+						</span>
+					</div>
+				{/if}
+				{#if (selectedMetric.hitP50 ?? 0) > 0 || (selectedMetric.missP50 ?? 0) > 0}
+					<div>
+						<span style="color: var(--text-muted);">Hit / Miss:</span>
+						<span class="ml-1 font-mono font-semibold" style="color: var(--text-primary);">
+							{formatMs(selectedMetric.hitP50)} / {formatMs(selectedMetric.missP50)}
+						</span>
+					</div>
+				{/if}
 				<div>
 					<span style="color: var(--text-muted);">Best PoP:</span>
 					<span class="ml-1 font-mono font-semibold" style="color: var(--text-primary);">

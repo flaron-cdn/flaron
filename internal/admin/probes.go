@@ -71,11 +71,14 @@ type SpeedFleetSummary struct {
 
 // FleetSpeedReport is the JSON response for GET /api/v1/probes/speed.
 type FleetSpeedReport struct {
-	GeneratedAt string                `json:"generated_at"`
-	Edges       []SpeedEdgeSummary    `json:"edges"`
-	Countries   []SpeedCountryEntry   `json:"countries"`
-	Summary     SpeedFleetSummary     `json:"summary"`
-	PeerErrors  []SpeedProbePeerError `json:"peer_errors,omitempty"`
+	GeneratedAt        string                `json:"generated_at"`
+	Domain             string                `json:"domain,omitempty"`
+	SovereigntyApplied bool                  `json:"sovereignty_applied,omitempty"`
+	ExcludedEdges      []string              `json:"excluded_edges,omitempty"`
+	Edges              []SpeedEdgeSummary    `json:"edges"`
+	Countries          []SpeedCountryEntry   `json:"countries"`
+	Summary            SpeedFleetSummary     `json:"summary"`
+	PeerErrors         []SpeedProbePeerError `json:"peer_errors,omitempty"`
 }
 
 func isBetterSpeedCandidate(candLat float64, candQual, curLat, curQual *float64) bool {
@@ -232,6 +235,13 @@ func aggregateFleetSpeedReport(outputs []speed.ResultsOutput, peerErrs []SpeedPr
 }
 
 func (h *Handler) handleGetSpeedProbes(w http.ResponseWriter, r *http.Request) {
+	domain := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("domain")))
+	info, _ := GetAuthInfoFromRequest(r)
+	if domain != "" && !info.CanAccessDomain(domain) {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+
 	var (
 		outputs  []speed.ResultsOutput
 		peerErrs []SpeedProbePeerError
@@ -239,11 +249,74 @@ func (h *Handler) handleGetSpeedProbes(w http.ResponseWriter, r *http.Request) {
 	if h.speedProbeFanout != nil {
 		outputs, peerErrs = h.speedProbeFanout.QuerySpeedProbes(r.Context())
 	}
-	totalEdges := len(outputs)
-	if h.store != nil {
+
+	var (
+		excludedEdges      []string
+		sovereigntyApplied bool
+		totalEdges         = len(outputs)
+	)
+
+	if domain != "" && h.store != nil {
+		excludedSet := make(map[string]bool)
+		compliantRegistered := 0
+		isCompliant := func(edgeID string) bool {
+			id := strings.TrimSpace(edgeID)
+			if id == "" {
+				return false
+			}
+			ok, _ := h.store.IsNodeIDCompliantForDomain(domain, id)
+			if !ok {
+				excludedSet[id] = true
+			}
+			return ok
+		}
+
+		for _, n := range h.store.ListEdgeNodes() {
+			if isCompliant(n.Id) {
+				compliantRegistered++
+			}
+		}
+
+		filteredOutputs := make([]speed.ResultsOutput, 0, len(outputs))
+		for _, out := range outputs {
+			if isCompliant(out.Edge) {
+				filteredOutputs = append(filteredOutputs, out)
+			}
+		}
+		outputs = filteredOutputs
+
+		filteredErrs := make([]SpeedProbePeerError, 0, len(peerErrs))
+		for _, pe := range peerErrs {
+			if isCompliant(pe.NodeID) {
+				filteredErrs = append(filteredErrs, pe)
+			}
+		}
+		peerErrs = filteredErrs
+
+		if len(excludedSet) > 0 {
+			sovereigntyApplied = true
+			excludedEdges = make([]string, 0, len(excludedSet))
+			for id := range excludedSet {
+				excludedEdges = append(excludedEdges, id)
+			}
+			sort.Strings(excludedEdges)
+		}
+
+		totalEdges = compliantRegistered
+		if len(outputs) > totalEdges {
+			totalEdges = len(outputs)
+		}
+	} else if h.store != nil {
 		if n := len(h.store.ListEdgeNodes()); n > totalEdges {
 			totalEdges = n
 		}
 	}
-	writeJSON(w, http.StatusOK, aggregateFleetSpeedReport(outputs, peerErrs, totalEdges))
+
+	rep := aggregateFleetSpeedReport(outputs, peerErrs, totalEdges)
+	if domain != "" {
+		rep.Domain = domain
+		rep.SovereigntyApplied = sovereigntyApplied
+		rep.ExcludedEdges = excludedEdges
+	}
+	writeJSON(w, http.StatusOK, rep)
 }

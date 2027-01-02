@@ -1769,6 +1769,12 @@ export interface AnalyticsDomainSummary {
 	share_pct: number;
 }
 
+export interface AnalyticsCountryNodeShare {
+	node_id: string;
+	requests: number;
+	share_pct: number;
+}
+
 export interface AnalyticsCountryStat {
 	country: string;
 	continent: string;
@@ -1776,6 +1782,11 @@ export interface AnalyticsCountryStat {
 	share_pct: number;
 	latency_p50_ms?: number;
 	latency_p95_ms?: number;
+	hit_latency_p50_ms?: number;
+	hit_latency_p95_ms?: number;
+	miss_latency_p50_ms?: number;
+	miss_latency_p95_ms?: number;
+	serving_nodes?: AnalyticsCountryNodeShare[];
 	rum_samples?: number;
 	rtt_p50_ms?: number;
 	rtt_p95_ms?: number;
@@ -2028,6 +2039,9 @@ export interface SpeedFleetSummary {
 
 export interface FleetSpeedReport {
 	generated_at?: string;
+	domain?: string;
+	sovereignty_applied?: boolean;
+	excluded_edges?: string[];
 	edges: SpeedEdgeSummary[];
 	countries: SpeedCountryEntry[];
 	summary: SpeedFleetSummary;

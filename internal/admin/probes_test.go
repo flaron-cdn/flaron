@@ -158,3 +158,92 @@ func TestGetSpeedProbes_BestEdgeQualityThresholdAndTieBreak(t *testing.T) {
 		t.Fatalf("NZ BestEdge = %q, want edge-b (quality absent, lower latency wins)", byCode["NZ"].BestEdge)
 	}
 }
+
+func TestGetSpeedProbes_DomainSovereigntyFiltering(t *testing.T) {
+	store := config.NewStore()
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-syd", Country: "AU", Continent: "OC"})
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-fra", Country: "DE", Continent: "EU"})
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-nyc", Country: "US", Continent: "NA"})
+	store.SetEdgeNode(&pb.EdgeNode{Id: "edge-yyz", Country: "CA", Continent: "NA"})
+	store.SetDomain(&pb.DomainConfig{
+		Domain: "restricted.example.com",
+		Origin: "origin-a",
+		Sovereignty: &pb.EdgeSovereigntyPolicy{
+			Mode:      pb.EdgeSovereigntyMode_EDGE_SOVEREIGNTY_DENY,
+			Countries: []string{"US", "CA"},
+		},
+	})
+
+	fanout := &mockSpeedProbeFanout{
+		outputs: []speed.ResultsOutput{
+			{
+				Edge: "edge-syd",
+				Countries: []speed.CountryResult{
+					{Code: "US", Name: "United States", LatencyMS: floatPtr(180), Quality: floatPtr(62)},
+					{Code: "AU", Name: "Australia", LatencyMS: floatPtr(12), Quality: floatPtr(95)},
+				},
+			},
+			{
+				Edge: "edge-fra",
+				Countries: []speed.CountryResult{
+					{Code: "US", Name: "United States", LatencyMS: floatPtr(95), Quality: floatPtr(75)},
+					{Code: "AU", Name: "Australia", LatencyMS: floatPtr(210), Quality: floatPtr(55)},
+				},
+			},
+			{
+				Edge: "edge-nyc",
+				Countries: []speed.CountryResult{
+					{Code: "US", Name: "United States", LatencyMS: floatPtr(8), Quality: floatPtr(97)},
+					{Code: "AU", Name: "Australia", LatencyMS: floatPtr(220), Quality: floatPtr(54)},
+				},
+			},
+		},
+		peerErrs: []admin.SpeedProbePeerError{
+			{NodeID: "edge-yyz", Error: "timeout"},
+			{NodeID: "edge-syd", Error: "transient"},
+		},
+	}
+
+	h := admin.NewHandler(store, &mockRaftProposer{isLeader: true}, admin.WithSpeedProbeFanout(fanout))
+	w := doRequest(t, h.Routes(), "GET", "/api/v1/probes/speed?domain=restricted.example.com", "", adminAuth())
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/probes/speed?domain=...: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	var rep admin.FleetSpeedReport
+	if err := json.Unmarshal(w.Body.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if rep.Domain != "restricted.example.com" || !rep.SovereigntyApplied {
+		t.Fatalf("expected domain sovereignty applied, got domain=%q applied=%v", rep.Domain, rep.SovereigntyApplied)
+	}
+	if len(rep.ExcludedEdges) != 2 || rep.ExcludedEdges[0] != "edge-nyc" || rep.ExcludedEdges[1] != "edge-yyz" {
+		t.Fatalf("ExcludedEdges = %v, want [edge-nyc edge-yyz]", rep.ExcludedEdges)
+	}
+	if len(rep.Edges) != 2 || rep.Summary.TotalEdges != 2 || rep.Summary.ReportingEdges != 2 {
+		t.Fatalf("expected 2 compliant edges, got edges=%d summary=%+v", len(rep.Edges), rep.Summary)
+	}
+	if len(rep.PeerErrors) != 1 || rep.PeerErrors[0].NodeID != "edge-syd" {
+		t.Fatalf("expected only compliant peer error (edge-syd), got %+v", rep.PeerErrors)
+	}
+	for _, c := range rep.Countries {
+		if _, hasNYC := c.ByEdge["edge-nyc"]; hasNYC {
+			t.Fatalf("country %s retained excluded edge-nyc in by_edge", c.Code)
+		}
+		if c.Code == "US" && c.BestEdge != "edge-fra" {
+			t.Fatalf("US BestEdge = %q, want edge-fra (after excluding edge-nyc)", c.BestEdge)
+		}
+	}
+
+	// Scoped operator cannot query another tenant's ?domain= (404), but can query allowed domain and unscoped fleet
+	scoped := operatorAuth("allowed.example.com")
+	if wDenied := doRequest(t, h.Routes(), "GET", "/api/v1/probes/speed?domain=restricted.example.com", "", scoped); wDenied.Code != http.StatusNotFound {
+		t.Fatalf("scoped operator GET unauthorized domain: status=%d want 404", wDenied.Code)
+	}
+	if wAllowed := doRequest(t, h.Routes(), "GET", "/api/v1/probes/speed?domain=allowed.example.com", "", scoped); wAllowed.Code != http.StatusOK {
+		t.Fatalf("scoped operator GET allowed domain: status=%d want 200", wAllowed.Code)
+	}
+	if wFleet := doRequest(t, h.Routes(), "GET", "/api/v1/probes/speed", "", scoped); wFleet.Code != http.StatusOK {
+		t.Fatalf("scoped operator GET unscoped fleet: status=%d want 200", wFleet.Code)
+	}
+}

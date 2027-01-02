@@ -127,6 +127,8 @@ type Bucket struct {
 	DomainStats        map[string]DomainStat       `json:"domain_stats,omitempty"`
 	Countries          map[string]int64            `json:"countries,omitempty"`
 	CountryLatency     map[string]LatencyHistogram `json:"country_latency,omitempty"`
+	CountryHitLatency  map[string]LatencyHistogram `json:"country_hit_latency,omitempty"`
+	CountryMissLatency map[string]LatencyHistogram `json:"country_miss_latency,omitempty"`
 	CountryRUM         map[string]RUMStat          `json:"country_rum,omitempty"`
 	Protocols          map[string]int64            `json:"protocols,omitempty"`
 	TLSVersions        map[string]int64            `json:"tls_versions,omitempty"`
@@ -157,6 +159,8 @@ func cloneBucket(src Bucket) Bucket {
 	cp.DomainStats = cloneDomainStats(src.DomainStats)
 	cp.Countries = copyMap(src.Countries)
 	cp.CountryLatency = cloneCountryLatency(src.CountryLatency)
+	cp.CountryHitLatency = cloneCountryLatency(src.CountryHitLatency)
+	cp.CountryMissLatency = cloneCountryLatency(src.CountryMissLatency)
 	cp.CountryRUM = cloneCountryRUM(src.CountryRUM)
 	cp.Protocols = copyMap(src.Protocols)
 	cp.TLSVersions = copyMap(src.TLSVersions)
@@ -334,6 +338,7 @@ func (e *Engine) Record(ev RequestEvent) {
 	}
 
 	var savedRAM, savedComet int64
+	isCacheHit := ev.CacheStatus == CacheHit || ev.CometStatus == CometHit || ev.CometStatus == CometPeerHit
 	switch ev.CometStatus {
 	case CometHit:
 		e.accum.CometHits++
@@ -493,6 +498,25 @@ func (e *Engine) Record(ev RequestEvent) {
 						h.ObserveMs(ev.DurationMs)
 						ds.CountryLatency[cc] = h
 					}
+					if isCacheHit {
+						if ds.CountryHitLatency == nil {
+							ds.CountryHitLatency = make(map[string]LatencyHistogram)
+						}
+						if _, exists := ds.CountryHitLatency[cc]; exists || len(ds.CountryHitLatency) < MaxCountriesPerDomain {
+							h := ds.CountryHitLatency[cc]
+							h.ObserveMs(ev.DurationMs)
+							ds.CountryHitLatency[cc] = h
+						}
+					} else {
+						if ds.CountryMissLatency == nil {
+							ds.CountryMissLatency = make(map[string]LatencyHistogram)
+						}
+						if _, exists := ds.CountryMissLatency[cc]; exists || len(ds.CountryMissLatency) < MaxCountriesPerDomain {
+							h := ds.CountryMissLatency[cc]
+							h.ObserveMs(ev.DurationMs)
+							ds.CountryMissLatency[cc] = h
+						}
+					}
 				}
 			}
 			e.accum.DomainStats[domKey] = ds
@@ -529,6 +553,25 @@ func (e *Engine) Record(ev RequestEvent) {
 					h := e.accum.CountryLatency[cc]
 					h.ObserveMs(ev.DurationMs)
 					e.accum.CountryLatency[cc] = h
+				}
+				if isCacheHit {
+					if e.accum.CountryHitLatency == nil {
+						e.accum.CountryHitLatency = make(map[string]LatencyHistogram)
+					}
+					if _, ok := e.accum.CountryHitLatency[cc]; ok || len(e.accum.CountryHitLatency) < MaxCountriesPerBucket {
+						h := e.accum.CountryHitLatency[cc]
+						h.ObserveMs(ev.DurationMs)
+						e.accum.CountryHitLatency[cc] = h
+					}
+				} else {
+					if e.accum.CountryMissLatency == nil {
+						e.accum.CountryMissLatency = make(map[string]LatencyHistogram)
+					}
+					if _, ok := e.accum.CountryMissLatency[cc]; ok || len(e.accum.CountryMissLatency) < MaxCountriesPerBucket {
+						h := e.accum.CountryMissLatency[cc]
+						h.ObserveMs(ev.DurationMs)
+						e.accum.CountryMissLatency[cc] = h
+					}
 				}
 			}
 		}
@@ -864,6 +907,8 @@ func (e *Engine) QueryFiltered(from, to time.Time, tier Tier, domain string) []B
 			if ds, hasDS := b.DomainStats[domain]; hasDS {
 				b.DomainStats = map[string]DomainStat{domain: ds}
 				b.CountryLatency = cloneCountryLatency(ds.CountryLatency)
+				b.CountryHitLatency = cloneCountryLatency(ds.CountryHitLatency)
+				b.CountryMissLatency = cloneCountryLatency(ds.CountryMissLatency)
 				b.CountryRUM = cloneCountryRUM(ds.CountryRUM)
 				if multiDomain {
 					if len(ds.CountryLatency) > 0 {
@@ -911,12 +956,16 @@ func (e *Engine) QueryFiltered(from, to time.Time, tier Tier, domain string) []B
 				b.DomainStats = nil
 				if multiDomain {
 					b.CountryLatency = nil
+					b.CountryHitLatency = nil
+					b.CountryMissLatency = nil
 					b.CountryRUM = nil
 					b.Countries = nil
 				}
 			}
 		} else if multiDomain {
 			b.CountryLatency = nil
+			b.CountryHitLatency = nil
+			b.CountryMissLatency = nil
 			b.CountryRUM = nil
 			b.Countries = nil
 		}
@@ -1035,6 +1084,8 @@ func mergeBucketInto(dst, src *Bucket) {
 	dst.DomainStats = mergeDomainStats(dst.DomainStats, src.DomainStats, MaxTopDomains)
 	dst.Countries = mergeCountMaps(dst.Countries, src.Countries, MaxTopK)
 	dst.CountryLatency = mergeCountryLatency(dst.CountryLatency, src.CountryLatency, MaxCountriesPerBucket)
+	dst.CountryHitLatency = mergeCountryLatency(dst.CountryHitLatency, src.CountryHitLatency, MaxCountriesPerBucket)
+	dst.CountryMissLatency = mergeCountryLatency(dst.CountryMissLatency, src.CountryMissLatency, MaxCountriesPerBucket)
 	dst.CountryRUM = mergeCountryRUM(dst.CountryRUM, src.CountryRUM, MaxCountriesPerBucket)
 	dst.Protocols = mergeCountMaps(dst.Protocols, src.Protocols, MaxTopK)
 	dst.TLSVersions = mergeCountMaps(dst.TLSVersions, src.TLSVersions, MaxTopK)

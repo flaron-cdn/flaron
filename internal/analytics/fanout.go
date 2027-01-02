@@ -189,12 +189,36 @@ func (f *ClusterAnalyticsFanout) QueryReport(
 	}
 
 	var (
-		mu        sync.Mutex
-		merged    []Bucket
-		nodeSums  []NodeSummary
-		peerErr   []PeerError
-		localMeta = f.resolveLocalMeta()
+		mu              sync.Mutex
+		merged          []Bucket
+		nodeSums        []NodeSummary
+		countryNodeReqs = make(map[string]map[string]int64)
+		peerErr         []PeerError
+		localMeta       = f.resolveLocalMeta()
 	)
+
+	recordNodeCountries := func(nodeID string, buckets []Bucket) {
+		if nodeID == "" {
+			return
+		}
+		for i := range buckets {
+			for cc, cnt := range buckets[i].Countries {
+				if cnt <= 0 {
+					continue
+				}
+				norm := normalizeCountryKey(cc)
+				if norm == "" {
+					continue
+				}
+				byNode := countryNodeReqs[norm]
+				if byNode == nil {
+					byNode = make(map[string]int64)
+					countryNodeReqs[norm] = byNode
+				}
+				byNode[nodeID] += cnt
+			}
+		}
+	}
 
 	includeLocal := node == "" || node == "all" || node == f.localNodeID
 	targets := f.selectPeers(node)
@@ -204,14 +228,15 @@ func (f *ClusterAnalyticsFanout) QueryReport(
 		local := f.engine.QueryFiltered(from, to, tier, domain)
 		tagBucketsErrorSourceNode(local, f.localNodeID)
 		nodeSums = append(nodeSums, BuildNodeSummary(f.localNodeID, localMeta, local, domain))
+		recordNodeCountries(f.localNodeID, local)
 		merged = MergeBuckets(merged, local)
 	}
 	if node != "" && node != "all" && node == f.localNodeID {
-		return BuildReport(merged, nodeSums, from, to, tier, nodeLabel, domain, totalExpected, nil), nil
+		return BuildReportWithNodes(merged, nodeSums, countryNodeReqs, from, to, tier, nodeLabel, domain, totalExpected, nil), nil
 	}
 	if node != "" && node != "all" && len(targets) == 0 && !includeLocal {
 		errs := []PeerError{{NodeID: node, Error: "peer not found"}}
-		return BuildReport(nil, nil, from, to, tier, nodeLabel, domain, 0, errs), errs
+		return BuildReportWithNodes(nil, nil, nil, from, to, tier, nodeLabel, domain, 0, errs), errs
 	}
 
 	q := url.Values{}
@@ -248,6 +273,7 @@ func (f *ClusterAnalyticsFanout) QueryReport(
 			ns := BuildNodeSummary(p.NodeID, meta, buckets, domain)
 			mu.Lock()
 			nodeSums = append(nodeSums, ns)
+			recordNodeCountries(p.NodeID, buckets)
 			merged = MergeBuckets(merged, buckets)
 			mu.Unlock()
 		}()
@@ -255,7 +281,7 @@ func (f *ClusterAnalyticsFanout) QueryReport(
 	wg.Wait()
 
 	sortPeerErrors(peerErr)
-	rep := BuildReport(merged, nodeSums, from, to, tier, nodeLabel, domain, totalExpected, peerErr)
+	rep := BuildReportWithNodes(merged, nodeSums, countryNodeReqs, from, to, tier, nodeLabel, domain, totalExpected, peerErr)
 	return rep, peerErr
 }
 

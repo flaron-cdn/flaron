@@ -1,7 +1,10 @@
 package analytics
 
 import (
+	"context"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -150,13 +153,15 @@ func TestQueryFiltered_MultiDomainMissingDomainStatsClearsGeoAndRUM(t *testing.T
 			e := New(Config{NodeID: "edge-a"})
 			e.SetNow(now)
 			e.tiers[Tier1Min].Put(Bucket{
-				Timestamp:      now,
-				Requests:       [4]int64{12},
-				Domains:        map[string]int64{"example.com": 2, "other.example.org": 10},
-				DomainStats:    tc.domainStats,
-				Countries:      map[string]int64{"AU": 2, "DE": 10},
-				CountryLatency: map[string]LatencyHistogram{"AU": latHist, "DE": latHist},
-				CountryRUM:     map[string]RUMStat{"AU": rumStat, "DE": rumStat},
+				Timestamp:          now,
+				Requests:           [4]int64{12},
+				Domains:            map[string]int64{"example.com": 2, "other.example.org": 10},
+				DomainStats:        tc.domainStats,
+				Countries:          map[string]int64{"AU": 2, "DE": 10},
+				CountryLatency:     map[string]LatencyHistogram{"AU": latHist, "DE": latHist},
+				CountryHitLatency:  map[string]LatencyHistogram{"AU": latHist, "DE": latHist},
+				CountryMissLatency: map[string]LatencyHistogram{"AU": latHist, "DE": latHist},
+				CountryRUM:         map[string]RUMStat{"AU": rumStat, "DE": rumStat},
 			})
 
 			res := e.QueryFiltered(now.Add(-time.Minute), now.Add(time.Minute), Tier1Min, "example.com")
@@ -164,10 +169,67 @@ func TestQueryFiltered_MultiDomainMissingDomainStatsClearsGeoAndRUM(t *testing.T
 				t.Fatalf("expected 1 bucket, got %d", len(res))
 			}
 			b := res[0]
-			if b.DomainStats != nil || b.CountryLatency != nil || b.CountryRUM != nil || b.Countries != nil {
-				t.Fatalf("expected nil DomainStats/CountryLatency/CountryRUM/Countries, got ds=%v lat=%v rum=%v countries=%v",
-					b.DomainStats, b.CountryLatency, b.CountryRUM, b.Countries)
+			if b.DomainStats != nil || b.CountryLatency != nil || b.CountryHitLatency != nil || b.CountryMissLatency != nil || b.CountryRUM != nil || b.Countries != nil {
+				t.Fatalf("expected nil DomainStats/CountryLatency/CountryHitLatency/CountryMissLatency/CountryRUM/Countries, got ds=%v lat=%v hit=%v miss=%v rum=%v countries=%v",
+					b.DomainStats, b.CountryLatency, b.CountryHitLatency, b.CountryMissLatency, b.CountryRUM, b.Countries)
 			}
 		})
+	}
+}
+
+func TestAnalytics_HitMissLatencyAndFanoutServingNodes(t *testing.T) {
+	now := time.Date(2027, 1, 2, 16, 0, 0, 0, time.UTC)
+	from := now.Add(-time.Minute)
+	to := now.Add(time.Minute)
+
+	local := New(Config{NodeID: "edge-syd"})
+	local.SetNow(now)
+	local.Record(RequestEvent{Timestamp: now, Domain: "example.com", StatusCode: 200, Country: "AU", DurationMs: 4, CacheStatus: CacheHit})
+	local.Record(RequestEvent{Timestamp: now, Domain: "example.com", StatusCode: 200, Country: "AU", DurationMs: 6, CometStatus: CometHit})
+	local.Record(RequestEvent{Timestamp: now, Domain: "example.com", StatusCode: 200, Country: "AU", DurationMs: 120, CacheStatus: CacheMiss})
+	local.Record(RequestEvent{Timestamp: now, Domain: "other.example.org", StatusCode: 200, Country: "AU", DurationMs: 800, CacheStatus: CacheMiss})
+	local.Flush()
+
+	peer := New(Config{NodeID: "edge-sy2"})
+	peer.SetNow(now)
+	peer.Record(RequestEvent{Timestamp: now, Domain: "example.com", StatusCode: 200, Country: "AU", DurationMs: 5, CometStatus: CometPeerHit})
+	peer.Flush()
+
+	peerSrv := httptest.NewServer(NewInternalAnalyticsHandler(peer))
+	defer peerSrv.Close()
+	peerAddr := strings.TrimPrefix(peerSrv.URL, "http://")
+
+	fanout := NewClusterAnalyticsFanout(FanoutConfig{
+		LocalNodeID: "edge-syd",
+		Engine:      local,
+		Scheme:      "http",
+		HTTPClient:  peerSrv.Client(),
+		Peers: func() []AnalyticsPeer {
+			return []AnalyticsPeer{{NodeID: "edge-sy2", InternalAddr: peerAddr, Country: "AU", Continent: "OC"}}
+		},
+	})
+
+	rep, peerErrs := fanout.QueryReport(context.Background(), "all", "example.com", from, to, Tier1Min)
+	if len(peerErrs) != 0 {
+		t.Fatalf("unexpected peer errors: %+v", peerErrs)
+	}
+	if len(rep.Countries) != 1 || rep.Countries[0].Country != "AU" {
+		t.Fatalf("expected 1 AU country entry, got %+v", rep.Countries)
+	}
+	au := rep.Countries[0]
+	if au.HitLatencyP50Ms == 0 || au.HitLatencyP50Ms >= 20 {
+		t.Fatalf("expected low hit latency p50, got %d", au.HitLatencyP50Ms)
+	}
+	if au.MissLatencyP50Ms < 75 || au.MissLatencyP50Ms > 200 {
+		t.Fatalf("expected isolated example.com miss latency (~120ms, not 800ms), got %d", au.MissLatencyP50Ms)
+	}
+	if len(au.ServingNodes) != 2 || au.ServingNodes[0].NodeID != "edge-syd" || au.ServingNodes[0].Requests != 3 || au.ServingNodes[0].SharePct != 75 ||
+		au.ServingNodes[1].NodeID != "edge-sy2" || au.ServingNodes[1].Requests != 1 || au.ServingNodes[1].SharePct != 25 {
+		t.Fatalf("unexpected ServingNodes: %+v", au.ServingNodes)
+	}
+	for i, b := range rep.Buckets {
+		if len(b.CountryHitLatency) != 0 || len(b.CountryMissLatency) != 0 {
+			t.Fatalf("bucket %d retained hit/miss latency sketches", i)
+		}
 	}
 }

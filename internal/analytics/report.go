@@ -28,26 +28,28 @@ const (
 // DomainStat tracks bounded per-domain traffic, cache, error, latency, and HLL
 // telemetry inside a Bucket (internal storage & :4648 fan-out).
 type DomainStat struct {
-	Requests         int64                       `json:"requests"`
-	BytesIn          int64                       `json:"bytes_in,omitempty"`
-	BytesOut         int64                       `json:"bytes_out,omitempty"`
-	BytesSaved       int64                       `json:"bytes_saved,omitempty"`
-	BytesSavedRAM    int64                       `json:"bytes_saved_ram,omitempty"`
-	BytesSavedComet  int64                       `json:"bytes_saved_comet,omitempty"`
-	CacheHits        int64                       `json:"cache_hits,omitempty"`
-	CacheMisses      int64                       `json:"cache_misses,omitempty"`
-	CometHits        int64                       `json:"comet_hits,omitempty"`
-	CometPeerHits    int64                       `json:"comet_peer_hits,omitempty"`
-	CometMisses      int64                       `json:"comet_misses,omitempty"`
-	Err4xx           int64                       `json:"err_4xx,omitempty"`
-	Err4xxNon418     int64                       `json:"err_4xx_non_418,omitempty"`
-	Err5xx           int64                       `json:"err_5xx,omitempty"`
-	TorExitRequests  int64                       `json:"tor_exit_requests,omitempty"`
-	TorOnionRequests int64                       `json:"tor_onion_requests,omitempty"`
-	LatencyHist      LatencyHistogram            `json:"latency_hist,omitzero"`
-	UniqueHLL        string                      `json:"unique_hll,omitempty"`
-	CountryLatency   map[string]LatencyHistogram `json:"country_latency,omitempty"`
-	CountryRUM       map[string]RUMStat          `json:"country_rum,omitempty"`
+	Requests           int64                       `json:"requests"`
+	BytesIn            int64                       `json:"bytes_in,omitempty"`
+	BytesOut           int64                       `json:"bytes_out,omitempty"`
+	BytesSaved         int64                       `json:"bytes_saved,omitempty"`
+	BytesSavedRAM      int64                       `json:"bytes_saved_ram,omitempty"`
+	BytesSavedComet    int64                       `json:"bytes_saved_comet,omitempty"`
+	CacheHits          int64                       `json:"cache_hits,omitempty"`
+	CacheMisses        int64                       `json:"cache_misses,omitempty"`
+	CometHits          int64                       `json:"comet_hits,omitempty"`
+	CometPeerHits      int64                       `json:"comet_peer_hits,omitempty"`
+	CometMisses        int64                       `json:"comet_misses,omitempty"`
+	Err4xx             int64                       `json:"err_4xx,omitempty"`
+	Err4xxNon418       int64                       `json:"err_4xx_non_418,omitempty"`
+	Err5xx             int64                       `json:"err_5xx,omitempty"`
+	TorExitRequests    int64                       `json:"tor_exit_requests,omitempty"`
+	TorOnionRequests   int64                       `json:"tor_onion_requests,omitempty"`
+	LatencyHist        LatencyHistogram            `json:"latency_hist,omitzero"`
+	UniqueHLL          string                      `json:"unique_hll,omitempty"`
+	CountryLatency     map[string]LatencyHistogram `json:"country_latency,omitempty"`
+	CountryHitLatency  map[string]LatencyHistogram `json:"country_hit_latency,omitempty"`
+	CountryMissLatency map[string]LatencyHistogram `json:"country_miss_latency,omitempty"`
+	CountryRUM         map[string]RUMStat          `json:"country_rum,omitempty"`
 }
 
 // NodeMeta carries optional geographic/location metadata for an EdgeNode.
@@ -154,22 +156,34 @@ type DomainReportStat struct {
 	SharePct       float64 `json:"share_pct"`
 }
 
-// CountrySummary aggregates requests, edge latency, and visitor RUM metrics
-// for a single ISO-2 country with its continent.
+// CountryNodeShare captures how much of a country's traffic was served by a given PoP.
+type CountryNodeShare struct {
+	NodeID   string  `json:"node_id"`
+	Requests int64   `json:"requests"`
+	SharePct float64 `json:"share_pct"`
+}
+
+// CountrySummary aggregates requests, edge latency (overall, hit, miss), serving
+// PoPs, and visitor RUM metrics for a single ISO-2 country with its continent.
 type CountrySummary struct {
-	Country      string  `json:"country"`
-	Continent    string  `json:"continent"`
-	Requests     int64   `json:"requests"`
-	SharePct     float64 `json:"share_pct"`
-	LatencyP50Ms int64   `json:"latency_p50_ms,omitempty"`
-	LatencyP95Ms int64   `json:"latency_p95_ms,omitempty"`
-	RUMSamples   int64   `json:"rum_samples,omitempty"`
-	RTTP50Ms     int64   `json:"rtt_p50_ms,omitempty"`
-	RTTP95Ms     int64   `json:"rtt_p95_ms,omitempty"`
-	TTFBP50Ms    int64   `json:"ttfb_p50_ms,omitempty"`
-	TTFBP95Ms    int64   `json:"ttfb_p95_ms,omitempty"`
-	LoadP50Ms    int64   `json:"load_p50_ms,omitempty"`
-	LoadP95Ms    int64   `json:"load_p95_ms,omitempty"`
+	Country          string             `json:"country"`
+	Continent        string             `json:"continent"`
+	Requests         int64              `json:"requests"`
+	SharePct         float64            `json:"share_pct"`
+	LatencyP50Ms     int64              `json:"latency_p50_ms,omitempty"`
+	LatencyP95Ms     int64              `json:"latency_p95_ms,omitempty"`
+	HitLatencyP50Ms  int64              `json:"hit_latency_p50_ms,omitempty"`
+	HitLatencyP95Ms  int64              `json:"hit_latency_p95_ms,omitempty"`
+	MissLatencyP50Ms int64              `json:"miss_latency_p50_ms,omitempty"`
+	MissLatencyP95Ms int64              `json:"miss_latency_p95_ms,omitempty"`
+	RUMSamples       int64              `json:"rum_samples,omitempty"`
+	RTTP50Ms         int64              `json:"rtt_p50_ms,omitempty"`
+	RTTP95Ms         int64              `json:"rtt_p95_ms,omitempty"`
+	TTFBP50Ms        int64              `json:"ttfb_p50_ms,omitempty"`
+	TTFBP95Ms        int64              `json:"ttfb_p95_ms,omitempty"`
+	LoadP50Ms        int64              `json:"load_p50_ms,omitempty"`
+	LoadP95Ms        int64              `json:"load_p95_ms,omitempty"`
+	ServingNodes     []CountryNodeShare `json:"serving_nodes,omitempty"`
 }
 
 // ContinentSummary aggregates requests for a two-letter continent code.
@@ -223,6 +237,8 @@ func cloneDomainStats(src map[string]DomainStat) map[string]DomainStat {
 	out := make(map[string]DomainStat, len(src))
 	for k, v := range src {
 		v.CountryLatency = cloneCountryLatency(v.CountryLatency)
+		v.CountryHitLatency = cloneCountryLatency(v.CountryHitLatency)
+		v.CountryMissLatency = cloneCountryLatency(v.CountryMissLatency)
 		v.CountryRUM = cloneCountryRUM(v.CountryRUM)
 		out[k] = v
 	}
@@ -240,6 +256,8 @@ func mergeDomainStats(dst, src map[string]DomainStat, limit int) map[string]Doma
 		dv, ok := dst[dom]
 		if !ok {
 			sv.CountryLatency = cloneCountryLatency(sv.CountryLatency)
+			sv.CountryHitLatency = cloneCountryLatency(sv.CountryHitLatency)
+			sv.CountryMissLatency = cloneCountryLatency(sv.CountryMissLatency)
 			sv.CountryRUM = cloneCountryRUM(sv.CountryRUM)
 			dst[dom] = sv
 			continue
@@ -263,6 +281,8 @@ func mergeDomainStats(dst, src map[string]DomainStat, limit int) map[string]Doma
 		dv.LatencyHist.Merge(sv.LatencyHist)
 		dv.UniqueHLL = MergeHLLBase64(dv.UniqueHLL, sv.UniqueHLL)
 		dv.CountryLatency = mergeCountryLatency(dv.CountryLatency, sv.CountryLatency, MaxCountriesPerDomain)
+		dv.CountryHitLatency = mergeCountryLatency(dv.CountryHitLatency, sv.CountryHitLatency, MaxCountriesPerDomain)
+		dv.CountryMissLatency = mergeCountryLatency(dv.CountryMissLatency, sv.CountryMissLatency, MaxCountriesPerDomain)
 		dv.CountryRUM = mergeCountryRUM(dv.CountryRUM, sv.CountryRUM, MaxCountriesPerDomain)
 		dst[dom] = dv
 	}
@@ -361,6 +381,8 @@ func StripInternalSketches(buckets []Bucket) []Bucket {
 		cp.LatencyHist = LatencyHistogram{}
 		cp.DomainStats = nil
 		cp.CountryLatency = nil
+		cp.CountryHitLatency = nil
+		cp.CountryMissLatency = nil
 		cp.CountryRUM = nil
 		out[i] = cp
 	}
@@ -428,28 +450,45 @@ func BuildReport(
 	totalNodes int,
 	peerErrs []PeerError,
 ) Report {
+	return BuildReportWithNodes(buckets, nodes, nil, from, to, tier, node, domain, totalNodes, peerErrs)
+}
+
+// BuildReportWithNodes constructs a complete AnalyticsReport including per-country
+// serving PoP share attribution from countryNodeReqs (country -> nodeID -> requests).
+func BuildReportWithNodes(
+	buckets []Bucket,
+	nodes []NodeSummary,
+	countryNodeReqs map[string]map[string]int64,
+	from, to time.Time,
+	tier Tier,
+	node, domain string,
+	totalNodes int,
+	peerErrs []PeerError,
+) Report {
 	if node == "" {
 		node = "all"
 	}
 	sortBucketsByTime(buckets)
 
 	var (
-		sum           ReportSummary
-		fleetHist     LatencyHistogram
-		fleetRUM      RUMStat
-		domAgg        = make(map[string]*DomainStat)
-		domDayHLL     = make(map[string]map[string]*HLL) // domain -> utcDay -> HLL
-		legacyDoms    = make(map[string]int64)
-		countriesMap  = make(map[string]int64)
-		countryLatMap = make(map[string]LatencyHistogram)
-		countryRUMMap = make(map[string]RUMStat)
-		protocolsMap  = make(map[string]int64)
-		tlsMap        = make(map[string]int64)
-		statusMap     = make(map[string]int64)
-		domErrMap     map[string]DomainErrorStat
-		errSources    []ErrorSourceStat
-		asns          []ASNStat
-		paths         []PathStat
+		sum               ReportSummary
+		fleetHist         LatencyHistogram
+		fleetRUM          RUMStat
+		domAgg            = make(map[string]*DomainStat)
+		domDayHLL         = make(map[string]map[string]*HLL) // domain -> utcDay -> HLL
+		legacyDoms        = make(map[string]int64)
+		countriesMap      = make(map[string]int64)
+		countryLatMap     = make(map[string]LatencyHistogram)
+		countryHitLatMap  = make(map[string]LatencyHistogram)
+		countryMissLatMap = make(map[string]LatencyHistogram)
+		countryRUMMap     = make(map[string]RUMStat)
+		protocolsMap      = make(map[string]int64)
+		tlsMap            = make(map[string]int64)
+		statusMap         = make(map[string]int64)
+		domErrMap         map[string]DomainErrorStat
+		errSources        []ErrorSourceStat
+		asns              []ASNStat
+		paths             []PathStat
 	)
 
 	for i := range buckets {
@@ -527,6 +566,8 @@ func BuildReport(
 			countriesMap[c] += cnt
 		}
 		countryLatMap = mergeCountryLatency(countryLatMap, b.CountryLatency, 0)
+		countryHitLatMap = mergeCountryLatency(countryHitLatMap, b.CountryHitLatency, 0)
+		countryMissLatMap = mergeCountryLatency(countryMissLatMap, b.CountryMissLatency, 0)
 		countryRUMMap = mergeCountryRUM(countryRUMMap, b.CountryRUM, 0)
 		for _, rs := range b.CountryRUM {
 			fleetRUM.Merge(rs)
@@ -679,6 +720,16 @@ func BuildReport(
 			allCountries[cc] = 0
 		}
 	}
+	for cc := range countryHitLatMap {
+		if _, ok := allCountries[cc]; !ok {
+			allCountries[cc] = 0
+		}
+	}
+	for cc := range countryMissLatMap {
+		if _, ok := allCountries[cc]; !ok {
+			allCountries[cc] = 0
+		}
+	}
 	for cc := range countryRUMMap {
 		if _, ok := allCountries[cc]; !ok {
 			allCountries[cc] = 0
@@ -702,6 +753,14 @@ func BuildReport(
 			cs.LatencyP50Ms = lh.Percentile(0.50)
 			cs.LatencyP95Ms = lh.Percentile(0.95)
 		}
+		if lh, ok := countryHitLatMap[cc]; ok && !lh.IsEmpty() {
+			cs.HitLatencyP50Ms = lh.Percentile(0.50)
+			cs.HitLatencyP95Ms = lh.Percentile(0.95)
+		}
+		if lh, ok := countryMissLatMap[cc]; ok && !lh.IsEmpty() {
+			cs.MissLatencyP50Ms = lh.Percentile(0.50)
+			cs.MissLatencyP95Ms = lh.Percentile(0.95)
+		}
 		if rs, ok := countryRUMMap[cc]; ok && rs.Samples > 0 {
 			cs.RUMSamples = rs.Samples
 			if !rs.RTTHist.IsEmpty() {
@@ -715,6 +774,32 @@ func BuildReport(
 			if !rs.LoadHist.IsEmpty() {
 				cs.LoadP50Ms = rs.LoadHist.Percentile(0.50)
 				cs.LoadP95Ms = rs.LoadHist.Percentile(0.95)
+			}
+		}
+		if byNode := countryNodeReqs[cc]; len(byNode) > 0 {
+			var totalNodeReqs int64
+			shares := make([]CountryNodeShare, 0, len(byNode))
+			for nid, nreqs := range byNode {
+				if nreqs <= 0 {
+					continue
+				}
+				totalNodeReqs += nreqs
+				shares = append(shares, CountryNodeShare{NodeID: nid, Requests: nreqs})
+			}
+			sort.Slice(shares, func(i, j int) bool {
+				if shares[i].Requests != shares[j].Requests {
+					return shares[i].Requests > shares[j].Requests
+				}
+				return shares[i].NodeID < shares[j].NodeID
+			})
+			if len(shares) > 4 {
+				shares = shares[:4]
+			}
+			for i := range shares {
+				shares[i].SharePct = roundPct(shares[i].Requests, totalNodeReqs)
+			}
+			if len(shares) > 0 {
+				cs.ServingNodes = shares
 			}
 		}
 		countriesOut = append(countriesOut, cs)
