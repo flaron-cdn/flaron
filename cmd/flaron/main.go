@@ -640,7 +640,7 @@ func runServe(logger *slog.Logger) error {
 			childSess.Close()
 			return fmt.Errorf("send prewarm ready: %w", err)
 		}
-		if err := childSess.WaitLocksReleased(envDuration("FLARON_HANDOFF_PREWARM_TIMEOUT", defaultPrewarmTimeout)); err != nil {
+		if err := childSess.WaitLocksReleased(envDuration("FLARON_HANDOFF_CUTOVER_TIMEOUT", defaultCutoverTimeout)); err != nil {
 			childSess.Close()
 			return fmt.Errorf("wait locks released: %w", err)
 		}

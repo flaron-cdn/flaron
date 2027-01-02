@@ -203,9 +203,9 @@ func (g *Gossip) Shutdown() error {
 	if g == nil || g.ml == nil {
 		return nil
 	}
-	// Best-effort Leave — propagate a graceful goodbye to peers so they
-	// mark us dead promptly instead of waiting for the suspicion timeout.
-	if err := g.ml.Leave(0); err != nil {
+	// Best-effort Leave with a bounded 2s timeout — propagate a graceful
+	// goodbye to peers without ever blocking shutdown or SIGUSR2 handoff.
+	if err := g.ml.Leave(2 * time.Second); err != nil {
 		g.logger.Warn("plasma: gossip leave failed", "err", err)
 	}
 	return g.ml.Shutdown()

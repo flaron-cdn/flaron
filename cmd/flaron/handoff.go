@@ -401,6 +401,7 @@ func wireSIGUSR2Handoff(
 							logger.Warn("handoff: http drain still running after db grace; releasing locks so child can start", "grace", dbGrace)
 						}
 
+						tStep := time.Now()
 						if node.IsLeader() {
 							logger.Info("handoff: transferring raft leadership before lock release")
 							if err := node.Raft().LeadershipTransfer().Error(); err != nil {
@@ -413,12 +414,16 @@ func wireSIGUSR2Handoff(
 								logger.Warn("handoff: flush analytics failed", "error", err)
 							}
 							_ = p.analyticsDB.Close()
+							logger.Info("handoff: analytics db closed", "elapsed_ms", time.Since(tStep).Milliseconds())
 						}
+						tStep = time.Now()
 						if p.plasmaGossip != nil {
 							if err := p.plasmaGossip.Shutdown(); err != nil {
 								logger.Warn("handoff: plasma gossip shutdown failed", "error", err)
 							}
+							logger.Info("handoff: plasma gossip stopped", "elapsed_ms", time.Since(tStep).Milliseconds())
 						}
+						tStep = time.Now()
 						if p.sparkStore != nil {
 							p.sparkStore.Close()
 						}
@@ -430,7 +435,9 @@ func wireSIGUSR2Handoff(
 						if releaseExtraLocks != nil {
 							releaseExtraLocks()
 						}
-						return node.Shutdown()
+						err := node.Shutdown()
+						logger.Info("handoff: all locks released", "elapsed_ms", time.Since(tStep).Milliseconds(), "raft_err", err)
+						return err
 					},
 					OnCutoverComplete: func() {
 						// Wait for the full parent HTTP drain so zero slow uploads or
