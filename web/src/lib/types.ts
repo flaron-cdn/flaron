@@ -157,6 +157,71 @@ export interface AuthMe {
 	allowed_domains: string[];
 	scopes?: string[];
 	key_id?: string;
+	last_login?: string;
+	mfa_enabled?: boolean;
+	totp_enabled?: boolean;
+	passkey_count?: number;
+	recovery_codes_remaining?: number;
+	mfa_required?: boolean;
+	mfa_enroll_required?: boolean;
+	amr?: string[];
+}
+
+export interface LoginChallengeResponse {
+	username: string;
+	mfa_required?: boolean;
+	mfa_enrollment_required?: boolean;
+	methods?: string[];
+}
+
+export type LoginResult = AuthMe | LoginChallengeResponse;
+
+export interface PasskeyMetadata {
+	id: string;
+	name: string;
+	sign_count?: number;
+	backup_eligible?: boolean;
+	backup_state?: boolean;
+	transports?: string[];
+	created_at?: string;
+	last_used_at?: string;
+}
+
+export interface AccountSecurity {
+	username: string;
+	mfa_enabled: boolean;
+	totp_enabled: boolean;
+	passkey_count: number;
+	recovery_codes_remaining: number;
+	mfa_required: boolean;
+	amr?: string[];
+	passkeys: PasskeyMetadata[];
+}
+
+export interface TOTPSetupResponse {
+	secret: string;
+	secret_formatted: string;
+	otpauth_uri: string;
+	qr_svg: string;
+}
+
+export interface TOTPConfirmResponse {
+	totp_enabled: boolean;
+	mfa_enabled: boolean;
+	recovery_codes: string[];
+	recovery_codes_remaining: number;
+}
+
+export interface PasskeyRegisterFinishResponse {
+	passkey: PasskeyMetadata;
+	mfa_enabled: boolean;
+	recovery_codes?: string[];
+	recovery_codes_remaining: number;
+}
+
+export interface RecoveryCodesResponse {
+	recovery_codes: string[];
+	recovery_codes_remaining: number;
 }
 
 export interface ClusterNodeSSE {
@@ -1552,6 +1617,9 @@ export interface GlobalSettings {
 	default_sovereignty?: EdgeSovereigntyPolicy | null;
 	tor_exit_list_enabled?: TriState;
 	tor_exit_list_url?: string;
+	admin_require_mfa?: boolean;
+	geodns_dyna_ttl?: number;
+	geodns_max_ips_per_family?: number;
 }
 
 export interface AdminUser {
@@ -1562,6 +1630,9 @@ export interface AdminUser {
 	last_login?: string;
 	locked_out?: boolean;
 	lockout_until?: string;
+	mfa_enabled?: boolean;
+	totp_enabled?: boolean;
+	passkey_count?: number;
 }
 
 export interface APIKey {

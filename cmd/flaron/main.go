@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -34,6 +36,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/certstore"
 	"github.com/flaron-cdn/flaron/internal/cluster"
 	"github.com/flaron-cdn/flaron/internal/comet"
+	"github.com/flaron-cdn/flaron/internal/config"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"github.com/flaron-cdn/flaron/internal/configimport"
 	"github.com/flaron-cdn/flaron/internal/corona"
@@ -42,6 +45,7 @@ import (
 	"github.com/flaron-cdn/flaron/internal/edgeops"
 	"github.com/flaron-cdn/flaron/internal/fetchproxy"
 	"github.com/flaron-cdn/flaron/internal/halo"
+	"github.com/flaron-cdn/flaron/internal/handoff"
 	"github.com/flaron-cdn/flaron/internal/health"
 	"github.com/flaron-cdn/flaron/internal/metrics"
 	"github.com/flaron-cdn/flaron/internal/nebula"
@@ -106,6 +110,11 @@ func main() {
 			logger.Error("import-certs failed", "error", err)
 			os.Exit(1)
 		}
+	case "user":
+		if err := runUserCLI(os.Args[2:]); err != nil {
+			logger.Error("user command failed", "error", err)
+			os.Exit(1)
+		}
 	case "version":
 		fmt.Printf("flaron %s\n", Version)
 	default:
@@ -123,6 +132,7 @@ Commands:
   join          Join an existing cluster
   serve         Start serving (after init or join)
   import-certs  Import PEM certs from Caddy dir into encrypted certstore
+  user          Manage admin users (e.g. reset-mfa break-glass CLI)
   version       Print version
 
 Environment variables:
@@ -222,7 +232,7 @@ func runInit(logger *slog.Logger) error {
 	}
 
 	logger.Info("cluster bootstrapped, starting services")
-	return serve(node, logger, clusterTLS)
+	return serve(node, logger, clusterTLS, nil)
 }
 
 func bootstrapAdmin(node *cluster.Node, logger *slog.Logger) error {
@@ -486,7 +496,7 @@ func runJoin(logger *slog.Logger) error {
 
 	node.SyncPeerFilter()
 	logger.Info("joined cluster, starting services", "raft_index", node.Store().RaftIndex())
-	return serve(node, logger, clusterTLS)
+	return serve(node, logger, clusterTLS, nil)
 }
 
 func runImportCerts(logger *slog.Logger) error {
@@ -605,6 +615,49 @@ func runServe(logger *slog.Logger) error {
 
 	logger.Info("starting from existing state", "node_id", nodeID, "data_dir", dataDir)
 
+	live := newLiveListenerRegistry()
+	hRuntime := newHandoffRuntime(live)
+
+	if handoff.IsChild() {
+		childSess, err := handoff.AdoptChild()
+		if err != nil {
+			return fmt.Errorf("adopt handoff child: %w", err)
+		}
+		hRuntime.child = childSess
+
+		preStore := config.NewStore()
+		if len(childSess.Snapshot) > 0 {
+			var snap pb.Snapshot
+			if err := proto.Unmarshal(childSess.Snapshot, &snap); err != nil {
+				childSess.Close()
+				return fmt.Errorf("unmarshal handoff config snapshot: %w", err)
+			}
+			preStore.Restore(&snap)
+		}
+		hRuntime.prewarmStore = preStore
+
+		if err := childSess.SendPrewarmReady(); err != nil {
+			childSess.Close()
+			return fmt.Errorf("send prewarm ready: %w", err)
+		}
+		if err := childSess.WaitLocksReleased(envDuration("FLARON_HANDOFF_PREWARM_TIMEOUT", defaultPrewarmTimeout)); err != nil {
+			childSess.Close()
+			return fmt.Errorf("wait locks released: %w", err)
+		}
+		// Start authoritative DNS immediately from the pre-warmed snapshot while
+		// keeping inherited HTTP/HTTPS/onion/internal TCP listener FDs open in
+		// the kernel backlog until setupProxy wires the full live security pipeline
+		// and live Raft-backed TLS/JA4 config.
+		hRuntime.startPrewarmedDNS(logger)
+	} else {
+		sysListeners, sysErr := sdnotify.InheritedListeners()
+		if sysErr != nil {
+			logger.Warn("failed to adopt systemd socket activation listeners", "error", sysErr)
+		} else {
+			hRuntime.systemd = sysListeners
+		}
+	}
+
 	peerFilter := newPeerFilterFromEnv(logger)
 
 	node, err := cluster.NewNode(cluster.NodeConfig{
@@ -617,13 +670,16 @@ func runServe(logger *slog.Logger) error {
 		PeerFilter:    peerFilter,
 	})
 	if err != nil {
+		if hRuntime.child != nil {
+			hRuntime.child.Close()
+		}
 		return fmt.Errorf("create node: %w", err)
 	}
 
 	waitForRaftReplay(node, 15*time.Second, logger)
 	node.SyncPeerFilter()
 
-	return serve(node, logger, clusterTLS)
+	return serve(node, logger, clusterTLS, hRuntime)
 }
 
 // waitForRaftReplay waits for a restarted Raft node to finish replaying its
@@ -674,7 +730,10 @@ func waitForRaftReplay(node *cluster.Node, timeout time.Duration, logger *slog.L
 	}
 }
 
-func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfig) error {
+func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfig, hRuntime *handoffRuntime) error {
+	if hRuntime == nil {
+		hRuntime = newHandoffRuntime(newLiveListenerRegistry())
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -888,7 +947,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		initialGeoDNSHealth = resolveTriState(gs.GeodnsHealthCheckEnabled, envGeoDNSHealth)
 	}
 	geoDNSHealthEnabled.Store(initialGeoDNSHealth)
-	dnsSetup := setupDNS(node, logger, geoReader, p.healthChecker, p.originCATrust, geoDNSHealthEnabled)
+	dnsSetup := setupDNS(node, logger, geoReader, p.healthChecker, p.originCATrust, geoDNSHealthEnabled, p.plasmaGossip)
 	dnsSrv := dnsSetup.server
 
 	acmeSetup, err := setupACME(node, logger, cs, nodeID, dataDir, clusterTLS)
@@ -1203,6 +1262,9 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		adminHandler: adminSrv.publicHandler,
 		proxyHandler: wrappedProxy,
 	}
+	if hRuntime.child != nil {
+		hr.adminHandler = raftReadyGate(hRuntime.raftReady, adminSrv.publicHandler)
+	}
 	p.httpsServer.Handler = hr
 	if initialAdminHost != "" {
 		logger.Info("admin UI host-routed on HTTPS", "admin_host", initialAdminHost)
@@ -1297,12 +1359,46 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		return nil
 	})
 
-	p.start(g, ctx, logger)
+	p.start(g, ctx, logger, hRuntime)
 	if p.torMgr != nil {
 		p.torMgr.Start(ctx)
 		defer p.torMgr.Stop()
 	}
-	g.Go(func() error { return dnsSrv.Start(ctx) })
+
+	dnsDone := make(chan struct{})
+	if hRuntime.dnsStarted && hRuntime.dnsServer != nil {
+		hRuntime.dnsServer.SetHandler(dnsSetup.handler)
+		if hRuntime.dnsDone != nil {
+			dnsDone = hRuntime.dnsDone
+		} else {
+			close(dnsDone)
+		}
+	} else {
+		dnsAddr := envOr("FLARON_DNS_ADDR", "0.0.0.0:53")
+		dnsPort := portFromAddr(dnsAddr, 53)
+		udpConn := hRuntime.takeUDP("dns-udp", dnsPort)
+		if udpConn == nil {
+			if pc, err := net.ListenPacket("udp", dnsAddr); err == nil {
+				udpConn = pc
+			}
+		}
+		tcpLn := hRuntime.takeTCP("dns-tcp", dnsPort)
+		if tcpLn == nil {
+			if ln, err := net.Listen("tcp", dnsAddr); err == nil {
+				tcpLn = ln
+			}
+		}
+		if udpConn != nil {
+			hRuntime.live.SetUDP("dns-udp", udpConn)
+		}
+		if tcpLn != nil {
+			hRuntime.live.SetTCP("dns-tcp", tcpLn)
+		}
+		g.Go(func() error {
+			defer close(dnsDone)
+			return dnsSrv.StartWithListeners(ctx, udpConn, tcpLn)
+		})
+	}
 	if dnsSetup.poolHealthMon != nil {
 		dnsSetup.poolHealthMon.Start(ctx)
 	}
@@ -1325,40 +1421,107 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		return nil
 	})
 	p.startAnalytics(g, ctx, logger)
-	adminSrv.start(g, ctx, logger)
+	adminSrv.start(g, ctx, logger, hRuntime)
+	if hRuntime.systemd != nil {
+		hRuntime.systemd.Close()
+		hRuntime.systemd = nil
+	}
+
+	// Join Plasma gossip asynchronously after listeners start so unreachable
+	// peers never block HTTP/HTTPS/DNS readiness at boot.
+	if p.plasmaGossip != nil && len(p.gossipPeers) > 0 {
+		peers := append([]string(nil), p.gossipPeers...)
+		gossip := p.plasmaGossip
+		go func() {
+			if _, err := gossip.Join(peers); err != nil {
+				logger.Warn("plasma gossip join returned errors (continuing)", "error", err)
+			}
+		}()
+	}
+
+	wireSIGUSR2Handoff(ctx, node, p, hRuntime.live, func() {
+		if quasarDB != nil {
+			_ = quasarDB.Close()
+		}
+		if auditStore != nil {
+			_ = auditStore.Close()
+		}
+	}, logger)
 
 	g.Go(func() error {
 		<-ctx.Done()
 		_ = sdnotify.Stopping()
-
-		logger.Info("shutting down corona runtime")
-		if err := p.coronaRuntime.Close(context.Background()); err != nil {
-			logger.Warn("corona runtime close failed", "error", err)
+		p.proxySrv.SetDraining(true)
+		if hRuntime.dnsCancel != nil {
+			hRuntime.dnsCancel()
 		}
-		logger.Info("shutting down spark store")
-		p.sparkStore.Close()
+
+		// Drain HTTP/HTTPS/DNS listeners FIRST so in-flight requests finish
+		// against intact stores before shutting down background components.
+		dt := drainTimeout()
+		drainWait := make(chan struct{})
+		go func() {
+			defer close(drainWait)
+			p.httpDrainWG.Wait()
+			select {
+			case <-dnsDone:
+			case <-time.After(dt):
+			}
+		}()
+		select {
+		case <-drainWait:
+		case <-time.After(dt + 2*time.Second):
+			logger.Warn("listener drain exceeded timeout", "timeout", dt)
+		}
+
+		// Shut down background subsystems concurrently with bounded timeouts.
+		var bgWG sync.WaitGroup
+		runBG := func(name string, fn func()) {
+			bgWG.Add(1)
+			go func() {
+				defer bgWG.Done()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					fn()
+				}()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					logger.Warn("background subsystem shutdown timed out", "component", name)
+				}
+			}()
+		}
+		runBG("corona", func() {
+			if err := p.coronaRuntime.Close(context.Background()); err != nil {
+				logger.Warn("corona runtime close failed", "error", err)
+			}
+		})
+		runBG("spark", func() { p.sparkStore.Close() })
 		if p.responseCache != nil {
-			p.responseCache.Close()
+			runBG("cache", func() { p.responseCache.Close() })
 		}
 		if p.cometMgr != nil {
-			logger.Info("shutting down comet media cache")
-			if err := p.cometMgr.Close(); err != nil {
-				logger.Warn("comet close failed", "error", err)
-			}
+			runBG("comet", func() {
+				if err := p.cometMgr.Close(); err != nil {
+					logger.Warn("comet close failed", "error", err)
+				}
+			})
 		}
 		if dnsSetup.poolHealthMon != nil {
-			dnsSetup.poolHealthMon.Stop()
+			runBG("dns-pool-health", dnsSetup.poolHealthMon.Stop)
 		}
 		if dnsSetup.secondarySyncer != nil {
-			dnsSetup.secondarySyncer.Stop()
+			runBG("dns-secondary", dnsSetup.secondarySyncer.Stop)
 		}
-
 		if p.plasmaGossip != nil {
-			logger.Info("shutting down plasma gossip")
-			if err := p.plasmaGossip.Shutdown(); err != nil {
-				logger.Warn("plasma gossip shutdown failed", "error", err)
-			}
+			runBG("plasma-gossip", func() {
+				if err := p.plasmaGossip.Shutdown(); err != nil {
+					logger.Warn("plasma gossip shutdown failed", "error", err)
+				}
+			})
 		}
+		bgWG.Wait()
 
 		logger.Info("shutting down raft node")
 		if node.IsLeader() {
@@ -1387,7 +1550,16 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		"internal", adminSrv.addr,
 	)
 
-	if err := sdnotify.Ready(); err != nil {
+	close(hRuntime.raftReady)
+	if hRuntime.child != nil {
+		if err := hRuntime.child.SendCutoverComplete(); err != nil {
+			logger.Warn("handoff: send CUTOVER_COMPLETE failed", "error", err)
+		}
+		hRuntime.child.Close()
+		if err := sdnotify.ReadyWithMainPID(os.Getpid()); err != nil {
+			logger.Warn("sd_notify ready with mainpid failed", "error", err)
+		}
+	} else if err := sdnotify.Ready(); err != nil {
 		logger.Warn("sd_notify ready failed", "error", err)
 	}
 
@@ -1667,6 +1839,8 @@ type proxySetup struct {
 	plasmaStore          *plasma.Store
 	demuxDelegate        *cluster.DemuxDelegate
 	plasmaGossip         *cluster.Gossip
+	gossipPeers          []string
+	httpDrainWG          sync.WaitGroup
 	extraPorts           []int32
 	httpsHandler         http.Handler
 	originCATrust        *proxy.OriginCATrustStore
@@ -1731,15 +1905,33 @@ func newEdgeHTTPServer(handler http.Handler, tlsCfg *tls.Config) (*http.Server, 
 	return srv, nil
 }
 
-func (p *proxySetup) start(g *errgroup.Group, ctx context.Context, logger *slog.Logger) {
+func (p *proxySetup) start(g *errgroup.Group, ctx context.Context, logger *slog.Logger, hRuntime *handoffRuntime) {
+	if hRuntime == nil {
+		hRuntime = newHandoffRuntime(newLiveListenerRegistry())
+	}
+	p.httpDrainWG.Add(1)
 	g.Go(func() error {
 		logger.Info("HTTPS proxy starting", "addr", p.httpsAddr)
-		ln, err := tls.Listen("tcp", p.httpsAddr, p.tlsConfig)
-		if err != nil {
-			return fmt.Errorf("listen https: %w", err)
+		rawLn := hRuntime.takeTCP("https", portFromAddr(p.httpsAddr, 443))
+		if rawLn == nil {
+			var err error
+			rawLn, err = net.Listen("tcp", p.httpsAddr)
+			if err != nil {
+				p.httpDrainWG.Done()
+				return fmt.Errorf("listen https: %w", err)
+			}
 		}
-		go func() { <-ctx.Done(); _ = p.httpsServer.Close() }()
-		if err := p.httpsServer.Serve(ln); err != http.ErrServerClosed {
+		hRuntime.live.SetTCP("https", rawLn)
+		hRuntime.live.TrackHTTPServer("https", p.httpsServer)
+		ln := tls.NewListener(rawLn, p.tlsConfig)
+		go func() {
+			defer p.httpDrainWG.Done()
+			<-ctx.Done()
+			hRuntime.live.ShutdownServer("https", drainTimeout(), logger)
+		}()
+		err := p.httpsServer.Serve(ln)
+		hRuntime.live.MarkServeDone("https")
+		if err != http.ErrServerClosed && (!errors.Is(err, net.ErrClosed) || !hRuntime.live.IsDraining("https")) {
 			return fmt.Errorf("https server: %w", err)
 		}
 		return nil
@@ -1754,55 +1946,99 @@ func (p *proxySetup) start(g *errgroup.Group, ctx context.Context, logger *slog.
 			logger.Error("failed to configure extra TLS listener", "port", port, "error", err)
 			continue
 		}
+		p.httpDrainWG.Add(1)
 		g.Go(func() error {
+			name := fmt.Sprintf("extra-%d", port)
 			logger.Info("extra TLS listener starting", "addr", extraAddr, "port", port)
-			ln, err := tls.Listen("tcp", extraAddr, p.tlsConfig)
-			if err != nil {
-				return fmt.Errorf("listen extra port %d: %w", port, err)
+			rawLn := hRuntime.takeTCP(name, int(port))
+			if rawLn == nil {
+				var lerr error
+				rawLn, lerr = net.Listen("tcp", extraAddr)
+				if lerr != nil {
+					p.httpDrainWG.Done()
+					return fmt.Errorf("listen extra port %d: %w", port, lerr)
+				}
 			}
-			go func() { <-ctx.Done(); _ = extraServer.Close() }()
-			if err := extraServer.Serve(ln); err != http.ErrServerClosed {
+			hRuntime.live.SetTCP(name, rawLn)
+			hRuntime.live.TrackHTTPServer(name, extraServer)
+			ln := tls.NewListener(rawLn, p.tlsConfig)
+			go func() {
+				defer p.httpDrainWG.Done()
+				<-ctx.Done()
+				hRuntime.live.ShutdownServer(name, drainTimeout(), logger)
+			}()
+			err := extraServer.Serve(ln)
+			hRuntime.live.MarkServeDone(name)
+			if err != http.ErrServerClosed && (!errors.Is(err, net.ErrClosed) || !hRuntime.live.IsDraining(name)) {
 				return fmt.Errorf("extra port %d server: %w", port, err)
 			}
 			return nil
 		})
 	}
 
+	p.httpDrainWG.Add(1)
 	g.Go(func() error {
 		logger.Info("HTTP redirect starting", "addr", p.httpAddr)
-		ln, err := net.Listen("tcp", p.httpAddr)
-		if err != nil {
-			return fmt.Errorf("listen http: %w", err)
+		ln := hRuntime.takeTCP("http", portFromAddr(p.httpAddr, 80))
+		if ln == nil {
+			var err error
+			ln, err = net.Listen("tcp", p.httpAddr)
+			if err != nil {
+				p.httpDrainWG.Done()
+				return fmt.Errorf("listen http: %w", err)
+			}
 		}
-		go func() { <-ctx.Done(); _ = p.httpServer.Close() }()
-		if err := p.httpServer.Serve(ln); err != http.ErrServerClosed {
+		hRuntime.live.SetTCP("http", ln)
+		hRuntime.live.TrackHTTPServer("http", p.httpServer)
+		go func() {
+			defer p.httpDrainWG.Done()
+			<-ctx.Done()
+			hRuntime.live.ShutdownServer("http", drainTimeout(), logger)
+		}()
+		err := p.httpServer.Serve(ln)
+		hRuntime.live.MarkServeDone("http")
+		if err != http.ErrServerClosed && (!errors.Is(err, net.ErrClosed) || !hRuntime.live.IsDraining("http")) {
 			return fmt.Errorf("http server: %w", err)
 		}
 		return nil
 	})
 
 	if p.onionServer != nil && p.torMgr != nil {
+		p.httpDrainWG.Add(1)
 		g.Go(func() error {
 			listenAddr := p.onionAddr
 			if listenAddr == "" {
 				listenAddr = "127.0.0.1:8053"
 			}
-			ln, err := net.Listen("tcp", listenAddr)
-			if err != nil {
-				// Graceful fallback to an ephemeral loopback port so multi-node local tests
-				// never collide on the default :8053 listener.
-				ln, err = net.Listen("tcp", "127.0.0.1:0")
+			ln := hRuntime.takeTCP("onion", portFromAddr(listenAddr, 8053))
+			if ln == nil {
+				var err error
+				ln, err = net.Listen("tcp", listenAddr)
 				if err != nil {
-					logger.Warn("tor onion loopback listener unavailable", "error", err)
-					return nil
+					// Graceful fallback to an ephemeral loopback port so multi-node local tests
+					// never collide on the default :8053 listener.
+					ln, err = net.Listen("tcp", "127.0.0.1:0")
+					if err != nil {
+						p.httpDrainWG.Done()
+						logger.Warn("tor onion loopback listener unavailable", "error", err)
+						return nil
+					}
 				}
 			}
+			hRuntime.live.SetTCP("onion", ln)
+			hRuntime.live.TrackHTTPServer("onion", p.onionServer)
 			actualAddr := ln.Addr().String()
 			p.torMgr.SetOnionListenAddr(actualAddr)
 			p.torMgr.TriggerReconcile()
 			logger.Info("tor onion loopback HTTP listener starting", "addr", actualAddr)
-			go func() { <-ctx.Done(); _ = p.onionServer.Close() }()
-			if err := p.onionServer.Serve(ln); err != http.ErrServerClosed {
+			go func() {
+				defer p.httpDrainWG.Done()
+				<-ctx.Done()
+				hRuntime.live.ShutdownServer("onion", drainTimeout(), logger)
+			}()
+			err := p.onionServer.Serve(ln)
+			hRuntime.live.MarkServeDone("onion")
+			if err != http.ErrServerClosed && (!errors.Is(err, net.ErrClosed) || !hRuntime.live.IsDraining("onion")) {
 				return fmt.Errorf("tor onion server: %w", err)
 			}
 			return nil
@@ -2118,14 +2354,9 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 	if err != nil {
 		return nil, fmt.Errorf("start plasma gossip: %w", err)
 	}
-	// Join any edge nodes already known to Raft. On first boot this is
-	// empty and the node becomes the seed; when joining an existing
-	// cluster the Raft edge-node registry has already been replicated via
-	// the snapshot, so peers are available immediately.
+	// Join known peers asynchronously after HTTP/HTTPS/DNS listeners start so
+	// unreachable peers never block cold-start readiness.
 	peers := cluster.PeersFromEdgeNodes(node.Store().ListEdgeNodes(), nodeID, gossipPortFrom(gossipBind))
-	if _, err := plasmaGossip.Join(peers); err != nil {
-		logger.Warn("plasma gossip join returned errors (continuing)", "error", err)
-	}
 
 	// Corona (Wasm edge function runtime)
 	coronaCacheDir := filepath.Join(dataDir, "corona-cache")
@@ -2359,6 +2590,7 @@ func setupProxy(node *cluster.Node, logger *slog.Logger, cs *certstore.Store, ge
 		plasmaStore:          plasmaStore,
 		demuxDelegate:        demuxDelegate,
 		plasmaGossip:         plasmaGossip,
+		gossipPeers:          peers,
 		extraPorts:           collectExtraPorts(node),
 		httpsHandler:         httpsHandler,
 		originCATrust:        originCATrust,
@@ -2824,7 +3056,7 @@ type dnsRuntimeSetup struct {
 	secondarySyncer *dns.SecondarySyncer
 }
 
-func setupDNS(node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader, healthChecker *proxy.HealthChecker, originCATrust *proxy.OriginCATrustStore, geoDNSHealthEnabled *atomic.Bool) *dnsRuntimeSetup {
+func setupDNS(node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader, healthChecker *proxy.HealthChecker, originCATrust *proxy.OriginCATrustStore, geoDNSHealthEnabled *atomic.Bool, gossip *cluster.Gossip) *dnsRuntimeSetup {
 	dnsAddr := envOr("FLARON_DNS_ADDR", "0.0.0.0:53")
 	var dnsGeo dns.GeoLookup
 	if geoReader != nil {
@@ -2836,6 +3068,8 @@ func setupDNS(node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader,
 		dns.WithEdgeHealth(&dnsEdgeHealthAdapter{
 			checker: healthChecker,
 			enabled: geoDNSHealthEnabled,
+			store:   node.Store(),
+			gossip:  gossip,
 		}),
 		dns.WithPoolHealthMonitor(poolHealthMon),
 		dns.WithSecondarySyncer(secondarySyncer),
@@ -3035,7 +3269,22 @@ func (a *adminSetup) finalize() {
 	a.publicHandler = pubMux
 }
 
-func (a *adminSetup) start(g *errgroup.Group, ctx context.Context, logger *slog.Logger) {
+func portFromAddr(addr string, fallback int) int {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fallback
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p <= 0 {
+		return fallback
+	}
+	return p
+}
+
+func (a *adminSetup) start(g *errgroup.Group, ctx context.Context, logger *slog.Logger, hRuntime *handoffRuntime) {
+	if hRuntime == nil {
+		hRuntime = newHandoffRuntime(newLiveListenerRegistry())
+	}
 	g.Go(func() error {
 		if a.tlsConfig == nil {
 			if err := requireLoopbackBind(a.addr); err != nil {
@@ -3043,10 +3292,16 @@ func (a *adminSetup) start(g *errgroup.Group, ctx context.Context, logger *slog.
 			}
 		}
 
-		ln, err := net.Listen("tcp", a.addr)
-		if err != nil {
-			return fmt.Errorf("listen internal: %w", err)
+		ln := hRuntime.takeTCP("internal", portFromAddr(a.addr, cluster.DefaultInternalPort))
+		if ln == nil {
+			var err error
+			ln, err = net.Listen("tcp", a.addr)
+			if err != nil {
+				return fmt.Errorf("listen internal: %w", err)
+			}
 		}
+		hRuntime.live.SetTCP("internal", ln)
+		hRuntime.live.TrackHTTPServer("internal", a.server)
 
 		if a.peerFilter != nil {
 			ln = a.peerFilter.WrapListener(ln, "internal")
@@ -3062,8 +3317,13 @@ func (a *adminSetup) start(g *errgroup.Group, ctx context.Context, logger *slog.
 			)
 		}
 
-		go func() { <-ctx.Done(); _ = a.server.Close() }()
-		if err := a.server.Serve(ln); err != http.ErrServerClosed {
+		go func() {
+			<-ctx.Done()
+			hRuntime.live.ShutdownServer("internal", drainTimeout(), logger)
+		}()
+		err := a.server.Serve(ln)
+		hRuntime.live.MarkServeDone("internal")
+		if err != http.ErrServerClosed && (!errors.Is(err, net.ErrClosed) || !hRuntime.live.IsDraining("internal")) {
 			return fmt.Errorf("internal server: %w", err)
 		}
 		return nil
@@ -3296,6 +3556,8 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 
 	adminUI, err := admin.NewUIServer(admin.UIServerConfig{
 		Store:           node.Store(),
+		ConfigStore:     node.Store(),
+		Proposer:        node,
 		Auth:            adminAuthSvc,
 		Session:         adminSession,
 		Raft:            &uiRaftReader{node: node},

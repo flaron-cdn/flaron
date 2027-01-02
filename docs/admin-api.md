@@ -327,7 +327,7 @@ curl -sS -L --post307 -X POST \
 
 | Tag in `openapi.yaml` | Scope |
 |---|---|
-| **Auth & Profile** | `/login`, `/logout`, `/api/v1/me`, `/api/v1/me/password`, `/api/v1/users*`, `/api/v1/keys*`, `/api/v1/audit` |
+| **Auth & Profile** | `/login`, `/login/passkey/*`, `/login/mfa/*`, `/logout`, `/api/v1/me`, `/api/v1/me/password`, `/api/v1/me/security`, `/api/v1/me/totp/*`, `/api/v1/me/passkeys/*`, `/api/v1/me/recovery-codes/regenerate`, `/api/v1/me/revoke-sessions`, `/api/v1/users*` (incl. `/reset-mfa`, `/revoke-sessions`), `/api/v1/keys*`, `/api/v1/audit` |
 | **Sites & Domains** | `/api/v1/domains*` (Proxy config, Bulk toggle, Shield, Cache Policy, Cache Purge, Halo, Aurora rules & maps, Secrets, Spark/Plasma KV) |
 | **Origins & Private CAs** | `/api/v1/origins*`, `/api/v1/origin-cas*` (trusted CAs, fleet rejected CAs, promote-and-pin) |
 | **Authoritative DNS** | `/api/v1/dns/zones*`, `/records*`, `/dnssec*`, `/sync`, `/api/v1/dns/pools*`, `/api/v1/dns/rrl/stats`, `/api/v1/nameservers*`, `/api/v1/georouting` |

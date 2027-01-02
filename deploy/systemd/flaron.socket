@@ -1,0 +1,15 @@
+[Unit]
+Description=Flaron CDN Edge Activation Sockets
+Documentation=https://github.com/flaron-cdn/flaron
+
+[Socket]
+ListenStream=80
+ListenStream=443
+ListenDatagram=53
+ListenStream=53
+BindIPv6Only=both
+ReusePort=true
+NoDelay=true
+
+[Install]
+WantedBy=sockets.target

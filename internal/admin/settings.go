@@ -41,6 +41,9 @@ type SettingsRequest struct {
 	DefaultSovereignty           *EdgeSovereigntyPolicyDTO `json:"default_sovereignty,omitempty"`
 	TorExitListEnabled           string                    `json:"tor_exit_list_enabled,omitempty"`
 	TorExitListURL               string                    `json:"tor_exit_list_url,omitempty"`
+	AdminRequireMFA              bool                      `json:"admin_require_mfa"`
+	GeoDNSDynaTTL                uint32                    `json:"geodns_dyna_ttl"`
+	GeoDNSMaxIPsPerFamily        int32                     `json:"geodns_max_ips_per_family"`
 	ForceEmptyFleet              bool                      `json:"force_empty_fleet,omitempty"`
 }
 
@@ -73,6 +76,9 @@ type SettingsResponse struct {
 	DefaultSovereignty           *EdgeSovereigntyPolicyDTO `json:"default_sovereignty,omitempty"`
 	TorExitListEnabled           string                    `json:"tor_exit_list_enabled,omitempty"`
 	TorExitListURL               string                    `json:"tor_exit_list_url,omitempty"`
+	AdminRequireMFA              bool                      `json:"admin_require_mfa"`
+	GeoDNSDynaTTL                uint32                    `json:"geodns_dyna_ttl"`
+	GeoDNSMaxIPsPerFamily        int32                     `json:"geodns_max_ips_per_family"`
 }
 
 func settingsToResponse(g *pb.GlobalSettings) SettingsResponse {
@@ -107,6 +113,9 @@ func settingsToResponse(g *pb.GlobalSettings) SettingsResponse {
 		DefaultSovereignty:           sovereigntyPolicyToDTO(g.DefaultSovereignty),
 		TorExitListEnabled:           formatTriState(g.TorExitListEnabled),
 		TorExitListURL:               g.TorExitListUrl,
+		AdminRequireMFA:              g.AdminRequireMfa,
+		GeoDNSDynaTTL:                g.GeodnsDynaTtl,
+		GeoDNSMaxIPsPerFamily:        g.GeodnsMaxIpsPerFamily,
 	}
 }
 
@@ -198,6 +207,15 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if req.GeoDNSDynaTTL != 0 && (req.GeoDNSDynaTTL < 10 || req.GeoDNSDynaTTL > 3600) {
+		writeError(w, http.StatusBadRequest, "geodns_dyna_ttl must be 0 or between 10 and 3600")
+		return
+	}
+	if req.GeoDNSMaxIPsPerFamily != 0 && (req.GeoDNSMaxIPsPerFamily < 1 || req.GeoDNSMaxIPsPerFamily > 4) {
+		writeError(w, http.StatusBadRequest, "geodns_max_ips_per_family must be 0 or between 1 and 4")
+		return
+	}
+
 	// Preserve the session signing key from existing settings — it must only
 	// be rotated via POST /api/v1/settings/rotate-session-key.
 	var signingKey []byte
@@ -233,6 +251,9 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		DefaultSovereignty:           defaultSov,
 		TorExitListEnabled:           torExitListEnabled,
 		TorExitListUrl:               torExitListURL,
+		AdminRequireMfa:              req.AdminRequireMFA,
+		GeodnsDynaTtl:                req.GeoDNSDynaTTL,
+		GeodnsMaxIpsPerFamily:        req.GeoDNSMaxIPsPerFamily,
 		SessionSigningKey:            signingKey,
 	}
 

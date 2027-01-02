@@ -17,8 +17,9 @@ Flaron embeds a full RFC-compliant authoritative UDP+TCP DNS server (`:53`) back
 
 ## 2. GeoDNS (`DYNA`) & Geo-Routing Policy
 
-- **Zero-Config Auto-Edge Steering:** A `DYNA` record with empty static targets automatically uses all registered healthy `EdgeNode`s (`public_ip` / `public_ipv6` + country/continent metadata).
-- **EDNS0 Client Subnet (ECS):** Supports RFC 7871 ECS for accurate PoP selection behind public resolvers (returning only the single highest-priority healthy datacenter to minimize jitter, with automatic failover).
+- **Zero-Config Auto-Edge Steering:** A `DYNA` record with empty static targets automatically uses all registered healthy `EdgeNode`s (`public_ip` / `public_ipv6` + country/continent metadata), automatically excluding nodes marked `draining` or absent from Plasma gossip (failing open only if every node is draining so answers never go empty).
+- **EDNS0 Client Subnet (ECS) & Multi-IP Metro Failover:** Supports RFC 7871 ECS for accurate PoP selection behind public resolvers. When multiple healthy PoPs share the same country (e.g., two nodes in one metro), `DYNA` returns up to `geodns_max_ips_per_family` healthy IPs per family (default `2`, range `1–4`) for seamless Happy Eyeballs failover; single-PoP countries still return only that 1 PoP.
+- **Fast Failover TTL:** `DYNA` answers cap record TTL at `geodns_dyna_ttl` (default `60s`, configurable `10–3600s` in **Settings (`/settings`)**) so drained nodes clear resolver caches quickly during rollouts.
 - **Per-Zone Overrides:** Set cluster defaults in **DNS & Routing → Geo-Routing Policy (`/georouting`)**, or override `default_ttl`, `default_datacenter`, `geo_routing_override`, and **Edge Sovereignty** per zone in `/dns/[zone]`.
 
 ## 3. Health-Checked Failover Pools (`POOL`)

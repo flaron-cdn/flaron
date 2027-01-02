@@ -1165,6 +1165,12 @@ message User {
   repeated string allowed_domains = 4;
   google.protobuf.Timestamp created_at = 5;
   google.protobuf.Timestamp last_login = 6;
+  bytes totp_secret = 7;
+  bool totp_enabled = 8;
+  repeated bytes recovery_code_hashes = 9;
+  repeated HaloPasskeyCredential passkeys = 10;
+  uint64 session_epoch = 11;
+  int64 totp_last_step = 12;
 }
 
 enum APIKeyScope {
@@ -1223,6 +1229,9 @@ message GlobalSettings {
   EdgeSovereigntyPolicy default_sovereignty = 26;
   TriState tor_exit_list_enabled = 27;
   string tor_exit_list_url = 28;
+  bool admin_require_mfa = 29;
+  uint32 geodns_dyna_ttl = 30;
+  int32 geodns_max_ips_per_family = 31;
 }
 
 // --- Tor Onion Services (v3 .onion Single Onion Services) ---

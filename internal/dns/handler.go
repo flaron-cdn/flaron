@@ -733,6 +733,13 @@ func (h *Handler) handleDYNA(m *dns.Msg, zoneClean string, record *pb.DNSRecord,
 	selected, usedGeo := h.selectDYNAIPs(zoneClean, filtered, geo, autoEdgeTargets, qtype)
 
 	ttl := h.effectiveTTLForZone(zoneClean, record.Ttl)
+	if gs := h.store.GetGlobalSettings(); gs != nil && gs.GeodnsDynaTtl > 0 {
+		if maxTTL := uint32(gs.GeodnsDynaTtl); ttl > maxTTL {
+			ttl = maxTTL
+		}
+	} else if record.Ttl > 0 && ttl > 60 {
+		ttl = 60
+	}
 	for _, ip := range selected {
 		parsed := net.ParseIP(ip)
 		if parsed == nil {
@@ -765,21 +772,102 @@ func (h *Handler) handleDYNA(m *dns.Msg, zoneClean string, record *pb.DNSRecord,
 	}
 }
 
+func (h *Handler) dynaMaxIPsPerFamily() int {
+	maxIPs := 2
+	if gs := h.store.GetGlobalSettings(); gs != nil && gs.GeodnsMaxIpsPerFamily > 0 {
+		maxIPs = int(gs.GeodnsMaxIpsPerFamily)
+	}
+	if maxIPs < 1 {
+		return 1
+	}
+	if maxIPs > 4 {
+		return 4
+	}
+	return maxIPs
+}
+
+func (h *Handler) targetCountries(t *pb.GeoTarget, edgeCountry map[string]string) map[string]struct{} {
+	if t == nil {
+		return nil
+	}
+	out := make(map[string]struct{}, len(t.Countries)+1)
+	for _, c := range t.Countries {
+		if cc := strings.ToUpper(strings.TrimSpace(c)); cc != "" {
+			out[cc] = struct{}{}
+		}
+	}
+	if t.Datacenter != "" {
+		if cc := edgeCountry[strings.ToLower(strings.TrimSpace(t.Datacenter))]; cc != "" {
+			out[cc] = struct{}{}
+		}
+	}
+	return out
+}
+
+func sharesCountry(a, b map[string]struct{}) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	for cc := range a {
+		if _, ok := b[cc]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // selectDYNAIPs chooses the IPs for the requested family (A or AAAA).
 // When GeoIP or DefaultDatacenter identifies a ranked datacenter order, it
-// returns ONLY the single highest-priority healthy datacenter's IPs for qtype,
-// failing over to the next healthy datacenter (or fallback_ips) only when the
-// primary DC is unhealthy or lacks IPs for that address family.
-// When neither GeoIP nor DefaultDatacenter matches (unconfigured geo fallback),
-// it returns healthy fallback/target IPs for qtype.
+// picks the highest-priority healthy datacenter and optionally fills up to
+// GeodnsMaxIpsPerFamily (default 2, clamped 1..4) with healthy co-located
+// datacenters sharing the primary datacenter's country (metro failover).
+// Single-PoP countries return only that PoP's IPs.
 func (h *Handler) selectDYNAIPs(zoneClean string, dyna *pb.DYNARecord, geo *GeoResult, autoEdgeTargets bool, qtype uint16) ([]string, bool) {
 	ranked, matchedGeo := h.rankGeoTargets(zoneClean, dyna.Targets, geo, autoEdgeTargets)
 	if matchedGeo {
-		// 1. Return ONLY the first healthy datacenter with IPs of the requested family.
-		for _, t := range ranked {
-			if ips := h.healthyFamilyIPs(t.Ips, qtype); len(ips) > 0 {
-				return ips, geo != nil
+		maxIPs := h.dynaMaxIPsPerFamily()
+		edgeCountry := make(map[string]string)
+		for _, n := range h.store.ListEdgeNodes() {
+			if n != nil && n.Id != "" && n.Country != "" {
+				edgeCountry[strings.ToLower(strings.TrimSpace(n.Id))] = strings.ToUpper(strings.TrimSpace(n.Country))
 			}
+		}
+
+		// 1. Pick the first healthy DC with IPs of qtype, then append healthy
+		// co-located DCs sharing its country up to maxIPs.
+		for i, t := range ranked {
+			primaryIPs := h.healthyFamilyIPs(t.Ips, qtype)
+			if len(primaryIPs) == 0 {
+				continue
+			}
+			seen := make(map[string]struct{}, maxIPs)
+			selected := make([]string, 0, maxIPs)
+			addIP := func(ip string) {
+				if len(selected) >= maxIPs {
+					return
+				}
+				if _, dup := seen[ip]; dup {
+					return
+				}
+				seen[ip] = struct{}{}
+				selected = append(selected, ip)
+			}
+			for _, ip := range primaryIPs {
+				addIP(ip)
+			}
+			primaryCountries := h.targetCountries(t, edgeCountry)
+			if len(selected) < maxIPs && len(primaryCountries) > 0 {
+				for j := i + 1; j < len(ranked) && len(selected) < maxIPs; j++ {
+					cand := ranked[j]
+					if !sharesCountry(primaryCountries, h.targetCountries(cand, edgeCountry)) {
+						continue
+					}
+					for _, ip := range h.healthyFamilyIPs(cand.Ips, qtype) {
+						addIP(ip)
+					}
+				}
+			}
+			return selected, geo != nil
 		}
 		// 2. Fallback to healthy FallbackIps if no target DC had healthy IPs for qtype.
 		if ips := h.healthyFamilyIPs(dyna.FallbackIps, qtype); len(ips) > 0 {
@@ -1281,8 +1369,23 @@ func (h *Handler) geoTargetTagsAllowedBySovereignty(policy *pb.EdgeSovereigntyPo
 // registered edge nodes instead.
 func (h *Handler) edgeNodeTargets() []*pb.GeoTarget {
 	nodes := h.store.ListEdgeNodes()
-	targets := make([]*pb.GeoTarget, 0, len(nodes))
+	nonDraining := make([]*pb.EdgeNode, 0, len(nodes))
 	for _, n := range nodes {
+		if n.PublicIp == "" {
+			continue
+		}
+		if !n.Draining {
+			nonDraining = append(nonDraining, n)
+		}
+	}
+	// Fail-open to all registered nodes only if every node is marked draining,
+	// so DNS responses never go empty during an unexpected fleet-wide drain.
+	source := nonDraining
+	if len(source) == 0 {
+		source = nodes
+	}
+	targets := make([]*pb.GeoTarget, 0, len(source))
+	for _, n := range source {
 		if n.PublicIp == "" {
 			continue
 		}

@@ -1,6 +1,17 @@
 import { goto } from '$app/navigation';
 import { api, ApiError } from './api';
-import type { AuthMe } from './types';
+import { getPasskeyAssertion } from './webauthn';
+import type { AuthMe, LoginChallengeResponse, LoginResult } from './types';
+
+export function isLoginChallenge(res: LoginResult): res is LoginChallengeResponse {
+	return Boolean(
+		res &&
+			typeof res === 'object' &&
+			!('is_admin' in res) &&
+			(('mfa_required' in res && res.mfa_required) ||
+				('mfa_enrollment_required' in res && res.mfa_enrollment_required))
+	);
+}
 
 class AuthStore {
 	user = $state<AuthMe | null>(null);
@@ -21,6 +32,25 @@ class AuthStore {
 		return Boolean(this.user?.can_manage || this.isAdmin);
 	}
 
+	get hasMFA(): boolean {
+		return Boolean(
+			this.user?.mfa_enabled ||
+				this.user?.totp_enabled ||
+				(this.user?.passkey_count ?? 0) > 0
+		);
+	}
+
+	get mfaEnrollRequired(): boolean {
+		return Boolean(this.user?.mfa_enroll_required);
+	}
+
+	setUser(me: AuthMe): void {
+		this.user = me;
+		this.checked = true;
+		this.unauthenticated = false;
+		this.loadError = null;
+	}
+
 	async load(force = false): Promise<AuthMe | null> {
 		if (this.checked && !force && !this.loadError) return this.user;
 		this.loading = true;
@@ -30,10 +60,7 @@ class AuthStore {
 			for (let attempt = 1; attempt <= maxAttempts; attempt++) {
 				try {
 					const me = await api.get<AuthMe>('/api/v1/me', { redirectOn401: false });
-					this.user = me;
-					this.checked = true;
-					this.unauthenticated = false;
-					this.loadError = null;
+					this.setUser(me);
 					return me;
 				} catch (err) {
 					if (err instanceof ApiError && err.status === 401) {
@@ -71,12 +98,54 @@ class AuthStore {
 		}
 	}
 
-	async login(username: string, password: string): Promise<AuthMe> {
-		const me = await api.post<AuthMe>('/login', { username, password }, { redirectOn401: false });
-		this.user = me;
-		this.checked = true;
-		this.unauthenticated = false;
-		this.loadError = null;
+	async login(username: string, password: string): Promise<LoginResult> {
+		const res = await api.post<LoginResult>(
+			'/login',
+			{ username, password },
+			{ redirectOn401: false }
+		);
+		if (isLoginChallenge(res)) {
+			return res;
+		}
+		this.setUser(res);
+		return res;
+	}
+
+	async loginMFATOTP(code: string): Promise<AuthMe> {
+		const me = await api.post<AuthMe>(
+			'/login/mfa/totp',
+			{ code: code.trim() },
+			{ redirectOn401: false }
+		);
+		this.setUser(me);
+		return me;
+	}
+
+	async loginMFAPasskey(): Promise<AuthMe> {
+		const options = await api.post<Record<string, unknown>>(
+			'/login/mfa/passkey/begin',
+			{},
+			{ redirectOn401: false }
+		);
+		const assertion = await getPasskeyAssertion(options);
+		const me = await api.post<AuthMe>('/login/mfa/passkey/finish', assertion, {
+			redirectOn401: false
+		});
+		this.setUser(me);
+		return me;
+	}
+
+	async loginPasskey(): Promise<AuthMe> {
+		const options = await api.post<Record<string, unknown>>(
+			'/login/passkey/begin',
+			{},
+			{ redirectOn401: false }
+		);
+		const assertion = await getPasskeyAssertion(options);
+		const me = await api.post<AuthMe>('/login/passkey/finish', assertion, {
+			redirectOn401: false
+		});
+		this.setUser(me);
 		return me;
 	}
 

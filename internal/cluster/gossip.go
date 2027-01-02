@@ -177,6 +177,21 @@ func (g *Gossip) NumMembers() int {
 	return g.ml.NumMembers()
 }
 
+// LiveNodeIDs returns a snapshot of NodeIDs currently considered alive by memberlist.
+func (g *Gossip) LiveNodeIDs() map[string]bool {
+	if g == nil || g.ml == nil {
+		return nil
+	}
+	members := g.ml.Members()
+	out := make(map[string]bool, len(members))
+	for _, m := range members {
+		if m != nil && m.Name != "" {
+			out[m.Name] = true
+		}
+	}
+	return out
+}
+
 // LocalNode returns the memberlist node entry for this process.
 func (g *Gossip) LocalNode() *memberlist.Node {
 	return g.ml.LocalNode()

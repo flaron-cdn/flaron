@@ -6,23 +6,30 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/flaron-cdn/flaron/internal/breachedpw"
 	pb "github.com/flaron-cdn/flaron/internal/config/pb"
 	"golang.org/x/crypto/bcrypt"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const bcryptCost = 12
 
 type MeResponse struct {
-	Username       string   `json:"username"`
-	Role           string   `json:"role"`
-	IsAdmin        bool     `json:"is_admin"`
-	CanManage      bool     `json:"can_manage"`
-	AllowedDomains []string `json:"allowed_domains"`
-	Scopes         []string `json:"scopes,omitempty"`
-	KeyID          string   `json:"key_id,omitempty"`
-	LastLogin      string   `json:"last_login,omitempty"`
+	Username               string   `json:"username"`
+	Role                   string   `json:"role"`
+	IsAdmin                bool     `json:"is_admin"`
+	CanManage              bool     `json:"can_manage"`
+	AllowedDomains         []string `json:"allowed_domains"`
+	Scopes                 []string `json:"scopes,omitempty"`
+	KeyID                  string   `json:"key_id,omitempty"`
+	LastLogin              string   `json:"last_login,omitempty"`
+	MFAEnabled             bool     `json:"mfa_enabled"`
+	TOTPEnabled            bool     `json:"totp_enabled"`
+	PasskeyCount           int      `json:"passkey_count"`
+	RecoveryCodesRemaining int      `json:"recovery_codes_remaining"`
+	MFARequired            bool     `json:"mfa_required"`
+	MFAEnrollRequired      bool     `json:"mfa_enroll_required,omitempty"`
+	AMR                    []string `json:"amr,omitempty"`
 }
 
 type ChangeOwnPasswordRequest struct {
@@ -39,6 +46,9 @@ type UserResponse struct {
 	Locked         bool     `json:"locked,omitempty"`
 	FailedAttempts int      `json:"failed_attempts,omitempty"`
 	LockedUntil    string   `json:"locked_until,omitempty"`
+	MFAEnabled     bool     `json:"mfa_enabled"`
+	TOTPEnabled    bool     `json:"totp_enabled"`
+	PasskeyCount   int      `json:"passkey_count"`
 }
 
 type CreateUserRequest struct {
@@ -59,6 +69,9 @@ func (h *Handler) userToResponse(u *pb.User) UserResponse {
 		Username:       u.Username,
 		Role:           u.Role.String(),
 		AllowedDomains: nonNilStrings(u.AllowedDomains),
+		MFAEnabled:     userHasMFA(u),
+		TOTPEnabled:    u.TotpEnabled,
+		PasskeyCount:   len(u.Passkeys),
 	}
 	if u.CreatedAt != nil {
 		resp.CreatedAt = u.CreatedAt.AsTime().Format(time.RFC3339)
@@ -91,9 +104,16 @@ func (h *Handler) handleGetMe(w http.ResponseWriter, r *http.Request) {
 		KeyID:          info.KeyID,
 	}
 	if h.store != nil {
-		if u, ok := h.store.GetUser(info.Username); ok && u.LastLogin != nil {
-			resp.LastLogin = u.LastLogin.AsTime().UTC().Format(time.RFC3339)
+		if u, ok := h.store.GetUser(info.Username); ok {
+			if u.LastLogin != nil {
+				resp.LastLogin = u.LastLogin.AsTime().UTC().Format(time.RFC3339)
+			}
+			populateMeResponseMFA(&resp, u, info, h.store)
+		} else {
+			populateMeResponseMFA(&resp, nil, info, h.store)
 		}
+	} else {
+		populateMeResponseMFA(&resp, nil, info, nil)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -126,12 +146,8 @@ func (h *Handler) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusForbidden, "current password is incorrect")
 		return
 	}
-	if len(req.NewPassword) < minPasswordLength {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("password must be at least %d characters", minPasswordLength))
-		return
-	}
-	if breachedpw.IsBreached(req.NewPassword) {
-		writeError(w, http.StatusBadRequest, "password appears in known breach list")
+	if err := validateAdminPassword(req.NewPassword, existing.Username); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -141,14 +157,8 @@ func (h *Handler) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	updated := &pb.User{
-		Username:       existing.Username,
-		PasswordHash:   hash,
-		Role:           existing.Role,
-		AllowedDomains: existing.AllowedDomains,
-		CreatedAt:      existing.CreatedAt,
-		LastLogin:      existing.LastLogin,
-	}
+	updated := proto.Clone(existing).(*pb.User)
+	updated.PasswordHash = hash
 	if err := h.propose(pb.EntryType_USER_UPDATE, updated); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -220,12 +230,8 @@ func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "username is required")
 		return
 	}
-	if len(req.Password) < minPasswordLength {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("password must be at least %d characters", minPasswordLength))
-		return
-	}
-	if breachedpw.IsBreached(req.Password) {
-		writeError(w, http.StatusBadRequest, "password appears in known breach list")
+	if err := validateAdminPassword(req.Password, req.Username); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -281,22 +287,11 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated := &pb.User{
-		Username:       existing.Username,
-		PasswordHash:   existing.PasswordHash,
-		Role:           existing.Role,
-		AllowedDomains: existing.AllowedDomains,
-		CreatedAt:      existing.CreatedAt,
-		LastLogin:      existing.LastLogin,
-	}
+	updated := proto.Clone(existing).(*pb.User)
 
 	if req.Password != nil {
-		if len(*req.Password) < minPasswordLength {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("password must be at least %d characters", minPasswordLength))
-			return
-		}
-		if breachedpw.IsBreached(*req.Password) {
-			writeError(w, http.StatusBadRequest, "password appears in known breach list")
+		if err := validateAdminPassword(*req.Password, existing.Username); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		hash, err := bcrypt.GenerateFromPassword([]byte(*req.Password), bcryptCost)

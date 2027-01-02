@@ -48,6 +48,8 @@ type StoreReader interface {
 // UIServerConfig holds dependencies for the embedded SvelteKit Admin SPA server.
 type UIServerConfig struct {
 	Store           StoreReader
+	ConfigStore     SettingsReader
+	Proposer        RaftProposer
 	Auth            *Service
 	Session         *SessionManager
 	Raft            RaftReader
@@ -62,6 +64,8 @@ type UIServerConfig struct {
 // and the single shared /sse/cluster JSON telemetry stream.
 type UIServer struct {
 	store           StoreReader
+	configStore     SettingsReader
+	proposer        RaftProposer
 	auth            *Service
 	session         *SessionManager
 	raft            RaftReader
@@ -94,8 +98,17 @@ func NewUIServer(cfg UIServerConfig) (*UIServer, error) {
 		auditStore = cfg.AuditLog
 	}
 
+	configStore := cfg.ConfigStore
+	if configStore == nil {
+		if sr, ok := cfg.Store.(SettingsReader); ok {
+			configStore = sr
+		}
+	}
+
 	return &UIServer{
 		store:           cfg.Store,
+		configStore:     configStore,
+		proposer:        cfg.Proposer,
 		auth:            cfg.Auth,
 		session:         cfg.Session,
 		raft:            cfg.Raft,
@@ -115,6 +128,11 @@ func (s *UIServer) Routes() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("POST /login", s.handleLoginSubmit)
+	mux.HandleFunc("POST /login/mfa/totp", s.handleLoginMFATOTP)
+	mux.HandleFunc("POST /login/mfa/passkey/begin", s.handleLoginMFAPasskeyBegin)
+	mux.HandleFunc("POST /login/mfa/passkey/finish", s.handleLoginMFAPasskeyFinish)
+	mux.HandleFunc("POST /login/passkey/begin", s.handleLoginPasskeyBegin)
+	mux.HandleFunc("POST /login/passkey/finish", s.handleLoginPasskeyFinish)
 	mux.HandleFunc("POST /logout", s.handleLogout)
 	mux.Handle("GET /sse/cluster", s.requireSession(http.HandlerFunc(s.handleSSECluster)))
 	mux.HandleFunc("/", s.handleSPA)
@@ -248,6 +266,61 @@ func (s *UIServer) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var user *pb.User
+	if s.auth != nil && s.auth.users != nil {
+		if u, ok := s.auth.users.GetUser(info.Username); ok {
+			user = u
+		}
+	}
+
+	if userHasMFA(user) {
+		pendingCookie, err := s.session.CreateMFAPending(user, mfaPendingPurposeVerify)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "mfa session creation failed")
+			return
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     SessionCookieName,
+			Value:    "",
+			Path:     "/",
+			Secure:   true,
+			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+			MaxAge:   -1,
+		})
+		http.SetCookie(w, pendingCookie)
+		writeJSON(w, http.StatusOK, LoginMFAChallengeResponse{
+			Username:    user.Username,
+			MFARequired: true,
+			Methods:     userMFAMethods(user),
+		})
+		return
+	}
+
+	if userMFARequired(s.configStore, user) {
+		pendingCookie, err := s.session.CreateMFAPending(user, mfaPendingPurposeEnroll)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "mfa enrollment session creation failed")
+			return
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     SessionCookieName,
+			Value:    "",
+			Path:     "/",
+			Secure:   true,
+			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+			MaxAge:   -1,
+		})
+		http.SetCookie(w, pendingCookie)
+		writeJSON(w, http.StatusOK, LoginMFAChallengeResponse{
+			Username:              user.Username,
+			MFAEnrollmentRequired: true,
+			Methods:               []string{"passkey", "totp"},
+		})
+		return
+	}
+
 	cookie, err := s.session.Create(info)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "session creation failed")
@@ -256,12 +329,15 @@ func (s *UIServer) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, cookie)
 
 	if isJSON {
-		writeJSON(w, http.StatusOK, MeResponse{
+		resp := MeResponse{
 			Username:       info.Username,
 			Role:           info.Role.String(),
 			IsAdmin:        info.IsAdmin(),
+			CanManage:      info.CanManage(),
 			AllowedDomains: nonNilStrings(info.AllowedDomains),
-		})
+		}
+		populateMeResponseMFA(&resp, user, info, s.configStore)
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -288,6 +364,8 @@ func (s *UIServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 	})
+	http.SetCookie(w, ClearMFAPendingCookie())
+	http.SetCookie(w, ClearWAChallengeCookie())
 	if wantsJSON(r) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
 		return

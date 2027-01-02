@@ -9,7 +9,9 @@
 		Lock,
 		Unlock,
 		Copy,
-		Check
+		Check,
+		ShieldOff,
+		LogOut
 	} from 'lucide-svelte';
 	import { api, ApiError, enc } from '$lib/api';
 	import { authStore } from '$lib/auth.svelte';
@@ -25,6 +27,7 @@
 		FilterableSelect,
 		Modal,
 		PageHeader,
+		PasswordStrengthMeter,
 		SectionTabs
 	} from '$lib/components';
 	import type { ColumnDef, SectionTabItem, SelectOption } from '$lib/components';
@@ -41,6 +44,9 @@
 		locked_out?: boolean;
 		failed_attempts?: number;
 		locked_until?: string;
+		mfa_enabled?: boolean;
+		totp_enabled?: boolean;
+		passkey_count?: number;
 	}
 
 	type KeyRow = APIKey & Record<string, unknown>;
@@ -340,9 +346,55 @@
 		setTimeout(() => (copied = false), 1500);
 	}
 
+	function userMfaSearchLabel(u: UserRow): string {
+		const parts: string[] = [];
+		if ((u.passkey_count ?? 0) > 0) parts.push('passkey');
+		if (u.totp_enabled) parts.push('totp');
+		if (parts.length === 0 && !u.mfa_enabled) parts.push('password only');
+		return parts.join(' ');
+	}
+
+	async function handleResetMFA(u: UserRow) {
+		const ok = await confirmStore.ask({
+			title: `Reset MFA for "${u.username}"?`,
+			message:
+				'Clears all registered passkeys, authenticator app (TOTP), and recovery codes, and immediately signs out all active browser sessions.',
+			confirmLabel: 'Reset MFA',
+			danger: true
+		});
+		if (!ok) return;
+
+		try {
+			await api.post(`/api/v1/users/${enc(u.username)}/reset-mfa`, {});
+			toastStore.success(`Reset MFA and revoked sessions for "${u.username}".`);
+			await loadAll();
+		} catch (err) {
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to reset MFA');
+		}
+	}
+
+	async function handleRevokeUserSessions(u: UserRow) {
+		const ok = await confirmStore.ask({
+			title: `Revoke sessions for "${u.username}"?`,
+			message:
+				'Immediately signs out all active browser sessions for this user. API keys remain untouched.',
+			confirmLabel: 'Revoke Sessions',
+			danger: true
+		});
+		if (!ok) return;
+
+		try {
+			await api.post(`/api/v1/users/${enc(u.username)}/revoke-sessions`, {});
+			toastStore.success(`Revoked all browser sessions for "${u.username}".`);
+		} catch (err) {
+			toastStore.error(err instanceof ApiError ? err.message : 'Failed to revoke sessions');
+		}
+	}
+
 	const userColumns: ColumnDef<UserRow>[] = [
 		{ key: 'username', label: 'Username', sortable: true },
 		{ key: 'role', label: 'Role', sortable: true },
+		{ key: 'mfa', label: 'MFA' },
 		{ key: 'allowed_domains', label: 'Site Scope', hideOnMobile: true },
 		{ key: 'last_login', label: 'Last Login', sortable: true, hideOnMobile: true },
 		{ key: 'status', label: 'Status' },
@@ -365,7 +417,7 @@
 <div class="space-y-6">
 	<PageHeader
 		title="Settings & Access"
-		subtitle="Manage operator accounts, login lockouts, and scoped API keys. Change your own password anytime from the top-right account menu."
+		subtitle="Manage operator accounts, MFA status, login lockouts, and scoped API keys. Manage your own password and MFA from Account Security in the top-right menu."
 	>
 		{#snippet actions()}
 			{#if activeTab === 'users' && authStore.isAdmin}
@@ -426,8 +478,8 @@
 			columns={userColumns}
 			rowKey={(r) => r.username}
 			defaultSort="username"
-			searchPlaceholder="Filter users by username, role, or allowed site…"
-			searchText={(r) => [r.username, r.role, ...(r.allowed_domains ?? [])].join(' ')}
+			searchPlaceholder="Filter users by username, role, MFA status, or allowed site…"
+			searchText={(r) => [r.username, r.role, userMfaSearchLabel(r), ...(r.allowed_domains ?? [])].join(' ')}
 			{loading}
 			emptyTitle="No users found"
 		>
@@ -440,9 +492,40 @@
 
 			{#snippet rowSnippet(row)}
 				{@const locked = isUserLocked(row)}
+				{@const pkCount = row.passkey_count ?? 0}
+				{@const hasTotp = Boolean(row.totp_enabled)}
+				{@const hasMfa = Boolean(row.mfa_enabled || pkCount > 0 || hasTotp)}
 				<td class="px-4 py-3 font-mono text-sm font-semibold">{row.username}</td>
 				<td class="px-4 py-3">
 					<Badge variant={row.role === 'admin' ? 'primary' : 'neutral'}>{row.role}</Badge>
+				</td>
+				<td class="px-4 py-3">
+					<div class="flex flex-wrap gap-1">
+						{#if pkCount > 0}
+							<span
+								class="inline-flex items-center rounded-[3px] border px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap"
+								style="background: var(--success-bg); border-color: var(--success-text); color: var(--success-text);"
+							>
+								{pkCount > 1 ? `Passkey (${pkCount})` : 'Passkey'}
+							</span>
+						{/if}
+						{#if hasTotp}
+							<span
+								class="inline-flex items-center rounded-[3px] border px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap"
+								style="background: var(--success-bg); border-color: var(--success-text); color: var(--success-text);"
+							>
+								TOTP
+							</span>
+						{/if}
+						{#if !hasMfa}
+							<span
+								class="inline-flex items-center rounded-[3px] border px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap"
+								style="background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);"
+							>
+								Password only
+							</span>
+						{/if}
+					</div>
 				</td>
 				<td class="hidden px-4 py-3 text-xs md:table-cell" style="color: var(--text-secondary);">
 					{#if row.role === 'admin'}
@@ -467,24 +550,48 @@
 					{/if}
 				</td>
 				<td class="px-4 py-3 text-right">
-					<div class="inline-flex items-center gap-1">
+					<div class="inline-flex flex-wrap items-center justify-end gap-1">
 						{#if locked}
 							<button
 								type="button"
-								class="btn btn-sm btn-secondary"
+								class="btn btn-sm btn-secondary rounded-[3px]! px-2! py-1! text-xs"
 								onclick={() => handleUnlockUser(row)}
 							>
 								<Unlock class="h-3.5 w-3.5" />
 								Unlock
 							</button>
 						{/if}
-						<button type="button" class="btn btn-sm btn-ghost" onclick={() => openEditUser(row)}>
+						{#if hasMfa}
+							<button
+								type="button"
+								class="btn btn-sm btn-ghost rounded-[3px]! px-2! py-1! text-xs"
+								aria-label="Reset MFA for {row.username}"
+								onclick={() => handleResetMFA(row)}
+							>
+								<ShieldOff class="h-3.5 w-3.5" />
+								Reset MFA
+							</button>
+						{/if}
+						<button
+							type="button"
+							class="btn btn-sm btn-ghost rounded-[3px]! px-2! py-1! text-xs"
+							aria-label="Revoke sessions for {row.username}"
+							onclick={() => handleRevokeUserSessions(row)}
+						>
+							<LogOut class="h-3.5 w-3.5" />
+							Revoke Sessions
+						</button>
+						<button
+							type="button"
+							class="btn btn-sm btn-ghost rounded-[3px]! px-2! py-1! text-xs"
+							onclick={() => openEditUser(row)}
+						>
 							<Pencil class="h-3.5 w-3.5" />
 							Edit
 						</button>
 						<button
 							type="button"
-							class="btn btn-sm btn-danger-ghost"
+							class="btn btn-sm btn-danger-ghost rounded-[3px]! px-2! py-1! text-xs"
 							disabled={row.username === authStore.user?.username}
 							aria-label="Delete user {row.username}"
 							onclick={() => handleDeleteUser(row)}
@@ -603,11 +710,13 @@
 			<input
 				id="u-password"
 				type="password"
-				class="input"
+				class="input rounded-[3px]!"
+				autocomplete="new-password"
 				minlength="12"
 				required={!editingUser}
 				bind:value={uPassword}
 			/>
+			<PasswordStrengthMeter password={uPassword} username={uUsername} />
 		</div>
 		<div>
 			<label class="label" for="u-role">Role</label>

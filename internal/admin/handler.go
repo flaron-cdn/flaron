@@ -323,7 +323,17 @@ func (h *Handler) Routes() http.Handler {
 
 	// Identity & self-service
 	mux.HandleFunc("GET /api/v1/me", h.requireAuth(h.handleGetMe))
+	mux.HandleFunc("GET /api/v1/me/security", h.requireAuth(h.handleGetMeSecurity))
 	mux.HandleFunc("PUT /api/v1/me/password", h.requireAuth(h.handleChangeOwnPassword))
+	mux.HandleFunc("POST /api/v1/me/totp/begin", h.requireAuth(h.handleTOTPBegin))
+	mux.HandleFunc("POST /api/v1/me/totp/confirm", h.requireAuth(h.handleTOTPConfirm))
+	mux.HandleFunc("DELETE /api/v1/me/totp", h.requireAuth(h.handleTOTPDisable))
+	mux.HandleFunc("POST /api/v1/me/recovery-codes/regenerate", h.requireAuth(h.handleRegenerateRecoveryCodes))
+	mux.HandleFunc("POST /api/v1/me/passkeys/begin", h.requireAuth(h.handlePasskeyRegisterBegin))
+	mux.HandleFunc("POST /api/v1/me/passkeys/finish", h.requireAuth(h.handlePasskeyRegisterFinish))
+	mux.HandleFunc("PATCH /api/v1/me/passkeys/{id}", h.requireAuth(h.handlePasskeyRename))
+	mux.HandleFunc("DELETE /api/v1/me/passkeys/{id}", h.requireAuth(h.handlePasskeyDelete))
+	mux.HandleFunc("POST /api/v1/me/revoke-sessions", h.requireAuth(h.handleRevokeOwnSessions))
 
 	// DNS Zones, Records, DNSSEC, Pools, Tokens & RRL
 	mux.HandleFunc("GET /api/v1/dns/zones", h.requireAuth(h.handleListZones))
@@ -407,6 +417,8 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/users/{username}", h.requireAuth(h.requireAdmin(h.handleDeleteUser)))
 	mux.HandleFunc("GET /api/v1/users/{username}/lockout", h.requireAuth(h.requireAdmin(h.handleGetUserLockout)))
 	mux.HandleFunc("DELETE /api/v1/users/{username}/lockout", h.requireAuth(h.requireAdmin(h.handleUnlockUser)))
+	mux.HandleFunc("POST /api/v1/users/{username}/reset-mfa", h.requireAuth(h.requireAdmin(h.handleAdminResetMFA)))
+	mux.HandleFunc("POST /api/v1/users/{username}/revoke-sessions", h.requireAuth(h.requireAdmin(h.handleAdminRevokeSessions)))
 
 	// API Keys
 	mux.HandleFunc("GET /api/v1/keys", h.requireAuth(h.handleListKeys))
@@ -700,6 +712,10 @@ func (h *Handler) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
+		if info.EnrollmentOnly && !isMFAEnrollmentPath(r.Method, r.URL.Path) {
+			writeError(w, http.StatusUnauthorized, "mfa enrollment required")
+			return
+		}
 		r, info = h.hydrateKeyScopes(r, info)
 		// Enforce API key scopes strictly (session cookies have KeyID == "").
 		if info.KeyID != "" {
@@ -729,6 +745,10 @@ func (h *Handler) requireDeployAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
+		if info.EnrollmentOnly && !isMFAEnrollmentPath(r.Method, r.URL.Path) {
+			writeError(w, http.StatusUnauthorized, "mfa enrollment required")
+			return
+		}
 		r, info = h.hydrateKeyScopes(r, info)
 		if info.KeyID != "" {
 			switch r.Method {
@@ -753,6 +773,10 @@ func (h *Handler) requireHaloRealmListAuth(next http.HandlerFunc) http.HandlerFu
 		info, ok := GetAuthInfoFromRequest(r)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		if info.EnrollmentOnly && !isMFAEnrollmentPath(r.Method, r.URL.Path) {
+			writeError(w, http.StatusUnauthorized, "mfa enrollment required")
 			return
 		}
 		r, info = h.hydrateKeyScopes(r, info)
@@ -780,6 +804,10 @@ func (h *Handler) requireHaloRealmRead(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
+		if info.EnrollmentOnly && !isMFAEnrollmentPath(r.Method, r.URL.Path) {
+			writeError(w, http.StatusUnauthorized, "mfa enrollment required")
+			return
+		}
 		r, info = h.hydrateKeyScopes(r, info)
 		realmID := r.PathValue("id")
 		if !info.CanReadHaloRealm(realmID) {
@@ -795,6 +823,10 @@ func (h *Handler) requireHaloRealmWrite(next http.HandlerFunc) http.HandlerFunc 
 		info, ok := GetAuthInfoFromRequest(r)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		if info.EnrollmentOnly && !isMFAEnrollmentPath(r.Method, r.URL.Path) {
+			writeError(w, http.StatusUnauthorized, "mfa enrollment required")
 			return
 		}
 		r, info = h.hydrateKeyScopes(r, info)

@@ -24,7 +24,7 @@ Site / Zone / Bucket / Flare Override (Tier 5 / Tier 6)
 | :--- | :--- | :--- | :--- |
 | **Tier 1** | Host Bootstrap (`flaron.env`) | Server filesystem | `FLARON_NODE_ID`, `FLARON_*_SECRET`, bind addrs, mTLS cert paths, `FLARON_DATA_DIR`, `GOMEMLIMIT` |
 | **Tier 2** | Per-Edge-Node (`EdgeNode`) | **Edge Nodes (`/nodes`) → Configure Node** | Region (`location`/`continent`/`country`), persisted `draining`, `ipv6_egress_capable`, live `log_level`, RAM cache quota & toggle, Comet SSD quota & toggle, speed/WebRTC/RUM/fetch-proxy toggles |
-| **Tier 3** | Cluster Defaults (`GlobalSettings`, `WAFConfig`, `GeoRoutingConfig`, `QuasarClusterConfig`) | **Settings & Access (`/settings`)**, **Global WAF (`/waf`)**, **Geo-Routing (`/georouting`)**, **Quasar (`/quasar`)** | Default origin TLS verify mode, admin/ACME email, ACME staging default, admin host, default NS domain, probe host, default DNS TTL, proxy timeout, max body size, DNS RRL, fetch proxy allowlist, session/lockout security, default sovereignty |
+| **Tier 3** | Cluster Defaults (`GlobalSettings`, `WAFConfig`, `GeoRoutingConfig`, `QuasarClusterConfig`) | **Settings & Access (`/settings`)**, **Global WAF (`/waf`)**, **Geo-Routing (`/georouting`)**, **Quasar (`/quasar`)** | Default origin TLS verify mode, admin/ACME email, ACME staging default, admin host, `admin_require_mfa`, default NS domain, probe host, default DNS TTL, `geodns_dyna_ttl`, `geodns_max_ips_per_family`, proxy timeout, max body size, DNS RRL, fetch proxy allowlist, session/lockout security, default sovereignty |
 | **Tier 4** | Per-Origin (`OriginServer`) | **Backend Origins (`/origins/[name]`)** | `tls_verify_mode` (`strict`/`permissive_warn`/`insecure`), `ca_trust_policy` & `trusted_ca_ids[]`, `http_protocol` (`auto`/`http1_1`/`http2`), dial/TLS/response-header/idle timeouts, `max_idle_conns_per_host`, `ipv6_preferred`, `max_body_bytes`, origin health check |
 | **Tier 5** | Per-Site (`DomainConfig`) | **Sites & Domains (`/domains/[domain]`)** | Proxy timeout, max body bytes, ACME staging override, WAF enabled/paranoia/detection-only/max-body/custom-rules, Security Headers override, Cache Policy, Shield v2 (`challenge_mode`, Privacy Pass, Behavioural, Form Gate), Halo (`realm_id`, `gate`/`passthrough`, `protected_rules`, `allow_onion_http`), Nebula, Comet binding, Edge Sovereignty |
 | **Tier 6** | Subsystem Scoped | **Identity (`/halo`)**, **DNS Zones**, **Quasar Buckets**, **Flares**, **API Keys** | `HaloRealm` (auth policy, profile fields, theme, JWT keys) & `HaloEmailProvider`, `ZoneConfig.{default_ttl, default_datacenter, geo_routing_override, rrl_override, dnssec, sovereignty}`, `BucketConfig.{replication, max_object_bytes}`, `APIKey` & `FlareResourceLimits` fetch allowlists/caps |
@@ -87,6 +87,10 @@ Site / Zone / Bucket / Flare Override (Tier 5 / Tier 6)
 | `FLARON_IMPORT_CERTS_DIR` | `""` | One-shot PEM certificate directory imported on `flaron serve` startup. |
 | `FLARON_CERT_IMPORT_DIR` | `""` | Env alias for `flaron import-certs --dir=...` (also accepts `--force`). |
 | `NOTIFY_SOCKET` | *(systemd)* | Systemd `Type=notify` readiness socket (managed automatically by systemd). |
+| `FLARON_DRAIN_TIMEOUT` | `30s` | Graceful HTTP/2 `GOAWAY` + HTTP/1.x drain timeout on `SIGTERM` and `SIGUSR2` reload. |
+| `FLARON_HANDOFF_PREWARM_TIMEOUT` | `30s` | Maximum wait for child pre-warm and lock release during `SIGUSR2` handoff. |
+| `FLARON_HANDOFF_CUTOVER_TIMEOUT` | `30s` | Maximum wait for child `CUTOVER_COMPLETE` signal during `SIGUSR2` handoff. |
+| `FLARON_HANDOFF_DB_GRACE` | `5s` | Grace window letting parent HTTP requests finish before closing BoltDB stores on `SIGUSR2`. |
 | `GOMEMLIMIT` / `GOGC` | Go runtime | Standard Go GC memory soft-limit (e.g., `GOMEMLIMIT=700MiB` on 1 GiB PoPs). |
 
 ---

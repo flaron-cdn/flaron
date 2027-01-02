@@ -115,8 +115,24 @@ func extractAPIKey(r *http.Request) string {
 	return ""
 }
 
-// RequireAuth checks session cookie or explicit API key header (X-API-Key or
-// Authorization: Bearer) and populates the request context.
+func isMFAEnrollmentPath(method, urlPath string) bool {
+	if method != http.MethodPost {
+		return false
+	}
+	switch urlPath {
+	case "/api/v1/me/totp/begin",
+		"/api/v1/me/totp/confirm",
+		"/api/v1/me/passkeys/begin",
+		"/api/v1/me/passkeys/finish":
+		return true
+	default:
+		return false
+	}
+}
+
+// RequireAuth checks session cookie, explicit API key header (X-API-Key or
+// Authorization: Bearer), or forced inline MFA enrollment cookie (strictly
+// scoped to the 4 enrollment POST endpoints), and populates the request context.
 func (m *Middleware) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var info AuthInfo
@@ -145,6 +161,31 @@ func (m *Middleware) RequireAuth(next http.Handler) http.Handler {
 			}
 		}
 
+		if !authenticated && m.session != nil && isMFAEnrollmentPath(r.Method, r.URL.Path) {
+			if pendingCookie, err := r.Cookie(MFAPendingCookieName); err == nil {
+				if pending, vErr := m.session.VerifyMFAPending(pendingCookie.Value); vErr == nil && pending.Purpose == mfaPendingPurposeEnroll {
+					if m.auth != nil && m.auth.users != nil {
+						if u, ok := m.auth.users.GetUser(pending.Username); ok {
+							curFP := PasswordFingerprint(u.PasswordHash)
+							epochOK := pending.SessionEpoch == u.SessionEpoch
+							fpOK := pending.PasswordFingerprint != "" && pending.PasswordFingerprint == curFP
+							if epochOK && fpOK && !userHasMFA(u) && !m.auth.LockoutStatus(u.Username).Locked {
+								info = AuthInfo{
+									Username:            u.Username,
+									Role:                u.Role,
+									AllowedDomains:      u.AllowedDomains,
+									PasswordFingerprint: curFP,
+									SessionEpoch:        u.SessionEpoch,
+									EnrollmentOnly:      true,
+								}
+								authenticated = true
+							}
+						}
+					}
+				}
+			}
+		}
+
 		if !authenticated {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -167,7 +208,9 @@ func (m *Middleware) RequireCSRF(next http.Handler) http.Handler {
 		}
 
 		if extractAPIKey(r) != "" {
-			if _, err := r.Cookie(SessionCookieName); err != nil {
+			_, hasSess := r.Cookie(SessionCookieName)
+			_, hasPending := r.Cookie(MFAPendingCookieName)
+			if hasSess != nil && hasPending != nil {
 				next.ServeHTTP(w, r)
 				return
 			}

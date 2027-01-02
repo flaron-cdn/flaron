@@ -25,6 +25,7 @@
 		PanelLeftOpen,
 		Key,
 		KeyRound,
+		ShieldCheck,
 		Search,
 		ChevronDown,
 		User,
@@ -206,6 +207,7 @@
 			{ label: 'Object Storage (Quasar)', href: '/quasar' },
 			{ label: 'Media Cache (Comet)', href: '/comet' },
 			{ label: 'Static Hosting Deploy Keys', href: '/nebula/keys' },
+			{ label: 'Account Security', href: '/account' },
 			{ label: 'Users & API Keys', href: '/users', adminOnly: true },
 			{ label: 'Audit Log', href: '/audit', adminOnly: true }
 		];
@@ -240,13 +242,13 @@
 		}
 		items.push(
 			{
-				id: 'act-change-pw',
-				label: 'Change My Password',
-				description: 'Update your account password',
+				id: 'act-account-security',
+				label: 'Account Security (Passkeys, MFA & Password)',
+				description: 'Manage passkeys, authenticator app, recovery codes, and password',
 				group: 'Actions',
 				action: () => {
 					paletteOpen = false;
-					showPasswordModal = true;
+					goto('/account');
 				}
 			},
 			{
@@ -610,23 +612,20 @@
 								</div>
 
 								<div class="p-1.5">
-									<button
-										type="button"
+									<a
+										href="/account"
 										role="menuitem"
-										class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition-colors hover:bg-[var(--bg-hover)]"
+										class="flex w-full items-center gap-2 rounded-[3px] px-2.5 py-2 text-left text-xs font-medium transition-colors hover:bg-[var(--bg-hover)]"
 										style="color: var(--text-primary);"
-										onclick={() => {
-											accountMenuOpen = false;
-											showPasswordModal = true;
-										}}
+										onclick={() => (accountMenuOpen = false)}
 									>
-										<Key class="h-3.5 w-3.5" style="color: var(--text-muted);" />
-										<span>Change Password</span>
-									</button>
+										<ShieldCheck class="h-3.5 w-3.5" style="color: var(--text-muted);" />
+										<span>Account Security</span>
+									</a>
 									<button
 										type="button"
 										role="menuitem"
-										class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition-colors hover:bg-[var(--danger-bg)]"
+										class="flex w-full items-center gap-2 rounded-[3px] px-2.5 py-2 text-left text-xs font-medium transition-colors hover:bg-[var(--danger-bg)]"
 										style="color: var(--danger-text);"
 										onclick={() => {
 											accountMenuOpen = false;

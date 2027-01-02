@@ -48,6 +48,7 @@ type diskStore struct {
 
 	cachedFiles atomic.Int64
 	cachedBytes atomic.Int64
+	indexReady  atomic.Bool
 
 	touchCh chan touchReq
 	stopCh  chan struct{}
@@ -107,12 +108,14 @@ func openDiskStore(dataDir string, logger *slog.Logger) (*diskStore, error) {
 		stopCh:   make(chan struct{}),
 	}
 
-	if err := s.reconcileOnStart(); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-
-	s.wg.Add(1)
+	s.wg.Add(2)
+	go func() {
+		defer s.wg.Done()
+		if err := s.reconcileOnStart(); err != nil {
+			s.logger.Warn("comet store: background reconcile failed", "error", err)
+		}
+		s.indexReady.Store(true)
+	}()
 	go s.touchLoop()
 
 	return s, nil
@@ -132,6 +135,11 @@ func (s *diskStore) reconcileOnStart() error {
 			return nil
 		}
 		return b.ForEach(func(k, v []byte) error {
+			select {
+			case <-s.stopCh:
+				return errors.New("reconcile cancelled")
+			default:
+			}
 			var e CacheEntry
 			if err := json.Unmarshal(v, &e); err != nil || !isValidHexKey(e.Key) {
 				staleKeys = append(staleKeys, append([]byte(nil), k...))
@@ -148,8 +156,17 @@ func (s *diskStore) reconcileOnStart() error {
 			return nil
 		})
 	}); err != nil {
+		select {
+		case <-s.stopCh:
+			return nil
+		default:
+		}
 		return fmt.Errorf("comet store: scan index: %w", err)
 	}
+
+	// Adjust totals by delta so concurrent CommitTempFile/Delete updates stay exact.
+	s.cachedFiles.Add(files)
+	s.cachedBytes.Add(bytes)
 
 	if len(staleKeys) > 0 {
 		_ = s.db.Update(func(tx *bolt.Tx) error {
@@ -158,15 +175,35 @@ func (s *diskStore) reconcileOnStart() error {
 				return nil
 			}
 			for _, k := range staleKeys {
-				_ = b.Delete(k)
+				// Re-check blob absence before pruning stale key so concurrent re-writes survive.
+				keyStr := string(k)
+				if isValidHexKey(keyStr) {
+					if fi, err := os.Stat(s.blobPath(keyStr)); err == nil && !fi.IsDir() {
+						continue
+					}
+				}
+				if raw := b.Get(k); raw != nil {
+					var prev CacheEntry
+					if json.Unmarshal(raw, &prev) == nil {
+						s.cachedFiles.Add(-1)
+						s.cachedBytes.Add(-prev.Size)
+					}
+					_ = b.Delete(k)
+				}
 			}
 			return nil
 		})
 	}
 
-	// Best-effort prune of orphan blob files absent from bbolt.
+	// Best-effort prune of orphan blob files absent from bbolt (re-checking bbolt
+	// so blobs committed concurrently during the background scan are never removed).
 	if shards, err := os.ReadDir(s.blobsDir); err == nil {
 		for _, shard := range shards {
+			select {
+			case <-s.stopCh:
+				return nil
+			default:
+			}
 			if !shard.IsDir() {
 				continue
 			}
@@ -179,15 +216,25 @@ func (s *diskStore) reconcileOnStart() error {
 				if blob.IsDir() {
 					continue
 				}
-				if _, ok := validBlobs[blob.Name()]; !ok {
-					_ = os.Remove(filepath.Join(shardPath, blob.Name()))
+				name := blob.Name()
+				if _, ok := validBlobs[name]; ok {
+					continue
+				}
+				existsInDB := false
+				_ = s.db.View(func(tx *bolt.Tx) error {
+					b := tx.Bucket(entriesBucket)
+					if b != nil && b.Get([]byte(name)) != nil {
+						existsInDB = true
+					}
+					return nil
+				})
+				if !existsInDB {
+					_ = os.Remove(filepath.Join(shardPath, name))
 				}
 			}
 		}
 	}
 
-	s.cachedFiles.Store(files)
-	s.cachedBytes.Store(bytes)
 	return nil
 }
 

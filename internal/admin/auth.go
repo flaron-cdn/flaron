@@ -191,12 +191,14 @@ func (s *Service) Login(username, password string) (AuthInfo, error) {
 		Role:                user.Role,
 		AllowedDomains:      user.AllowedDomains,
 		PasswordFingerprint: PasswordFingerprint(user.PasswordHash),
+		SessionEpoch:        user.SessionEpoch,
+		AMR:                 []string{"pwd"},
 	}, nil
 }
 
 // ValidateSession re-checks a verified session cookie against the live user store
-// so deleted users, role demotions, domain revocations, and password changes take
-// effect immediately (HIGH-03).
+// so deleted users, role demotions, domain revocations, password changes, and
+// session epoch bumps take effect immediately (HIGH-03).
 func (s *Service) ValidateSession(info AuthInfo) (AuthInfo, error) {
 	if s == nil || s.users == nil {
 		return info, nil
@@ -209,9 +211,13 @@ func (s *Service) ValidateSession(info AuthInfo) (AuthInfo, error) {
 	if info.PasswordFingerprint != "" && curFP != "" && info.PasswordFingerprint != curFP {
 		return AuthInfo{}, fmt.Errorf("session invalidated by password change")
 	}
+	if user.SessionEpoch > 0 && info.SessionEpoch != user.SessionEpoch {
+		return AuthInfo{}, fmt.Errorf("session invalidated by epoch revocation")
+	}
 	info.Role = user.Role
 	info.AllowedDomains = user.AllowedDomains
 	info.PasswordFingerprint = curFP
+	info.SessionEpoch = user.SessionEpoch
 	return info, nil
 }
 
@@ -268,6 +274,7 @@ func (s *Service) VerifyAPIKey(key string) (AuthInfo, error) {
 		Scopes:            apiKey.Scopes,
 		AllowedSites:      apiKey.AllowedSites,
 		AllowedHaloRealms: apiKey.AllowedHaloRealms,
+		SessionEpoch:      owner.SessionEpoch,
 	}, nil
 }
 

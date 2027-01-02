@@ -23,6 +23,11 @@ func (m *Manager) evictOnce() int64 {
 	now := m.now()
 	m.pruneNegCache(now)
 
+	// Wait for the background startup inventory scan to finish before evicting.
+	if !m.store.indexReady.Load() {
+		return 0
+	}
+
 	entries, err := m.store.ListEntries()
 	if err != nil {
 		m.logger.Warn("comet evictor: list entries failed", "err", err)

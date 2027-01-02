@@ -28,6 +28,13 @@
 		if (authStore.checked) {
 			if (authStore.unauthenticated && !isLoginRoute) {
 				goto('/login');
+			} else if (
+				authStore.isAuthenticated &&
+				authStore.mfaEnrollRequired &&
+				!isLoginRoute &&
+				$page.url.pathname !== '/account'
+			) {
+				goto('/account');
 			} else if (authStore.isAuthenticated && !isLoginRoute) {
 				sseStore.connect();
 				return () => sseStore.disconnect();
@@ -47,7 +54,7 @@
 	</div>
 {:else if authStore.loadError && !authStore.isAuthenticated}
 	<div class="flex min-h-screen items-center justify-center p-4" style="background: var(--bg-canvas);">
-		<div class="card w-full max-w-md space-y-4 p-6 text-center">
+		<div class="card w-full max-w-md space-y-4 rounded-[5px]! p-6 text-center">
 			<img src="/logo.svg" alt="Flaron" class="mx-auto h-10 w-10" />
 			<h1 class="text-base font-semibold" style="color: var(--text-primary);">
 				Session Check Interrupted
@@ -56,10 +63,10 @@
 				{authStore.loadError}
 			</p>
 			<div class="flex items-center justify-center gap-2">
-				<button type="button" class="btn btn-sm btn-primary" onclick={() => authStore.load(true)}>
+				<button type="button" class="btn btn-sm btn-primary rounded-[3px]!" onclick={() => authStore.load(true)}>
 					Retry
 				</button>
-				<a href="/login" class="btn btn-sm btn-secondary">Sign in</a>
+				<a href="/login" class="btn btn-sm btn-secondary rounded-[3px]!">Sign in</a>
 			</div>
 		</div>
 	</div>

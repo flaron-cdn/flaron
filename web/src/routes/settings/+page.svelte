@@ -91,6 +91,9 @@
 	let defaultCometCacheMaxBytes = $state(0);
 	let torExitListEnabled = $state<string>('');
 	let torExitListUrl = $state('');
+	let adminRequireMfa = $state(false);
+	let geodnsDynaTtl = $state(0);
+	let geodnsMaxIpsPerFamily = $state(0);
 
 	function buildPayload(): GlobalSettings {
 		return {
@@ -118,7 +121,10 @@
 			probe_inject_enabled: probeInjectEnabled as TriState,
 			default_comet_cache_max_bytes: Math.max(0, Number(defaultCometCacheMaxBytes) || 0),
 			tor_exit_list_enabled: torExitListEnabled as TriState,
-			tor_exit_list_url: torExitListUrl.trim()
+			tor_exit_list_url: torExitListUrl.trim(),
+			admin_require_mfa: adminRequireMfa,
+			geodns_dyna_ttl: Math.max(0, Math.trunc(Number(geodnsDynaTtl) || 0)),
+			geodns_max_ips_per_family: Math.max(0, Math.min(4, Math.trunc(Number(geodnsMaxIpsPerFamily) || 0)))
 		};
 	}
 
@@ -136,6 +142,11 @@
 		if (probeInjectEnabled === 'disabled') parts.push('RUM Inject Off');
 		if (torExitListEnabled === 'disabled') parts.push('Tor Exit List Off');
 		if (defaultCometCacheMaxBytes > 0) parts.push(`Comet ${formatBytes(defaultCometCacheMaxBytes)}`);
+		if (geodnsDynaTtl > 0 || geodnsMaxIpsPerFamily > 0) {
+			const ttlLabel = geodnsDynaTtl > 0 ? `${geodnsDynaTtl}s` : '60s';
+			const ipsLabel = geodnsMaxIpsPerFamily > 0 ? geodnsMaxIpsPerFamily : 2;
+			parts.push(`DYNA ${ttlLabel} · ${ipsLabel} IP${ipsLabel === 1 ? '' : 's'}/family`);
+		}
 		return parts.length > 0 ? parts.join(' · ') : 'All defaults active';
 	});
 
@@ -166,6 +177,9 @@
 		defaultCometCacheMaxBytes = s.default_comet_cache_max_bytes ?? 0;
 		torExitListEnabled = s.tor_exit_list_enabled ?? '';
 		torExitListUrl = s.tor_exit_list_url ?? '';
+		adminRequireMfa = Boolean(s.admin_require_mfa);
+		geodnsDynaTtl = s.geodns_dyna_ttl ?? 0;
+		geodnsMaxIpsPerFamily = s.geodns_max_ips_per_family ?? 0;
 		initialSnapshot = JSON.stringify(buildPayload());
 	}
 
@@ -438,6 +452,31 @@
 							/>
 						</div>
 					</div>
+
+					<div
+						class="space-y-2.5 rounded-[5px] border p-3"
+						style="background: var(--bg-raised); border-color: var(--border);"
+					>
+						<ToggleSwitch
+							id="s-admin-require-mfa"
+							compact
+							disabled={!authStore.isAdmin}
+							bind:checked={adminRequireMfa}
+							label="Require Passkey or TOTP MFA for Admin accounts"
+							description="Admin users without a Passkey or Authenticator App will be guided to enroll one on their next sign-in."
+						/>
+						{#if adminRequireMfa && !authStore.hasMFA}
+							<div
+								class="rounded-[5px] border px-3 py-2 text-xs"
+								style="background: var(--warning-bg); border-color: var(--warning-text); color: var(--warning-text);"
+								role="note"
+							>
+								Your own account does not have a Passkey or Authenticator App yet.
+								<a href="/account" class="font-semibold underline">Set up MFA in Account Security</a>
+								before saving or on your next sign-in.
+							</div>
+						{/if}
+					</div>
 				</div>
 			</div>
 		</div>
@@ -490,6 +529,55 @@
 							bind:value={torExitListEnabled}
 						/>
 						<p class="field-hint">Syncs the public Tor exit list across PoPs for Shield Tor policies.</p>
+					</div>
+				</div>
+
+				<div class="grid grid-cols-1 gap-4 border-t pt-4 sm:grid-cols-2" style="border-color: var(--border);">
+					<div>
+						<label class="label" for="s-geodns-dyna-ttl">GeoDNS DYNA TTL (seconds)</label>
+						<input
+							id="s-geodns-dyna-ttl"
+							type="number"
+							min="0"
+							max="3600"
+							class="input rounded-[3px]! font-mono"
+							placeholder="60"
+							disabled={!authStore.isAdmin}
+							bind:value={geodnsDynaTtl}
+						/>
+						<p class="field-hint">
+							DNS TTL for dynamic GeoDNS (DYNA) answers. 0 = default (60s), or 10–3600 seconds. Lower values speed up drain failover during hitless rollouts.
+						</p>
+					</div>
+
+					<div>
+						<span class="label" id="s-geodns-ips-label">Co-located Failover IPs per Family</span>
+						<div
+							class="grid grid-cols-4 gap-1 rounded-[3px] border p-0.5"
+							style="background: var(--bg-raised); border-color: var(--border);"
+							role="radiogroup"
+							aria-labelledby="s-geodns-ips-label"
+						>
+							{#each [1, 2, 3, 4] as count (count)}
+								{@const active = (geodnsMaxIpsPerFamily > 0 ? geodnsMaxIpsPerFamily : 2) === count}
+								<button
+									type="button"
+									role="radio"
+									aria-checked={active}
+									disabled={!authStore.isAdmin}
+									class="rounded-[3px] px-2 py-1.5 font-mono text-xs font-medium transition-colors disabled:opacity-55"
+									style={active
+										? 'background: var(--accent); color: var(--on-accent);'
+										: 'color: var(--text-secondary);'}
+									onclick={() => (geodnsMaxIpsPerFamily = count)}
+								>
+									{count}
+								</button>
+							{/each}
+						</div>
+						<p class="field-hint">
+							Maximum healthy A / AAAA IPs returned per metro so clients fail over seamlessly while an edge drains.
+						</p>
 					</div>
 				</div>
 

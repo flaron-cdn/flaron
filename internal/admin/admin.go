@@ -41,6 +41,10 @@ type AuthInfo struct {
 	AllowedSites        []string         // optional site restriction for deploy_sites API keys
 	AllowedHaloRealms   []string         // optional realm restriction for halo_read/halo_write API keys
 	PasswordFingerprint string           // session-only hash derivative of user.PasswordHash
+	SessionEpoch        uint64           // monotonic revocation counter from pb.User.SessionEpoch
+	AMR                 []string         // authentication methods reference (e.g. pwd, totp, webauthn, uv, recovery)
+	IssuedAt            time.Time        // session issuance timestamp (used for step-up re-auth recency checks)
+	EnrollmentOnly      bool             // true only during forced inline MFA enrollment
 }
 
 // IsAdmin returns true if the user has the admin role.

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -17,11 +19,34 @@ const (
 	defaultDNSUDPSize      = 1232
 )
 
+type atomicDNSHandler struct {
+	cur atomic.Pointer[dns.Handler]
+}
+
+func (a *atomicDNSHandler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
+	if p := a.cur.Load(); p != nil && *p != nil {
+		(*p).ServeDNS(w, r)
+		return
+	}
+	m := new(dns.Msg)
+	m.SetRcode(r, dns.RcodeServerFailure)
+	_ = w.WriteMsg(m)
+}
+
+func (a *atomicDNSHandler) Store(h dns.Handler) {
+	if h == nil {
+		a.cur.Store(nil)
+		return
+	}
+	a.cur.Store(&h)
+}
+
 // Server runs authoritative DNS on UDP and TCP.
 type Server struct {
-	udp    *dns.Server
-	tcp    *dns.Server
-	logger *slog.Logger
+	udp     *dns.Server
+	tcp     *dns.Server
+	handler *atomicDNSHandler
+	logger  *slog.Logger
 }
 
 func NewServer(addr string, handler *Handler, logger *slog.Logger) *Server {
@@ -29,11 +54,15 @@ func NewServer(addr string, handler *Handler, logger *slog.Logger) *Server {
 	if handler != nil {
 		tsigProvider = handler.TSIGProvider()
 	}
+	ah := &atomicDNSHandler{}
+	if handler != nil {
+		ah.Store(handler)
+	}
 	return &Server{
 		udp: &dns.Server{
 			Addr:          addr,
 			Net:           "udp",
-			Handler:       handler,
+			Handler:       ah,
 			TsigProvider:  tsigProvider,
 			MsgAcceptFunc: serverMsgAcceptFunc,
 			UDPSize:       defaultDNSUDPSize,
@@ -43,7 +72,7 @@ func NewServer(addr string, handler *Handler, logger *slog.Logger) *Server {
 		tcp: &dns.Server{
 			Addr:          addr,
 			Net:           "tcp",
-			Handler:       handler,
+			Handler:       ah,
 			TsigProvider:  tsigProvider,
 			MsgAcceptFunc: serverMsgAcceptFunc,
 			ReadTimeout:   defaultDNSReadTimeout,
@@ -51,7 +80,15 @@ func NewServer(addr string, handler *Handler, logger *slog.Logger) *Server {
 			IdleTimeout:   func() time.Duration { return defaultDNSIdleTimeout },
 			MaxTCPQueries: defaultDNSMaxTCPQuery,
 		},
-		logger: logger,
+		handler: ah,
+		logger:  logger,
+	}
+}
+
+// SetHandler atomically swaps the active DNS request handler without reopening sockets.
+func (s *Server) SetHandler(h dns.Handler) {
+	if s != nil && s.handler != nil {
+		s.handler.Store(h)
 	}
 }
 
@@ -74,14 +111,32 @@ func serverMsgAcceptFunc(dh dns.Header) dns.MsgAcceptAction {
 
 // Start runs UDP and TCP DNS servers until ctx is cancelled.
 func (s *Server) Start(ctx context.Context) error {
+	return s.StartWithListeners(ctx, nil, nil)
+}
+
+// StartWithListeners runs UDP and TCP DNS servers on inherited sockets when
+// provided, falling back to binding s.udp.Addr / s.tcp.Addr otherwise.
+func (s *Server) StartWithListeners(ctx context.Context, udpConn net.PacketConn, tcpLn net.Listener) error {
 	errCh := make(chan error, 2)
 
 	go func() {
+		if udpConn != nil {
+			s.logger.Info("dns server starting on inherited socket", "addr", udpConn.LocalAddr().String(), "proto", "udp")
+			s.udp.PacketConn = udpConn
+			errCh <- s.udp.ActivateAndServe()
+			return
+		}
 		s.logger.Info("dns server starting", "addr", s.udp.Addr, "proto", "udp")
 		errCh <- s.udp.ListenAndServe()
 	}()
 
 	go func() {
+		if tcpLn != nil {
+			s.logger.Info("dns server starting on inherited listener", "addr", tcpLn.Addr().String(), "proto", "tcp")
+			s.tcp.Listener = tcpLn
+			errCh <- s.tcp.ActivateAndServe()
+			return
+		}
 		s.logger.Info("dns server starting", "addr", s.tcp.Addr, "proto", "tcp")
 		errCh <- s.tcp.ListenAndServe()
 	}()

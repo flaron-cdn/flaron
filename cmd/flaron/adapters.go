@@ -243,15 +243,36 @@ func (h *healthCheckerUpstream) UpstreamStatuses() map[string]bool {
 	return h.checker.Statuses()
 }
 
-// dnsEdgeHealthAdapter adapts proxy.HealthChecker to dns.EdgeHealthProvider.
-// Maps edge IPs to origin health status — if any origin at a datacenter is
-// unhealthy, the edge IP for that datacenter is considered unhealthy.
+// dnsEdgeHealthAdapter adapts proxy.HealthChecker, store draining flags, and
+// Plasma gossip peer liveness to dns.EdgeHealthProvider.
 type dnsEdgeHealthAdapter struct {
 	checker *proxy.HealthChecker
 	enabled *atomic.Bool
+	store   *config.Store
+	gossip  *cluster.Gossip
 }
 
 func (d *dnsEdgeHealthAdapter) IsEdgeHealthy(ip string) bool {
+	if d.store != nil {
+		var live map[string]bool
+		if d.gossip != nil {
+			live = d.gossip.LiveNodeIDs()
+		}
+		for _, n := range d.store.ListEdgeNodes() {
+			if n == nil {
+				continue
+			}
+			if n.PublicIp == ip || n.PublicIpv6 == ip {
+				if n.Draining {
+					return false
+				}
+				if len(live) >= 2 && !live[n.Id] {
+					return false
+				}
+				break
+			}
+		}
+	}
 	if d.enabled != nil && !d.enabled.Load() {
 		return true
 	}

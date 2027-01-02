@@ -174,6 +174,161 @@ components:
             type: string
         key_id:
           type: string
+        last_login:
+          type: string
+          format: date-time
+        mfa_enabled:
+          type: boolean
+        totp_enabled:
+          type: boolean
+        passkey_count:
+          type: integer
+        recovery_codes_remaining:
+          type: integer
+        mfa_required:
+          type: boolean
+        mfa_enroll_required:
+          type: boolean
+        amr:
+          type: array
+          items:
+            type: string
+    PasskeyMeta:
+      type: object
+      properties:
+        id:
+          type: string
+          example: pk_0123456789abcdef
+        name:
+          type: string
+          example: Security Key
+        sign_count:
+          type: integer
+        backup_eligible:
+          type: boolean
+        backup_state:
+          type: boolean
+        transports:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type: string
+          format: date-time
+    MeSecurityResponse:
+      type: object
+      properties:
+        username:
+          type: string
+        mfa_enabled:
+          type: boolean
+        totp_enabled:
+          type: boolean
+        passkey_count:
+          type: integer
+        recovery_codes_remaining:
+          type: integer
+        mfa_required:
+          type: boolean
+        amr:
+          type: array
+          items:
+            type: string
+        passkeys:
+          type: array
+          items:
+            "$ref": "#/components/schemas/PasskeyMeta"
+    TOTPBeginResponse:
+      type: object
+      properties:
+        secret:
+          type: string
+        secret_formatted:
+          type: string
+        otpauth_uri:
+          type: string
+        qr_svg:
+          type: string
+    TOTPConfirmRequest:
+      type: object
+      required:
+        - code
+      properties:
+        code:
+          type: string
+          example: "123456"
+        current_password:
+          type: string
+    TOTPConfirmResponse:
+      type: object
+      properties:
+        totp_enabled:
+          type: boolean
+        mfa_enabled:
+          type: boolean
+        recovery_codes:
+          type: array
+          items:
+            type: string
+        recovery_codes_remaining:
+          type: integer
+    RecoveryCodesResponse:
+      type: object
+      properties:
+        recovery_codes:
+          type: array
+          items:
+            type: string
+        recovery_codes_remaining:
+          type: integer
+    ReauthRequest:
+      type: object
+      properties:
+        current_password:
+          type: string
+    PasskeyRegisterBeginRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          maxLength: 64
+          example: Work laptop
+        current_password:
+          type: string
+    PasskeyRegisterFinishResponse:
+      type: object
+      properties:
+        passkey:
+          "$ref": "#/components/schemas/PasskeyMeta"
+        mfa_enabled:
+          type: boolean
+        recovery_codes:
+          type: array
+          items:
+            type: string
+        recovery_codes_remaining:
+          type: integer
+    PasskeyRenameRequest:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          maxLength: 64
+          example: Backup key
+    UserSecurityActionResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        username:
+          type: string
+        session_epoch:
+          type: integer
     ChangePasswordRequest:
       type: object
       properties:
@@ -1475,6 +1630,19 @@ components:
           "$ref": "#/components/schemas/TriState"
         tor_exit_list_url:
           type: string
+        admin_require_mfa:
+          type: boolean
+          description: Require passkey or TOTP MFA for ADMIN accounts
+        geodns_dyna_ttl:
+          type: integer
+          minimum: 0
+          maximum: 3600
+          description: Dynamic GeoDNS DYNA record TTL in seconds (0 for default, or 10..3600)
+        geodns_max_ips_per_family:
+          type: integer
+          minimum: 0
+          maximum: 4
+          description: Maximum healthy A/AAAA failover IPs returned per metro family (0 for default, or 1..4)
         force_empty_fleet:
           type: boolean
           writeOnly: true
@@ -1572,6 +1740,12 @@ components:
         lockout_until:
           type: string
           format: date-time
+        mfa_enabled:
+          type: boolean
+        totp_enabled:
+          type: boolean
+        passkey_count:
+          type: integer
     APIKey:
       type: object
       properties:
@@ -4028,6 +4202,429 @@ paths:
                 "$ref": "#/components/schemas/ErrorResponse"
         "307":
           description: Temporary Redirect to current Raft leader when called on a follower
+  /api/v1/me/security:
+    get:
+      tags:
+        - "Auth & Profile"
+      operationId: get_me_security
+      summary: Get current user MFA posture and enrolled passkey metadata
+      x-flaron-rbac: authenticated
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/MeSecurityResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  /api/v1/me/totp/begin:
+    post:
+      tags:
+        - "Auth & Profile"
+      operationId: post_me_totp_begin
+      summary: Begin TOTP authenticator enrollment and return QR SVG
+      x-flaron-rbac: authenticated
+      security:
+        - SessionCookie: []
+      parameters:
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ReauthRequest"
+      responses:
+        "200":
+          description: TOTP enrollment secret and QR SVG generated
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/TOTPBeginResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "409":
+          description: TOTP is already enabled
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  /api/v1/me/totp/confirm:
+    post:
+      tags:
+        - "Auth & Profile"
+      operationId: post_me_totp_confirm
+      summary: Verify initial TOTP code and enable authenticator MFA
+      x-flaron-rbac: authenticated
+      security:
+        - SessionCookie: []
+      parameters:
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/TOTPConfirmRequest"
+      responses:
+        "200":
+          description: TOTP enabled and recovery codes issued when none exist
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/TOTPConfirmResponse"
+        "400":
+          description: Bad request / invalid verification code
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  /api/v1/me/totp:
+    delete:
+      tags:
+        - "Auth & Profile"
+      operationId: delete_me_totp
+      summary: Disable TOTP authenticator MFA for the current user
+      x-flaron-rbac: authenticated
+      security:
+        - SessionCookie: []
+      parameters:
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ReauthRequest"
+      responses:
+        "200":
+          description: TOTP disabled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  totp_enabled:
+                    type: boolean
+                  mfa_enabled:
+                    type: boolean
+                  recovery_codes_remaining:
+                    type: integer
+        "400":
+          description: Cannot remove last MFA factor or TOTP not enabled
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Re-authentication required or forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  /api/v1/me/recovery-codes/regenerate:
+    post:
+      tags:
+        - "Auth & Profile"
+      operationId: post_me_recovery_codes_regenerate
+      summary: Regenerate single-use MFA recovery codes
+      x-flaron-rbac: authenticated
+      security:
+        - SessionCookie: []
+      parameters:
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ReauthRequest"
+      responses:
+        "200":
+          description: New recovery codes generated
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/RecoveryCodesResponse"
+        "400":
+          description: MFA must be enabled before generating recovery codes
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Re-authentication required or forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  /api/v1/me/passkeys/begin:
+    post:
+      tags:
+        - "Auth & Profile"
+      operationId: post_me_passkeys_begin
+      summary: Begin WebAuthn passkey registration for the current user
+      x-flaron-rbac: authenticated
+      security:
+        - SessionCookie: []
+      parameters:
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/PasskeyRegisterBeginRequest"
+      responses:
+        "200":
+          description: WebAuthn PublicKeyCredentialCreationOptions
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: Bad request / host or origin mismatch
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Re-authentication required or forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  /api/v1/me/passkeys/finish:
+    post:
+      tags:
+        - "Auth & Profile"
+      operationId: post_me_passkeys_finish
+      summary: Complete WebAuthn passkey registration for the current user
+      x-flaron-rbac: authenticated
+      security:
+        - SessionCookie: []
+      parameters:
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "201":
+          description: Passkey enrolled
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/PasskeyRegisterFinishResponse"
+        "400":
+          description: Invalid or replayed WebAuthn attestation
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/me/passkeys/{id}":
+    patch:
+      tags:
+        - "Auth & Profile"
+      operationId: patch_me_passkeys_id
+      summary: Rename an enrolled passkey
+      x-flaron-rbac: authenticated
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Passkey ID
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/PasskeyRenameRequest"
+      responses:
+        "200":
+          description: Passkey renamed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  passkey:
+                    "$ref": "#/components/schemas/PasskeyMeta"
+        "400":
+          description: Invalid name
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Passkey not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+    delete:
+      tags:
+        - "Auth & Profile"
+      operationId: delete_me_passkeys_id
+      summary: Delete an enrolled passkey
+      x-flaron-rbac: authenticated
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Passkey ID
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ReauthRequest"
+      responses:
+        "200":
+          description: Passkey removed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted:
+                    type: string
+                  mfa_enabled:
+                    type: boolean
+                  recovery_codes_remaining:
+                    type: integer
+        "400":
+          description: Cannot remove last MFA factor while admin_require_mfa is enabled
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Re-authentication required or forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: Passkey not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  /api/v1/me/revoke-sessions:
+    post:
+      tags:
+        - "Auth & Profile"
+      operationId: post_me_revoke_sessions
+      summary: Rotate session epoch to sign out all other browser sessions
+      x-flaron-rbac: authenticated
+      security:
+        - SessionCookie: []
+      parameters:
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Other sessions revoked and current session refreshed
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UserSecurityActionResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
   /api/v1/dns/zones:
     get:
       tags:
@@ -6699,6 +7296,92 @@ paths:
                 "$ref": "#/components/schemas/ErrorResponse"
         "307":
           description: Temporary Redirect to current Raft leader when called on a follower
+  "/api/v1/users/{username}/reset-mfa":
+    post:
+      tags:
+        - "Auth & Profile"
+      operationId: post_users_username_reset_mfa
+      summary: Reset a user's MFA factors and revoke all browser sessions
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: username
+          in: path
+          required: true
+          description: "Path parameter 'username'"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: MFA reset and sessions revoked
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UserSecurityActionResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: User not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v1/users/{username}/revoke-sessions":
+    post:
+      tags:
+        - "Auth & Profile"
+      operationId: post_users_username_revoke_sessions
+      summary: Revoke all active browser sessions for a user by rotating session epoch
+      x-flaron-rbac: admin
+      security:
+        - SessionCookie: []
+        - APIKeyHeader: []
+      parameters:
+        - name: username
+          in: path
+          required: true
+          description: "Path parameter 'username'"
+          schema:
+            type: string
+        - "$ref": "#/components/parameters/CSRFHeader"
+      responses:
+        "200":
+          description: Sessions revoked
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UserSecurityActionResponse"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        "404":
+          description: User not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
   /api/v1/keys:
     get:
       tags:
