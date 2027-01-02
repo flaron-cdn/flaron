@@ -1028,17 +1028,12 @@ func (p *htmlScriptInjector) finish() {
 
 func (p *htmlScriptInjector) Flush() {
 	if !p.intercept {
-		if f, ok := p.w.(http.Flusher); ok {
-			f.Flush()
-		}
+		_ = http.NewResponseController(p.w).Flush()
 	}
 }
 
 func (p *htmlScriptInjector) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if hj, ok := p.w.(http.Hijacker); ok {
-		return hj.Hijack()
-	}
-	return nil, nil, fmt.Errorf("shield: underlying ResponseWriter does not implement http.Hijacker")
+	return http.NewResponseController(p.w).Hijack()
 }
 
 func (p *htmlScriptInjector) Unwrap() http.ResponseWriter {

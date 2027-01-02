@@ -1493,6 +1493,10 @@ func extractClientIP(r *http.Request) string {
 	return host
 }
 
+func isUpgradeRequest(r *http.Request) bool {
+	return r != nil && strings.TrimSpace(r.Header.Get("Upgrade")) != ""
+}
+
 func shouldInjectSPABridge(r *http.Request, cfg *DomainShieldConfig, class Classification) bool {
 	return cfg != nil &&
 		cfg.Auth.InjectSPABridge &&
@@ -1503,7 +1507,7 @@ func shouldInjectSPABridge(r *http.Request, cfg *DomainShieldConfig, class Class
 }
 
 func serveWithScripts(w http.ResponseWriter, r *http.Request, next http.Handler, scriptSrcs ...string) {
-	if len(scriptSrcs) == 0 {
+	if len(scriptSrcs) == 0 || isUpgradeRequest(r) {
 		next.ServeHTTP(w, r)
 		return
 	}
@@ -1516,6 +1520,9 @@ func serveWithScripts(w http.ResponseWriter, r *http.Request, next http.Handler,
 }
 
 func wantsHTML(r *http.Request) bool {
+	if isUpgradeRequest(r) {
+		return false
+	}
 	if dest := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest"))); dest != "" && dest != "document" && dest != "iframe" {
 		return false
 	}

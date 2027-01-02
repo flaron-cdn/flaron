@@ -1,9 +1,11 @@
 package shield
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -430,5 +432,125 @@ func TestSPABridgeJSNodeSuite(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("node --test %s failed: %v\n%s", scriptPath, err, string(out))
+	}
+}
+
+type fakeHijackerWriter struct {
+	*httptest.ResponseRecorder
+	hijacked bool
+	flushed  bool
+}
+
+func (f *fakeHijackerWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	f.hijacked = true
+	return nil, nil, nil
+}
+
+func (f *fakeHijackerWriter) Flush() {
+	f.flushed = true
+}
+
+type unwrapOnlyWriter struct {
+	inner http.ResponseWriter
+}
+
+func (u *unwrapOnlyWriter) Header() http.Header         { return u.inner.Header() }
+func (u *unwrapOnlyWriter) Write(b []byte) (int, error) { return u.inner.Write(b) }
+func (u *unwrapOnlyWriter) WriteHeader(code int)        { u.inner.WriteHeader(code) }
+func (u *unwrapOnlyWriter) Unwrap() http.ResponseWriter { return u.inner }
+
+func TestSPABridge_UpgradeRequestBypassesInjectorAndPreservesAE(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  *DomainShieldConfig
+	}{
+		{
+			name: "spa bridge enabled",
+			cfg: &DomainShieldConfig{
+				Domain:  "app.example.com",
+				Enabled: true,
+				Mode:    ModeEnforce,
+				Auth: AuthConfig{
+					Enabled:         false,
+					InjectSPABridge: true,
+				},
+			},
+		},
+		{
+			name: "passive pow mode with spa bridge",
+			cfg: &DomainShieldConfig{
+				Domain:        "app.example.com",
+				Enabled:       true,
+				Mode:          ModeEnforce,
+				ChallengeMode: ChallengeModePassive,
+				Auth: AuthConfig{
+					Enabled:         false,
+					InjectSPABridge: true,
+				},
+				PoW: DomainPoWConfig{
+					Enabled:    true,
+					Difficulty: 12,
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewStore()
+			store.SyncConfig(tc.cfg)
+			s := New(Config{
+				Store:         store,
+				ClusterSecret: []byte("0123456789abcdef0123456789abcdef"),
+			})
+
+			base := &fakeHijackerWriter{ResponseRecorder: httptest.NewRecorder()}
+			var gotAE string
+			var wrappedInInjector bool
+			h := s.IngressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotAE = r.Header.Get("Accept-Encoding")
+				_, wrappedInInjector = w.(*htmlScriptInjector)
+				if _, _, err := http.NewResponseController(w).Hijack(); err != nil {
+					t.Fatalf("hijack failed on upgrade request: %v", err)
+				}
+			}))
+
+			req := httptest.NewRequest(http.MethodGet, "https://app.example.com/streaming", nil)
+			req.RemoteAddr = "198.51.100.25:1234"
+			req.Header.Set("Upgrade", "websocket")
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Accept", "*/*")
+			req.Header.Set("Accept-Encoding", "gzip, br")
+
+			h.ServeHTTP(base, req)
+
+			if wrappedInInjector {
+				t.Fatal("upgrade request must not be wrapped in htmlScriptInjector")
+			}
+			if gotAE != "gzip, br" {
+				t.Fatalf("upgrade request Accept-Encoding = %q, want %q", gotAE, "gzip, br")
+			}
+			if !base.hijacked {
+				t.Fatal("expected underlying hijacker to be invoked")
+			}
+		})
+	}
+}
+
+func TestHTMLScriptInjector_HijackAndFlushUnwrapChain(t *testing.T) {
+	base := &fakeHijackerWriter{ResponseRecorder: httptest.NewRecorder()}
+	wrapped := &unwrapOnlyWriter{inner: base}
+	inj := newHTMLScriptInjector(wrapped, EndpointSPABridgeJS)
+
+	if _, _, err := inj.Hijack(); err != nil {
+		t.Fatalf("expected Hijack to traverse Unwrap chain, got error: %v", err)
+	}
+	if !base.hijacked {
+		t.Fatal("expected base hijacker to be called through Unwrap chain")
+	}
+
+	inj.Flush()
+	if !base.flushed {
+		t.Fatal("expected base flusher to be called through Unwrap chain")
 	}
 }
