@@ -34,6 +34,7 @@ type NodeConfig struct {
 type Node struct {
 	raft         *raft.Raft
 	fsm          *FSM
+	boltStore    *raftboltdb.BoltStore
 	config       NodeConfig
 	logger       *slog.Logger
 	localAddr    raft.ServerAddress
@@ -105,6 +106,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	node := &Node{
 		raft:         r,
 		fsm:          fsm,
+		boltStore:    boltStore,
 		config:       cfg,
 		logger:       cfg.Logger,
 		localAddr:    localAddr,
@@ -534,7 +536,9 @@ func (n *Node) KnownNodeIDSet() NodeIDLister {
 	})
 }
 
-// Shutdown gracefully shuts down the Raft node.
+// Shutdown gracefully shuts down the Raft node and closes the underlying
+// BoltDB log/stable store so its exclusive file lock is released immediately
+// (required for in-place SIGUSR2 handoff before the parent finishes draining).
 func (n *Node) Shutdown() error {
 	n.peerSyncOnce.Do(func() {
 		if n.peerSyncStop != nil {
@@ -542,7 +546,13 @@ func (n *Node) Shutdown() error {
 		}
 	})
 	future := n.raft.Shutdown()
-	return future.Error()
+	err := future.Error()
+	if n.boltStore != nil {
+		if closeErr := n.boltStore.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}
+	return err
 }
 
 func createTransport(cfg NodeConfig, logOutput *slogWriter) (raft.Transport, raft.ServerAddress, *tlsStreamLayer, error) {
