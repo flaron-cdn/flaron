@@ -740,6 +740,62 @@ func TestRunnerProbeCountry_FiltersAnycastWrongCountryAndPrivateIPs(t *testing.T
 	}
 }
 
+type failingWriteResponseWriter struct {
+	header           http.Header
+	writeHeaderCalls int
+	lastStatus       int
+}
+
+func (f *failingWriteResponseWriter) Header() http.Header {
+	if f.header == nil {
+		f.header = make(http.Header)
+	}
+	return f.header
+}
+
+func (f *failingWriteResponseWriter) WriteHeader(code int) {
+	f.writeHeaderCalls++
+	f.lastStatus = code
+}
+
+func (f *failingWriteResponseWriter) Write(_ []byte) (int, error) {
+	return 0, io.ErrClosedPipe
+}
+
+func TestResultsHandler_WriteErrorDoesNotDuplicateWriteHeader(t *testing.T) {
+	runner := speed.NewRunner(speed.Config{
+		EdgeLocation: "edge-syd",
+		Interval:     time.Hour,
+		MaxWorkers:   1,
+	})
+	runner.SetResults([]speed.ProbeResult{
+		{
+			CountryCode:   "AU",
+			CountryName:   "Australia",
+			Capital:       "Canberra",
+			Lat:           -35.2809,
+			Lon:           149.1300,
+			Target:        "mirror.aarnet.edu.au:443",
+			LatencyMS:     ptrFloat(1.0),
+			PacketLossPct: 0,
+			QualityScore:  ptrFloat(90.0),
+			Timestamp:     1712000000,
+			Edge:          "edge-syd",
+		},
+	})
+
+	stub := &failingWriteResponseWriter{}
+	req := httptest.NewRequest(http.MethodGet, "/speed/results.json", nil)
+	runner.ResultsHandler().ServeHTTP(stub, req)
+
+	if stub.writeHeaderCalls != 1 {
+		t.Fatalf("WriteHeader called %d times, want 1", stub.writeHeaderCalls)
+	}
+	if stub.lastStatus != http.StatusOK {
+		t.Fatalf("status = %d, want %d", stub.lastStatus, http.StatusOK)
+	}
+}
+
 func ptrFloat(f float64) *float64 {
 	return &f
 }

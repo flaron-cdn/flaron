@@ -531,11 +531,16 @@ func (r *Runner) ResultsHandler() http.Handler {
 		results := r.Results()
 		output := BuildResultsJSON(results, r.cfg.EdgeLocation)
 
+		data, err := json.Marshal(output)
+		if err != nil {
+			http.Error(w, "failed to encode results", http.StatusInternalServerError)
+			return
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "public, max-age=60")
-		if err := json.NewEncoder(w).Encode(output); err != nil {
-			http.Error(w, "failed to encode results", http.StatusInternalServerError)
-		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(append(data, '\n'))
 	})
 }
 
