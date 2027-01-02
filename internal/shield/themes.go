@@ -30,7 +30,7 @@ const (
 //go:embed templates/challenge.html templates/429.html
 var shieldTemplateFS embed.FS
 
-//go:embed assets/load.mjs assets/gate.js assets/passive.js
+//go:embed assets/load.mjs assets/gate.js assets/passive.js assets/spa-bridge.js
 var shieldAssetFS embed.FS
 
 // pageTemplateData holds normalized template fields for both default and custom HTML templates.
@@ -84,6 +84,9 @@ func NewThemeManager() (*ThemeManager, error) {
 	}
 	if _, err := fs.ReadFile(shieldAssetFS, "assets/passive.js"); err != nil {
 		return nil, fmt.Errorf("shield: read embedded passive.js: %w", err)
+	}
+	if _, err := fs.ReadFile(shieldAssetFS, "assets/spa-bridge.js"); err != nil {
+		return nil, fmt.Errorf("shield: read embedded spa-bridge.js: %w", err)
 	}
 	return &ThemeManager{
 		challengeTmpl: chTmpl,
@@ -178,7 +181,7 @@ func (tm *ThemeManager) RenderRateLimit(w http.ResponseWriter, theme *ThemeConfi
 	return err
 }
 
-// ServeBuiltInScript serves embedded Shield v2 JS scripts ("gate.js" or "passive.js").
+// ServeBuiltInScript serves embedded Shield JS scripts ("gate.js", "passive.js", or "spa-bridge.js").
 func ServeBuiltInScript(w http.ResponseWriter, r *http.Request, scriptName string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
@@ -191,6 +194,8 @@ func ServeBuiltInScript(w http.ResponseWriter, r *http.Request, scriptName strin
 		filePath = "assets/gate.js"
 	case "passive.js":
 		filePath = "assets/passive.js"
+	case "spa-bridge.js":
+		filePath = "assets/spa-bridge.js"
 	default:
 		http.NotFound(w, r)
 		return

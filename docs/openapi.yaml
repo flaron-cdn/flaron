@@ -2236,6 +2236,9 @@ components:
           properties:
             enabled:
               type: boolean
+            inject_spa_bridge:
+              type: boolean
+              description: "Works independently of auth.enabled. Injects /.edge/spa-bridge.js into enforced HTML GET responses to reload single-page apps and PWAs once (with a 30s reload loop guard) when a same-origin fetch or XHR receives HTTP 418 with X-Flaron-Shield-Challenge: 1."
           additionalProperties: true
         theme:
           type: object

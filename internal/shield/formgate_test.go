@@ -698,7 +698,7 @@ func TestShieldV2_ProtoSyncAndPassiveHelpers(t *testing.T) {
 		t.Fatal("injectPassiveScriptHTML should be idempotent")
 	}
 	rec := httptest.NewRecorder()
-	inj := newPassiveScriptInjector(rec)
+	inj := newHTMLScriptInjector(rec, EndpointPassiveJS)
 	if inj.Unwrap() != rec {
 		t.Fatal("Unwrap mismatch")
 	}

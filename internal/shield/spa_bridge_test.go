@@ -1,0 +1,434 @@
+package shield
+
+import (
+	"bytes"
+	"compress/gzip"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSPABridgeEndpointAndPathRegistration(t *testing.T) {
+	if !isShieldEdgePath(EndpointSPABridgeJS) {
+		t.Fatalf("expected isShieldEdgePath(%q) to be true", EndpointSPABridgeJS)
+	}
+
+	store := NewStore()
+	store.SyncConfig(&DomainShieldConfig{
+		Domain:  "app.example.com",
+		Enabled: true,
+		Mode:    ModeEnforce,
+	})
+	themes, err := NewThemeManager()
+	if err != nil {
+		t.Fatalf("new theme manager: %v", err)
+	}
+	s := New(Config{
+		Store:         store,
+		Themes:        themes,
+		ClusterSecret: []byte("0123456789abcdef0123456789abcdef"),
+	})
+	h := s.IngressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("upstream handler must not be called for /.edge/spa-bridge.js")
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "https://app.example.com"+EndpointSPABridgeJS, nil)
+	req.RemoteAddr = "198.51.100.10:12345"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/javascript") {
+		t.Fatalf("content-type = %q, want application/javascript", ct)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"__flaronSPABridgeInstalled", "X-Flaron-Shield-Challenge", "__flaron_shield_reload_ts", "30000"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("spa-bridge.js missing %q", want)
+		}
+	}
+}
+
+func TestSPABridgeInjection_AuthDisabledAndAuthBypass(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	secret := []byte("0123456789abcdef0123456789abcdef")
+
+	htmlDoc := "<!doctype html><html><head><title>SPA</title></head><body>app</body></html>"
+
+	t.Run("injects when auth.enabled is false", func(t *testing.T) {
+		store := NewStore()
+		store.SyncConfig(&DomainShieldConfig{
+			Domain:  "app.example.com",
+			Enabled: true,
+			Mode:    ModeEnforce,
+			Auth: AuthConfig{
+				Enabled:         false,
+				InjectSPABridge: true,
+			},
+		})
+		s := New(Config{
+			Store:         store,
+			ClusterSecret: secret,
+			NowFunc:       func() time.Time { return now },
+		})
+		h := s.IngressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'nonce-abc123'")
+			_, _ = w.Write([]byte(htmlDoc))
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "https://app.example.com/", nil)
+		req.RemoteAddr = "198.51.100.11:1234"
+		req.Header.Set("Accept", "text/html")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		wantTag := `<script src="/.edge/spa-bridge.js" nonce="abc123" defer></script></head>`
+		if !strings.Contains(rec.Body.String(), wantTag) {
+			t.Fatalf("missing expected tag %q in body: %s", wantTag, rec.Body.String())
+		}
+	})
+
+	t.Run("injects on auth_bypass path", func(t *testing.T) {
+		store := NewStore()
+		store.SyncConfig(&DomainShieldConfig{
+			Domain:  "app.example.com",
+			Enabled: true,
+			Mode:    ModeEnforce,
+			Auth: AuthConfig{
+				Enabled:         true,
+				CookieName:      DefaultAuthCookieName,
+				InjectSPABridge: true,
+			},
+		})
+		s := New(Config{
+			Store:         store,
+			ClusterSecret: secret,
+			NowFunc:       func() time.Time { return now },
+		})
+		var gotStatus string
+		h := s.IngressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotStatus = r.Header.Get(HeaderShieldStatus)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(htmlDoc))
+		}))
+
+		authVal := s.signer.SignAuthCookie("app.example.com", "subhash1", "rule1", now, time.Hour)
+		req := httptest.NewRequest(http.MethodGet, "https://app.example.com/app", nil)
+		req.RemoteAddr = "198.51.100.12:1234"
+		req.Header.Set("Accept", "text/html")
+		req.AddCookie(&http.Cookie{Name: DefaultAuthCookieName, Value: authVal})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if gotStatus != "auth=pass" {
+			t.Fatalf("X-Flaron-Shield-Status = %q, want auth=pass", gotStatus)
+		}
+		wantTag := `<script src="/.edge/spa-bridge.js" defer></script></head>`
+		if !strings.Contains(rec.Body.String(), wantTag) {
+			t.Fatalf("missing expected spa-bridge tag on auth_bypass: %s", rec.Body.String())
+		}
+	})
+}
+
+func TestSPABridgeInjection_CombinedWithPassiveSinglePassAndDedup(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	store := NewStore()
+	store.SyncConfig(&DomainShieldConfig{
+		Domain:        "app.example.com",
+		Enabled:       true,
+		Mode:          ModeEnforce,
+		ChallengeMode: ChallengeModePassive,
+		Auth: AuthConfig{
+			Enabled:         false,
+			InjectSPABridge: true,
+		},
+		PoW: DomainPoWConfig{
+			Enabled:    true,
+			Difficulty: 12,
+		},
+	})
+	s := New(Config{
+		Store:         store,
+		ClusterSecret: []byte("0123456789abcdef0123456789abcdef"),
+		NowFunc:       func() time.Time { return now },
+	})
+
+	h := s.IngressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if r.URL.Path == "/dedup" {
+			_, _ = w.Write([]byte(`<html><head><script src="/.edge/spa-bridge.js" defer></script></head><body>x</body></html>`))
+			return
+		}
+		_, _ = w.Write([]byte(`<html><head></head><body>x</body></html>`))
+	}))
+
+	// Single-pass combined injection.
+	req := httptest.NewRequest(http.MethodGet, "https://app.example.com/", nil)
+	req.RemoteAddr = "198.51.100.13:1234"
+	req.Header.Set("Accept", "text/html")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	body := rec.Body.String()
+	if got := strings.Count(body, EndpointPassiveJS); got != 1 {
+		t.Fatalf("expected 1 passive.js reference, got %d: %s", got, body)
+	}
+	if got := strings.Count(body, EndpointSPABridgeJS); got != 1 {
+		t.Fatalf("expected 1 spa-bridge.js reference, got %d: %s", got, body)
+	}
+	if !strings.Contains(body, `<script src="/.edge/passive.js" defer></script><script src="/.edge/spa-bridge.js" defer></script></head>`) {
+		t.Fatalf("expected single-pass combined tags before </head>, got: %s", body)
+	}
+
+	// Dedup skips already-present spa-bridge.js while still injecting passive.js.
+	req2 := httptest.NewRequest(http.MethodGet, "https://app.example.com/dedup", nil)
+	req2.RemoteAddr = "198.51.100.14:1234"
+	req2.Header.Set("Accept", "text/html")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+
+	body2 := rec2.Body.String()
+	if got := strings.Count(body2, EndpointPassiveJS); got != 1 {
+		t.Fatalf("expected 1 passive.js reference on dedup page, got %d: %s", got, body2)
+	}
+	if got := strings.Count(body2, EndpointSPABridgeJS); got != 1 {
+		t.Fatalf("expected 1 spa-bridge.js reference on dedup page, got %d: %s", got, body2)
+	}
+
+	// Plain text / UGC mentioning /.edge/spa-bridge.js must NOT suppress script injection.
+	hUGC := s.IngressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><head></head><body><p>See /.edge/spa-bridge.js and /.edge/passive.js docs</p></body></html>`))
+	}))
+	req3 := httptest.NewRequest(http.MethodGet, "https://app.example.com/ugc", nil)
+	req3.RemoteAddr = "198.51.100.20:1234"
+	req3.Header.Set("Accept", "text/html")
+	rec3 := httptest.NewRecorder()
+	hUGC.ServeHTTP(rec3, req3)
+	body3 := rec3.Body.String()
+	if !strings.Contains(body3, `<script src="/.edge/passive.js" defer></script>`) ||
+		!strings.Contains(body3, `<script src="/.edge/spa-bridge.js" defer></script>`) {
+		t.Fatalf("plain text mentioning script URLs must not suppress injection, got: %s", body3)
+	}
+}
+
+func TestSPABridgeInjection_AcceptEncodingAndGzip(t *testing.T) {
+	store := NewStore()
+	store.SyncConfig(&DomainShieldConfig{
+		Domain:  "app.example.com",
+		Enabled: true,
+		Mode:    ModeEnforce,
+		Auth: AuthConfig{
+			Enabled:         false,
+			InjectSPABridge: true,
+		},
+	})
+	s := New(Config{
+		Store:         store,
+		ClusterSecret: []byte("0123456789abcdef0123456789abcdef"),
+	})
+
+	cases := []struct {
+		name           string
+		inAE           string
+		wantUpstreamAE string
+		wantPresent    bool
+	}{
+		{name: "br deleted", inAE: "br", wantUpstreamAE: "", wantPresent: false},
+		{name: "zstd deleted", inAE: "zstd", wantUpstreamAE: "", wantPresent: false},
+		{name: "gzip;q=0 deleted", inAE: "gzip;q=0, br", wantUpstreamAE: "", wantPresent: false},
+		{name: "gzip;q=0.000 deleted", inAE: "gzip; q=0.000, br", wantUpstreamAE: "", wantPresent: false},
+		{name: "x-mygzip deleted", inAE: "x-mygzip, br", wantUpstreamAE: "", wantPresent: false},
+		{name: "gzip;q=0.5 rewritten to gzip", inAE: "gzip;q=0.5, br", wantUpstreamAE: "gzip", wantPresent: true},
+		{name: "x-gzip rewritten to gzip", inAE: "x-gzip, br", wantUpstreamAE: "gzip", wantPresent: true},
+		{name: "gzip and br rewritten to gzip", inAE: "gzip, br", wantUpstreamAE: "gzip", wantPresent: true},
+		{name: "empty unchanged", inAE: "", wantUpstreamAE: "", wantPresent: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotAE string
+			var hasAE bool
+			h := s.IngressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				vals, ok := r.Header["Accept-Encoding"]
+				hasAE = ok
+				if ok && len(vals) > 0 {
+					gotAE = vals[0]
+				}
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte("<html><head></head><body>ok</body></html>"))
+			}))
+
+			req := httptest.NewRequest(http.MethodGet, "https://app.example.com/", nil)
+			req.RemoteAddr = "198.51.100.15:1234"
+			req.Header.Set("Accept", "text/html")
+			if tc.inAE != "" {
+				req.Header.Set("Accept-Encoding", tc.inAE)
+			}
+			origAE := req.Header.Get("Accept-Encoding")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if hasAE != tc.wantPresent || gotAE != tc.wantUpstreamAE {
+				t.Fatalf("upstream Accept-Encoding present=%v val=%q, want present=%v val=%q", hasAE, gotAE, tc.wantPresent, tc.wantUpstreamAE)
+			}
+			if gotOrig := req.Header.Get("Accept-Encoding"); gotOrig != origAE {
+				t.Fatalf("caller request Accept-Encoding was mutated from %q to %q", origAE, gotOrig)
+			}
+		})
+	}
+
+	// Gzip HTML injection round-trip.
+	hGzip := s.IngressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var gzBuf bytes.Buffer
+		gw := gzip.NewWriter(&gzBuf)
+		_, _ = gw.Write([]byte("<html><head><title>GZ</title></head><body>hi</body></html>"))
+		_ = gw.Close()
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(gzBuf.Bytes())
+	}))
+	req := httptest.NewRequest(http.MethodGet, "https://app.example.com/gz", nil)
+	req.RemoteAddr = "198.51.100.16:1234"
+	req.Header.Set("Accept", "text/html")
+	req.Header.Set("Accept-Encoding", "gzip, br")
+	rec := httptest.NewRecorder()
+	hGzip.ServeHTTP(rec, req)
+
+	gr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("decode gzip response: %v", err)
+	}
+	decoded, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil {
+		t.Fatalf("read decoded gzip body: %v", err)
+	}
+	if !strings.Contains(string(decoded), EndpointSPABridgeJS) {
+		t.Fatalf("gzipped html missing spa-bridge.js: %s", string(decoded))
+	}
+}
+
+func TestSPABridgeInjection_SpilloverAndSkips(t *testing.T) {
+	store := NewStore()
+	store.SyncConfig(&DomainShieldConfig{
+		Domain:             "app.example.com",
+		Enabled:            true,
+		Mode:               ModeEnforce,
+		ExemptStaticAssets: true,
+		Auth: AuthConfig{
+			Enabled:         false,
+			InjectSPABridge: true,
+		},
+	})
+	s := New(Config{
+		Store:         store,
+		ClusterSecret: []byte("0123456789abcdef0123456789abcdef"),
+	})
+
+	// 2 MiB spillover passes through unmodified.
+	largeHTML := "<html><head></head><body>" + strings.Repeat("a", passiveMaxInjectBytes+100) + "</body></html>"
+	hLarge := s.IngressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(largeHTML))
+	}))
+	reqL := httptest.NewRequest(http.MethodGet, "https://app.example.com/large", nil)
+	reqL.RemoteAddr = "198.51.100.17:1234"
+	reqL.Header.Set("Accept", "text/html")
+	recL := httptest.NewRecorder()
+	hLarge.ServeHTTP(recL, reqL)
+	if recL.Body.Len() != len(largeHTML) || strings.Contains(recL.Body.String(), EndpointSPABridgeJS) {
+		t.Fatalf("expected >2MiB HTML spillover without injection, got len=%d want=%d", recL.Body.Len(), len(largeHTML))
+	}
+
+	// Skips: non-HTML, non-GET, static asset, fetch/non-HTML, monitor mode.
+	smallHTML := "<html><head></head><body>ok</body></html>"
+	h := s.IngressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/json" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(smallHTML))
+	}))
+
+	skipCases := []struct {
+		name    string
+		method  string
+		path    string
+		headers map[string]string
+	}{
+		{name: "non-html json", method: http.MethodGet, path: "/api/json", headers: map[string]string{"Accept": "text/html"}},
+		{name: "non-get post", method: http.MethodPost, path: "/submit", headers: map[string]string{"Accept": "text/html"}},
+		{name: "static asset", method: http.MethodGet, path: "/app.js", headers: map[string]string{"Accept": "*/*"}},
+		{name: "fetch metadata empty", method: http.MethodGet, path: "/data", headers: map[string]string{"Accept": "*/*", "Sec-Fetch-Dest": "empty"}},
+	}
+	for _, tc := range skipCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "https://app.example.com"+tc.path, nil)
+			req.RemoteAddr = "198.51.100.18:1234"
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if strings.Contains(rec.Body.String(), EndpointSPABridgeJS) {
+				t.Fatalf("unexpected spa-bridge.js injection for %s", tc.name)
+			}
+		})
+	}
+
+	t.Run("monitor mode skips injection", func(t *testing.T) {
+		mStore := NewStore()
+		mStore.SyncConfig(&DomainShieldConfig{
+			Domain:  "mon.example.com",
+			Enabled: true,
+			Mode:    ModeMonitor,
+			Auth: AuthConfig{
+				Enabled:         false,
+				InjectSPABridge: true,
+			},
+		})
+		ms := New(Config{
+			Store:         mStore,
+			ClusterSecret: []byte("0123456789abcdef0123456789abcdef"),
+		})
+		mh := ms.IngressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(smallHTML))
+		}))
+		req := httptest.NewRequest(http.MethodGet, "https://mon.example.com/", nil)
+		req.RemoteAddr = "198.51.100.19:1234"
+		req.Header.Set("Accept", "text/html")
+		rec := httptest.NewRecorder()
+		mh.ServeHTTP(rec, req)
+		if strings.Contains(rec.Body.String(), EndpointSPABridgeJS) {
+			t.Fatalf("expected monitor mode to skip spa-bridge.js injection")
+		}
+	})
+}
+
+func TestSPABridgeJSNodeSuite(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping spa_bridge_test.mjs")
+	}
+	scriptPath := filepath.Join("assets", "spa_bridge_test.mjs")
+	cmd := exec.Command(nodePath, "--test", scriptPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node --test %s failed: %v\n%s", scriptPath, err, string(out))
+	}
+}

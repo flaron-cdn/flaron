@@ -1134,7 +1134,7 @@
 	});
 
 	let authSummary = $derived.by(() => {
-		if (!authEnabled) return 'Off';
+		if (!authEnabled) return authInjectBridge ? 'SPA bridge ON' : 'Off';
 		return `ON · ${authRules.length} verifier rule${authRules.length === 1 ? '' : 's'}${authInjectBridge ? ' · SPA bridge' : ''}`;
 	});
 
@@ -2129,11 +2129,23 @@
 			title="4. Logged-In User Bypass (Session Verifiers)"
 			subtitle="Let signed-in users skip rate limits and Browser Checks by verifying their app session against your backend."
 			summary={authSummary}
-			summaryTone={authEnabled ? 'success' : 'neutral'}
+			summaryTone={authEnabled ? 'success' : authInjectBridge ? 'primary' : 'neutral'}
 			disabled={!enabled}
 			bind:open={secAuthOpen}
 		>
 			<div class="space-y-4">
+				<div
+					class="rounded-[5px] border p-3.5"
+					style="background: var(--bg-raised); border-color: var(--border);"
+				>
+					<ToggleSwitch
+						compact
+						bind:checked={authInjectBridge}
+						label="Inject SPA Shield Bridge (/.edge/spa-bridge.js)"
+						description="Automatically reloads single-page apps and PWAs once (with a 30s loop guard) when a background fetch hits an expired Shield clearance cookie (418)."
+					/>
+				</div>
+
 				<div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3.5" style="background: var(--bg-raised); border-color: var(--border);">
 					<ToggleSwitch
 						bind:checked={authEnabled}
@@ -2177,14 +2189,6 @@
 							bind:value={authNegCacheTTL}
 						/>
 					</div>
-
-					<ToggleSwitch
-						compact
-						disabled={!authEnabled}
-						bind:checked={authInjectBridge}
-						label="Inject SPA localStorage session bridge"
-						description="Automatically upgrades single-page apps that store auth tokens in localStorage instead of cookies."
-					/>
 
 					{#each authRules as rule, idx}
 						<div class="space-y-3 rounded-xl border p-4" style="background: var(--bg-raised); border-color: var(--border);">

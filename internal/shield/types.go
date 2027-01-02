@@ -17,6 +17,7 @@ const (
 	EndpointAssetsPrefix    = "/.edge/assets/"
 	EndpointGateJS          = "/.edge/gate.js"
 	EndpointPassiveJS       = "/.edge/passive.js"
+	EndpointSPABridgeJS     = "/.edge/spa-bridge.js"
 	EndpointGateChallenge   = "/.edge/gate-challenge"
 	EndpointGateVerify      = "/.edge/gate-verify"
 	EndpointSiteVerify      = "/.edge/siteverify"

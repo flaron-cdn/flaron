@@ -887,14 +887,16 @@ func (s *Shield) checkProtectedFormPOST(w http.ResponseWriter, r *http.Request, 
 	return false, false
 }
 
-// --- Passive Mode HTML Script Injector ---
+// --- HTML Script Injector (passive.js / spa-bridge.js) ---
 
-// passiveScriptInjector buffers small HTML 200 responses (plain or gzip) and
-// injects <script src="/.edge/passive.js" [nonce="..."] defer></script> right
-// before </head> (or </body>). Non-HTML, non-200, unsupported encodings, or
-// responses exceeding passiveMaxInjectBytes pass straight through unmodified.
-type passiveScriptInjector struct {
+// htmlScriptInjector buffers small HTML 200 responses (plain or gzip) and
+// injects one or more <script src="..." [nonce="..."] defer></script> tags
+// right before </head> (or </body>), skipping any src already present. Non-HTML,
+// non-200, unsupported encodings, or responses exceeding passiveMaxInjectBytes
+// pass straight through unmodified.
+type htmlScriptInjector struct {
 	w           http.ResponseWriter
+	scriptSrcs  []string
 	statusCode  int
 	wroteHeader bool
 	decided     bool
@@ -903,15 +905,19 @@ type passiveScriptInjector struct {
 	buf         bytes.Buffer
 }
 
-func newPassiveScriptInjector(w http.ResponseWriter) *passiveScriptInjector {
-	return &passiveScriptInjector{w: w, statusCode: http.StatusOK}
+func newHTMLScriptInjector(w http.ResponseWriter, scriptSrcs ...string) *htmlScriptInjector {
+	return &htmlScriptInjector{
+		w:          w,
+		scriptSrcs: scriptSrcs,
+		statusCode: http.StatusOK,
+	}
 }
 
-func (p *passiveScriptInjector) Header() http.Header {
+func (p *htmlScriptInjector) Header() http.Header {
 	return p.w.Header()
 }
 
-func (p *passiveScriptInjector) WriteHeader(code int) {
+func (p *htmlScriptInjector) WriteHeader(code int) {
 	if p.wroteHeader {
 		return
 	}
@@ -923,12 +929,12 @@ func (p *passiveScriptInjector) WriteHeader(code int) {
 	}
 }
 
-func (p *passiveScriptInjector) decide() {
+func (p *htmlScriptInjector) decide() {
 	if p.decided {
 		return
 	}
 	p.decided = true
-	if p.statusCode != http.StatusOK {
+	if p.statusCode != http.StatusOK || len(p.scriptSrcs) == 0 {
 		return
 	}
 	ct := strings.ToLower(p.w.Header().Get("Content-Type"))
@@ -953,7 +959,7 @@ func (p *passiveScriptInjector) decide() {
 	}
 }
 
-func (p *passiveScriptInjector) Write(b []byte) (int, error) {
+func (p *htmlScriptInjector) Write(b []byte) (int, error) {
 	if !p.wroteHeader {
 		if p.w.Header().Get("Content-Type") == "" {
 			p.w.Header().Set("Content-Type", http.DetectContentType(b))
@@ -976,7 +982,7 @@ func (p *passiveScriptInjector) Write(b []byte) (int, error) {
 	return p.buf.Write(b)
 }
 
-func (p *passiveScriptInjector) finish() {
+func (p *htmlScriptInjector) finish() {
 	if !p.intercept {
 		return
 	}
@@ -1002,7 +1008,7 @@ func (p *passiveScriptInjector) finish() {
 	}
 
 	nonce := extractCSPNonce(p.w.Header().Get("Content-Security-Policy"))
-	injected := injectPassiveScriptHTML(htmlBytes, nonce)
+	injected := injectScriptsHTML(htmlBytes, nonce, p.scriptSrcs...)
 
 	var out []byte
 	if p.isGzip {
@@ -1020,7 +1026,7 @@ func (p *passiveScriptInjector) finish() {
 	_, _ = p.w.Write(out)
 }
 
-func (p *passiveScriptInjector) Flush() {
+func (p *htmlScriptInjector) Flush() {
 	if !p.intercept {
 		if f, ok := p.w.(http.Flusher); ok {
 			f.Flush()
@@ -1028,15 +1034,56 @@ func (p *passiveScriptInjector) Flush() {
 	}
 }
 
-func (p *passiveScriptInjector) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+func (p *htmlScriptInjector) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if hj, ok := p.w.(http.Hijacker); ok {
 		return hj.Hijack()
 	}
 	return nil, nil, fmt.Errorf("shield: underlying ResponseWriter does not implement http.Hijacker")
 }
 
-func (p *passiveScriptInjector) Unwrap() http.ResponseWriter {
+func (p *htmlScriptInjector) Unwrap() http.ResponseWriter {
 	return p.w
+}
+
+func acceptsGzipEncoding(ae string) bool {
+	for _, part := range strings.Split(ae, ",") {
+		segs := strings.Split(part, ";")
+		token := strings.ToLower(strings.TrimSpace(segs[0]))
+		if token != "gzip" && token != "x-gzip" {
+			continue
+		}
+		q := 1.0
+		for _, rawParam := range segs[1:] {
+			p := strings.TrimSpace(rawParam)
+			if len(p) >= 2 && (p[0] == 'q' || p[0] == 'Q') && p[1] == '=' {
+				v, err := strconv.ParseFloat(strings.TrimSpace(p[2:]), 64)
+				if err != nil {
+					q = 0
+					break
+				}
+				q = v
+			}
+		}
+		if q > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func prepareAcceptEncodingForInjection(r *http.Request) {
+	if r == nil {
+		return
+	}
+	ae := r.Header.Get("Accept-Encoding")
+	if ae == "" {
+		return
+	}
+	if acceptsGzipEncoding(ae) {
+		r.Header.Set("Accept-Encoding", "gzip")
+		return
+	}
+	r.Header.Del("Accept-Encoding")
 }
 
 func extractCSPNonce(csp string) string {
@@ -1059,26 +1106,49 @@ func extractCSPNonce(csp string) string {
 }
 
 func injectPassiveScriptHTML(htmlBytes []byte, nonce string) []byte {
-	if bytes.Contains(htmlBytes, []byte(EndpointPassiveJS)) {
+	return injectScriptsHTML(htmlBytes, nonce, EndpointPassiveJS)
+}
+
+func injectScriptsHTML(htmlBytes []byte, nonce string, scriptSrcs ...string) []byte {
+	if len(scriptSrcs) == 0 {
 		return htmlBytes
 	}
-	var tag string
-	if nonce != "" {
-		tag = `<script src="` + EndpointPassiveJS + `" nonce="` + nonce + `" defer></script>`
-	} else {
-		tag = `<script src="` + EndpointPassiveJS + `" defer></script>`
+	var tags strings.Builder
+	seen := make(map[string]struct{}, len(scriptSrcs))
+	for _, src := range scriptSrcs {
+		if src == "" {
+			continue
+		}
+		if _, dup := seen[src]; dup {
+			continue
+		}
+		seen[src] = struct{}{}
+		lowerSrc := strings.ToLower(src)
+		if asciiIndexFold(htmlBytes, `src="`+lowerSrc+`"`) >= 0 ||
+			asciiIndexFold(htmlBytes, `src='`+lowerSrc+`'`) >= 0 {
+			continue
+		}
+		if nonce != "" {
+			tags.WriteString(`<script src="` + src + `" nonce="` + nonce + `" defer></script>`)
+		} else {
+			tags.WriteString(`<script src="` + src + `" defer></script>`)
+		}
 	}
+	if tags.Len() == 0 {
+		return htmlBytes
+	}
+	tagStr := tags.String()
 	if idx := asciiIndexFold(htmlBytes, "</head>"); idx >= 0 {
-		out := make([]byte, 0, len(htmlBytes)+len(tag))
+		out := make([]byte, 0, len(htmlBytes)+len(tagStr))
 		out = append(out, htmlBytes[:idx]...)
-		out = append(out, tag...)
+		out = append(out, tagStr...)
 		out = append(out, htmlBytes[idx:]...)
 		return out
 	}
 	if idx := asciiLastIndexFold(htmlBytes, "</body>"); idx >= 0 {
-		out := make([]byte, 0, len(htmlBytes)+len(tag))
+		out := make([]byte, 0, len(htmlBytes)+len(tagStr))
 		out = append(out, htmlBytes[:idx]...)
-		out = append(out, tag...)
+		out = append(out, tagStr...)
 		out = append(out, htmlBytes[idx:]...)
 		return out
 	}

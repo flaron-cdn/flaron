@@ -464,6 +464,10 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 			r = r.WithContext(WithAuthState(r.Context(), authState))
 			stampShieldHeaders(r, "auth=pass", nil)
 			s.recordDecisionWithAnalytics(r, host, "auth_bypass", authState.Source, authState.RuleName)
+			if shouldInjectSPABridge(r, cfg, class) {
+				serveWithScripts(w, r, next, EndpointSPABridgeJS)
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -570,17 +574,19 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 		challengeMode := cfg.EffectiveChallengeMode()
 		verifiedHuman = verifiedHuman || secState.formGatePassed
 
-		// Passive background PoW mode: inject /.edge/passive.js into HTML responses
-		// without an interstitial, escalating to interstitial only under attack or
-		// when a dynamic mitigation forces a challenge.
+		// Passive background PoW mode: inject /.edge/passive.js (and /.edge/spa-bridge.js
+		// when enabled, in a single pass) into HTML responses without an interstitial,
+		// escalating to interstitial only under attack or when a dynamic mitigation forces a challenge.
 		if cfg.PoW.Enabled && challengeMode == ChallengeModePassive && !cfg.UnderAttack && !secState.forcePoW && !class.ExemptPoW {
 			if !verifiedHuman && cfg.EffectiveMode() == ModeEnforce {
 				secState.passiveInjected = true
 				stampShieldHeaders(r, "passive", nil)
 				s.recordDecisionWithAnalytics(r, host, "pow_passive", "inject_script", "")
-				inj := newPassiveScriptInjector(w)
-				next.ServeHTTP(inj, r)
-				inj.finish()
+				scripts := []string{EndpointPassiveJS}
+				if shouldInjectSPABridge(r, cfg, class) {
+					scripts = append(scripts, EndpointSPABridgeJS)
+				}
+				serveWithScripts(w, r, next, scripts...)
 				return
 			}
 		}
@@ -628,6 +634,10 @@ func (s *Shield) IngressMiddleware(next http.Handler) http.Handler {
 			stampShieldHeaders(r, "none", nil)
 		}
 
+		if shouldInjectSPABridge(r, cfg, class) {
+			serveWithScripts(w, r, next, EndpointSPABridgeJS)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -731,9 +741,7 @@ func (s *Shield) ChallengeMiddleware(next http.Handler) http.Handler {
 			if cfg.EffectiveMode() == ModeEnforce {
 				stampShieldHeaders(r, "passive", nil)
 				s.recordDecisionWithAnalytics(r, host, "pow_passive", "inject_script", "")
-				inj := newPassiveScriptInjector(w)
-				next.ServeHTTP(inj, r)
-				inj.finish()
+				serveWithScripts(w, r, next, EndpointPassiveJS)
 				return
 			}
 			stampShieldHeaders(r, "monitor", nil)
@@ -799,6 +807,11 @@ func (s *Shield) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request, host
 	case reqPath == EndpointPassiveJS:
 		markShieldGenerator(r)
 		ServeBuiltInScript(w, r, "passive.js")
+		return true
+
+	case reqPath == EndpointSPABridgeJS:
+		markShieldGenerator(r)
+		ServeBuiltInScript(w, r, "spa-bridge.js")
 		return true
 
 	case reqPath == EndpointGateChallenge:
@@ -873,6 +886,7 @@ func isShieldEdgePath(reqPath string) bool {
 		EndpointVerifyChallenge,
 		EndpointGateJS,
 		EndpointPassiveJS,
+		EndpointSPABridgeJS,
 		EndpointGateChallenge,
 		EndpointGateVerify,
 		EndpointSiteVerify,
@@ -1477,6 +1491,28 @@ func extractClientIP(r *http.Request) string {
 		return strings.TrimSpace(r.RemoteAddr)
 	}
 	return host
+}
+
+func shouldInjectSPABridge(r *http.Request, cfg *DomainShieldConfig, class Classification) bool {
+	return cfg != nil &&
+		cfg.Auth.InjectSPABridge &&
+		cfg.EffectiveMode() == ModeEnforce &&
+		!class.IsStatic &&
+		r.Method == http.MethodGet &&
+		wantsHTML(r)
+}
+
+func serveWithScripts(w http.ResponseWriter, r *http.Request, next http.Handler, scriptSrcs ...string) {
+	if len(scriptSrcs) == 0 {
+		next.ServeHTTP(w, r)
+		return
+	}
+	r2 := *r
+	r2.Header = r.Header.Clone()
+	prepareAcceptEncodingForInjection(&r2)
+	inj := newHTMLScriptInjector(w, scriptSrcs...)
+	next.ServeHTTP(inj, &r2)
+	inj.finish()
 }
 
 func wantsHTML(r *http.Request) bool {
