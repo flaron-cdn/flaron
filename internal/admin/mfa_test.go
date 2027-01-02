@@ -647,6 +647,9 @@ func TestAdminMFA_AdminResetPasswordPolicyProtoCloneAndSettings(t *testing.T) {
 	w := env.doUI(http.MethodPost, "/login", host, "", map[string]string{"username": "rootadmin", "password": adminPW})
 	adminSess := findCookie(w, admin.SessionCookieName)
 	w = env.doUI(http.MethodPost, "/login", host, "", map[string]string{"username": "dave", "password": userPW})
+	if findCookie(w, admin.MFAPendingCookieName) == nil {
+		t.Fatal("expected pending MFA cookie for dave login")
+	}
 	// Dave has TOTP enabled so login gives pending cookie; build valid session cookie for epoch check.
 	daveSess, _ := env.session.Create(admin.AuthInfo{
 		Username:            "dave",
