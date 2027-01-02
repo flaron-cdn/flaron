@@ -2,7 +2,6 @@ package pipeline
 
 import (
 	"bufio"
-	"errors"
 	"net"
 	"net/http"
 	"strconv"
@@ -222,22 +221,17 @@ func (r *responseRouter) Flush() {
 	if r.buffering && !r.overflowed {
 		return
 	}
-	if f, ok := r.inner.(http.Flusher); ok {
-		f.Flush()
-	}
+	_ = http.NewResponseController(r.inner).Flush()
 }
 
 // Hijack implements http.Hijacker for WebSocket/upgrade paths. When a
 // handler hijacks, the pipeline considers the request to have bypassed
 // the response drain: hooks relying on body capture or snap metadata must
 // handle the absence of a completed drain. Hijack is incompatible with
-// buffering mode and falls through only when the inner writer supports it.
+// buffering mode and falls through via ResponseController so wrapped
+// writers implementing Unwrap() are traversed cleanly.
 func (r *responseRouter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	h, ok := r.inner.(http.Hijacker)
-	if !ok {
-		return nil, nil, errors.New("pipeline: inner ResponseWriter is not an http.Hijacker")
-	}
-	return h.Hijack()
+	return http.NewResponseController(r.inner).Hijack()
 }
 
 // Push implements http.Pusher when supported by the inner writer.

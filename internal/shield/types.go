@@ -18,6 +18,7 @@ const (
 	EndpointGateJS          = "/.edge/gate.js"
 	EndpointPassiveJS       = "/.edge/passive.js"
 	EndpointSPABridgeJS     = "/.edge/spa-bridge.js"
+	EndpointClearanceStatus = "/.edge/clearance-status"
 	EndpointGateChallenge   = "/.edge/gate-challenge"
 	EndpointGateVerify      = "/.edge/gate-verify"
 	EndpointSiteVerify      = "/.edge/siteverify"

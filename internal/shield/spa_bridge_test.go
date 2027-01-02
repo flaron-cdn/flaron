@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -553,4 +554,209 @@ func TestHTMLScriptInjector_HijackAndFlushUnwrapChain(t *testing.T) {
 	if !base.flushed {
 		t.Fatal("expected base flusher to be called through Unwrap chain")
 	}
+}
+
+func TestClearanceStatusEndpoint(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	ttl := 10 * time.Hour
+	ua := "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0 Safari/537.36"
+	uaFamily := ExtractUAFamily(ua)
+	clientIP := "198.51.100.60"
+	secret := []byte("0123456789abcdef0123456789abcdef")
+
+	if !isShieldEdgePath(EndpointClearanceStatus) {
+		t.Fatalf("expected isShieldEdgePath(%q) to be true", EndpointClearanceStatus)
+	}
+
+	makeShield := func(cfg *DomainShieldConfig) (*Shield, http.Handler) {
+		store := NewStore()
+		store.SyncConfig(cfg)
+		s := New(Config{
+			Store:         store,
+			ClusterSecret: secret,
+			NowFunc:       func() time.Time { return now },
+		})
+		h := s.IngressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Fatal("upstream handler must not be called for /.edge/clearance-status")
+		}))
+		return s, h
+	}
+
+	t.Run("405 on POST", func(t *testing.T) {
+		_, h := makeShield(&DomainShieldConfig{
+			Domain:  "app.example.com",
+			Enabled: true,
+			Mode:    ModeEnforce,
+			PoW:     DomainPoWConfig{Enabled: true, ClearanceTTL: ttl},
+		})
+		req := httptest.NewRequest(http.MethodPost, "https://app.example.com"+EndpointClearanceStatus, nil)
+		req.RemoteAddr = clientIP + ":1234"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("status = %d, want 405", rec.Code)
+		}
+		if allow := rec.Header().Get("Allow"); allow != "GET" {
+			t.Fatalf("Allow = %q, want GET", allow)
+		}
+	})
+
+	t.Run("404 when PoW disabled", func(t *testing.T) {
+		_, h := makeShield(&DomainShieldConfig{
+			Domain:  "app.example.com",
+			Enabled: true,
+			Mode:    ModeEnforce,
+			PoW:     DomainPoWConfig{Enabled: false, ClearanceTTL: ttl},
+		})
+		req := httptest.NewRequest(http.MethodGet, "https://app.example.com"+EndpointClearanceStatus, nil)
+		req.RemoteAddr = clientIP + ":1234"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", rec.Code)
+		}
+	})
+
+	t.Run("valid false for missing expired and tampered cookie", func(t *testing.T) {
+		s, h := makeShield(&DomainShieldConfig{
+			Domain:  "app.example.com",
+			Enabled: true,
+			Mode:    ModeEnforce,
+			PoW:     DomainPoWConfig{Enabled: true, ClearanceTTL: ttl},
+		})
+		bindKey := CookieBindingKey(CookieBindNone, clientIP, "")
+		expired := s.signer.SignClearanceCookieWithMeta("app.example.com", uaFamily, bindKey, 12, 0, nil, now.Add(-ttl-time.Minute), ttl)
+
+		for _, tc := range []struct {
+			name   string
+			cookie string
+		}{
+			{name: "missing", cookie: ""},
+			{name: "expired", cookie: expired},
+			{name: "tampered", cookie: "v1.tampered.sig"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, "https://app.example.com"+EndpointClearanceStatus, nil)
+				req.RemoteAddr = clientIP + ":1234"
+				req.Header.Set("User-Agent", ua)
+				if tc.cookie != "" {
+					req.AddCookie(&http.Cookie{Name: DefaultClearanceCookieName, Value: tc.cookie})
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200", rec.Code)
+				}
+				if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+					t.Fatalf("Cache-Control = %q, want no-store", cc)
+				}
+				var body map[string]any
+				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+					t.Fatalf("decode json: %v", err)
+				}
+				if body["valid"] != false || body["renewed"] != false || int(body["remaining_seconds"].(float64)) != 0 || int(body["ttl_seconds"].(float64)) != int(ttl.Seconds()) {
+					t.Fatalf("unexpected body: %v", body)
+				}
+				if len(body) != 4 {
+					t.Fatalf("unexpected extra fields in response: %v", body)
+				}
+			})
+		}
+	})
+
+	t.Run("valid true renewal matrix", func(t *testing.T) {
+		cases := []struct {
+			name          string
+			age           time.Duration
+			underAttack   bool
+			strictRL      bool
+			powBonus      uint8
+			headlessScore int
+			torPolicy     string
+			torHeader     string
+			mitAction     string
+			wantRenewed   bool
+		}{
+			{name: "ge 50pct ttl no renew", age: 4 * time.Hour, wantRenewed: false},
+			{name: "lt 50pct ttl renews", age: 6 * time.Hour, wantRenewed: true},
+			{name: "under attack blocks renew", age: 6 * time.Hour, underAttack: true, wantRenewed: false},
+			{name: "strictRL blocks renew", age: 6 * time.Hour, strictRL: true, wantRenewed: false},
+			{name: "powBonus blocks renew", age: 6 * time.Hour, powBonus: 4, wantRenewed: false},
+			{name: "high headless score blocks renew", age: 6 * time.Hour, headlessScore: 60, wantRenewed: false},
+			{name: "tor challenge blocks renew", age: 6 * time.Hour, torPolicy: TorPolicyChallenge, torHeader: "exit", wantRenewed: false},
+			{name: "mitigation challenge blocks renew", age: 6 * time.Hour, mitAction: MitigationChallenge, wantRenewed: false},
+			{name: "mitigation ratelimit blocks renew", age: 6 * time.Hour, mitAction: MitigationRateLimit, wantRenewed: false},
+			{name: "mitigation bump_pow blocks renew", age: 6 * time.Hour, mitAction: MitigationBumpPoW, wantRenewed: false},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s, h := makeShield(&DomainShieldConfig{
+					Domain:        "app.example.com",
+					Enabled:       true,
+					Mode:          ModeEnforce,
+					UnderAttack:   tc.underAttack,
+					TorExitPolicy: tc.torPolicy,
+					PoW: DomainPoWConfig{
+						Enabled:           true,
+						Difficulty:        12,
+						ClearanceTTL:      ttl,
+						HeadlessThreshold: 60,
+					},
+				})
+				if tc.powBonus > 0 || tc.strictRL {
+					s.suspicion.Mark(suspicionKey("app.example.com", clientIP), tc.powBonus, tc.strictRL, 15*time.Minute, now)
+				}
+				if tc.mitAction != "" {
+					ms := NewMitigationStore()
+					ms.Upsert(MitigationRule{
+						ID:         "mit-1",
+						Domain:     "app.example.com",
+						MatchType:  MatchIP,
+						MatchValue: clientIP,
+						Action:     tc.mitAction,
+					})
+					s.SetMitigationStore(ms)
+				}
+
+				bindKey := CookieBindingKey(CookieBindNone, clientIP, "")
+				cookie := s.signer.SignClearanceCookieWithMeta("app.example.com", uaFamily, bindKey, 16, tc.headlessScore, nil, now.Add(-tc.age), ttl)
+
+				req := httptest.NewRequest(http.MethodGet, "https://app.example.com"+EndpointClearanceStatus, nil)
+				req.RemoteAddr = clientIP + ":1234"
+				req.Header.Set("User-Agent", ua)
+				if tc.torHeader != "" {
+					req.Header.Set(HeaderFlaronTor, tc.torHeader)
+				}
+				req.AddCookie(&http.Cookie{Name: DefaultClearanceCookieName, Value: cookie})
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200", rec.Code)
+				}
+				var body map[string]any
+				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+					t.Fatalf("decode json: %v", err)
+				}
+				if body["valid"] != true || body["renewed"] != tc.wantRenewed {
+					t.Fatalf("body = %v, want valid=true renewed=%v", body, tc.wantRenewed)
+				}
+				if len(body) != 4 {
+					t.Fatalf("unexpected extra fields (must omit PII/score/diff): %v", body)
+				}
+				gotCookie := findClearanceCookie(rec.Result())
+				if tc.wantRenewed {
+					if gotCookie == nil {
+						t.Fatal("expected Set-Cookie renewal")
+					}
+					if int(body["remaining_seconds"].(float64)) != int(ttl.Seconds()) {
+						t.Fatalf("remaining_seconds = %v, want %d", body["remaining_seconds"], int(ttl.Seconds()))
+					}
+				} else if gotCookie != nil {
+					t.Fatalf("unexpected Set-Cookie renewal: %+v", gotCookie)
+				}
+			})
+		}
+	})
 }

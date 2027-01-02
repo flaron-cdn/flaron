@@ -814,6 +814,11 @@ func (s *Shield) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request, host
 		ServeBuiltInScript(w, r, "spa-bridge.js")
 		return true
 
+	case reqPath == EndpointClearanceStatus:
+		markShieldGenerator(r)
+		s.handleClearanceStatus(w, r, host, cfgDomain, clientIP, meta, cfg)
+		return true
+
 	case reqPath == EndpointGateChallenge:
 		markShieldGenerator(r)
 		s.handleGateChallenge(w, r, host, cfgDomain, clientIP, meta, cfg)
@@ -887,6 +892,7 @@ func isShieldEdgePath(reqPath string) bool {
 		EndpointGateJS,
 		EndpointPassiveJS,
 		EndpointSPABridgeJS,
+		EndpointClearanceStatus,
 		EndpointGateChallenge,
 		EndpointGateVerify,
 		EndpointSiteVerify,
@@ -1359,6 +1365,114 @@ func (s *Shield) verifyClearance(r *http.Request, host, clientIP, asn string, cf
 		}
 	}
 	return claims, true
+}
+
+func (s *Shield) handleClearanceStatus(w http.ResponseWriter, r *http.Request, host, cfgDomain, clientIP string, meta RequestMeta, cfg *DomainShieldConfig) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		writeShieldJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
+		return
+	}
+	if cfg == nil || !cfg.PoW.Enabled || s.signer == nil {
+		writeShieldJSON(w, http.StatusNotFound, map[string]string{"error": "pow_disabled"})
+		return
+	}
+
+	class := Classify(r, cfg)
+	if class.Drop {
+		s.recordDecisionWithAnalytics(r, host, "drop", class.DropReason, "")
+		if cfg.EffectiveMode() == ModeEnforce {
+			writeShieldJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return
+		}
+	}
+
+	ttl := cfg.PoW.ClearanceTTL
+	if ttl <= 0 {
+		ttl = time.Duration(defaultClearanceTTLHours) * time.Hour
+	}
+	ttlSeconds := int(ttl.Seconds())
+
+	claims, valid := s.verifyClearance(r, host, clientIP, meta.ASN, cfg)
+	if !valid {
+		writeShieldJSON(w, http.StatusOK, map[string]any{
+			"valid":             false,
+			"remaining_seconds": 0,
+			"ttl_seconds":       ttlSeconds,
+			"renewed":           false,
+		})
+		return
+	}
+
+	now := s.now()
+	remaining := claims.ExpiresAt.Sub(now)
+	if remaining < 0 {
+		remaining = 0
+	}
+
+	headlessThresh := cfg.PoW.HeadlessThreshold
+	if headlessThresh <= 0 {
+		headlessThresh = defaultHeadlessThreshold
+	}
+	var (
+		powBonus uint8
+		strictRL bool
+	)
+	if s.suspicion != nil {
+		powBonus, strictRL = s.suspicion.Get(suspicionKey(cfgDomain, clientIP), now)
+	}
+	mitBlocked := false
+	if ms := s.mitigations.Load(); ms != nil {
+		uaClass := analytics.ClassifyUA(r.UserAgent(), r.Header, r.Proto, meta.JA4)
+		if rule, matched := ms.Match(host, MitigationContext{
+			ClientIP: clientIP,
+			Subnet:   IPPrefix(clientIP),
+			ASN:      meta.ASN,
+			JA4:      meta.JA4,
+			Country:  meta.Country,
+			UAClass:  uaClass.Class,
+		}, now); matched {
+			switch rule.Action {
+			case MitigationChallenge, MitigationRateLimit, MitigationBumpPoW:
+				mitBlocked = true
+			}
+		}
+	}
+	isTor, _, _ := torProvenance(r)
+	torChallenge := isTor && strings.EqualFold(strings.TrimSpace(cfg.TorExitPolicy), TorPolicyChallenge)
+
+	eligible := !cfg.UnderAttack &&
+		cfg.PoW.Enabled &&
+		claims.HeadlessScore < headlessThresh &&
+		powBonus == 0 &&
+		!strictRL &&
+		!mitBlocked &&
+		!torChallenge
+
+	renewed := false
+	if eligible && remaining > 0 && remaining < ttl/2 {
+		refreshed := s.signer.SignClearanceCookieWithMeta(
+			claims.Domain,
+			claims.UAFamily,
+			claims.IPPrefix,
+			claims.Difficulty,
+			claims.HeadlessScore,
+			claims.HeadlessSignals,
+			now,
+			ttl,
+		)
+		SetSignedCookie(w, DefaultClearanceCookieName, refreshed, ttlSeconds)
+		renewed = true
+		remaining = ttl
+	}
+
+	writeShieldJSON(w, http.StatusOK, map[string]any{
+		"valid":             true,
+		"remaining_seconds": int(remaining.Seconds()),
+		"ttl_seconds":       ttlSeconds,
+		"renewed":           renewed,
+	})
 }
 
 func (s *Shield) maybeRenewClearance(w http.ResponseWriter, r *http.Request, cfg *DomainShieldConfig, class Classification, secState *reqSecurityState, claims ClearanceClaims) {

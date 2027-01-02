@@ -2,7 +2,6 @@ package cors
 
 import (
 	"bufio"
-	"fmt"
 	"net"
 	"net/http"
 	"strconv"
@@ -100,6 +99,12 @@ func (m *Middleware) Wrap(next http.Handler) http.Handler {
 			}
 		}
 
+		// Never wrap protocol-upgrade / WebSocket handshakes.
+		if strings.TrimSpace(r.Header.Get("Upgrade")) != "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		// Wrap response writer only when learning OPTIONS or enabled for error injection.
 		needLearn := policy.LearningMode && m.learner != nil && r.Method == http.MethodOptions
 		needErrorInject := policy.Enabled
@@ -176,14 +181,9 @@ func (w *corsResponseWriter) Write(p []byte) (int, error) {
 }
 
 func (w *corsResponseWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 func (w *corsResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if hj, ok := w.ResponseWriter.(http.Hijacker); ok {
-		return hj.Hijack()
-	}
-	return nil, nil, fmt.Errorf("response writer does not support hijacking")
+	return http.NewResponseController(w.ResponseWriter).Hijack()
 }

@@ -1,6 +1,8 @@
 package cors
 
 import (
+	"bufio"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -473,5 +475,85 @@ func TestLearner_PrefixGroupingFilteringEvictionMergeAndBake(t *testing.T) {
 	l1.Clear("api.example.com")
 	if got := l1.List("api.example.com"); len(got) != 0 {
 		t.Fatalf("expected cleared observations, got %+v", got)
+	}
+}
+
+type fakeHijackFlushWriter struct {
+	http.ResponseWriter
+	hijacked bool
+	flushed  bool
+}
+
+func (f *fakeHijackFlushWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	f.hijacked = true
+	return nil, nil, nil
+}
+
+func (f *fakeHijackFlushWriter) Flush() {
+	f.flushed = true
+}
+
+// nonHijackingUnwrapWrapper intentionally implements neither http.Hijacker
+// nor http.Flusher, exposing the underlying writer solely via Unwrap().
+type nonHijackingUnwrapWrapper struct {
+	inner http.ResponseWriter
+}
+
+func (w *nonHijackingUnwrapWrapper) Header() http.Header         { return w.inner.Header() }
+func (w *nonHijackingUnwrapWrapper) Write(p []byte) (int, error) { return w.inner.Write(p) }
+func (w *nonHijackingUnwrapWrapper) WriteHeader(code int)        { w.inner.WriteHeader(code) }
+func (w *nonHijackingUnwrapWrapper) Unwrap() http.ResponseWriter { return w.inner }
+
+func TestMiddleware_UpgradeBypassesCORSResponseWriter(t *testing.T) {
+	policy := &pb.DomainCORSPolicy{
+		Enabled:      true,
+		LearningMode: true,
+		Rules: []*pb.CORSRule{
+			{
+				Id:                 "ws",
+				PathPrefix:         "/",
+				AllowOrigins:       []string{"https://app.example.com"},
+				AllowMethods:       []string{"GET"},
+				HandlePreflight:    true,
+				InjectOnEdgeErrors: true,
+			},
+		},
+	}
+
+	raw := &fakeHijackFlushWriter{ResponseWriter: httptest.NewRecorder()}
+	var received http.ResponseWriter
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		received = w
+		w.WriteHeader(http.StatusSwitchingProtocols)
+	})
+
+	mw := NewMiddleware(staticPolicyProvider{domain: "api.example.com", policy: policy}, NewLearner("edge-a"))
+	req := httptest.NewRequest(http.MethodGet, "https://api.example.com/ws", nil)
+	req.Host = "api.example.com"
+	req.Header.Set("Origin", "https://app.example.com")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Connection", "Upgrade")
+
+	mw.Wrap(next).ServeHTTP(raw, req)
+	if received != raw {
+		t.Fatalf("upgrade request was wrapped (%T), want raw writer %T", received, raw)
+	}
+}
+
+func TestCORSResponseWriter_HijackAndFlushUnwrapChain(t *testing.T) {
+	base := &fakeHijackFlushWriter{ResponseWriter: httptest.NewRecorder()}
+	wrapped := &nonHijackingUnwrapWrapper{inner: base}
+	cw := &corsResponseWriter{ResponseWriter: wrapped}
+
+	if _, _, err := cw.Hijack(); err != nil {
+		t.Fatalf("Hijack() unexpected error: %v", err)
+	}
+	if !base.hijacked {
+		t.Fatal("expected Hijack() to traverse Unwrap() to base writer")
+	}
+
+	cw.Flush()
+	if !base.flushed {
+		t.Fatal("expected Flush() to traverse Unwrap() to base writer")
 	}
 }

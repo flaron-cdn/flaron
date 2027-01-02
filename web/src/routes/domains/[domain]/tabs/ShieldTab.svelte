@@ -2142,7 +2142,7 @@
 						compact
 						bind:checked={authInjectBridge}
 						label="Inject SPA Shield Bridge (/.edge/spa-bridge.js)"
-						description="Automatically reloads single-page apps and PWAs once (with a 30s loop guard) when a background fetch hits an expired Shield clearance cookie (418)."
+						description="Silently renews expired Browser Check clearance (418) and replays the request so drafts, modals, and scroll position stay intact. Refreshes proactively via /.edge/clearance-status when returning to a tab, falling back to a 30s-guarded reload if silent renewal fails."
 					/>
 				</div>
 

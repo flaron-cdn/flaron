@@ -2018,6 +2018,7 @@ components:
             type: string
     ShieldConfig:
       type: object
+      description: "Per-domain Bot Shield configuration. Visitor-facing edge endpoints served on protected domains include /.edge/challenge, /.edge/verify-challenge, /.edge/clearance-status (GET; returns non-PII valid/remaining_seconds/ttl_seconds/renewed and opportunistically slide-renews when eligible), /.edge/spa-bridge.js, /.edge/passive.js, /.edge/gate.js, and /.edge/siteverify."
       properties:
         enabled:
           type: boolean
@@ -2238,7 +2239,7 @@ components:
               type: boolean
             inject_spa_bridge:
               type: boolean
-              description: "Works independently of auth.enabled. Injects /.edge/spa-bridge.js into enforced HTML GET responses to reload single-page apps and PWAs once (with a 30s reload loop guard) when a same-origin fetch or XHR receives HTTP 418 with X-Flaron-Shield-Challenge: 1."
+              description: "Works independently of auth.enabled. Injects /.edge/spa-bridge.js into enforced HTML GET responses to silently solve Proof-of-Work in-page and replay same-origin fetch requests once on HTTP 418 with X-Flaron-Shield-Challenge: 1 (preserving drafts, modals, and scroll state), proactively refresh clearance via GET /.edge/clearance-status on tab return, and fall back to a 30s-guarded reload if silent solving fails."
           additionalProperties: true
         theme:
           type: object
