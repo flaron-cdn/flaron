@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -605,8 +606,11 @@ func TestConfig_Defaults(t *testing.T) {
 	if cfg.Interval != 5*time.Minute {
 		t.Errorf("expected default interval 5m, got %s", cfg.Interval)
 	}
-	if cfg.MaxWorkers != 15 {
-		t.Errorf("expected default max workers 15, got %d", cfg.MaxWorkers)
+	if cfg.MaxWorkers != 25 {
+		t.Errorf("expected default max workers 25, got %d", cfg.MaxWorkers)
+	}
+	if cfg.ProbeTimeout != 3*time.Second {
+		t.Errorf("expected default probe timeout 3s, got %s", cfg.ProbeTimeout)
 	}
 }
 
@@ -641,6 +645,98 @@ func TestCountries_NotEmpty(t *testing.T) {
 		if !found[code] {
 			t.Errorf("expected country %s in list", code)
 		}
+	}
+}
+
+func TestCountries_NoGlobalAnycastFallbacks(t *testing.T) {
+	for _, c := range speed.Countries() {
+		for _, fb := range c.Fallbacks {
+			lower := strings.ToLower(fb)
+			if strings.Contains(lower, "google.") || fb == "8.8.8.8" {
+				t.Errorf("country %s still contains disallowed global-Anycast fallback %q", c.Code, fb)
+			}
+		}
+	}
+}
+
+func TestRunnerProbeCountry_FiltersAnycastWrongCountryAndPrivateIPs(t *testing.T) {
+	au := speed.Country{Code: "AU", Name: "Australia", Capital: "Canberra", CcTLD: "au"}
+
+	dnsTable := map[string][]net.IP{
+		"anycast-15169.example":  {net.ParseIP("198.51.100.10")},
+		"anycast-13335.example":  {net.ParseIP("198.51.100.11")},
+		"anycast-54113.example":  {net.ParseIP("198.51.100.12")},
+		"anycast-42.example":     {net.ParseIP("198.51.100.13")},
+		"wrong-country.example":  {net.ParseIP("198.51.100.20")},
+		"private-v4.example":     {net.ParseIP("127.0.0.1"), net.ParseIP("10.0.0.1"), net.ParseIP("169.254.1.1"), net.ParseIP("100.64.0.1"), net.ParseIP("0.1.2.3"), net.ParseIP("240.0.0.1")},
+		"private-v6.example":     {net.ParseIP("::1"), net.ParseIP("::ffff:127.0.0.1")},
+		"unicast-au.example.edu": {net.ParseIP("203.0.113.42")},
+	}
+	asnTable := map[string]uint{
+		"198.51.100.10": 15169,
+		"198.51.100.11": 13335,
+		"198.51.100.12": 54113,
+		"198.51.100.13": 42,
+		"198.51.100.20": 64496,
+		"203.0.113.42":  64497,
+	}
+	geoTable := map[string]string{
+		"198.51.100.10": "AU",
+		"198.51.100.11": "AU",
+		"198.51.100.12": "AU",
+		"198.51.100.13": "AU",
+		"198.51.100.20": "CA",
+		"203.0.113.42":  "AU",
+	}
+
+	var dialed []string
+	var sawDeadline bool
+	runner := speed.NewRunner(speed.Config{
+		EdgeLocation: "edge-syd",
+		ResolveFunc: func(resolveCtx context.Context, host string) ([]net.IP, error) {
+			if _, ok := resolveCtx.Deadline(); ok {
+				sawDeadline = true
+			}
+			return dnsTable[host], nil
+		},
+		ASNLookup: func(ip net.IP) uint {
+			return asnTable[ip.String()]
+		},
+		GeoCountryLookup: func(ip net.IP) string {
+			return geoTable[ip.String()]
+		},
+		DialFunc: func(_ context.Context, addr string, _ time.Duration) (float64, error) {
+			dialed = append(dialed, addr)
+			return 18.4, nil
+		},
+	})
+
+	targets := []string{
+		"anycast-15169.example:443",
+		"anycast-13335.example:443",
+		"anycast-54113.example:443",
+		"anycast-42.example:443",
+		"wrong-country.example:443",
+		"private-v4.example:443",
+		"private-v6.example:443",
+		"unicast-au.example.edu:443",
+	}
+	res := runner.ProbeCountry(context.Background(), au, targets)
+
+	if res.Target != "unicast-au.example.edu:443" {
+		t.Fatalf("Target = %q, want unicast-au.example.edu:443", res.Target)
+	}
+	if res.LatencyMS == nil || *res.LatencyMS != 18.4 {
+		t.Fatalf("LatencyMS = %v, want 18.4", res.LatencyMS)
+	}
+	if res.QualityScore == nil || res.PacketLossPct != 0 {
+		t.Fatalf("unexpected quality/loss: %+v", res)
+	}
+	if len(dialed) != 1 || dialed[0] != "203.0.113.42:443" {
+		t.Fatalf("dialed = %v, want [203.0.113.42:443]", dialed)
+	}
+	if !sawDeadline {
+		t.Fatal("expected ResolveFunc context to have a deadline")
 	}
 }
 

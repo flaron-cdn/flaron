@@ -8,25 +8,46 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
 const (
 	defaultInterval   = 5 * time.Minute
-	defaultMaxWorkers = 15
-	defaultTimeout    = 5 * time.Second
+	defaultMaxWorkers = 25
+	defaultTimeout    = 3 * time.Second
 
 	latencyWeight = 0.70
 	lossWeight    = 0.30
 )
 
+// blockedAnycastASNs lists global Anycast CDN/edge ASNs excluded from unicast
+// country-level RTT probes so measurements reflect physical distance.
+var blockedAnycastASNs = map[uint]bool{
+	42:     true,
+	3856:   true,
+	13335:  true,
+	15169:  true,
+	16625:  true,
+	19551:  true,
+	20940:  true,
+	32787:  true,
+	54113:  true,
+	209242: true,
+	396982: true,
+}
+
 type Config struct {
-	EdgeLocation string
-	Interval     time.Duration
-	MaxWorkers   int
-	OutputDir    string
-	ProbeTimeout time.Duration
+	EdgeLocation     string
+	Interval         time.Duration
+	MaxWorkers       int
+	OutputDir        string
+	ProbeTimeout     time.Duration
+	GeoCountryLookup func(ip net.IP) string
+	ASNLookup        func(ip net.IP) uint
+	ResolveFunc      func(ctx context.Context, host string) ([]net.IP, error)
+	DialFunc         func(ctx context.Context, addr string, timeout time.Duration) (float64, error)
 }
 
 func (c Config) WithDefaults() Config {
@@ -192,18 +213,136 @@ func ProbeCountry(ctx context.Context, country Country, targets []string, edge s
 	return fail
 }
 
-// buildTargets constructs the probe target list for a country.
+// buildTargets constructs the probe target list for a country, preferring
+// curated in-country unicast hosts on :443 before registry web/DNS endpoints.
 func buildTargets(country Country) []string {
-	targets := make([]string, 0, 3+len(country.Fallbacks))
-	targets = append(targets,
-		fmt.Sprintf("ns1.nic.%s:443", country.CcTLD),
-		fmt.Sprintf("a.nic.%s:443", country.CcTLD),
-		fmt.Sprintf("dns1.%s:443", country.CcTLD),
-	)
+	targets := make([]string, 0, len(country.Fallbacks)+4)
 	for _, fb := range country.Fallbacks {
 		targets = append(targets, fb+":443")
 	}
+	targets = append(targets,
+		fmt.Sprintf("www.nic.%s:443", country.CcTLD),
+		fmt.Sprintf("nic.%s:443", country.CcTLD),
+		fmt.Sprintf("ns1.nic.%s:53", country.CcTLD),
+		fmt.Sprintf("a.nic.%s:53", country.CcTLD),
+	)
 	return targets
+}
+
+func isValidPublicUnicastIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+		if v4[0] == 0 || v4[0] >= 240 || (v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) {
+			return false
+		}
+	}
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	return true
+}
+
+// ProbeCountry probes a country using this Runner's configured DNS resolver,
+// Anycast ASN filter, GeoIP country verification, and TCP dialer.
+func (r *Runner) ProbeCountry(ctx context.Context, country Country, targets []string) ProbeResult {
+	now := float64(time.Now().Unix())
+	fail := ProbeResult{
+		CountryCode:   country.Code,
+		CountryName:   country.Name,
+		Capital:       country.Capital,
+		Lat:           country.Lat,
+		Lon:           country.Lon,
+		Target:        "",
+		LatencyMS:     nil,
+		PacketLossPct: 100,
+		QualityScore:  nil,
+		Timestamp:     now,
+		Edge:          r.cfg.EdgeLocation,
+	}
+
+	resolveFn := r.cfg.ResolveFunc
+	if resolveFn == nil {
+		resolveFn = func(resolveCtx context.Context, host string) ([]net.IP, error) {
+			return net.DefaultResolver.LookupIP(resolveCtx, "ip", host)
+		}
+	}
+	dialFn := r.cfg.DialFunc
+	if dialFn == nil {
+		dialFn = TCPProbe
+	}
+	timeout := r.cfg.ProbeTimeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+
+	for _, target := range targets {
+		if ctx.Err() != nil {
+			return fail
+		}
+		host, port, err := net.SplitHostPort(target)
+		if err != nil || host == "" || port == "" {
+			continue
+		}
+
+		var ips []net.IP
+		if literal := net.ParseIP(host); literal != nil {
+			ips = []net.IP{literal}
+		} else {
+			resolveCtx, cancel := context.WithTimeout(ctx, timeout)
+			ips, err = resolveFn(resolveCtx, host)
+			cancel()
+			if err != nil || len(ips) == 0 {
+				continue
+			}
+		}
+
+		for _, ip := range ips {
+			if ctx.Err() != nil {
+				return fail
+			}
+			if !isValidPublicUnicastIP(ip) {
+				continue
+			}
+			if r.cfg.ASNLookup != nil {
+				if asn := r.cfg.ASNLookup(ip); blockedAnycastASNs[asn] {
+					continue
+				}
+			}
+			if r.cfg.GeoCountryLookup != nil {
+				gotCC := strings.TrimSpace(r.cfg.GeoCountryLookup(ip))
+				if !strings.EqualFold(gotCC, country.Code) {
+					continue
+				}
+			}
+
+			latency, dialErr := dialFn(ctx, net.JoinHostPort(ip.String(), port), timeout)
+			if dialErr != nil {
+				continue
+			}
+
+			quality := CalculateQualityScore(&latency, 0)
+			return ProbeResult{
+				CountryCode:   country.Code,
+				CountryName:   country.Name,
+				Capital:       country.Capital,
+				Lat:           country.Lat,
+				Lon:           country.Lon,
+				Target:        target,
+				LatencyMS:     &latency,
+				PacketLossPct: 0,
+				QualityScore:  quality,
+				Timestamp:     now,
+				Edge:          r.cfg.EdgeLocation,
+			}
+		}
+	}
+
+	return fail
 }
 
 // ProbeFunc is the signature for a country probe function, used for testing.
@@ -430,6 +569,8 @@ func (r *Runner) runOnce(ctx context.Context) {
 	}
 
 	countries := Countries()
-	results := RunProbesWithFunc(ctx, countries, r.cfg.MaxWorkers, r.cfg.EdgeLocation, ProbeCountry)
+	results := RunProbesWithFunc(ctx, countries, r.cfg.MaxWorkers, r.cfg.EdgeLocation, func(probeCtx context.Context, c Country, targets []string, _ string) ProbeResult {
+		return r.ProbeCountry(probeCtx, c, targets)
+	})
 	r.SetResults(results)
 }

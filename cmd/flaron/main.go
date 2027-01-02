@@ -1153,7 +1153,7 @@ func serve(node *cluster.Node, logger *slog.Logger, clusterTLS *cluster.TLSConfi
 		p.nebulaPuller.Set(nebulaPuller)
 	}
 
-	optSvcs, err := setupOptionalServices(g, ctx, adminSrv.mux, adminSrv.auth, node, logger, geoReader, adminSrv.metricsReg, nodeID, p.analyticsEngine)
+	optSvcs, err := setupOptionalServices(g, ctx, adminSrv.mux, adminSrv.auth, node, logger, geoReader, p.asnReader, adminSrv.metricsReg, nodeID, p.analyticsEngine)
 	if err != nil {
 		return err
 	}
@@ -3555,7 +3555,7 @@ func setupAdmin(node *cluster.Node, logger *slog.Logger, secret string, cs *cert
 	return as, nil
 }
 
-func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.ServeMux, adminAuth *admin.Service, node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader, metricsReg *prometheus.Registry, nodeID string, analyticsEngine *analytics.Engine) (*optionalServices, error) {
+func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.ServeMux, adminAuth *admin.Service, node *cluster.Node, logger *slog.Logger, geoReader *dns.GeoReader, asnReader *analytics.ASNReader, metricsReg *prometheus.Registry, nodeID string, analyticsEngine *analytics.Engine) (*optionalServices, error) {
 	svcs := &optionalServices{}
 	gs := node.Store().GetGlobalSettings()
 	localEdge, _ := node.Store().GetEdgeNode(nodeID)
@@ -3567,8 +3567,25 @@ func setupOptionalServices(g *errgroup.Group, ctx context.Context, mux *http.Ser
 	if speedEnabled || envOr("ENABLE_SPEED_PROBES", "true") == "true" {
 		speedGate := &atomic.Bool{}
 		speedGate.Store(speedEnabled)
+		var geoCountryFn func(net.IP) string
+		if geoReader != nil {
+			geoCountryFn = func(ip net.IP) string {
+				if res := geoReader.Lookup(ip); res != nil {
+					return res.CountryCode
+				}
+				return ""
+			}
+		}
+		var asnLookupFn func(net.IP) uint
+		if asnReader != nil {
+			asnLookupFn = func(ip net.IP) uint {
+				return asnReader.Lookup(ip).ASN
+			}
+		}
 		speedRunner := speed.NewRunner(speed.Config{
-			EdgeLocation: nodeID,
+			EdgeLocation:     nodeID,
+			GeoCountryLookup: geoCountryFn,
+			ASNLookup:        asnLookupFn,
 		})
 		svcs.speedRunner = speedRunner
 		svcs.speedGate = speedGate
